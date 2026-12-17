@@ -1480,6 +1480,21 @@ defmodule SalixIM.StationTaskWatch do
     end
   end
 
+  # A Task's own coding sandbox that billing refused to start for work through
+  # this delegation, the Task told (`sandbox_notice`), is no infrastructure
+  # stall. It is checked again, never reported; a later delegation the refusal
+  # does not cover, or a sandbox that leaves the refusal and stalls, is.
+  defp act(
+         %{pending: %{epoch: epoch}} = state,
+         :vm_not_ready,
+         %{place: :sandbox, billing_refused_seq: seq},
+         _session,
+         _messages,
+         _age
+       )
+       when is_integer(seq) and seq >= epoch,
+       do: recheck(state)
+
   # A stage that is waited out, and a turn that runs: reported once past the
   # threshold, nothing written.
   defp act(state, stage, standing, session, _messages, age)

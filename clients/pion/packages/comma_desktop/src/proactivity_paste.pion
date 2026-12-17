@@ -782,13 +782,6 @@ pub fn ProactivityGovernance::record_rejected(self : ProactivityGovernance, key 
   false
 }
 
-///|
-pub fn ProactivityGovernance::reset_cooldowns(self : ProactivityGovernance) -> Unit {
-  self.dismissals.clear()
-  self.dismissed_paths.clear()
-  self.cooldowns.clear()
-}
-
 // --- Slack Channel Resolve 403 / Failure TTL Cache (`proactivity-service.ts:1043-1083`) -------------------------
 
 ///|

@@ -72,7 +72,7 @@ execFileSync(
     "run",
     "apps/electron/src/main/test/synchronicity-control.test.ts",
     "--config",
-    "vitest.config.ts",
+    "vitest.host-smoke.config.ts",
   ],
   {
     cwd: process.cwd(),

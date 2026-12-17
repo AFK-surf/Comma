@@ -59,6 +59,8 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
         self.account_key = user
         self.open_account_from_cache()
         self.panel_open_account()
+        self.ui_state_reconcile()
+        self.ui_state_moved()
         // (what held a workspace's stations holds them again, for this account)
         self.stations_rehold()
       }
@@ -131,6 +133,8 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.bootstrap = BootstrapStatus::Preparing(false)
   self.chats.clear()
   self.tasks.items = []
+  self.tasks.read_at = 0L
+  self.tasks.kept = false
   self.tasks.station_items = []
   self.tasks.station_loading = false
   self.tasks.station_dirty = false
@@ -162,6 +166,7 @@ fn Core::forget_account(self : Core) -> Unit {
     }
   }
   self.account_key = ""
+  self.ui_state_moved()
   self.forget_account_state()
   self.stations_rehold()
 }
@@ -305,7 +310,7 @@ fn Core::pick_default_workspace(self : Core) -> Unit {
   }
   match pick {
     Some(id) => self.select_workspace(id)
-    None => ()
+    None => self.lc_close_inner(true)
   }
 }
 
@@ -391,6 +396,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     // (the conversations closed and not yet let go are the workspace before's: let go now, SurfaceLeases.ts
     // `disposeWorkspaceIdle`)
     self.dispose_released_chats()
+    self.lc_close_inner(true)
     for id in self.live.qc_point_bindings.keys() { self.drop_point_request(id) }
     self.live.home = new_home()
     self.bump_home()
@@ -411,6 +417,8 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.devices.stillfail_catalog_gen = self.devices.stillfail_catalog_gen + 1
     self.devices.ver = self.devices.ver + 1
     self.tasks.items = []
+    self.tasks.read_at = 0L
+    self.tasks.kept = false
     self.invalidate_task_list_reads()
     self.tasks.station_items = []
     self.tasks.station_loading = false
@@ -446,6 +454,7 @@ fn Core::restore_tasks(self : Core, ws : String) -> Unit {
     match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
       Ok(page) => {
         self.tasks.items = page.data
+        self.tasks.kept = true
         self.ver_tasks = self.ver_tasks + 1
       }
       Err(_) => ()
@@ -593,6 +602,8 @@ fn Core::on_task_list(self : Core, ws : String, req_gen : Int, v : json::Json) -
       }
       self.tasks.first_ids = ids
       self.tasks.error = None
+      self.tasks.read_at = self.now
+      self.tasks.kept = true
       self.cancel_task_list_retry()
       // (the stream's backoff (`retry`) is the stream's own: a list read answered does not reset it, or the stream's
       // reconnect already timed under it would be dropped as stale)

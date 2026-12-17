@@ -30,7 +30,8 @@ pub enum InboxDay {
 ///|
 /// The host's live Inbox (comma_core's): its rows newest first, the ids of the unread ones, whether the server has
 /// more, whether its next page is being read, and why that page's last read failed ("" it did not), until it is asked
-/// again.
+/// again; where the list comes from (`ProductInboxListSource`: "cache", "live-sync", "error", "unavailable"; "" not
+/// said) and when it was read (`lastSyncedAt`, 0 not known).
 #derive(Eq)
 pub struct InboxFeed {
   rows : Array[TaskItem]
@@ -38,6 +39,20 @@ pub struct InboxFeed {
   has_more : Bool
   loading_more : Bool
   more_error : String
+  source : String
+  synced_at : Int64
+}
+
+///|
+/// The Inbox's list source as InboxView.tsx `sourceLabels` names it, the message key ("" a source it does not name).
+pub fn inbox_source_key(source : String) -> String {
+  match source {
+    "cache" => "inbox_source_cache"
+    "live-sync" => "inbox_source_live"
+    "error" => "inbox_source_error"
+    "unavailable" => "inbox_source_unavailable"
+    _ => ""
+  }
 }
 
 ///|
@@ -559,23 +574,6 @@ pub fn Shortcut::title_key(self : Shortcut) -> String {
   }
 }
 
-// (ASCII letters to lower case: the fixture's titles and what is typed; other code units are kept)
-fn lower(s : String) -> String {
-  let lowers = "abcdefghijklmnopqrstuvwxyz"
-  let b = StringBuilder::new()
-  let mut i = 0
-  while i < s.length() {
-    let ch = s.code_unit_at(i)
-    if ch >= 0x41 && ch <= 0x5A {
-      b.write_string(lowers.view(ch - 0x41, ch - 0x40).to_string())
-    } else {
-      b.write_string(s.view(i, i + 1).to_string())
-    }
-    i += 1
-  }
-  b.to_string()
-}
-
 // (a UTF-8 byte that begins a code point: not 10xxxxxx)
 fn starts_point(b : Int) -> Bool {
   b < 0x80 || b >= 0xC0
@@ -651,13 +649,13 @@ fn mark_words(query : String) -> Array[String] {
 pub fn find_text_highlights(text : String, query : String) -> Array[(Int, Int)] {
   let words : Array[String] = []
   for w in mark_words(query) {
-    words.push(lower(w))
+    words.push(ascii_lower(w))
   }
   let out : Array[(Int, Int)] = []
   if words.length() == 0 {
     return out
   }
-  let hay = lower(text)
+  let hay = ascii_lower(text)
   let mut i = 0
   while i < hay.length() {
     let mut took = 0
@@ -737,14 +735,14 @@ pub fn first_highlight_excerpt(text : String, marks : Array[(Int, Int)]) -> (Str
 /// titleMatches: every word of `query` (split on spaces, case-folded) is in one of `titles`.
 pub fn title_matches(query : String, titles : Array[String]) -> Bool {
   let words : Array[String] = []
-  for w in lower(query).split(" ") {
+  for w in ascii_lower(query).split(" ") {
     let t = w.to_string()
     if t != "" {
       words.push(t)
     }
   }
   for title in titles {
-    let hay = lower(title)
+    let hay = ascii_lower(title)
     let mut all = true
     for w in words {
       if !hay.contains(w) {
@@ -1093,6 +1091,8 @@ pub enum Card {
   // A message's generated UI that did not come or could not show (WidgetFailureNotice.tsx): its id and why, `load`
   // (it never came) or `display`; under its plain-text summary, with Retry.
   UiFailed(String, String)
+  // A message's generated UI the host runs in a sandboxed web view (DynamicUiWidget.tsx; dynamic_ui.pion).
+  UiWidget(UiWidget)
 }
 
 ///|
@@ -1458,7 +1458,7 @@ pub fn fixture_files() -> Array[DriveFile] {
 ///|
 /// The kind a file's name says (its extension).
 pub fn kind_of_name(name : String) -> FileKind {
-  let l = lower(name)
+  let l = ascii_lower(name)
   if l.ends_with(".md") || l.ends_with(".markdown") {
     FileKind::KindMarkdown
   } else if l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".webp") {
@@ -1501,7 +1501,7 @@ pub enum PreviewAs {
 
 // (what follows a name's last dot, lower case; "" none)
 fn extension_of(name : String) -> String {
-  let l = lower(name)
+  let l = ascii_lower(name)
   let mut i = l.length() - 1
   while i > 0 {
     if l.code_unit_at(i) == 0x2E {
@@ -1517,7 +1517,7 @@ fn extension_of(name : String) -> String {
 pub let html_preview_max_bytes : Int = 10485760
 
 fn normalized_mime(mime : String) -> String {
-  let raw = lower(mime)
+  let raw = ascii_lower(mime)
   let semi = raw.index_of(";")
   (if semi >= 0 { raw.slice(0, semi) } else { raw }).trim().to_string()
 }
@@ -1730,12 +1730,12 @@ pub fn drive_rows(files : Array[DriveFile], space : String, path : Array[String]
   }
   let folder_keys : Array[String] = []
   for f in folders {
-    folder_keys.push(lower(f.name))
+    folder_keys.push(ascii_lower(f.name))
   }
   let folder_order = sorted_order(folders.length(), fn(a : Int, b : Int) { natural_cmp(folder_keys[a], folder_keys[b]) })
   let file_keys : Array[String] = []
   for f in here {
-    file_keys.push(lower(f.name))
+    file_keys.push(ascii_lower(f.name))
   }
   let sign = if sort.desc { -1 } else { 1 }
   let file_order = sorted_order(here.length(), fn(a : Int, b : Int) {
@@ -1881,19 +1881,6 @@ pub fn path_under(path : Array[String], folder : Array[String]) -> Bool {
     i += 1
   }
   true
-}
-
-///|
-/// The files (never a folder's own entry) in `space` at `path` or under it, as the listing has them: what a folder's
-/// checkbox and select all stand for (DriveFileList.tsx `subfoldersOf`'s descendants, `visibleFiles`).
-pub fn drive_descendants(files : Array[DriveFile], space : String, path : Array[String]) -> Array[DriveFile] {
-  let out : Array[DriveFile] = []
-  for f in files {
-    if !f.folder && f.space == space && path_under(f.path, path) {
-      out.push(f)
-    }
-  }
-  out
 }
 
 ///|
@@ -2678,6 +2665,7 @@ pub fn Card::id(self : Card) -> String {
     Card::MiniApp(m) => m.id
     Card::MacAppItem(i) => i.id
     Card::UiFailed(id, _) => id
+    Card::UiWidget(w) => w.id
   }
 }
 
@@ -3070,15 +3058,6 @@ pub fn inbox_request_dot(r : IncomingRequestRow) -> Bool {
         None => false
       }
     None => false
-  }
-}
-
-///|
-/// A request's row title: a Comma for Teams request names its organization after it (InboxRequestRowView `title`).
-pub fn inbox_request_title(r : IncomingRequestRow) -> String {
-  match r.cft {
-    Some(c) => if c.org != "" { r.title + " — " + c.org } else { r.title }
-    None => r.title
   }
 }
 

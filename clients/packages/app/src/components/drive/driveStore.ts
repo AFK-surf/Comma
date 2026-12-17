@@ -51,6 +51,8 @@ export interface DriveSnapshot {
   transfers: readonly DriveTransfer[];
   localSyncEnabled: boolean;
   localSyncRoot: string;
+  /** Bytes free on the sync root's disk, as the system reads them; absent where unread. */
+  localFreeBytes?: number | undefined;
   syncHistory: readonly DriveSyncHistoryEntry[];
   node: DriveValue["node"];
   versionPolicy: DriveVersionPolicy;
@@ -161,6 +163,9 @@ export class DriveStore {
       transfers: core.transfers,
       localSyncEnabled: core.localSyncEnabled,
       localSyncRoot: core.localSyncRoot,
+      ...(core.localFreeBytes === undefined
+        ? {}
+        : { localFreeBytes: core.localFreeBytes }),
       syncHistory: core.syncHistory,
       node: core.node,
       versionPolicy: core.versionPolicy,

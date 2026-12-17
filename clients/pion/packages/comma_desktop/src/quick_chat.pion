@@ -387,10 +387,12 @@ pub struct QuickChat {
   // With an effect window, but on Windows: what leaves of the words is drawn there
   // (`comma_app::quick_chat_words_left_node`), at `words_at` in that window, as the Mac's native host drew its words in
   // its overlay; the panel and the keyboard go as Quick Chat is left (QuickChatController.swift end). Windows' panel
-  // stays while they leave. `words_scroll` is how far the words are scrolled back.
+  // stays while they leave. `words_scroll` is how far the words are scrolled back; `words_controls` the round
+  // buttons as the panel takes them, drawn with the words.
   pub left_in_fx : signals::Signal[Bool]
   words_at : signals::Signal[(Double, Double, Double, Double)]
   words_scroll : signals::Signal[Double]
+  words_controls : comma_app::QuickChatControls
   // Before it opens (Quick Control Computer's overlay goes first).
   pub mut before_open : () -> Unit
 }
@@ -447,6 +449,7 @@ pub fn install_quick_chat(
     left_in_fx: signals::signal(false),
     words_at: signals::signal((0.0, 0.0, 0.0, 0.0)),
     words_scroll: signals::signal(0.0),
+    words_controls: comma_app::QuickChatControls::new(),
     before_open: fn() { () },
   }
   comma_host::window_kind("quick-chat-fx", fn(root : view::View, _wid : Int, _what : String) { q.fx_window_tree(root) })
@@ -1464,6 +1467,7 @@ pub fn QuickChat::fx_window_tree(self : QuickChat, root : view::View) -> Unit {
       fn() { self.left_in_fx.get() },
       rise=fn() { self.words_rise },
       scroll=Some(self.words_scroll),
+      controls=Some(self.words_controls),
     )
   })
 }
@@ -1507,6 +1511,7 @@ pub fn QuickChat::panel_window_tree(self : QuickChat, root : view::View, wid~ : 
     },
     left_elsewhere=fn() { self.left_in_fx.get() },
     scroll=Some(self.words_scroll),
+    controls=Some(self.words_controls),
   )
   let phase_was = signals::ref_new(signals::untracked(fn() { self.bridge.model.quick_chat.state.get().phase }))
   root.reacts(fn() { self.bridge.model.quick_chat.state.get() }, fn(st : comma_app_state::QuickChatState) {

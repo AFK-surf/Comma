@@ -1203,7 +1203,7 @@ describe("ConversationView", () => {
       return (
         <ConversationViewWithDraft
           actions={actions}
-          state={state({ syncWarning: "stale" })}
+          state={state({ syncWarning: "suspect-empty" })}
           surfaceActive={surfaceActive}
         />
       );
@@ -1236,7 +1236,7 @@ describe("ConversationView", () => {
     renderConversation(
       <ConversationViewWithDraft
         actions={actions}
-        state={state({ syncWarning: "stale" })}
+        state={state({ syncWarning: "suspect-empty" })}
       />
     );
 
@@ -1245,6 +1245,56 @@ describe("ConversationView", () => {
       fireEvent.click(within(notice).getByRole("button", { name: "Retry now" }));
     }).not.toThrow();
     await waitFor(() => expect(screen.queryByTestId("chat-sync-warning")).toBeNull());
+  });
+
+  it("says a dropped connection beside the title, never as a toast", async () => {
+    const actions = createActions();
+    const control: { setWarning?: (warning: "stale" | undefined) => void } = {};
+    function Harness() {
+      const [syncWarning, setWarning] = useState<"stale" | undefined>("stale");
+      control.setWarning = setWarning;
+      return (
+        <ConversationViewWithDraft actions={actions} state={state({ syncWarning })} />
+      );
+    }
+
+    renderConversation(<Harness />);
+    const status = await screen.findByTestId("chat-sync-paused");
+    expect(status).toHaveTextContent("Sync paused. Reconnecting…");
+    expect(screen.getByRole("heading", { level: 1 }).parentElement).toContainElement(
+      status
+    );
+    expect(screen.queryByTestId("chat-sync-warning")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry now" })).toBeNull();
+
+    act(() => control.setWarning?.(undefined));
+    expect(screen.queryByTestId("chat-sync-paused")).toBeNull();
+  });
+
+  it("keeps only the spinner of a dropped connection in the rail", async () => {
+    renderConversation(
+      <ConversationViewWithDraft
+        actions={createActions()}
+        state={state({ syncWarning: "stale" })}
+        variant="rail"
+      />
+    );
+    const status = await screen.findByTestId("chat-sync-paused");
+    expect(status).toHaveAccessibleName("Sync paused. Reconnecting…");
+    expect(status).toHaveTextContent("");
+  });
+
+  it("puts a dropped connection in Home's top row", async () => {
+    renderConversation(
+      <ConversationViewWithDraft
+        actions={createActions()}
+        state={state({ syncWarning: "stale" })}
+        variant="home"
+      />
+    );
+    const status = await screen.findByTestId("chat-sync-paused");
+    expect(status.closest("[data-agent-browser-header]")).not.toBeNull();
+    expect(screen.queryByTestId("chat-sync-warning")).toBeNull();
   });
 
   it("names what ran out and how to fix it, once per stop, in the toast and under the status line", async () => {

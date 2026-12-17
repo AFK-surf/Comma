@@ -75,7 +75,8 @@ defmodule CommaWeb.SalixClientTaskRunTest do
              "vendor" => "openai"
            }
 
-    assert {:ok, %{^conversation => ^model}} = SalixClient.task_models(f.workspace, [conversation])
+    assert {:ok, %{^conversation => ^model}} =
+             SalixClient.task_models(f.workspace, [conversation])
   end
 
   test "a sandbox lent no workspace Codex account reports the platform model it runs Codex on",
@@ -261,7 +262,8 @@ defmodule CommaWeb.SalixClientTaskRunTest do
              "vendor" => "openai"
            }
 
-    assert {:ok, %{^conversation => ^model}} = SalixClient.task_models(f.workspace, [conversation])
+    assert {:ok, %{^conversation => ^model}} =
+             SalixClient.task_models(f.workspace, [conversation])
   end
 
   test "task_activity_participants returns [router, primary] with real agent names on a multi-session task",
@@ -663,7 +665,109 @@ defmodule CommaWeb.SalixClientTaskRunTest do
            }
   end
 
-  test "task_models deduplicates device_owner queries across tasks on the same managed station", f do
+  test "list_group_conversations labels offline still.fail stations with one directory query for any number of Tasks",
+       f do
+    unique = fn prefix ->
+      prefix <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+    end
+
+    # Offline still.fail stations: in the Group directory, not in the live registry.
+    offline = for _ <- 1..3, do: unique.("dev-sf-off-")
+
+    for device <- offline,
+        do: {:ok, _} = SalixStore.StillfailStations.ensure(f.tenant, f.group, device)
+
+    plain = unique.("dev-mac-")
+
+    offline_convs =
+      for device <- offline,
+          do: {task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => device}}), device}
+
+    plain_conv = task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => plain}})
+
+    {listed, directory_queries} =
+      count_directory_queries(fn ->
+        assert {:ok, %{"data" => listed}} =
+                 SalixClient.list_group_conversations(f.workspace, kind: "agent_task")
+
+        listed
+      end)
+
+    by_id = Map.new(listed, &{&1["conversation_id"], &1})
+
+    for {conv, device} <- offline_convs do
+      assert by_id[conv]["runs_on"] == %{
+               "kind" => "station",
+               "device_id" => device,
+               "device_kind" => "stillfail"
+             }
+    end
+
+    assert by_id[plain_conv]["runs_on"] == %{"kind" => "station", "device_id" => plain}
+
+    {_one, one_queries} =
+      count_directory_queries(fn ->
+        assert {:ok, %{"runs_on" => %{"device_kind" => "stillfail"}}} =
+                 SalixClient.get_group_conversation(f.workspace, elem(hd(offline_convs), 0))
+      end)
+
+    # Four station Tasks cost the same directory reads as one.
+    assert directory_queries > 0
+    assert directory_queries == one_queries
+  end
+
+  test "list_group_conversations skips the offline lookup when the still.fail directory is unavailable",
+       f do
+    device = "dev-sf-off-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+    {:ok, _} = SalixStore.StillfailStations.ensure(f.tenant, f.group, device)
+    conv = task!(f, %{"runs_on" => %{"kind" => "station", "device_id" => device}})
+
+    # Only the directory table fails; the Task list read itself still succeeds.
+    {:error, {:result, {listed, directory_queries}}} =
+      Repo.transaction(fn ->
+        Repo.query!(
+          "ALTER TABLE salix_stillfail_stations RENAME TO salix_stillfail_stations_down"
+        )
+
+        Repo.rollback(
+          {:result,
+           count_directory_queries(fn ->
+             SalixClient.list_group_conversations(f.workspace, kind: "agent_task")
+           end)}
+        )
+      end)
+
+    assert {:ok, %{"data" => data}} = listed
+    by_id = Map.new(data, &{&1["conversation_id"], &1})
+    assert by_id[conv]["runs_on"] == %{"kind" => "station", "device_id" => device}
+    # The failed directory list is the only directory query; no offline lookup follows.
+    assert directory_queries == 1
+  end
+
+  test "list_station_tasks returns salix_unavailable when the database fails", f do
+    SalixAgent.TestSupport.create_control_group!(f.group, %{"purpose" => "collaboration"})
+
+    assert {:ok, []} =
+             SalixClient.list_station_tasks(Map.put(f.workspace, "viewer_user_id", "usr_ada"))
+
+    # Every query in an aborted transaction fails as an unavailable database would.
+    assert {:error, {:result, result}} =
+             Repo.transaction(fn ->
+               {:error, _} = Repo.query("SELECT 1/0")
+
+               Repo.rollback(
+                 {:result,
+                  SalixClient.list_station_tasks(
+                    Map.put(f.workspace, "viewer_user_id", "usr_ada")
+                  )}
+               )
+             end)
+
+    assert result == {:error, :salix_unavailable}
+  end
+
+  test "task_models deduplicates device_owner queries across tasks on the same managed station",
+       f do
     station_device = vmm_station!(f)
 
     ids =
@@ -708,6 +812,34 @@ defmodule CommaWeb.SalixClientTaskRunTest do
     queries_2 = count_queries.(Enum.take(ids, 2))
     queries_6 = count_queries.(ids)
     assert queries_2 == queries_6
+  end
+
+  @doc false
+  def count_directory_query(_event, _measurements, %{query: query}, {owner, counter}) do
+    if self() == owner and String.contains?(query, "salix_stillfail_stations"),
+      do: :counters.add(counter, 1, 1)
+  end
+
+  defp count_directory_queries(fun) do
+    handler = {__MODULE__, make_ref()}
+    counter = :counters.new(1, [])
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix_store, :repo, :query],
+        &__MODULE__.count_directory_query/4,
+        {self(), counter}
+      )
+
+    result =
+      try do
+        fun.()
+      after
+        :telemetry.detach(handler)
+      end
+
+    {result, :counters.get(counter, 1)}
   end
 
   defp join!(f, conversation, device, start) do

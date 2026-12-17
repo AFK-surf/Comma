@@ -1,0 +1,40 @@
+// The operating system's grant to record the system's audio for a meeting recording (the Electron app's audio-capture
+// `SystemAudioAccess`, #8067). On macOS 14.2+ the process tap needs "System Audio Recording Only", which Screen
+// Recording does not give, and a tap without it gives no error: the grant is read from the system, never guessed from
+// the tap's frames (they also carry the default microphone). Where it cannot be read, the recorder's 4 s of silence is
+// left to suspect it.
+
+///|
+/// What the system says: `Undecided` while it has not asked the person yet, `Unknown` where it cannot be read (Linux,
+/// Windows, macOS before 14.2, a process without a bundle id).
+#derive(Eq)
+pub enum SystemAudioAccess {
+  Unknown
+  Granted
+  Denied
+  Undecided
+}
+
+///|
+/// The native read's code (`comma_audio_system_access`, audio_common.h `COMMA_SYSTEM_ACCESS_*`): 1 granted, 2 denied,
+/// 3 undecided, anything else unknown.
+pub fn system_audio_access_of(code : Int) -> SystemAudioAccess {
+  match code {
+    1 => SystemAudioAccess::Granted
+    2 => SystemAudioAccess::Denied
+    3 => SystemAudioAccess::Undecided
+    _ => SystemAudioAccess::Unknown
+  }
+}
+
+///|
+/// Whether the recorder says the system audio is not allowed (`meeting_silent_denied`): the system's answer where it
+/// gave one (denied at once, granted or undecided never, however long the computer is silent), else what the silence
+/// suspects.
+pub fn system_audio_says_denied(access : SystemAudioAccess, silence_suspects : Bool) -> Bool {
+  match access {
+    SystemAudioAccess::Unknown => silence_suspects
+    SystemAudioAccess::Denied => true
+    SystemAudioAccess::Granted | SystemAudioAccess::Undecided => false
+  }
+}

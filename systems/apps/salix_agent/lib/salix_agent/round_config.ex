@@ -12,8 +12,86 @@ defmodule SalixAgent.RoundConfig do
   @doc false
   def build_runtime_session_config(agent_id, role, attrs)
       when is_binary(agent_id) and is_map(attrs) do
-    with {:ok, control_record} <- SalixAgent.AgentRuntimeConfig.resolve(agent_id) do
-      build_runtime_session_config_from_runtime(agent_id, role, attrs, control_record)
+    case attrs[:control_record] do
+      %{} = control_record ->
+        build_runtime_session_config_from_runtime(agent_id, role, attrs, control_record)
+
+      _ ->
+        with {:ok, control_record} <- SalixAgent.AgentRuntimeConfig.resolve(agent_id) do
+          build_runtime_session_config_from_runtime(agent_id, role, attrs, control_record)
+        end
+    end
+  end
+
+  @doc false
+  # Builds a cacheable static base snapshot for external tool calls
+  # (`SalixAgent.ExternalToolConfigCache`). Caches only pure static DB/IO inputs
+  # (`round_group`, `group_flags`, `mcp_snapshot`, and non-Worker `im_snapshot`).
+  # `plugin_projection` is intentionally omitted here so `PluginCatalogCache`
+  # remains the single source of truth for plugin freshness.
+  # Never pre-caches Tool Disclosure or per-request context (`session_id`,
+  # `trusted_origins`, `disabled_tools`, `inspector_policy`).
+  # Workers skip IM discovery here so origin-bearing Workers never discover IM twice.
+  def build_external_base_snapshot(agent_id, role, control_record)
+      when is_binary(agent_id) and is_map(control_record) do
+    static_control =
+      control_record
+      |> Map.put(:disabled_tools, [])
+      |> Map.put(:inspector_policy, nil)
+
+    case round_group(static_control) do
+      {:ok, round_group} ->
+        {base_disclosure_context, _policies} =
+          build_disclosure_context(agent_id, role, static_control, round_group, %{})
+
+        im_disclosure_context =
+          base_disclosure_context
+          |> Map.put(:role, role)
+          |> Map.put(:runtime_kind, :internal)
+
+        with [group_flags_result, im_result, mcp_result] <-
+               run_parallel_reads([
+                 fn -> {:ok, group_flags(base_disclosure_context, role)} end,
+                 if(role == "worker",
+                   do: {:known, {:ok, nil}},
+                   else: fn ->
+                     {:ok,
+                      SalixAgent.Tools.ImRouter.dynamic_disclosure_entries_with_status(
+                        im_disclosure_context
+                      )}
+                   end
+                 ),
+                 fn ->
+                   {:ok, SalixAgent.Tools.MCP.snapshot_with_status(base_disclosure_context)}
+                 end
+               ]),
+             {:ok, raw_group_flags} <- group_flags_result,
+             {:ok, im_snapshot} <- im_result,
+             {:ok, {mcp_status, _mcp_provider_state, _mcp_entries} = mcp_snapshot} <- mcp_result do
+          cacheable? =
+            case im_snapshot do
+              nil ->
+                mcp_status == :ok
+
+              {im_status, _im_entries, _im_providers, im_unknown_providers} ->
+                im_status == :ok and im_unknown_providers == [] and mcp_status == :ok
+            end
+
+          snapshot = %{
+            tenant_id: static_control[:tenant_id],
+            group_id: static_control[:group_id],
+            purpose: static_control[:purpose],
+            round_group: round_group,
+            group_flags: raw_group_flags,
+            im_snapshot: im_snapshot,
+            mcp_snapshot: mcp_snapshot
+          }
+
+          {:ok, snapshot, cacheable?}
+        end
+
+      {:error, reason} ->
+        {:error, {:group_unavailable, reason}}
     end
   end
 
@@ -431,8 +509,8 @@ defmodule SalixAgent.RoundConfig do
   # fails the round: a `privacy` Group's Agent must never run as `:ordinary`.
   defp build_runtime_session_config_from_runtime(agent_id, role, attrs, runtime_config)
        when is_binary(agent_id) and is_map(attrs) and is_map(runtime_config) do
-    case round_group(runtime_config) do
-      {:ok, round_group} ->
+    case attrs[:base_snapshot] do
+      %{round_group: round_group} ->
         build_runtime_session_config_with_group(
           agent_id,
           role,
@@ -441,8 +519,20 @@ defmodule SalixAgent.RoundConfig do
           round_group
         )
 
-      {:error, reason} ->
-        {:error, {:group_unavailable, reason}}
+      _ ->
+        case round_group(runtime_config) do
+          {:ok, round_group} ->
+            build_runtime_session_config_with_group(
+              agent_id,
+              role,
+              attrs,
+              runtime_config,
+              round_group
+            )
+
+          {:error, reason} ->
+            {:error, {:group_unavailable, reason}}
+        end
     end
   end
 
@@ -459,42 +549,19 @@ defmodule SalixAgent.RoundConfig do
     runtime_kind =
       normalize_runtime_kind(attrs["runtime_kind"] || attrs[:runtime_kind] || :internal)
 
-    recommendation_policy =
-      if runtime_config[:purpose] == "comma_recommendation", do: :restricted, else: :ordinary
+    {base_disclosure_context, policies} =
+      build_disclosure_context(agent_id, role, runtime_config, round_group, session_context)
 
-    guest_policy = SalixAgent.GuestPolicy.policy_for_purpose(runtime_config[:purpose])
-
-    collaboration_policy =
-      resolve_collaboration_policy(runtime_config, round_group)
-
-    {privacy_cft_policy, privacy_cft_scope} =
-      resolve_privacy_cft_policy(agent_id, runtime_config, round_group)
-
-    # A cross-Swarm ask Worker runs read-only (`SalixAgent.CrossSwarmAskPolicy`).
-    cross_swarm_ask_policy = SalixAgent.CrossSwarmAskPolicy.resolve(runtime_config[:purpose])
-    # A Dreaming distillation Worker runs read-only (`SalixAgent.CxoDreamingPolicy`).
-    cxo_dreaming_policy = SalixAgent.CxoDreamingPolicy.resolve(runtime_config[:purpose])
-    # A group triage investigation Worker runs read-only (`SalixAgent.GroupTriagePolicy`).
-    group_triage_policy = SalixAgent.GroupTriagePolicy.resolve(runtime_config[:purpose])
-
-    base_disclosure_context =
-      session_context
-      |> Map.put(:agent_id, agent_id)
-      |> Map.put(:tenant_id, runtime_config[:tenant_id])
-      |> Map.put(:group_id, runtime_config[:group_id])
-      |> Map.put(
-        :disabled_tools,
-        (runtime_config[:disabled_tools] || []) ++
-          SalixAgent.ToolPolicy.role_disabled_tools(role)
-      )
-      |> Map.put(:inspector_policy, runtime_config[:inspector_policy])
-      |> Map.put(:recommendation_policy, recommendation_policy)
-      |> Map.put(:guest_policy, guest_policy)
-      |> Map.put(:collaboration_policy, collaboration_policy)
-      |> Map.merge(privacy_cft_context(privacy_cft_policy, privacy_cft_scope))
-      |> Map.put(:cross_swarm_ask_policy, cross_swarm_ask_policy)
-      |> Map.put(:cxo_dreaming_policy, cxo_dreaming_policy)
-      |> Map.put(:group_triage_policy, group_triage_policy)
+    %{
+      recommendation_policy: recommendation_policy,
+      guest_policy: guest_policy,
+      collaboration_policy: collaboration_policy,
+      privacy_cft_policy: privacy_cft_policy,
+      privacy_cft_scope: privacy_cft_scope,
+      cross_swarm_ask_policy: cross_swarm_ask_policy,
+      cxo_dreaming_policy: cxo_dreaming_policy,
+      group_triage_policy: group_triage_policy
+    } = policies
 
     im_disclosure_context =
       base_disclosure_context
@@ -503,6 +570,11 @@ defmodule SalixAgent.RoundConfig do
 
     snapshot = attrs[:round_snapshot]
     cached = snapshot && snapshot[:config_inputs]
+    base_snapshot = attrs[:base_snapshot]
+    include_prompt_artifacts? = Map.get(attrs, :include_prompt_artifacts?, true) != false
+
+    reuse_base_im? =
+      is_map(base_snapshot) and is_tuple(base_snapshot[:im_snapshot])
 
     # A cached snapshot already holds most inputs. Only the reads run in
     # parallel tasks, and those capture none of the snapshot.
@@ -518,49 +590,66 @@ defmodule SalixAgent.RoundConfig do
                do: {:known, {:ok, snapshot.plugin_projection}},
                else: fn -> runtime_plugin_projection(runtime_config) end
              ),
-             if(snapshot,
-               do: {:known, {:ok, snapshot.skill_materialization}},
-               else: fn ->
-                 SalixAgent.SkillProjection.prepare_materialization(base_disclosure_context)
-               end
-             ),
-             if(cached,
-               do: {:known, {:ok, cached.group_flags}},
-               else: fn -> {:ok, group_flags(base_disclosure_context, role)} end
-             ),
-             fn ->
-               im_ctx =
-                 if snapshot do
-                   Map.put(
-                     im_disclosure_context,
-                     :plugin_projection,
-                     snapshot.plugin_projection
-                   )
-                 else
-                   im_disclosure_context
-                 end
+             cond do
+               not include_prompt_artifacts? ->
+                 {:known, {:ok, nil}}
 
-               {:ok, SalixAgent.Tools.ImRouter.dynamic_disclosure_entries_with_status(im_ctx)}
+               snapshot ->
+                 {:known, {:ok, snapshot.skill_materialization}}
+
+               true ->
+                 fn ->
+                   SalixAgent.SkillProjection.prepare_materialization(base_disclosure_context)
+                 end
              end,
-             if(cached,
-               do:
-                 {:known,
-                  {:ok, {Map.get(cached, :mcp_status, :ok), cached.mcp_state, cached.mcp_entries}}},
+             cond do
+               cached -> {:known, {:ok, cached.group_flags}}
+               base_snapshot -> {:known, {:ok, base_snapshot.group_flags}}
+               true -> fn -> {:ok, group_flags(base_disclosure_context, role)} end
+             end,
+             if(reuse_base_im?,
+               do: {:known, {:ok, base_snapshot.im_snapshot}},
                else: fn ->
-                 {:ok, SalixAgent.Tools.MCP.snapshot_with_status(base_disclosure_context)}
+                 im_ctx =
+                   if snapshot != nil and snapshot.plugin_projection != nil do
+                     Map.put(
+                       im_disclosure_context,
+                       :plugin_projection,
+                       snapshot.plugin_projection
+                     )
+                   else
+                     im_disclosure_context
+                   end
+
+                 {:ok, SalixAgent.Tools.ImRouter.dynamic_disclosure_entries_with_status(im_ctx)}
                end
-             )
+             ),
+             cond do
+               cached ->
+                 {:known,
+                  {:ok, {Map.get(cached, :mcp_status, :ok), cached.mcp_state, cached.mcp_entries}}}
+
+               base_snapshot ->
+                 {:known, {:ok, base_snapshot.mcp_snapshot}}
+
+               true ->
+                 fn ->
+                   {:ok, SalixAgent.Tools.MCP.snapshot_with_status(base_disclosure_context)}
+                 end
+             end
            ]),
          {:ok, plugin_projection} <- plugin_result,
          {:ok, skill_materialization} <- skill_materialization_result,
-         {:ok, group_flags} <- group_flags_result,
-         group_flags = isolate_group_flags(group_flags, collaboration_policy),
+         {:ok, raw_group_flags} <- group_flags_result,
+         group_flags = isolate_group_flags(raw_group_flags, collaboration_policy),
          group_flags = isolate_group_flags(group_flags, privacy_cft_policy),
          group_flags = isolate_group_flags(group_flags, cross_swarm_ask_policy),
          group_flags = isolate_group_flags(group_flags, cxo_dreaming_policy),
          group_flags = isolate_group_flags(group_flags, group_triage_policy),
-         {:ok, {im_status, im_entries, im_providers, im_unknown_providers}} <- im_entries_result,
-         {:ok, {mcp_status, mcp_provider_state, mcp_entries}} <- mcp_snapshot_result do
+         {:ok, {im_status, im_entries, im_providers, im_unknown_providers}} <-
+           im_entries_result,
+         {:ok, {mcp_status, mcp_provider_state, mcp_entries}} <-
+           mcp_snapshot_result do
       disclosure_context =
         base_disclosure_context
         |> Map.put(:plugin_projection, plugin_projection)
@@ -569,14 +658,22 @@ defmodule SalixAgent.RoundConfig do
           plugin_projection && plugin_projection["revision"]
         )
 
-      with {:ok, skill_projection} <-
-             SalixAgent.SkillProjection.finish_materialization(
-               skill_materialization,
-               disclosure_context
-             ) do
+      skill_result =
+        if include_prompt_artifacts? do
+          SalixAgent.SkillProjection.finish_materialization(
+            skill_materialization,
+            Map.put(disclosure_context, :standard_cft_swarm, group_flags[:standard_cft_swarm])
+          )
+        else
+          {:ok, nil}
+        end
+
+      with {:ok, skill_projection} <- skill_result do
+        skill_projection_revision = skill_projection && skill_projection.revision
+
         disclosure_context =
           disclosure_context
-          |> Map.put(:skill_projection_revision, skill_projection.revision)
+          |> Map.put(:skill_projection_revision, skill_projection_revision)
           |> Map.merge(group_flags)
 
         disclosure =
@@ -608,22 +705,61 @@ defmodule SalixAgent.RoundConfig do
           )
           |> put_strict_governance(group_flags[:strict_governance] == true)
 
-        visible_im_providers =
-          Enum.filter(
-            im_providers,
-            &SalixAgent.PluginPolicy.visible_im_provider?(disclosure_context, &1)
-          )
-
-        visible_unknown_im_providers =
-          Enum.filter(
-            im_unknown_providers,
-            &SalixAgent.PluginPolicy.visible_im_provider?(disclosure_context, &1)
-          )
-
         mcp_allowed? =
           SalixAgent.CapabilityBaselineContext.mcp_allowed_in_disclosure?(disclosure)
 
         effective_mcp_provider_state = if mcp_allowed?, do: mcp_provider_state, else: %{}
+
+        {visible_im_providers, visible_unknown_im_providers, system_prompt, miniskill_projection,
+         capability_baseline, tool_specs} =
+          if include_prompt_artifacts? do
+            vis_im =
+              Enum.filter(
+                im_providers,
+                &SalixAgent.PluginPolicy.visible_im_provider?(disclosure_context, &1)
+              )
+
+            vis_unknown =
+              Enum.filter(
+                im_unknown_providers,
+                &SalixAgent.PluginPolicy.visible_im_provider?(disclosure_context, &1)
+              )
+
+            prompt =
+              SalixAgent.ToolPolicy.session_prompt(
+                role,
+                role_prompts(role, runtime_config.prompts, group_flags),
+                agent_id,
+                runtime_kind,
+                disclosure,
+                disclosure_context
+              )
+
+            miniskills =
+              if SalixAgent.GroupTriagePolicy.skills_visible?(disclosure_context) do
+                skill_projection
+              else
+                %{revision: skill_projection_revision, skills: [], paths: %{}}
+              end
+
+            baseline =
+              SalixAgent.CapabilityBaselineContext.build_signals(
+                plugin_projection: plugin_projection,
+                im_status: im_status,
+                im_providers: vis_im,
+                im_unknown_providers: vis_unknown,
+                im_entries: im_entries,
+                mcp_status: mcp_status,
+                mcp_provider_state: effective_mcp_provider_state,
+                mcp_entries: mcp_entries,
+                tool_disclosure: disclosure
+              )
+
+            specs = SalixAgent.ToolPolicy.specs_for(role, disclosure)
+            {vis_im, vis_unknown, prompt, miniskills, baseline, specs}
+          else
+            {[], [], nil, nil, nil, nil}
+          end
 
         config = %{
           platform: platform,
@@ -632,56 +768,89 @@ defmodule SalixAgent.RoundConfig do
           group_id: runtime_config[:group_id],
           condensed_workspace_enabled:
             group_flags.condensed_workspace_enabled and runtime_kind == :internal,
-          system_prompt:
-            SalixAgent.ToolPolicy.session_prompt(
-              role,
-              role_prompts(role, runtime_config.prompts, group_flags),
-              agent_id,
-              runtime_kind,
-              disclosure,
-              disclosure_context
-            ),
+          system_prompt: system_prompt,
           tool_disclosure: disclosure,
           tool_disclosure_revision: disclosure["revision"],
           plugin_projection: plugin_projection,
           plugin_projection_revision: plugin_projection && plugin_projection["revision"],
-          skill_projection_revision: skill_projection.revision,
-          miniskill_projection:
-            if(SalixAgent.GroupTriagePolicy.skills_visible?(disclosure_context),
-              do: skill_projection,
-              else: %{revision: skill_projection.revision, skills: [], paths: %{}}
-            ),
+          skill_projection_revision: skill_projection_revision,
+          miniskill_projection: miniskill_projection,
           mcp_provider_state: effective_mcp_provider_state,
-          capability_baseline:
-            SalixAgent.CapabilityBaselineContext.build_signals(
-              plugin_projection: plugin_projection,
+          capability_baseline: capability_baseline,
+          tool_specs: tool_specs
+        }
+
+        config =
+          if attrs[:retain_round_inputs] do
+            inputs = %{
+              group_flags: group_flags,
               im_status: im_status,
               im_providers: visible_im_providers,
               im_unknown_providers: visible_unknown_im_providers,
-              im_entries: im_entries,
-              mcp_status: mcp_status,
-              mcp_provider_state: effective_mcp_provider_state,
+              im_op_digest: im_entries_digest(im_entries),
               mcp_entries: mcp_entries,
-              tool_disclosure: disclosure
-            ),
-          tool_specs: SalixAgent.ToolPolicy.specs_for(role, disclosure)
-        }
+              mcp_state: mcp_provider_state,
+              mcp_status: mcp_status
+            }
 
-        inputs = %{
-          group_flags: group_flags,
-          im_status: im_status,
-          im_providers: visible_im_providers,
-          im_unknown_providers: visible_unknown_im_providers,
-          im_op_digest: im_entries_digest(im_entries),
-          mcp_entries: mcp_entries,
-          mcp_state: mcp_provider_state,
-          mcp_status: mcp_status
-        }
+            Map.put(config, :round_inputs, inputs)
+          else
+            config
+          end
 
-        {:ok,
-         if(attrs[:retain_round_inputs], do: Map.put(config, :round_inputs, inputs), else: config)}
+        {:ok, config}
       end
     end
+  end
+
+  defp build_disclosure_context(agent_id, role, runtime_config, round_group, session_context) do
+    recommendation_policy =
+      if runtime_config[:purpose] == "comma_recommendation", do: :restricted, else: :ordinary
+
+    guest_policy = SalixAgent.GuestPolicy.policy_for_purpose(runtime_config[:purpose])
+    collaboration_policy = resolve_collaboration_policy(runtime_config, round_group)
+
+    {privacy_cft_policy, privacy_cft_scope} =
+      resolve_privacy_cft_policy(agent_id, runtime_config, round_group)
+
+    # A cross-Swarm ask Worker runs read-only (`SalixAgent.CrossSwarmAskPolicy`).
+    cross_swarm_ask_policy = SalixAgent.CrossSwarmAskPolicy.resolve(runtime_config[:purpose])
+    # A Dreaming distillation Worker runs read-only (`SalixAgent.CxoDreamingPolicy`).
+    cxo_dreaming_policy = SalixAgent.CxoDreamingPolicy.resolve(runtime_config[:purpose])
+    # A group triage investigation Worker runs read-only (`SalixAgent.GroupTriagePolicy`).
+    group_triage_policy = SalixAgent.GroupTriagePolicy.resolve(runtime_config[:purpose])
+
+    ctx =
+      session_context
+      |> Map.put(:agent_id, agent_id)
+      |> Map.put(:tenant_id, runtime_config[:tenant_id])
+      |> Map.put(:group_id, runtime_config[:group_id])
+      |> Map.put(
+        :disabled_tools,
+        (runtime_config[:disabled_tools] || []) ++
+          SalixAgent.ToolPolicy.role_disabled_tools(role)
+      )
+      |> Map.put(:inspector_policy, runtime_config[:inspector_policy])
+      |> Map.put(:recommendation_policy, recommendation_policy)
+      |> Map.put(:guest_policy, guest_policy)
+      |> Map.put(:collaboration_policy, collaboration_policy)
+      |> Map.merge(privacy_cft_context(privacy_cft_policy, privacy_cft_scope))
+      |> Map.put(:cross_swarm_ask_policy, cross_swarm_ask_policy)
+      |> Map.put(:cxo_dreaming_policy, cxo_dreaming_policy)
+      |> Map.put(:group_triage_policy, group_triage_policy)
+
+    policies = %{
+      recommendation_policy: recommendation_policy,
+      guest_policy: guest_policy,
+      collaboration_policy: collaboration_policy,
+      privacy_cft_policy: privacy_cft_policy,
+      privacy_cft_scope: privacy_cft_scope,
+      cross_swarm_ask_policy: cross_swarm_ask_policy,
+      cxo_dreaming_policy: cxo_dreaming_policy,
+      group_triage_policy: group_triage_policy
+    }
+
+    {ctx, policies}
   end
 
   # One read of the Group record answers every Group-owned flag a round uses.
@@ -720,6 +889,9 @@ defmodule SalixAgent.RoundConfig do
       # The Router of a `"standard"` CFT Swarm may ask another Swarm
       # (`SalixAgent.Tools.CrossSwarmAsk`); its turn is checked again on each call.
       cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group),
+      # Every Agent of a `"standard"` CFT Swarm sees its audience-scoped
+      # built-in skills (`SalixAgent.SkillProjection.standard_cft_swarm_group?/1`).
+      standard_cft_swarm: SalixAgent.SkillProjection.standard_cft_swarm_group?(group),
       # Only an AI colleague's Group (marked `operator` by CFT) is offered
       # `swarm.slack_lead_briefing` (`SalixAgent.Tools.OperatorLeadBriefing`).
       operator_swarm: role == "router" and SalixAgent.Tools.OperatorLeadBriefing.offered?(group)

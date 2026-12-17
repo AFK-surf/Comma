@@ -56,7 +56,7 @@ test "sign-out session isolation: clears all previous account state across model
   let _ = m.dispatch(AppAction::TypeEmail("lin@example.com"))
   let _ = m.dispatch(AppAction::AccountLoaded(Account::{ name: "Lin", email: "lin@example.com", workspace: "Work A" }))
   let _ = m.dispatch(AppAction::ChatLoaded("home", [Message::{ id: "m1", from: "", at_ms: 1L, parts: [Part::Said("secret")] }]))
-  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: fixture_tasks(), unread: ["t-smoke"], has_more: true, loading_more: false, more_error: "" }))
+  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: fixture_tasks(), unread: ["t-smoke"], has_more: true, loading_more: false, more_error: "", source: "", synced_at: 0L }))
   let _ = m.dispatch(AppAction::RouterUnread(4L))
   let _ = m.dispatch(AppAction::OpenPalette)
   let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Privacy))

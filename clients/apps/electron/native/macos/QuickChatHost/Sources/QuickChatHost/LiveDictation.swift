@@ -73,8 +73,10 @@ enum SpeechFailure: Error {
 
 /// The server's live dictation (`DictationSocket`), as on Windows: the
 /// microphone's PCM goes up as it is heard, and each segment's words come
-/// back while it is spoken. The server settles each segment after a pause
-/// with words that are right in any language.
+/// back while it is spoken. By default (`fast: false`, Quick Chat), the server
+/// runs a second transcription pass across all languages after a pause; with
+/// `fast: true` (Quick CUA), it keeps the live engine's Mandarin/English final
+/// words with no second pass.
 ///
 /// Without live dictation (no ticket, a socket that fails) the microphone is
 /// transcribed as clips (`ClipTranscriptions`), one per pause, at most
@@ -105,6 +107,7 @@ final class LiveDictation: TranscriptSource {
 
     let draft: String
     let audio: Data? = nil
+    let fast: Bool
     private(set) var live = Live.waiting
     var isClipFallbackActive: Bool { live == .off }
     var usesExplicitUtteranceCompletion: Bool { requireSpeechForClips }
@@ -228,11 +231,16 @@ final class LiveDictation: TranscriptSource {
         encodeAudio: ClipTranscriptions.Encode? = nil,
         listens: Bool = true,
         pauseLength: Double = SpeechPause.length,
+        prewarmLength: Double? = nil,
+        shortPauseLength: Double? = nil,
+        shortSpeechLimit: Double = 1.1,
         fast: Bool = false,
         requireSpeechForClips: Bool = false,
         reconfigureMicrophone: (@MainActor () throws -> Void)? = nil
     ) {
-        pauseDetector = PauseDetector(length: pauseLength)
+        pauseDetector = PauseDetector(length: pauseLength, prewarmLength: prewarmLength,
+                                      shortLength: shortPauseLength, shortSpeechLimit: shortSpeechLimit)
+        self.fast = fast
         self.requireSpeechForClips = requireSpeechForClips
         self.reconfigureMicrophone = reconfigureMicrophone
         self.draft = draft
@@ -727,15 +735,16 @@ final class PauseDetector: @unchecked Sendable {
     private let lock = NSLock()
     private var pauses: SpeechPause
 
-    init(length: Double) {
-        pauses = SpeechPause(length: length)
+    init(length: Double, prewarmLength: Double? = nil, shortLength: Double? = nil, shortSpeechLimit: Double = 1.1) {
+        pauses = SpeechPause(length: length, prewarmLength: prewarmLength,
+                             shortLength: shortLength, shortSpeechLimit: shortSpeechLimit)
     }
+
+    var prewarmLength: Double? { lock.withLock { pauses.prewarmLength } }
 
     func hear(decibels: Double, seconds: Double) -> SpeechEdge? {
         lock.withLock {
-            let quiet = !pauses.speaking
-            let paused = pauses.hear(decibels: decibels, seconds: seconds)
-            return paused ? .paused : (quiet && pauses.speaking ? .began : nil)
+            pauses.hearEdge(decibels: decibels, seconds: seconds)
         }
     }
 }

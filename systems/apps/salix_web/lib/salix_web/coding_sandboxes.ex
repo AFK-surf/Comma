@@ -2734,8 +2734,8 @@ defmodule SalixWeb.CodingSandboxes do
          {:ok, workload} <- Store.get_by_device(tenant, device),
          true <- workload.spec["state"] in @wakeable,
          {:ok, false} <- task_ended(group, workload.spec["conversation_id"], defer?),
-         {:ok, true} <- work(group, workload.spec["conversation_id"], defer?) do
-      start_next(tenant, group, workload)
+         {:ok, {:work, work_seq}} <- work(group, workload.spec["conversation_id"], defer?) do
+      start_next(tenant, group, workload, work_seq)
       :ok
     else
       {:unread, reason} -> {:error, {:unread, reason}}
@@ -2743,17 +2743,25 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
+  @billing_refused ["billing_refused_generation", "billing_refused_seq"]
+
   # The next generation of a Workload whose Task has work for it, once its
   # Workspace can pay for it. It is made with `end` set: its first check reads
   # the Task's status once more (`check/1`), so a Task that ended since the
   # wake or reopen read it, during the fee decision say, ends the generation
   # before its sandbox is made, instead of stopping that sandbox as it is made.
-  defp start_next(tenant, group, %{spec: spec} = workload) do
+  #
+  # A refusal the Task was told records the generation and the highest `seq`
+  # of the work it refused (`work_seq`) for `StationTasks.standing/2`; a
+  # refusal it was not told, or any other answer, records none.
+  defp start_next(tenant, group, %{spec: spec} = workload, work_seq) do
     case authorize(tenant, group, "sandbox_wake", "system", spec["size"]) do
       :ok ->
         case Store.advance(workload.id, %{
                "end" => true,
                "reopened" => nil,
+               "billing_refused_generation" => nil,
+               "billing_refused_seq" => nil,
                "failed_start_retries" => nil,
                "l4es_epoch" => nil,
                "prev_end_state" =>
@@ -2765,6 +2773,7 @@ defmodule SalixWeb.CodingSandboxes do
             poke()
 
           {:error, reason} ->
+            update(workload, &Map.drop(&1, @billing_refused))
             Logger.warning("a coding sandbox was not replaced: #{inspect(reason)}")
         end
 
@@ -2773,18 +2782,39 @@ defmodule SalixWeb.CodingSandboxes do
         # reason and generation, and a reply once credits are there wakes it.
         reason = SalixAgent.BillingAvailability.error(decision)
 
-        StationTasks.notice(
-          group,
-          spec["conversation_id"],
-          spec["agent_id"],
-          "billing:#{workload.generation}:#{reason["reason"]}",
-          "The sandbox cannot start: #{reason["message"]} Reply to try again."
-        )
+        case StationTasks.notice(
+               group,
+               spec["conversation_id"],
+               spec["agent_id"],
+               "billing:#{workload.generation}:#{reason["reason"]}",
+               "The sandbox cannot start: #{reason["message"]} Reply to try again."
+             ) do
+          {:ok, _} when is_integer(work_seq) and work_seq > 0 ->
+            update(workload, fn s ->
+              prev =
+                if s["billing_refused_generation"] == workload.generation and
+                     is_integer(s["billing_refused_seq"]),
+                   do: s["billing_refused_seq"],
+                   else: 0
+
+              Map.merge(s, %{
+                "billing_refused_generation" => workload.generation,
+                "billing_refused_seq" => max(prev, work_seq)
+              })
+            end)
+
+          {:ok, _} ->
+            :ok
+
+          _ ->
+            update(workload, &Map.drop(&1, @billing_refused))
+        end
 
       {:error, reason} ->
         # The fee control itself did not answer (a store timeout, say): the
         # sandbox stays as it is, and the Task is told once per generation.
         Logger.warning("a coding sandbox's billing was not decided: #{inspect(reason)}")
+        update(workload, &Map.drop(&1, @billing_refused))
 
         StationTasks.notice(
           group,
@@ -2800,13 +2830,15 @@ defmodule SalixWeb.CodingSandboxes do
   # own sandbox notice or an event, such as the Task's status published to its
   # provider. A Task with no Message is woken as before; one whose Messages
   # cannot be read now is too, unless the caller defers (`wake/4`).
+  # `{:ok, {:work, seq}}` names the Message's `seq` when there is one.
   defp work(group, conversation, defer?) do
     case StationTasks.last_message(group, conversation) do
-      {:ok, %{"metadata" => %{"kind" => "sandbox_notice"}}} -> {:ok, false}
-      {:ok, %{"kind" => "app_event"}} -> {:ok, false}
-      {:ok, _message} -> {:ok, true}
-      {:error, :not_found} -> {:ok, true}
-      {:error, reason} -> unread(reason, defer?, true)
+      {:ok, %{"metadata" => %{"kind" => "sandbox_notice"}}} -> {:ok, :no_work}
+      {:ok, %{"kind" => "app_event"}} -> {:ok, :no_work}
+      {:ok, %{"seq" => seq}} when is_integer(seq) -> {:ok, {:work, seq}}
+      {:ok, _message} -> {:ok, {:work, nil}}
+      {:error, :not_found} -> {:ok, {:work, nil}}
+      {:error, reason} -> unread(reason, defer?, {:work, nil})
     end
   end
 
@@ -2838,20 +2870,40 @@ defmodule SalixWeb.CodingSandboxes do
 
   The product may refuse a Workspace managed sandboxes before any fee
   decision (`config :salix_web, :sandbox_admission`, a module with
-  `admitted?/2`): that is `{:error, {:billing_unavailable, %{reason:
-  "sandbox_restricted"}}}`, a denial that asking again does not change. The
-  Workspace's own stations are not asked about.
+  `check/2` or `admitted?/2`): that is `{:error, {:billing_unavailable,
+  %{reason: "sandbox_restricted"}}}`, a denial that asking again does not
+  change. An admission that could not be read is
+  `{:error, :sandbox_admission_unavailable}`. The Workspace's own stations
+  are not asked about.
   """
   def authorize(tenant, group, entrypoint, actor_type, size \\ nil) do
-    if admitted?(tenant, group),
-      do: authorize_billing(tenant, group, entrypoint, actor_type, size),
-      else: {:error, {:billing_unavailable, %{reason: "sandbox_restricted"}}}
+    case admission_status(tenant, group) do
+      :ok -> authorize_billing(tenant, group, entrypoint, actor_type, size)
+      {:error, :restricted} -> {:error, {:billing_unavailable, %{reason: "sandbox_restricted"}}}
+      {:error, :unavailable} -> {:error, :sandbox_admission_unavailable}
+    end
   end
 
-  defp admitted?(tenant, group) do
+  defp admitted?(tenant, group), do: admission_status(tenant, group) == :ok
+
+  # `:ok`, `{:error, :restricted}`, or `{:error, :unavailable}` when the
+  # admission could not be read.
+  defp admission_status(tenant, group) do
     case SystemsRuntime.get_env(:salix_web, :sandbox_admission) do
-      nil -> true
-      mod -> mod.admitted?(tenant, group)
+      nil ->
+        :ok
+
+      mod ->
+        cond do
+          Code.ensure_loaded?(mod) and function_exported?(mod, :check, 2) ->
+            mod.check(tenant, group)
+
+          mod.admitted?(tenant, group) ->
+            :ok
+
+          true ->
+            {:error, :restricted}
+        end
     end
   end
 
@@ -3286,7 +3338,7 @@ defmodule SalixWeb.CodingSandboxes do
          {:ok, %{spec: %{"group_id" => ^group, "device_id" => ^device}} = workload} <-
            Store.get_by_conversation(tenant, conversation),
          true <- admitted?(tenant, group),
-         {:ok, true} <- work(group, conversation, defer?) do
+         {:ok, {:work, _seq}} <- work(group, conversation, defer?) do
       missing? = shared_binding_missing?(group, conversation, device)
 
       Store.update(Store.task_ref(workload), fn w ->
@@ -3431,8 +3483,8 @@ defmodule SalixWeb.CodingSandboxes do
       when state in @wakeable do
     with [] <- leftover(spec),
          {:ok, "active"} <- StationTasks.current_status(spec["group_id"], spec["conversation_id"]),
-         {:ok, true} <-
-           StationTasks.worker_owes_answer?(
+         {:ok, {:work, work_seq}} <-
+           StationTasks.unanswered_work(
              spec["group_id"],
              spec["conversation_id"],
              spec["agent_id"]
@@ -3440,7 +3492,7 @@ defmodule SalixWeb.CodingSandboxes do
       # The status published for the reopen may be the Task's last Message, so
       # this is not `wake/2`'s decision.
       with {:ok, tenant} <- tenant_of(spec["group_id"]),
-           do: start_next(tenant, spec["group_id"], workload)
+           do: start_next(tenant, spec["group_id"], workload, work_seq)
 
       # The reopen is answered, started or not (a refusal is told once); the
       # next check reads the status again, as a start's own does.
@@ -5512,6 +5564,8 @@ defmodule SalixWeb.CodingSandboxes do
         "state" => state,
         "state_at" => DateTime.to_iso8601(SystemsClock.utc_now()),
         "reason" => reason,
+        "billing_refused_generation" => nil,
+        "billing_refused_seq" => nil,
         "sandbox" => nil,
         "created" => nil,
         "created_at" => nil,

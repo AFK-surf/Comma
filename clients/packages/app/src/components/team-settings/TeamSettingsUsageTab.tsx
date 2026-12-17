@@ -25,10 +25,31 @@ function billingConsoleUrl(url: string | null, slug: string) {
   return consoleUrl.href;
 }
 
+/**
+ * Where an owner or admin adds to the pool: a self-serve org adds seats on the Members tab (each seat adds credits), and
+ * only a viewer who may manage seats is sent there; a CFT-managed (or unmanaged) org's billing is in the CFT console. An
+ * unknown tier offers neither.
+ */
+type PoolAction = { kind: "seats" } | { kind: "console"; url: string };
+
+function poolAction(ctx: TeamSettingsContext): PoolAction | undefined {
+  const overview = ctx.value?.overview;
+  if (!overview) return undefined;
+  const { general, permissions } = overview;
+  if (general.billing_tier === "self_serve")
+    return permissions.capabilities.can_manage_seats === true
+      ? { kind: "seats" }
+      : undefined;
+  if (general.billing_tier !== "managed" && general.billing_tier !== "unmanaged")
+    return undefined;
+  const url = billingConsoleUrl(general.cft_dashboard_url, general.slug);
+  return url ? { kind: "console", url } : undefined;
+}
+
 function organizationPool(
   ctx: TeamSettingsContext,
   pool: TeamAdminPool | null,
-  url: string | undefined,
+  action: PoolAction | undefined,
   exhausted: boolean
 ): SettingsPanelSection {
   const { m, locale } = ctx;
@@ -68,7 +89,8 @@ function organizationPool(
       )
     );
   }
-  if (url) {
+  if (action?.kind === "console") {
+    const { url } = action;
     items.push({
       id: "team.usage.pool.console",
       title: m.team_settings_pool_console(),
@@ -76,6 +98,16 @@ function organizationPool(
         type: "button",
         label: m.team_settings_open_billing_console(),
         onPress: () => openExternal(url),
+      },
+    });
+  } else if (action?.kind === "seats") {
+    items.push({
+      id: "team.usage.pool.seats",
+      title: m.team_settings_seats(),
+      control: {
+        type: "button",
+        label: m.team_settings_seats_change(),
+        onPress: () => ctx.openCategory(teamCategoryIds.members),
       },
     });
   }
@@ -172,14 +204,7 @@ export function useTeamSettingsUsageTab(
   const poolExhausted = usage.exhaustion_state === "team_pool_exhausted";
   const sections: SettingsPanelSection[] = [];
   if (admin) {
-    sections.push(
-      organizationPool(
-        ctx,
-        usage.pool,
-        billingConsoleUrl(general.cft_dashboard_url, general.slug),
-        poolExhausted
-      )
-    );
+    sections.push(organizationPool(ctx, usage.pool, poolAction(ctx), poolExhausted));
   }
   const personalNote =
     !admin && poolExhausted

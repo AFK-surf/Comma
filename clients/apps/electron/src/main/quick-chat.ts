@@ -50,6 +50,7 @@ export interface QuickChatCua {
   cancel?(workspace: string): void;
   /** The workspace in focus. */
   workspace(): string | undefined;
+  workspaceChanged?(): void;
   /** What was said, for the Router in `workspace` (where the listening began), with optional frontmost app name. */
   submit(
     requestId: string,
@@ -497,6 +498,7 @@ export class QuickChatService {
 
   /** The workspace in focus changed: Quick CUA's listening in another one ends, and nothing more of it goes. */
   workspaceChanged() {
+    this.#cua?.workspaceChanged?.();
     const listening = this.#cuaListening;
     if (!listening || listening.workspace === this.#cua?.workspace()) return;
     this.#endCuaListening();

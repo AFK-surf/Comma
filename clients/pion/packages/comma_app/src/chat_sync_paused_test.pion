@@ -1,0 +1,59 @@
+// A read out of date and retrying by itself is said quietly where the conversation is (ConversationView.tsx
+// `syncPausedStatus`): beside a Task's title on its page, in Home's row over its chat, the circle alone over the
+// right sidebar's Task; never a toast, and gone once the read is live again. Content the server may have lost keeps
+// its toast with Retry now.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn csp_status(t : ui::Tester) -> Bool {
+  t.query(view::Role::Status, label=msg("chat_stale")) is Some(_)
+}
+
+test "sync paused: a Task's page says it beside its title, words and circle, never as a toast; gone once it reads" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(!csp_status(t), "nothing while it reads")
+  m.chat_sync_paused_set(["t-q4"])
+  t.run_for(300.0)
+  debug_assert(csp_status(t) && shows(t, msg("chat_stale")), "beside the title, in words: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_retry_sync")) is None, "no Retry now")
+  m.chat_sync_paused_set(["home"])
+  t.run_for(300.0)
+  debug_assert(!csp_status(t), "another conversation's: not this one's")
+  m.chat_sync_paused_set(["home", "t-q4"])
+  t.run_for(300.0)
+  debug_assert(csp_status(t), "each its own: this one's said beside the other's")
+  m.chat_sync_paused_set([])
+  t.run_for(300.0)
+  debug_assert(!csp_status(t) && !shows(t, msg("chat_stale")), "read again: gone")
+  t.dispose()
+}
+
+test "sync paused: Home says it in the row over its chat" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t = page(m)
+  t.run_for(300.0)
+  m.chat_sync_paused_set(["home"])
+  t.run_for(300.0)
+  debug_assert(csp_status(t) && shows(t, msg("chat_stale")), "at Home, in words")
+  m.chat_sync_paused_set([])
+  t.run_for(300.0)
+  debug_assert(!csp_status(t), "read again: gone")
+  t.dispose()
+}
+
+test "sync paused: the right sidebar's Task shows the circle alone, its words its name" {
+  let m = comma_app_state::AppModel::new()
+  let t = page(m, w=1920.0)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-q4")))
+  t.run_for(400.0)
+  m.chat_sync_paused_set(["t-q4"])
+  t.run_for(300.0)
+  debug_assert(csp_status(t), "the circle, named")
+  debug_assert(!shows(t, msg("chat_stale")), "no words in the rail")
+  t.dispose()
+}

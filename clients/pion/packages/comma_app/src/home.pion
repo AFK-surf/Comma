@@ -20,14 +20,6 @@ import "text"
 import "ui"
 import "view"
 
-///|
-/// HomeFirstPrinciples.tsx initialDeckWidth: right rail default width in the three-column Home layout, 400 to 460.
-pub fn initial_deck_width(viewport : Double) -> Double {
-  let w = (viewport - 96.0) * 0.31
-  let c = if w < 400.0 { 400.0 } else if w > 460.0 { 460.0 } else { w }
-  c.round()
-}
-
 // (home-desk.css `--fp-card-bg`: popup-primary; dark, 42% popup-secondary into it)
 fn card_bg() -> Int64 {
   let c = comma_ui::colors()
@@ -294,72 +286,9 @@ fn civil_of(ms : Int64) -> (Int, Int, Int) {
   (y.to_int(), m.to_int(), d.to_int())
 }
 
-///|
-/// A snooze menu's choices at `now` (reviewSnooze.ts `getSnoozePresets`, on this machine's clock): later today at
-/// 20:00 (from 19:00 on, two hours on, on the hour), tomorrow at 09:00, next Monday at 09:00; each (label, time text,
-/// until), each until the moment this machine's clock reads that time then (its offset on that day, not today's).
-pub fn snooze_presets(now_utc : Int64) -> Array[(String, String, Int64)] {
-  let day = 86400000L
-  let hour = 3600000L
-  let now = wall_ms(now_utc)
-  let start = (if now >= 0L { now } else { now - day + 1L }) / day * day
-  let later = if (now - start) / hour < 19L { start + 20L * hour } else { ((now + 2L * hour) / hour) * hour }
-  let tomorrow = start + day + 9L * hour
-  let dow = ((start / day + 4L) % 7L).to_int()
-  let to_monday = if dow == 0 { 1L } else { (8 - dow).to_int64() }
-  let next_week = start + to_monday * day + 9L * hour
-  [
-    (msg("home_review_snooze_later_today"), preset_clock(later, false), utc_of_wall(later, now_utc)),
-    (msg("home_review_snooze_tomorrow"), preset_clock(tomorrow, false), utc_of_wall(tomorrow, now_utc)),
-    (msg("home_review_snooze_next_week"), preset_clock(next_week, true), utc_of_wall(next_week, now_utc)),
-  ]
-}
-
-// (the moment this machine's clock reads `wall` (`Date.setHours` on a day of its own), its offset then: the one now
-// tried first, then the one it gives)
-fn utc_of_wall(wall : Int64, now_utc : Int64) -> Int64 {
-  let guess = wall - (wall_ms(now_utc) - now_utc)
-  wall - comma_app_state::local_offset_min(guess).to_int64() * 60000L
-}
-
 // (a moment as this machine's wall clock reads it, in ms)
 fn wall_ms(utc : Int64) -> Int64 {
   utc + comma_app_state::local_offset_min(utc).to_int64() * 60000L
-}
-
-// (`formatPresetClock`, of a wall-clock moment: zh `HH:MM` (`周一 HH:MM`), en `h:MM AM` (`Mon, h:MM AM`))
-fn preset_clock(at : Int64, weekday : Bool) -> String {
-  let day = 86400000L
-  let mins = ((at % day) / 60000L).to_int()
-  let h = mins / 60
-  let mm = mins % 60
-  let dow = ((at / day + 4L) % 7L).to_int()
-  if locale() == comma_i18n::Locale::ZhCn {
-    let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-    (if weekday { names[dow] + " " } else { "" }) + two_digits(h) + ":" + two_digits(mm)
-  } else {
-    let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
-    let t = h12.to_string() + ":" + two_digits(mm) + " " + (if h < 12 { "AM" } else { "PM" })
-    (if weekday { names[dow] + ", " } else { "" }) + t
-  }
-}
-
-// (the snooze bell's menu (HomeFirstPrinciples.tsx, `placement="bottom start"`): each preset its label, its time at the
-// row's end (MenuItem's `shortcut`, `.comma-review-snooze-preset-time`); one chosen snoozes the card under `key`, its
-// title said in the settled note, its label and time (`${label} ${timeText}`) its time)
-fn snooze_menu(f : Frame, bell : view::View, open : signals::Signal[Bool], key : String, title : String) -> Unit {
-  let m = f.model
-  comma_ui::menu_node(f.layer, bell, open, fn() {
-    let rows : Array[comma_ui::MenuRow] = []
-    for p in snooze_presets(signals::untracked(fn() { m.clock.get() })) {
-      let (label, time, until) = p
-      rows.push(comma_ui::menu_item(label, fn() {
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SnoozeDeck(key, until, title, label + " " + time)))
-      }, shortcut=time))
-    }
-    rows
-  }, label=msg("home_review_snooze"), width=comma_ui::tw(56.0))
 }
 
 // (`.comma-fp-quote`: words from a source behind a 2px border-primary rail, `padding-inline-start lg`; threaded under an
@@ -1111,36 +1040,6 @@ fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_a
 }
 
 ///|
-/// A briefing row's card in the deck (HomeFirstPrinciples.tsx renderCard for a routine item), `r` its review
-/// (comma_app_state `routine_review`): its head (the source's mark in its badge, its title, and where it came from at
-/// its end (a link opening it, `.comma-fp-card-source-btn`, or its name), on its platform's tint; a briefed card's head
-/// bare, its title 13.5px semibold, the author's monogram and channel at its end), its body (a briefed card's
-/// understanding with Original, its option chips and its editable draft; a drafted reply's To/Subject, the words it
-/// answers and its editable draft; field changes as the diff table; an automation's spec; else the source's words behind
-/// the quote rail, folded past 260 characters with Show more), and its footer (the main action and Reset; Edit in chat,
-/// Remind later and Mark as done as the 32 quiet icon buttons, or one More menu on a narrow deck). The card's surface
-/// opens its source.
-pub fn deck_routine_card(
-  parent : view::View,
-  f : Frame,
-  card_title : String,
-  it : comma_app_state::RoutineItem,
-  local? : DeckLocal,
-  on_ask? : (String) -> Unit,
-  ask_field_ref? : signals::Ref[Option[ui::Field]],
-  ask_view_ref? : signals::Ref[Option[view::View]],
-  draft_view_ref? : signals::Ref[Option[view::View]],
-  body_scroll? : view::Scroll,
-  primary_ref? : signals::Ref[Option[() -> Unit]],
-  head_drag? : (view::Drag) -> Unit,
-  drag_suppressed? : signals::Ref[Bool],
-) -> view::View {
-  let rv = comma_app_state::routine_review(card_title, it)
-  let r = if rv.title == "" { comma_app_state::RoutineReview::{ ..rv, title: if card_title != "" { card_title } else { msg("recommendations_fallback_title") } } } else { rv }
-  deck_review_card_live(parent, f, fn() { r }, local?=local, source_fn=fn() { it.detail.source_name }, on_ask?=on_ask, ask_field_ref?=ask_field_ref, ask_view_ref?=ask_view_ref, draft_view_ref?=draft_view_ref, body_scroll?=body_scroll, primary_ref?=primary_ref, head_drag?=head_drag, drag_suppressed?=drag_suppressed)
-}
-
-///|
 /// Fine-grained reactive routine card mounted ONCE per `(workspace, item_id)` identity so same-ID refreshes update
 /// title, source, summary, options, and primary actions in place without ever unmounting or unfocusing any `ui::Field`
 /// (`Tell Comma…` or body reply draft).
@@ -1170,28 +1069,6 @@ pub fn deck_routine_card_live(
   }
   let source_fn = fn() -> String { item_fn().1.detail.source_name }
   deck_review_card_live(parent, f, r_fn, local?=local, source_fn~, on_ask?=on_ask, ask_field_ref?=ask_field_ref, ask_view_ref?=ask_view_ref, draft_view_ref?=draft_view_ref, body_scroll?=body_scroll, primary_ref?=primary_ref, head_drag?=head_drag, drag_suppressed?=drag_suppressed, reel_card_w?=reel_card_w)
-}
-
-///|
-/// A decision card of the deck drawn from its review `r` (`deck_routine_card`'s card; any body a review can hold, the
-/// automation proposal among them); `source` the app its row comes from ("" none: `source.appName`), named over the
-/// text Edit in chat stages.
-pub fn deck_review_card(
-  parent : view::View,
-  f : Frame,
-  r : comma_app_state::RoutineReview,
-  local? : DeckLocal,
-  source~ : String = "",
-  on_ask? : (String) -> Unit,
-  ask_field_ref? : signals::Ref[Option[ui::Field]],
-  ask_view_ref? : signals::Ref[Option[view::View]],
-  draft_view_ref? : signals::Ref[Option[view::View]],
-  body_scroll? : view::Scroll,
-  primary_ref? : signals::Ref[Option[() -> Unit]],
-  head_drag? : (view::Drag) -> Unit,
-  drag_suppressed? : signals::Ref[Bool],
-) -> view::View {
-  deck_review_card_live(parent, f, fn() { r }, local?=local, source_fn=fn() { source }, on_ask?=on_ask, ask_field_ref?=ask_field_ref, ask_view_ref?=ask_view_ref, draft_view_ref?=draft_view_ref, body_scroll?=body_scroll, primary_ref?=primary_ref, head_drag?=head_drag, drag_suppressed?=drag_suppressed)
 }
 
 ///|
@@ -2019,14 +1896,8 @@ fn collapse_blank_runs(t : String) -> String {
   sb.to_string()
 }
 
-// Maximum width cap for the Home decision deck (`shell-layout.css` / desktop split-pane ergonomic cap).
-let home_deck_max_width : Double = 720.0
-
 // (shell-layout.css `@container comma-home (width < 560px)`: the theme's `--container-md`, written out as there)
 let home_chat_narrow_width : Double = 560.0
-
-// (`@container comma-fp-deck (width < 400px)`: a card's actions fold into More)
-let deck_narrow_width : Double = 400.0
 
 ///|
 /// What the deck's settled note says (HomeFirstPrinciples.tsx `doneSummaryFor`, `home_review_marked_done`,
@@ -2044,353 +1915,6 @@ pub fn settled_summary(r : comma_app_state::DeckSettled) -> String {
   }
 }
 
-///|
-/// The decision deck in `parent` (`.comma-fp-deck-hemisphere`): its header and the feed.
-pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task~ : (String) -> Unit, resize? : (Double) -> Unit, resize_commit? : (Double) -> Unit, collapse? : () -> Unit, close? : () -> Unit, drafts? : () -> DeckLocal, desk~ : Bool = false, sheet~ : Bool = false, scrolls~ : Bool = true, gutter~ : Bool = true, interactive? : () -> Bool) -> view::View {
-  let m = f.model
-  // (the deck's own width is `.comma-fp-deck-hemisphere`'s, the container the query reads; read once for all the cards:
-  // a change of width reaches one reader, not each card's every part)
-  let deck_narrow = parent.memo_by(fn() { width() < deck_narrow_width }, fn(a, b) { a == b })
-  // Outer wrapper holds the `space_xl` gutter as positive left padding so the 16px resize splitter stays entirely
-  // within positive coordinates instead of hanging off a negative left edge.
-  parent.box(fn(outer : view::View) -> Unit {
-    // (as the Decision Desk's right column (`desk`): no seam, its eyebrow on the greeting's date line; in the deck's
-    // sheet (`sheet`, `.comma-fp-deck-sheet`), the sheet's own `xl` round it, its feed `xl` above its foot)
-    let bare = desk || sheet
-    let _ = outer.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((if bare || !gutter { 0.0 } else { comma_tokens::space_xl }, 0.0, 0.0, 0.0)))
-    if bare && scrolls {
-      let _ = outer.fill()
-    }
-    // (key the entire deck subtree and its interactive local state — drafts, chosen options, expanded cards, snoozed
-    // tray, leaving cards, and cleared celebration — on workspace identity so switching workspaces resets all of them
-    // atomically with zero cross-workspace carryover, matching HomeFirstPrinciples.tsx's workspace boundary)
-    let deck_content = outer.box(fn(content : view::View) -> Unit {
-      let _ = content.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-      if bare && scrolls {
-        let _ = content.fill()
-      }
-      content.switch_by(fn() { (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get()) }, fn(deck : view::View, _ws : (Int, String, Bool)) -> Unit {
-      // (the cards' drafts and choices are Home's (`drafts`), shared by its rail and its sheet, so neither a sheet shut
-      // and opened again nor the route's fold changing loses a word not sent yet; this deck's own width and leaving)
-      let leave = match close { Some(c) => c; None => fn() { () } }
-      let local = match drafts {
-        Some(d) => DeckLocal::{ ..signals::untracked(d), narrow: deck_narrow, leave }
-        None => DeckLocal::new(deck_narrow, leave~)
-      }
-      let _ = deck.width(view::Live::By(fn() { Some(width()) })).shrink(view::Live::Is(0.0)).padding(view::Live::Is(if bare { (0.0, 0.0, 0.0, 0.0) } else { (0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_xl) }))
-      // (`.comma-fp-deck-header`: one 20px row (the greeting date's line), `padding 0 (xxs + pad-x - 5px) 0 xxs`: its words
-      // on the cards' left edge, the refresh glyph ending on the cards' content edge; To decide (sm semibold primary)
-      // and its count (sm medium quaternary, tabular) `sm` apart on one baseline; the snoozed link; Refresh)
-      let _ = deck.box(fn(head : view::View) -> Unit {
-        let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs + pad_of(local) - 5.0, 0.0) })).height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line))).shrink(view::Live::Is(0.0))
-        let _ = head.box(fn(l : view::View) -> Unit {
-          let _ = l.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
-          let _ = words_node(l, fn() { msg("home_deck_title") }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
-          // (the count of the cards in the feed; cleared, the header stays bare)
-          let count = fn() { deck_count(m) }
-          l.show(fn() { count() > 0 }, fn(c : view::View) -> Unit {
-            let _ = words_node(c, fn() { "\{count()}" }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-          })
-        })
-        // (Refresh: Home's tasks and the briefing read again (`home_review_refresh_briefing`); its arrows turn as the
-        // loading circle while the briefing refreshes (`motion-safe:animate-spin`, still with motion reduced), the
-        // button resting till it ends; dimmed while no source can be read)
-        let refreshing = fn() {
-          let f0 = m.recommendations.get()
-          f0.refreshing || (f0.state == "refreshing" && f0.failure == "")
-        }
-        let no_source = fn() {
-          let f0 = m.recommendations.get()
-          f0.state != "" && f0.failure != "unavailable" && f0.sources.length() == 0
-        }
-        let refresh = plain_button(head, fn() { msg("home_review_refresh_briefing") }, fn() {
-          if !signals::untracked(refreshing) {
-            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshHome))
-            m.act(comma_app_state::AppAction::RefreshRecommendations)
-          }
-        }, fn(b : view::View) {
-          let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !refreshing() && !no_source() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-          // (`.comma-fp-refresh-btn`: a 24 hit area round the 14 glyph, rounded md, pressed to 0.95)
-          comma_ui::press_scale(b, 0.95, on=fn() { !refreshing() && !no_source() })
-          let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) })).alpha(view::Live::By(fn() { if no_source() && !refreshing() { 0.5 } else { 1.0 } }))
-          b.switch_by(refreshing, fn(g : view::View, on : Bool) -> Unit {
-            let glyph = comma_ui::icon_node(g, ic(if on { "LoadingCircleIcon" } else { "ReloadIcon" }), 14.0, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) })
-            if on {
-              ui::cycle_spin(glyph, 1000.0)
-            }
-          })
-        }, disabled=fn() { refreshing() || no_source() })
-        comma_ui::tooltip_node(f.layer, refresh, fn() { msg("home_review_refresh_briefing") }, side=view::Side::Bottom)
-        // (in the deck's sheet, its Close (`fp-deck-sheet-close`): `.comma-fp-refresh-btn`'s look round the X)
-        match close {
-          Some(c) => {
-            let _ = plain_button(head, fn() { msg("common_close") }, fn() { comma_ui::cause(c) }, fn(b : view::View) {
-              let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-              comma_ui::press_scale(b, 0.95)
-              let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
-              let _ = comma_ui::icon_node(b, ic("XIcon"), 14.0, fn() { let c0 = comma_ui::colors(); comma_ui::mix(c0.text_primary, hand.shown(b), c0.text_tertiary) })
-            })
-          }
-          None => ()
-        }
-      })
-      // (a refresh refused by the hourly budget, said under the header (RouteScreens.tsx: `recommendations_rate_limited`))
-      deck.show(fn() { m.recommendations.get().failure == "rate_limited" }, fn(n : view::View) -> Unit {
-        let _ = n.padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("recommendations_rate_limited")))))
-        let _ = words_node(n, fn() { msg("recommendations_rate_limited") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
-      })
-      // (the settled note (`.comma-fp-settled-banner`), held at the feed's top however far it scrolls: the success
-      // circle, what was done (sm medium secondary, one line), and Undo while it can still take it back; `padding sm md
-      // sm lg`, 0.5px border-primary, rounded 2xl, card ground, shadow-xs)
-      deck.switch_by(fn() { m.ui.settled.get() }, fn(sb : view::View, rec : Option[comma_app_state::DeckSettled]) -> Unit {
-        match rec {
-          Some(r) => {
-            let _ = sb.padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs, 0.0)))
-            let _ = sb.box(fn(bar : view::View) -> Unit {
-              let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Status, label=settled_summary(r)))))
-              comma_ui::face(bar, fn() { comma_tokens::radius_2xl }, card_bg, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-              let _ = comma_ui::icon_node(bar, ic("CircleCheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_success_primary })
-              let _ = bar.box(fn(w : view::View) -> Unit {
-                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                let _ = words_node(w, fn() { settled_summary(r) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
-              })
-              if r.undoable() {
-                let _ = text_button(bar, fn() { msg("home_review_undo") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled)) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs), wash=fn() { comma_ui::colors().bg_quaternary })
-              }
-            })
-          }
-          None => ()
-        }
-      })
-      // (feed: `padding md xxs xl`, cards `2xl` apart)
-      let _ = deck.box(fn(scroll : view::View) -> Unit {
-        if scrolls {
-          let _ = scroll.fill()
-        }
-        let deck_scroll = view::Scroll::new()
-        let card_views : Map[String, view::View] = Map::new()
-        // (each card drawn off where it is laid out by its glide's way (FLIP, down), back to its place; also tracked
-        // so an empty overlay waits for leaving cards to finish fading out before appearing over the rail)
-        let rows : Array[(view::View, motion::Eased)] = []
-        let feed_body = fn(s : view::View) {
-          // (a card per decision by its task: one marked done or gone leaves a fading copy of itself where it
-          // stood, out of the feed (`playCardExit`: opacity to 0 and a touch smaller over 180ms), while the cards
-          // under it, and any the settled note or the snoozed tray moves, glide to their new places over 220ms (FLIP);
-          // with motion reduced, all of it at once)
-          let _ = s.box(fn(feed : view::View) -> Unit {
-            // (on the Decision Desk, 88 under the last card: the floating Router's launcher clears it)
-            let _ = feed.padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs, if desk { desk_feed_foot } else { comma_tokens::space_xl }))).gap(view::Live::Is(comma_tokens::space_2xl))
-            let card_row = fn(r : view::View) {
-              let glide = motion::Eased::new(0.0)
-              rows.push((r, glide))
-              let _ = r.offset(view::Live::By(fn() { (0.0, glide.shown(r)) }))
-              let _ = r.scale(view::Live::By(fn() { 1.0 - (1.0 - card_exit_scale) * r.going() }), about=view::Pivot::At(0.5, 0.0))
-            }
-            // (Team workspaces: NeedsReview tasks appear as approvable review cards in To decide, capped at 8 eager
-            // previews on initial mount per HomeFirstPrinciples.tsx; personal workspaces carry briefing items only)
-            feed.each(fn() { deck_team_tasks(m) }, fn(t : comma_app_state::TaskItem) { "task:" + t.id }, fn(r : view::View, item : signals::Signal[comma_app_state::TaskItem]) {
-              card_row(r)
-              r.switch_by(fn() { item.get() }, fn(c : view::View, t : comma_app_state::TaskItem) -> Unit {
-                let list = signals::untracked(fn() { deck_team_tasks(m) })
-                let mut idx = 0
-                for i, x in list {
-                  if x.id == t.id {
-                    idx = i
-                    break
-                  }
-                }
-                let _ = deck_task_card(c, f, t, open_task~, eager=idx < 8)
-              })
-            }, leave=card_exit_ms, pop_leave=true)
-            // (the briefing's rows, a card each)
-            feed.each(fn() { deck_routines(m) }, fn(r : (String, comma_app_state::RoutineItem)) { r.1.id }, fn(r : view::View, item : signals::Signal[(String, comma_app_state::RoutineItem)]) {
-              card_row(r)
-              let init_id = signals::untracked(fn() { item.get().1.id })
-              card_views.set(init_id, r)
-              r.switch_by(fn() { item.get() }, fn(c : view::View, row : (String, comma_app_state::RoutineItem)) -> Unit {
-                card_views.set(row.1.id, r)
-                let _ = deck_routine_card(c, f, row.0, row.1, local~)
-              })
-            }, leave=card_exit_ms, pop_leave=true)
-            // (as the feed's cards, the settled note or the tray change, said once the rows have taken it: each card that
-            // stays goes from where it was drawn to where the change lays it out; nothing for a read that ends where it
-            // was, nor with motion reduced)
-            let last : signals::Ref[(Array[String], Int, Bool)] = signals::ref_new(signals::untracked(fn() { deck_layout_key(m, false) }))
-            feed.reacts(fn() { deck_layout_key(m, false) }, fn(k : (Array[String], Int, Bool)) -> Unit {
-              if k == last.v {
-                return
-              }
-              last.v = k
-              let kept : Array[(view::View, motion::Eased)] = []
-              for row in rows {
-                let (r, glide) = row
-                if !r.alive() {
-                  continue
-                }
-                kept.push(row)
-                if r.leaving_now() || !r.was_placed() || ui::reduced_motion() {
-                  continue
-                }
-                let (_px, py, _pw, _ph) = r.placed_window_now()
-                let (_lx, ly, _lw, _lh) = r.laid_window_now()
-                let from = py + glide.shown(r) - ly
-                if from.abs() >= 0.5 {
-                  glide.put(from)
-                  glide.go_by(r, 0.0, motion::tween_to(duration=card_glide_ms, ease=comma_ui::curve(fp_ease_out)))
-                }
-              }
-              rows.clear()
-              for row in kept {
-                rows.push(row)
-              }
-            })
-          })
-        }
-        if scrolls {
-          let _ = comma_ui::scroll_area_node(scroll, feed_body, label=msg("home_deck_decisions"), scroll=deck_scroll, by_hand=true)
-          let focus_hook : signals::Ref[Int] = signals::ref_new(-1)
-          let last_focus_turn : signals::Ref[Int] = signals::ref_new(0)
-          focus_hook.v = ui::on_before_frame(fn() {
-            if !scroll.alive() {
-              ui::remove_before_frame(focus_hook.v)
-              return
-            }
-            let (turn, target_id) = signals::untracked(fn() { m.ui.deck_focus_id.get() })
-            if turn == 0 || turn == last_focus_turn.v || target_id == "" {
-              return
-            }
-            match card_views.get(target_id) {
-              Some(r) if r.alive() => {
-                let (_, ry, _, rh) = r.rect()
-                let (_, cy, _, ch) = scroll.rect()
-                if rh <= 0.0 || ch <= 0.0 {
-                  hostapi::request_frame()
-                  return
-                }
-                let at = deck_scroll.at(scroll.tree)
-                let most = deck_scroll.reach()
-                let above = ry - cy - 12.0
-                let below = (ry + rh) - (cy + ch) + 12.0
-                let delta = if above < 0.0 { above } else if below > 0.0 { if below < above { below } else { above } } else { 0.0 }
-                if delta != 0.0 {
-                  let to = at + delta
-                  deck_scroll.put(if to < 0.0 { 0.0 } else if to > most { most } else { to })
-                }
-                last_focus_turn.v = turn
-              }
-              _ => ()
-            }
-          })
-        } else {
-          let _ = scroll.box(feed_body)
-        }
-        // (no card in the feed: its place says why, centred in the rail over the empty scroller (HomeFirstPrinciples'
-        // `comma-fp-deck-empty`); cleared just now by an explicit user action in the same workspace with a loaded
-        // snapshot (never on a deck that opened empty, a workspace switch, a briefing revoked to no snapshot
-        // (`revokedToNoBriefing`), or a background refresh returning an empty fresh snapshot), it celebrates once
-        // (`justCleared`))
-        let ws_key = fn() {
-          (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.recommendations.get().workspace, m.workspace_team.get())
-        }
-        let shown_count : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { deck_count(m) }))
-        let shown_ws : signals::Ref[(Int, String, String, Bool)] = signals::ref_new(signals::untracked(ws_key))
-        let shown_act : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { m.ui.deck_user_act.get() }))
-        let cards_just_left : signals::Ref[Bool] = signals::ref_new(false)
-        // (one-shot celebration token: set to the clearing user action serial on N -> 0 and consumed once when the
-        // cleared view mounts, so mid-burst envelope updates keep playing and an empty-deck Refresh (`5 -> 1 -> 5`)
-        // can never replay the burst)
-        let pending_celebrate_act : signals::Ref[Int] = signals::ref_new(0)
-        let consumed_celebrate_act : signals::Ref[Int] = signals::ref_new(0)
-        scroll.reacts(fn() { (deck_count(m), revoked_to_no_briefing(m), ws_key(), m.ui.deck_user_act.get()) }, fn(st : (Int, Bool, (Int, String, String, Bool), Int)) -> Unit {
-          let (n, revoked, ws, act) = st
-          let user_acted = act != shown_act.v
-          shown_act.v = act
-          let before = shown_count.v
-          if ws != shown_ws.v {
-            shown_ws.v = ws
-            shown_count.v = n
-            cards_just_left.v = false
-            pending_celebrate_act.v = 0
-            return
-          }
-          cards_just_left.v = before > 0 && n == 0
-          shown_count.v = n
-          if n > 0 || revoked {
-            pending_celebrate_act.v = 0
-          } else if before > 0 && user_acted {
-            pending_celebrate_act.v = act
-          }
-        })
-        scroll.switch_by(fn() {
-          deck_empty_state(m)
-        }, fn(e : view::View, w : Int) -> Unit {
-          if w == 0 {
-            return
-          }
-          let celebrate = w == 5 && pending_celebrate_act.v != 0 && pending_celebrate_act.v != consumed_celebrate_act.v
-          if celebrate {
-            consumed_celebrate_act.v = pending_celebrate_act.v
-          }
-          if scrolls {
-            let _ = e.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-          }
-          // (when non-celebrating cards just left the feed, wait card_exit_ms for their fading copies to clear before
-          // fading the centered empty overlay in so copy never overlaps leaving cards mid-exit)
-          let mut leaving = cards_just_left.v
-          cards_just_left.v = false
-          if !leaving {
-            for row in rows {
-              if row.0.alive() && row.0.leaving_now() {
-                leaving = true
-                break
-              }
-            }
-          }
-          if !celebrate && leaving && !ui::reduced_motion() {
-            let enter = comma_ui::Eased::new(0.0)
-            let _ = e.alpha(view::Live::By(fn() { enter.shown(e) }))
-            signals::untracked(fn() {
-              enter.go(e, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=card_exit_ms)
-            })
-          }
-          deck_empty_node(e, m, w, celebrate~)
-        })
-      })
-    })
-    })
-    match resize {
-      Some(on_resize) => {
-        let _ = home_rail_handle_node(
-          outer,
-          f,
-          fn() { msg("home_collapse_panel", args=[("panel", msg("home_deck_decisions"))]) },
-          true,
-          view::Side::Left,
-          fn() {
-            match collapse {
-              Some(c) => c()
-              None => ()
-            }
-          },
-          overlay=true,
-          rail_content=deck_content,
-          width=width,
-          drag_sign=-1.0,
-          on_resize=on_resize,
-          on_resize_commit=fn(actual : Double) {
-            match resize_commit {
-              Some(on_commit) => on_commit(actual)
-              None => ()
-            }
-          },
-          interactive?=interactive,
-        )
-      }
-      None => ()
-    }
-  })
-}
-
 // (Team workspaces: NeedsReview tasks shown in To decide; personal workspaces keep them in Router's dock)
 fn deck_team_tasks(m : comma_app_state::AppModel) -> Array[comma_app_state::TaskItem] {
   if m.workspace_team.get() { m.review_tasks() } else { [] }
@@ -2399,41 +1923,6 @@ fn deck_team_tasks(m : comma_app_state::AppModel) -> Array[comma_app_state::Task
 // (how many cards the feed shows: the briefing's + Team NeedsReview tasks)
 fn deck_count(m : comma_app_state::AppModel) -> Int {
   deck_routines(m).length() + deck_team_tasks(m).length()
-}
-
-// (what moves the feed's cards for one cause: which cards there are, the settled note over them and the snoozed tray
-// at their top (HomeFirstPrinciples.tsx's FLIP `layoutKey`))
-fn deck_layout_key(m : comma_app_state::AppModel, tray : Bool) -> (Array[String], Int, Bool) {
-  let ids : Array[String] = []
-  for t in deck_team_tasks(m) {
-    ids.push("task:" + t.id)
-  }
-  for r in deck_routines(m) {
-    ids.push(r.1.id)
-  }
-  let settled = match m.ui.settled.get() {
-    Some(s) => s.serial
-    None => 0
-  }
-  (ids, settled, tray)
-}
-
-// (`playCardExit`: the fading copy's 180ms and how small it ends (`scale(0.98)`); the cards' FLIP glide (220ms); both
-// on HomeFirstPrinciples.tsx's `FP_EASE_OUT` (`cubic-bezier(0.23, 1, 0.32, 1)`))
-let card_exit_ms : Double = 180.0
-
-let card_exit_scale : Double = 0.98
-
-let card_glide_ms : Double = 220.0
-
-let fp_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
-
-// (HomeFirstPrinciples.tsx `revokedToNoBriefing`: the workspace has no loaded snapshot or an empty envelope,
-// so a N -> 0 drop is NOT a user-cleared celebration; an active Refresh over an existing snapshot is NOT revoked,
-// so genuinely clearing the last card while Refresh runs still celebrates)
-fn revoked_to_no_briefing(m : comma_app_state::AppModel) -> Bool {
-  let f = m.recommendations.get()
-  !f.has_snapshot || f.state == ""
 }
 
 // (what the deck's empty place says: 0 there are cards; 1 the briefing being made; 2 its sources being found; 3 ready
@@ -2529,7 +2018,7 @@ pub fn empty_thread(parent : view::View) -> view::View {
 // Chat, a message sent following its foot again. Its composer lit
 // while files are held over it (ConversationView.tsx `conversationDrop`); words the host gave back (its chat could not
 // be resolved) put back in its composer.
-fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }, refocus_when~ : () -> Bool = fn() { false }) -> Unit {
+fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }, refocus_when~ : () -> Bool = fn() { false }, pill_over~ : () -> Bool = fn() { false }) -> Unit {
   let m = f.model
   chat_narrow.provide_by(col, narrow)
   let messages = if live { fn() { m.chat.get() } } else { fn() { chat } }
@@ -2553,6 +2042,12 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
       field.set(r.1)
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", r.1))))
     }
+  })
+  // (out of date and retrying: its quiet status in the row over the conversation, `flex h-11 justify-end gap-sm px-xl`;
+  // at its start while the decisions pill stands over that row's end, so the pill never covers it)
+  col.show(fn() { m.chat_sync_paused.get().contains("home") }, fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::By(fn() { if pill_over() { view::Lies::Start } else { view::Lies::End } })).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).shrink(view::Live::Is(0.0))
+    chat_sync_paused_node(row, m, "home")
   })
   let _ = col.box(fn(t : view::View) -> Unit {
     let _ = t.fill()
@@ -2972,7 +2467,7 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
     // (Router Chat's narrow threshold matches Electron `@container comma-home (width < 560px)`: measured on Home's route width)
     home_chat_column(chat_inner, f, chat, live, narrow=fn() {
       route_w() < home_chat_narrow_width
-    }, refocus_when=active)
+    }, refocus_when=active, pill_over=fn() { !greet_open() })
     // When greeting rail is folded (narrow auto-fold or manual collapse), keep the decisions entry pill over Router Chat
     // (`HomeFirstPrinciples.tsx:2363-2382` `.comma-fp-deck-pill`).
     chat_col.show(fn() { !greet_open() }, fn(pill_slot : view::View) -> Unit {
@@ -3015,85 +2510,6 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       active_id=reel_active_id,
       celebrate=fn() { reel_just_cleared.get() },
     )
-    })
-  })
-}
-
-// The deck in a sheet from the bottom (HomeFirstPrinciples.tsx's `ModalOverlay`, home-desk.css
-// `.comma-fp-deck-sheet*`) while `open` says: over the dialog's scrim (`comma-dialog-scrim`), `3xl` under the window's
-// top and `lg` in from its sides, the sheet at the bottom at most 560 wide and min(82% of the window, 720) high (its
-// room at most), rounded 2xl on top, a 0.5px border-primary on its top and sides, main-panel ground, shadow-3xl, `xl`
-// in on top and the sides. The scrim fades in over dialog-enter (surface-smooth-out) and out over dialog-exit
-// (sharp-in); the sheet rises from below its height over dialog-enter (drawer) and falls over dialog-exit (sharp-in),
-// fading as it goes; with motion reduced only the fade. Modal: a press on the scrim, Escape or its Close shut it, and
-// so does leaving it for Router Chat or a Task.
-fn deck_sheet_node(f : Frame, open : () -> Bool, close : () -> Unit, drafts : () -> DeckLocal) -> Unit {
-  let m = f.model
-  let shut = fn() { comma_ui::cause(close) }
-  let _ = f.layer.node().box(fn(h : view::View) -> Unit {
-    let _ = h.over(view::Live::Is(true))
-    h.show(open, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
-      let _ = s.on_key(fn(k : view::Key) -> Bool {
-        if k.code == ui::key_escape && signals::untracked(open) {
-          shut()
-          true
-        } else {
-          false
-        }
-      })
-      let e = comma_ui::opening(s, open, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
-      let rise = comma_ui::opening(s, open, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit, in_ease=comma_tokens::ease_drawer)
-      let _ = s
-      .over(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .lies_along(view::Live::Is(view::Lies::End))
-      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_3xl, comma_tokens::space_lg, 0.0)))
-      .modal(view::Live::Is(true))
-      let _ = s.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
-      let _ = headless::button(s, fn() { "Close dialog" }, fn(_v : view::View) { shut() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
-        let _ = c
-        .over(view::Live::Is(true))
-        .ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
-        .alpha(view::Live::By(fn() { e.shown(c) }))
-      })
-      // (`width: min(560px, 100%)`, `height: min(82dvh, 720px)` within the overlay's room)
-      let size = s.memo_by(fn() {
-        let (w, wh) = m.window.get()
-        let room_w = w - 2.0 * comma_tokens::space_lg
-        let room_h = wh - comma_tokens::space_3xl
-        let want_h = if wh * 0.82 < 720.0 { wh * 0.82 } else { 720.0 }
-        (if room_w < 560.0 { room_w } else { 560.0 }, if room_h < want_h { room_h } else { want_h })
-      }, fn(a, b) { a == b })
-      let _ = s.box(fn(p : view::View) -> Unit {
-        let _ = p
-        .width(view::Live::By(fn() { Some(size().0) }))
-        .height(view::Live::By(fn() { Some(size().1) }))
-        .shrink(view::Live::Is(0.0))
-        // (`border-bottom: 0`: its bottom edge under the window's)
-        .margin(view::Live::Is((0.0, 0.0, 0.0, -comma_tokens::border_width_0_5)))
-        .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0)))
-        .clips(view::Live::Is(true))
-        .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("home_deck_decisions")))))
-        comma_ui::face(p, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_3xl, comma_tokens::shadow_dark_3xl) })
-        let _ = p.corners(view::Live::Is(Some((comma_tokens::radius_2xl, comma_tokens::radius_2xl, 0.0, 0.0))))
-        // (its ground whole before its words come, going after them: never its words over the page's)
-        let _ = p
-        .alpha(view::Live::By(fn() { comma_ui::ground_share(rise.shown(p)) }))
-        .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { (1.0 - rise.shown(p)) * size().1 }) }))
-        let deck = deck_node(
-          p,
-          f,
-          fn() { size().0 - 2.0 * comma_tokens::space_xl },
-          open_task=fn(id : String) {
-            shut()
-            m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
-          },
-          close=shut,
-          drafts~,
-          sheet=true,
-        )
-        let _ = deck.alpha(view::Live::By(fn() { comma_ui::words_share(rise.shown(p)) }))
-      })
     })
   })
 }

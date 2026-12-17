@@ -1928,6 +1928,10 @@ defmodule CommaWeb.ProactiveCheckTest do
              "merged" => true,
              "draft" => false,
              "user" => %{"login" => "akinazuki"},
+             "head" => %{"sha" => "c29622cc41977f65d4ce51523368984e486f0c1f"},
+             "comments" => 0,
+             "review_comments" => 2,
+             "changed_files" => 5,
              "merged_at" => "2026-09-14T01:34:16Z",
              "closed_at" => "2026-09-14T01:34:16Z",
              "updated_at" => "2026-09-14T01:34:16Z"
@@ -1942,6 +1946,10 @@ defmodule CommaWeb.ProactiveCheckTest do
                "merged" => true,
                "draft" => false,
                "author" => "akinazuki",
+               "head_sha" => "c29622cc41977f65d4ce51523368984e486f0c1f",
+               "comments" => 0,
+               "review_comments" => 2,
+               "changed_files" => 5,
                "merged_at" => "2026-09-14T01:34:16Z",
                "closed_at" => "2026-09-14T01:34:16Z",
                "updated_at" => "2026-09-14T01:34:16Z"

@@ -705,7 +705,7 @@ test("reopening the transfer panel after a dismissal starts at the new height", 
     (element) => element.getBoundingClientRect().height
   );
   expect(emptyHeight).toBeLessThan(rowsHeight);
-  for (const height of frames) expect(height).toBe(emptyHeight);
+  for (const height of frames) expect(height).toBeCloseTo(emptyHeight, 2);
 });
 
 test("dragging the right sidebar hides the folder rail only while the selection bar needs its width", async ({

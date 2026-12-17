@@ -322,6 +322,24 @@ pub fn words_node(
 }
 
 ///|
+/// While `thread`'s read is out of date and retrying by itself, the quiet status that says so (ConversationView.tsx
+/// `syncPausedStatus`: an `output` `gap-xs whitespace-nowrap text-sm text-secondary`, the `size-4` LoadingCircle turning,
+/// then `chat_stale`; in the rail the circle alone, its words its name, as wide as the `size-7` buttons beside it).
+pub fn chat_sync_paused_node(parent : view::View, m : comma_app_state::AppModel, thread : String, words~ : Bool = true) -> Unit {
+  parent.show(fn() { m.chat_sync_paused.get().contains(thread) }, fn(s : view::View) -> Unit {
+    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("chat_stale"))) }))
+    if !words {
+      let _ = s.width(view::Live::Is(Some(comma_ui::tw(7.0)))).lies_along(view::Live::Is(view::Lies::Middle))
+    }
+    spins(comma_ui::icon_node(s, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_secondary }))
+    if words {
+      let _ = words_node(s, fn() { msg("chat_stale") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+    }
+  })
+}
+
+///|
 /// A type role of `size` px on a `line` px line, `tracking` ems (a component's own `text-[13.5px] leading-…`).
 pub fn role_of(size : Double, line : Double, tracking~ : Double = 0.0) -> comma_tokens::TypeRole {
   comma_tokens::TypeRole::{ size, line, tracking }

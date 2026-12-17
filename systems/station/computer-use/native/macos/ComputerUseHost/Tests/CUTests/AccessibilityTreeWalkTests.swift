@@ -8,6 +8,80 @@ import XCTest
 /// `get_app_state` reads a window's accessibility tree on the daemon's main thread. A tree that leads back to an
 /// element it already holds, or that has no end, must not keep the thread and grow the daemon's memory without bound.
 final class AccessibilityTreeWalkTests: XCTestCase {
+    func testWebAndWindowRootsShareOneBoundedWalk() {
+        let children = ["web": ["link"], "window": ["toolbar", "web"], "toolbar": ["web"]]
+        for timeout in [false, true] {
+            var visits: [String] = []
+            let result = LiveControlMacAXProvider.walkBoundedBFS(roots: ["web", "window"], keyOf: { $0 }, inspect: { node in
+                visits.append(node)
+                let control = ["link", "toolbar"].contains(node) ? LiveControlAXRawElement(key: .token(node), role: "button", frame: .zero) : nil
+                return (control, false)
+            }, children: { node in
+                if timeout && node == "toolbar" { throw LiveControlMacAXProvider.Abort.timedOut }
+                return children[node] ?? []
+            })
+            XCTAssertEqual(visits, ["web", "window", "link", "toolbar"])
+            guard case let .elements(controls, truncated) = result else { return XCTFail() }
+            XCTAssertEqual(controls.map(\.key), [.token("link"), .token("toolbar")])
+            XCTAssertEqual(truncated, timeout)
+        }
+    }
+
+    func testCenterProbeLeavesBudgetForWindowAfterTimeoutOrEightHops() {
+        final class Clock: LiveControlClock, @unchecked Sendable {
+            var time: Int64 = 0
+            func nowMs() -> Int64 { time }
+            func sleep(ms: Int) async { time += Int64(ms) }
+        }
+        for cost: Int64 in [0, 2] {
+            let clock = Clock()
+            var steps = 0
+            let roots = LiveControlMacAXProvider.scanRoots(rootWin: 0, deadlineMs: 35, clock: clock, hitTest: { deadline in
+                XCTAssertEqual(deadline, 8)
+                return 1
+            }, step: { node, deadline in
+                XCTAssertEqual(deadline, 8)
+                steps += 1
+                clock.time += cost
+                return (false, node + 1)
+            })
+            XCTAssertEqual(roots, [0])
+            XCTAssertEqual(steps, cost == 0 ? 8 : 4)
+            XCTAssertGreaterThanOrEqual(35 - clock.time, 27)
+        }
+        let roots = LiveControlMacAXProvider.scanRoots(rootWin: 0, deadlineMs: 5, clock: Clock(), hitTest: { deadline in
+            XCTAssertEqual(deadline, 5)
+            return 1
+        }, step: { node, _ in (node == 2, node + 1) })
+        XCTAssertEqual(roots, [2, 0])
+    }
+
+    func testLiveControlBatchHandlesMissingAttributesAndProtectsTextFields() throws {
+        let element = AXUIElementCreateSystemWide()
+        var origin = CGPoint(x: 10, y: 20), size = CGSize(width: 80, height: 24)
+        var error = AXError.attributeUnsupported
+        let position = try XCTUnwrap(AXValueCreate(.cgPoint, &origin))
+        let dimensions = try XCTUnwrap(AXValueCreate(.cgSize, &size))
+        let missing = try XCTUnwrap(AXValueCreate(.axError, &error))
+        func inspect(_ role: String, _ subrole: String?, at point: AnyObject) -> (element: LiveControlAXRawElement?, skipSubtree: Bool) {
+            let values: [AnyObject] = [role as NSString, subrole as AnyObject,
+                                       point, dimensions, missing, NSNumber(value: true), missing, "Details" as NSString]
+            return LiveControlMacAXProvider.inspect(element, attributes: values, cropRect: .zero)
+        }
+        let button = try XCTUnwrap(inspect("AXButton", nil, at: position).element)
+        XCTAssertEqual(button.frame, CGRect(origin: origin, size: size))
+        XCTAssertTrue(button.enabled && button.focused)
+        XCTAssertEqual(button.label, "Details")
+        XCTAssertNil(inspect("AXButton", nil, at: missing).element)
+        XCTAssertNil(inspect("AXButton", nil, at: NSNull()).element)
+        XCTAssertTrue(inspect("AXSecureTextField", nil, at: position).skipSubtree)
+        XCTAssertTrue(inspect("AXTextField", "AXSecureTextField", at: position).skipSubtree)
+        for subrole in [nil, "AXSearchField"] {
+            let field = try XCTUnwrap(inspect("AXTextField", subrole, at: position).element)
+            XCTAssertNil(field.label)
+        }
+    }
+
     func testTheSameElementReadAgainIsOneElement() {
         let pid = getpid()
         let first = AXUIElementCreateApplication(pid)
@@ -504,6 +578,46 @@ final class AccessibilityTreeWalkTests: XCTestCase {
         dispatcher.primerCache = BackgroundClickPrimerCache()
         dispatcher.pause = { _ in }
         return dispatcher
+    }
+
+    func testPixelScrollTargetsTheWindowAndCommitsOnlyTheWheel() throws {
+        let frame = CGRect(x: 100, y: 200, width: 800, height: 600)
+        let local = CGPoint(x: 40, y: 50)
+        let screen = axScreenPoint(fromWindowLocal: Point(local), windowFrame: frame).cgPoint
+        var events: [CGEvent] = [], commits: [CGEventType] = []
+        var dispatcher = BackgroundMouseDispatcher(
+            targetPID: getpid(), windowNumber: 9001, windowLayer: 101, windowFrame: frame, modifierFlags: []
+        )
+        dispatcher.eventSink = { events.append($0) }
+        dispatcher.onPost = { if let event = events.last { commits.append(event.type) } }
+        let wheel = try dispatcher.makeScrollEvent(at: local, dx: -31, dy: 72)
+        XCTAssertEqual(wheel.type, .scrollWheel)
+        try dispatcher.scroll(at: local, dx: -31, dy: 72)
+        XCTAssertEqual(events.map(\.type), [.mouseMoved, .scrollWheel])
+        XCTAssertEqual(commits, [.scrollWheel])
+        for event in [wheel] + events {
+            XCTAssertEqual(event.location, screen)
+            XCTAssertGreaterThan(event.timestamp, 0)
+            XCTAssertEqual(event.getIntegerValueField(CGEventField(rawValue: 51)!), 9001)
+            XCTAssertEqual(NSEvent(cgEvent: event)?.windowNumber, 9001)
+            if event.type == .mouseMoved {
+                XCTAssertEqual(event.getIntegerValueField(mouseWindowUnderPointerField), 9001)
+                XCTAssertEqual(event.getIntegerValueField(mouseWindowUnderPointerThatCanHandleField), 9001)
+            } else {
+                XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 72)
+                XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), -31)
+            }
+        }
+    }
+
+    func testTakeoverBetweenHoverAndWheelStopsPixelScroll() {
+        let recorder = Recorder()
+        var dispatcher = recordingDispatcher(recorder) { !$0.isEmpty }
+        dispatcher.onPost = { XCTFail("Hover must not commit a scroll") }
+        XCTAssertThrowsError(try dispatcher.scroll(at: CGPoint(x: 40, y: 50), dx: 5, dy: -17)) {
+            XCTAssertTrue($0 is TookOver)
+        }
+        XCTAssertEqual(recorder.events.map(\.type), [.mouseMoved])
     }
 
     func testATakeoverAfterTheFirstScrollPageSendsNoMorePages() throws {

@@ -193,8 +193,8 @@ pub fn call_bar(parent : view::View, f : Frame) -> Unit {
 // --- The meeting recorder ------------------------------------------------------------------------------------------
 // The recorder's card (packages/ui meeting-recorder: MeetingRecorder.tsx and meeting-recorder.css) in a holder that is
 // dragged about the window (DraggableRecorder.tsx), with the capture's waveform (MeetingRecordingBlock.tsx's
-// AiInputVoiceWaveform, waveformLevel.ts) and its no-audio warning (the capture service's 4 s of silence,
-// audio-capture `SILENCE_SUSPECT_MS`).
+// AiInputVoiceWaveform, waveformLevel.ts) and its no-audio warning (the system's grant where it was read, else the
+// capture service's 4 s of silence, audio-capture `SILENCE_SUSPECT_MS`).
 
 ///|
 /// The capture's level as the desktop hears it (the RMS of each 100 ms, 0..1), told by `meeting_level_heard`: None
@@ -206,6 +206,22 @@ pub let meeting_level_port : signals::Signal[Option[Double]] = signals::signal(N
 /// When `Some`, silence/permission detection (`saw_signal` / `suspected_denied`) tracks the system
 /// track exclusively so microphone speech cannot suppress a missing system-audio permission warning.
 pub let meeting_sys_level_port : signals::Signal[Option[Double]] = signals::signal(None)
+
+///|
+/// The system's grant to record its audio as the desktop's capture read it before its first frame (and again while
+/// undecided), told by `meeting_system_access_heard`: where it is not `Unknown` it stands for the silence's guess
+/// (`comma_app_state::system_audio_says_denied`).
+pub let meeting_sys_access_port : signals::Signal[comma_app_state::SystemAudioAccess] = signals::signal(
+  comma_app_state::SystemAudioAccess::Unknown,
+)
+
+///|
+/// The capture's thread read the system's grant to record its audio.
+pub fn meeting_system_access_heard(access : comma_app_state::SystemAudioAccess) -> Unit {
+  if signals::untracked(fn() { meeting_sys_access_port.get() }) != access {
+    meeting_sys_access_port.set(access)
+  }
+}
 
 // (each level told, so the same level twice is two bars)
 let meeting_level_beat : signals::Signal[Int] = signals::signal(0)
@@ -230,6 +246,7 @@ pub fn meeting_level_heard(level : Double) -> Unit {
 pub fn meeting_level_unwired() -> Unit {
   meeting_level_port.set(None)
   meeting_sys_level_port.set(None)
+  meeting_system_access_heard(comma_app_state::SystemAudioAccess::Unknown)
 }
 
 ///|
@@ -522,6 +539,8 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
   let zeros : signals::Signal[Int] = signals::signal(0)
   let saw_signal : signals::Signal[Bool] = signals::signal(false)
   let host = parent
+  // (the capture said its system audio track is off (degraded, said on its own): its silence suspects no grant)
+  let sys_track_off = fn() { m.more.meeting_tracks_ready.get() && !m.more.meeting_sys_active.get() }
   let live_running = fn() {
     match m.more.meeting.get() {
       comma_app_state::MeetingRecorder::Recording(_, _) => !m.more.meeting_paused.get()
@@ -603,7 +622,9 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
       }
       let next_zeros = if !next_saw && sys_level <= 0.0 { signals::untracked(fn() { zeros.get() }) + 1 } else { 0 }
       zeros.set(next_zeros)
-      let will_silent = !next_saw && signals::untracked(live_running) && next_zeros >= silent_beats
+      let suspects = !next_saw && next_zeros >= silent_beats && !signals::untracked(sys_track_off)
+      let will_silent = signals::untracked(live_running) &&
+        comma_app_state::system_audio_says_denied(signals::untracked(fn() { meeting_sys_access_port.get() }), suspects)
       if will_silent != signals::untracked(fn() { m.more.meeting_silent_denied.get() }) {
         m.more.meeting_silent_denied.set(will_silent)
       }
@@ -624,8 +645,12 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
     let by_view = ran.get().to_int64()
     if by_view > by_clock { by_view } else { by_clock }
   }
-  // (the capture's 4 s of silence while it records, where a capture is wired: suspected denied — shared with reminder host)
-  let silent = fn() { !saw_signal.get() && live_running() && meeting_level_port.get() is Some(_) && zeros.get() >= silent_beats }
+  // (the capture's 4 s of silence while it records, where a capture is wired: suspected denied — shared with reminder
+  // host; the system's own answer, where it gave one, stands for the silence's guess and is said at once)
+  let silent = fn() {
+    let suspects = !saw_signal.get() && meeting_level_port.get() is Some(_) && zeros.get() >= silent_beats && !sys_track_off()
+    live_running() && comma_app_state::system_audio_says_denied(meeting_sys_access_port.get(), suspects)
+  }
   host.reacts(silent, fn(on : Bool) {
     if signals::untracked(fn() { m.more.meeting_silent_denied.get() }) != on {
       m.more.meeting_silent_denied.set(on)

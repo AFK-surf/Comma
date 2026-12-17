@@ -1458,7 +1458,9 @@ defmodule SalixAgent.Round do
 
       with "done" <- settled["outcome"],
            %{} = task_loop <-
-             task_loop(current_turn_trusted_origins(state, host.source_message_ids)) do
+             SalixAgent.Loops.TaskOwner.task_loop_from_origins(
+               current_turn_trusted_origins(state, host.source_message_ids)
+             ) do
         _ =
           SalixAgent.Loops.TaskOwner.quiet(
             task_loop,
@@ -1471,29 +1473,6 @@ defmodule SalixAgent.Round do
 
     :ok
   end
-
-  defp task_loop([_ | _] = origins) do
-    case Enum.uniq_by(
-           origins,
-           &{&1["provider"], &1["conversation_kind"], &1["conversation_id"], &1["agent_group_id"]}
-         ) do
-      [
-        %{
-          "provider" => "loop",
-          "conversation_kind" => "agent_task",
-          "conversation_id" => conversation_id,
-          "agent_group_id" => group_id
-        }
-      ]
-      when is_binary(conversation_id) and is_binary(group_id) ->
-        %{"group_id" => group_id, "conversation_id" => conversation_id}
-
-      _ ->
-        nil
-    end
-  end
-
-  defp task_loop(_origins), do: nil
 
   defp accepted_settlement?(result) when is_binary(result) do
     case Jason.decode(result) do

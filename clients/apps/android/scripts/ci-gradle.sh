@@ -16,7 +16,9 @@ report() {
 
 # The SDK comes whole from .github/actions/setup-android: a package Gradle
 # would download mid-build (minutes from Google, on every run) fails instead.
-gradle_args=(--no-daemon --max-workers=2 --console=plain --build-cache -Pandroid.builder.sdkDownload=false)
+daemon=--no-daemon
+if [[ ${CI_GRADLE_DAEMON:-} == 1 ]]; then daemon=--daemon; fi
+gradle_args=("$daemon" --max-workers=2 --console=plain --build-cache -Pandroid.builder.sdkDownload=false)
 
 # Digit limits keep Bash arithmetic and Gradle's int parsing from overflowing.
 is_small_count() { [[ "$1" =~ ^[1-9][0-9]{0,8}$ ]]; }

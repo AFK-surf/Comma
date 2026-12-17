@@ -3,6 +3,8 @@
 
 import "comma_protocol"
 import "json"
+import "ui"
+import "view"
 
 test "mini app P2-292: a page that never says it is ready fails at 10 seconds, its watch over" {
   let w = StartWatch::new(1000.0)
@@ -111,4 +113,13 @@ test "mini app P2-001: the window takes the size of the panel the app leaves" {
   debug_assert(fw == 440.0 && fh == 760.0, "no panel: the right panel's default width and a phone's height")
   let (nw, _, nmin, _) = app_window_size(Some((0.0, 0.0, 360.0, 600.0)))
   debug_assert(nw == 360.0 && nmin == 360.0, "a narrow panel's least width is its own")
+}
+
+test "mini app: its notification is the system's own, sounding as the system's default (MiniAppFrame `new Notification`, no silent)" {
+  let t = ui::Tester::tree(fn(_root : view::View) { () })
+  let host = install_mini_app_host(signed_in(), windows=false)
+  let _ = host.host_op("app_1", "k", "c1", "notify", comma_protocol::jobj([("title", json::Json::Str("Done")), ("body", json::Json::Str("Exported"))]))
+  let shown = t.notices()
+  debug_assert(shown.length() == 1 && shown[0].title == "Done" && shown[0].body == "Exported" && !shown[0].silent, "one, not silent: \{shown.length()}")
+  t.dispose()
 }

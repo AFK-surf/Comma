@@ -2217,10 +2217,19 @@ async function createElectronMainContext() {
     macAppsHostPath: app.isPackaged
       ? join(process.resourcesPath, "native", "macos", "MacAppsHost")
       : join(app.getAppPath(), "dist", "native", "macos", "MacAppsHost"),
-    screenAccessStatus: () =>
-      process.platform === "darwin"
-        ? systemPreferences.getMediaAccessStatus("screen")
-        : "unknown",
+    ...(process.platform === "darwin"
+      ? {
+          systemAudioAccess: async () => {
+            const status =
+              await notificationAuthorization.systemAudioAuthorizationStatus();
+            if (status === "authorized") return "granted" as const;
+            if (status === "denied") return "denied" as const;
+            return status === "notDetermined"
+              ? ("undecided" as const)
+              : ("unknown" as const);
+          },
+        }
+      : {}),
     secureSessionFilePath:
       e2eHooks.secureSessionFilePath ??
       join(app.getPath("userData"), "secure-session.bin"),

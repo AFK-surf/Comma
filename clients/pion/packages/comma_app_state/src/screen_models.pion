@@ -1,0 +1,440 @@
+// A computer's devices to start and its phones (`clients/packages/core/src/screen-views.ts` `listScreens`, `/screens/start`,
+// `/screens/phones`; `remote-screen/screenModels.ts`): the station's list read (`GET /screens?devices=1`), its
+// simulators and emulators by model, the models chosen lately on this device, and what is asked of its phones.
+
+import "json"
+
+///|
+/// The kinds of device a computer boots by model (`ScreenPlatform`): a phone is neither.
+#derive(Eq)
+pub enum ScreenPlatform {
+  ScreenIos
+  ScreenAndroid
+}
+
+///|
+/// A device running on the computer as its station lists it (`ListedScreen`): a simulator, an emulator or a phone.
+#derive(Eq)
+pub struct ListedDevice {
+  pub id : String
+  pub instance : String
+  pub name : String
+  pub model : String
+  pub title : String
+  pub phone : Bool
+  pub agent : Bool
+}
+
+///|
+/// A phone the computer's adb sees (`ListedPhone`): `model` "" where adb said none, `state` `device`, `unauthorized`,
+/// `absent`, …; whether it is shown and whether agents may use it.
+#derive(Eq)
+pub struct ListedPhone {
+  pub serial : String
+  pub state : String
+  pub model : String
+  pub wifi : Bool
+  pub shown : Bool
+  pub agents : Bool
+}
+
+///|
+/// The computer's phones (`ListedPhones`): whether its station takes USB phones, the phones, and what it said of a
+/// change ("" nothing).
+#derive(Eq)
+pub struct ScreenPhones {
+  pub usb : Bool
+  pub list : Array[ListedPhone]
+  pub said : String
+}
+
+///|
+/// What can start in a model's place (`StartableScreen`): an AVD by its name, or a simulator by its UDID and title.
+#derive(Eq)
+pub enum ScreenStartable {
+  StartAvd(String)
+  StartSimulator(String, String)
+}
+
+///|
+/// The station's list (`listScreens`): the devices running, the AVDs and simulators that could start, its phones
+/// (None: it says none), and why it lists no devices ("" it does).
+#derive(Eq)
+pub struct ScreenListing {
+  pub screens : Array[ListedDevice]
+  pub avds : Array[String]
+  pub simulators : Array[(String, String, String)]
+  pub phones : Option[ScreenPhones]
+  pub unavailable : String
+}
+
+///|
+/// One model of a computer's (`ScreenModel`): its runtime as its title says it ("" none), its running device to show,
+/// or one to start.
+#derive(Eq)
+pub struct ScreenModel {
+  pub name : String
+  pub runtime : String
+  pub running : Option[ListedDevice]
+  pub start : Option[ScreenStartable]
+}
+
+///|
+/// A change of the computer's phones (`chooseScreenPhones`): USB taken or not, a phone shown (and for agents), one
+/// connected over Wi-Fi by its address.
+pub enum PhoneChange {
+  PhoneUsb(Bool)
+  PhoneShown(String, Bool, Bool)
+  PhoneConnect(String)
+  PhoneDisconnect(String)
+}
+
+/// At most so many models show in the menu itself, every running one among them (`SHOWN_MODELS`).
+let shown_models : Int = 10
+/// So many models a person chose last are kept, for each computer and platform (`RECENT_MODELS`).
+pub let recent_models_kept : Int = 5
+
+///|
+/// The station's list in a request's path (`SCREEN_LIST_WITH_DEVICES`).
+pub let screen_list_path : String = "/screens?devices=1"
+
+///|
+/// The platform of a device that boots by model (`platformOf`); None for a phone.
+pub fn screen_platform_of(id : String, phone : Bool) -> Option[ScreenPlatform] {
+  if id.starts_with("simulator:") { Some(ScreenPlatform::ScreenIos) } else if id.starts_with("android:") && !phone { Some(ScreenPlatform::ScreenAndroid) } else { None }
+}
+
+///|
+/// A screen's name and its version, as its title says them (`screenName`, `screenNote`): "iPhone 17 · iOS 27.1".
+pub fn screen_title_part(title : String, at : Int) -> String {
+  let parts = title.split(" · ")
+  let mut i = 0
+  for p in parts {
+    if i == at { return p.to_string() }
+    i += 1
+  }
+  if at == 0 { title } else { "" }
+}
+
+fn device_id_ok(id : String) -> Bool {
+  let rest = if id.starts_with("android:") { id.length() - 8 } else if id.starts_with("simulator:") { id.length() - 10 } else { 0 }
+  rest >= 1 && rest <= 200 && !id.contains("/") && !id.contains("?") && !id.contains("#") && !id.contains(" ")
+}
+
+fn str_of(v : json::Json, key : String) -> String {
+  v.get_str(key).unwrap_or("")
+}
+
+fn phones_of(v : json::Json, said_ok~ : Bool = false) -> Option[ScreenPhones] {
+  let usb = match v.get("usb") { Some(json::Json::Bool(b)) => b; _ => return None }
+  let items = match v.get("list") { Some(json::Json::Array(xs)) if xs.length() <= 64 => xs; _ => return None }
+  let list : Array[ListedPhone] = []
+  for p in items {
+    let serial = match p.get("serial") { Some(json::Json::Str(s)) if s.length() <= 256 => s; _ => return None }
+    let state = match p.get("state") { Some(json::Json::Str(s)) if s.length() <= 64 => s; _ => return None }
+    let model = match p.get("model") { Some(json::Json::Str(s)) if s.length() <= 256 => s; Some(json::Json::Null) => ""; _ => return None }
+    let wifi = match p.get("transport") { Some(json::Json::Str("wifi")) => true; Some(json::Json::Str("usb")) => false; _ => return None }
+    let (shown, agents) = match (p.get("shown"), p.get("agents")) { (Some(json::Json::Bool(a)), Some(json::Json::Bool(b))) => (a, b); _ => return None }
+    list.push(ListedPhone::{ serial, state, model, wifi, shown, agents })
+  }
+  // (`said` is `phonesSchema`'s alone: a list's phones leave it out, a change's answer has it a string or not at all)
+  let said = if !said_ok { "" } else { match v.get("said") { Some(json::Json::Str(s)) if s.length() <= 1024 => s; None => ""; _ => return None } }
+  Some(ScreenPhones::{ usb, list, said })
+}
+
+fn j_num(x : json::Json) -> Bool {
+  match x { json::Json::Int(_) => true; json::Json::Float(_) => true; json::Json::BigNum(_) => true; _ => false }
+}
+
+fn j_str(x : json::Json) -> Bool { x is json::Json::Str(_) }
+
+fn j_bool(x : json::Json) -> Bool { x is json::Json::Bool(_) }
+
+// An array whose every element is `each`'s.
+fn j_all(x : json::Json, each : (json::Json) -> Bool) -> Bool {
+  match x {
+    json::Json::Array(xs) => {
+      for e in xs { if !each(e) { return false } }
+      true
+    }
+    _ => false
+  }
+}
+
+// `key` as `ok` says, given (`z.…()`) or left out where it may be (`.optional()`).
+fn j_has(v : json::Json, key : String, ok : (json::Json) -> Bool, optional~ : Bool = false) -> Bool {
+  match v.get(key) { Some(x) => ok(x); None => optional }
+}
+
+// A device's `capabilities` as `devicesSchema` holds them: touch, its buttons and panels; `chrome`, `curves` and
+// `debug` are `.catch`ed there, whatever they are.
+fn capabilities_ok(c : json::Json) -> Bool {
+  if !(c is json::Json::Object(_)) { return false }
+  let panel = fn(p : json::Json) -> Bool {
+    j_has(p, "width", j_num) && j_has(p, "height", j_num) && j_has(p, "corners", fn(x : json::Json) -> Bool { j_all(x, j_num) && (match x { json::Json::Array(xs) => xs.length() == 4; _ => false }) })
+  }
+  let pose = fn(x : json::Json) -> Bool { match x { json::Json::Str(n) => n == "closed" || n == "book" || n == "open"; _ => false } }
+  (c.get("input") is Some(json::Json::Str("touch"))) && j_has(c, "buttons", fn(x : json::Json) -> Bool { j_all(x, j_str) }) && j_has(c, "panels", fn(x : json::Json) -> Bool { j_all(x, panel) }) && j_has(c, "poses", fn(x : json::Json) -> Bool { j_all(x, pose) }, optional=true) && j_has(c, "hinge", j_bool, optional=true) && j_has(c, "closable", j_bool, optional=true) && j_has(c, "logs", j_bool, optional=true)
+}
+
+// One of the list's screens as `devicesSchema` holds it, whether or not it is a device the app lists.
+fn screen_item_ok(s : json::Json) -> Bool {
+  let o = true
+  j_has(s, "id", j_str) && j_has(s, "kind", j_str) && j_has(s, "title", j_str, optional=o) && j_has(s, "name", j_str, optional=o) && j_has(s, "model", j_str, optional=o) && j_has(s, "instance", j_str, optional=o) && j_has(s, "width", j_num, optional=o) && j_has(s, "height", j_num, optional=o) && j_has(s, "peek", j_bool, optional=o) && j_has(s, "phone", j_bool, optional=o) && j_has(s, "agent", j_bool, optional=o) && j_has(s, "capabilities", capabilities_ok, optional=o)
+}
+
+///|
+/// The station's list as the app reads it (`devicesSchema`, `listScreens`); None where it is not one: a field of the
+/// wrong type, or one it needs left out, fails the whole list as the schema does. A device is listed only with its
+/// capabilities, instance and name.
+pub fn screen_listing_of(v : json::Json) -> Option[ScreenListing] {
+  let items = match v.get("screens") { Some(json::Json::Array(xs)) => xs; _ => return None }
+  let screens : Array[ListedDevice] = []
+  for s in items {
+    if !screen_item_ok(s) { return None }
+    let id = str_of(s, "id")
+    let kind = str_of(s, "kind")
+    let instance = str_of(s, "instance")
+    let name = str_of(s, "name")
+    if (kind == "android" || kind == "simulator") && device_id_ok(id) && s.get("capabilities") is Some(_) && instance != "" && name != "" {
+      let title = str_of(s, "title")
+      screens.push(ListedDevice::{ id, instance, name, model: str_of(s, "model"), title: if title == "" { id } else { title }, phone: s.get_bool("phone").unwrap_or(false), agent: s.get_bool("agent").unwrap_or(false) })
+    }
+  }
+  let avds : Array[String] = []
+  match v.get("avds") {
+    Some(json::Json::Array(xs)) => {
+      for a in xs {
+        match a { json::Json::Str(n) => avds.push(n); _ => return None }
+      }
+    }
+    None => ()
+    _ => return None
+  }
+  let simulators : Array[(String, String, String)] = []
+  match v.get("simulators") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match (x.get("udid"), x.get("title")) {
+          (Some(json::Json::Str(u)), Some(json::Json::Str(t))) if j_has(x, "model", j_str, optional=true) => simulators.push((u, t, str_of(x, "model")))
+          _ => return None
+        }
+      }
+    }
+    None => ()
+    _ => return None
+  }
+  if !j_has(v, "devicesUnavailable", j_str, optional=true) { return None }
+  let phones = match v.get("phones") { Some(p) => match phones_of(p) { Some(x) => Some(x); None => return None }; None => None }
+  Some(ScreenListing::{ screens, avds, simulators, phones, unavailable: str_of(v, "devicesUnavailable") })
+}
+
+///|
+/// What the station answers a change of its phones (`phonesSchema`); None where it is not that.
+pub fn screen_phones_of(v : json::Json) -> Option[ScreenPhones] {
+  phones_of(v, said_ok=true)
+}
+
+///|
+/// The id of a device the station started (`startedSchema`); None where it gave none.
+pub fn screen_started_of(v : json::Json) -> Option[String] {
+  match v.get("id") { Some(json::Json::Str(id)) => Some(id); _ => None }
+}
+
+fn json_text(v : json::Json) -> String {
+  match json::stringify(v) { Ok(t) => t; Err(_) => "{}" }
+}
+
+///|
+/// `POST /screens/start`'s body: `{"avd":…}` or `{"simulator":…}`.
+pub fn screen_start_body(start : ScreenStartable) -> String {
+  json_text(match start {
+    ScreenStartable::StartAvd(avd) => json::Json::obj([("avd", json::Json::Str(avd))])
+    ScreenStartable::StartSimulator(udid, _) => json::Json::obj([("simulator", json::Json::Str(udid))])
+  })
+}
+
+///|
+/// `POST /screens/phones`' body for `change`.
+pub fn phone_change_body(change : PhoneChange) -> String {
+  json_text(match change {
+    PhoneChange::PhoneUsb(on) => json::Json::obj([("usb", json::Json::Bool(on))])
+    PhoneChange::PhoneShown(serial, shown, agents) => json::Json::obj([("serial", json::Json::Str(serial)), ("shown", json::Json::Bool(shown)), ("agents", json::Json::Bool(agents))])
+    PhoneChange::PhoneConnect(at) => json::Json::obj([("connect", json::Json::Str(at))])
+    PhoneChange::PhoneDisconnect(at) => json::Json::obj([("disconnect", json::Json::Str(at))])
+  })
+}
+
+///|
+/// What a started device is named while it boots (`useStartScreenDevice`'s `named`).
+pub fn screen_startable_name(start : ScreenStartable) -> String {
+  match start { ScreenStartable::StartAvd(avd) => avd; ScreenStartable::StartSimulator(_, title) => screen_title_part(title, 0) }
+}
+
+///|
+/// Whether `d` is the device started as `start` under `id` (an AVD's place may hold another: its name too).
+pub fn screen_started_is(d : ListedDevice, id : String, start : ScreenStartable) -> Bool {
+  d.id == id && (match start { ScreenStartable::StartAvd(avd) => d.name == avd; _ => true })
+}
+
+// A runtime's version, "iOS 27.1" → [27, 1] ([0] where it says none).
+fn version_of(runtime : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut n = -1
+  for i in 0..<runtime.length() {
+    let c = runtime.code_unit_at(i).to_int()
+    if c >= 48 && c <= 57 {
+      n = (if n < 0 { 0 } else { n }) * 10 + c - 48
+    } else if c == 46 && n >= 0 && i + 1 < runtime.length() && runtime.code_unit_at(i + 1).to_int() >= 48 && runtime.code_unit_at(i + 1).to_int() <= 57 {
+      out.push(n)
+      n = -1
+    } else if n >= 0 {
+      break
+    }
+  }
+  if n >= 0 { out.push(n) }
+  if out.length() == 0 { [0] } else { out }
+}
+
+///|
+/// "iOS 27.1" against "iOS 17.0": below 0 where `a` is the later (`newerFirst`; none counts as 0).
+pub fn screen_newer_first(a : String, b : String) -> Int {
+  let x = version_of(a)
+  let y = version_of(b)
+  let n = if x.length() > y.length() { x.length() } else { y.length() }
+  for i in 0..<n {
+    let d = (if i < y.length() { y[i] } else { 0 }) - (if i < x.length() { x[i] } else { 0 })
+    if d != 0 { return d }
+  }
+  0
+}
+
+// Names as `localeCompare(…, { numeric: true })` orders them: runs of digits by their value.
+fn name_order(a : String, b : String) -> Int {
+  let mut i = 0
+  let mut j = 0
+  while i < a.length() && j < b.length() {
+    let c = a.code_unit_at(i).to_int()
+    let d = b.code_unit_at(j).to_int()
+    if c >= 48 && c <= 57 && d >= 48 && d <= 57 {
+      let mut x = 0
+      let mut y = 0
+      while i < a.length() && a.code_unit_at(i).to_int() >= 48 && a.code_unit_at(i).to_int() <= 57 { x = x * 10 + a.code_unit_at(i).to_int() - 48; i += 1 }
+      while j < b.length() && b.code_unit_at(j).to_int() >= 48 && b.code_unit_at(j).to_int() <= 57 { y = y * 10 + b.code_unit_at(j).to_int() - 48; j += 1 }
+      if x != y { return x - y }
+    } else {
+      let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+      let ld = if d >= 65 && d <= 90 { d + 32 } else { d }
+      if lc != ld { return lc - ld }
+      i += 1
+      j += 1
+    }
+  }
+  (a.length() - i) - (b.length() - j)
+}
+
+///|
+/// A computer's models of `platform` (`screenModels`), each once by its hardware model (its name on older stations):
+/// the device the tab shows (`current`, its instance), else a running one, else the one on the newest runtime that
+/// could boot. The current model first, then those chosen lately (`recent`, the latest first), then the newest runtime
+/// first and by name. The second: those that would make the list long, and those only on an older runtime (never a
+/// running one).
+pub fn screen_models(listing : ScreenListing, platform : ScreenPlatform, current : String, recent : Array[String]) -> (Array[ScreenModel], Array[ScreenModel]) {
+  let models : Array[ScreenModel] = []
+  let offer = fn(m : ScreenModel) {
+    for i, had in models {
+      if had.name != m.name { continue }
+      let better = (match m.running { Some(r) => had.running is None || (current != "" && r.instance == current); None => false }) || (had.running is None && screen_newer_first(m.runtime, had.runtime) < 0)
+      if better { models[i] = m }
+      return
+    }
+    models.push(m)
+  }
+  for s in listing.screens {
+    if screen_platform_of(s.id, s.phone) == Some(platform) {
+      offer(ScreenModel::{ name: if s.model != "" { s.model } else { s.name }, runtime: screen_title_part(s.title, 1), running: Some(s), start: None })
+    }
+  }
+  match platform {
+    ScreenPlatform::ScreenIos => {
+      for sim in listing.simulators {
+        let (udid, title, model) = sim
+        offer(ScreenModel::{ name: if model != "" { model } else { screen_title_part(title, 0) }, runtime: screen_title_part(title, 1), running: None, start: Some(ScreenStartable::StartSimulator(udid, title)) })
+      }
+    }
+    ScreenPlatform::ScreenAndroid => {
+      for avd in listing.avds {
+        offer(ScreenModel::{ name: avd, runtime: "", running: None, start: Some(ScreenStartable::StartAvd(avd)) })
+      }
+    }
+  }
+  let mut newest = ""
+  for m in models {
+    if screen_newer_first(m.runtime, newest) < 0 { newest = m.runtime }
+  }
+  let rank = fn(m : ScreenModel) -> Int {
+    match m.running { Some(r) if current != "" && r.instance == current => return -1; _ => () }
+    let mut at = recent.length()
+    for i, n in recent {
+      if n == m.name { at = i; break }
+    }
+    at
+  }
+  let before = fn(a : ScreenModel, b : ScreenModel) -> Bool {
+    let r = rank(a) - rank(b)
+    if r != 0 { return r < 0 }
+    let v = screen_newer_first(a.runtime, b.runtime)
+    if v != 0 { return v < 0 }
+    name_order(a.name, b.name) < 0
+  }
+  // (a stable insertion: equals keep the order they were offered in)
+  let sorted : Array[ScreenModel] = []
+  for m in models {
+    let mut at = sorted.length()
+    while at > 0 && before(m, sorted[at - 1]) { at -= 1 }
+    sorted.insert(at, m)
+  }
+  let mut running = 0
+  for m in sorted {
+    if m.running is Some(_) { running += 1 }
+  }
+  let mut room = if shown_models - running > 0 { shown_models - running } else { 0 }
+  let shown : Array[ScreenModel] = []
+  let more : Array[ScreenModel] = []
+  for m in sorted {
+    if m.running is Some(_) {
+      shown.push(m)
+      continue
+    }
+    // (an AVD not running says no runtime: it is never older)
+    let older = rank(m) >= recent.length() && m.runtime != "" && screen_newer_first(m.runtime, newest) > 0
+    if older || room == 0 {
+      more.push(m)
+    } else {
+      shown.push(m)
+      room -= 1
+    }
+  }
+  (shown, more)
+}
+
+///|
+/// The models of `device`'s `platform` chosen lately in the current Workspace on this device, the latest first
+/// (`recentScreenModels`): kept while the app runs, forgotten as the account signs out.
+pub fn AppModel::screen_recent(self : AppModel, device : String, platform : ScreenPlatform) -> Array[String] {
+  self.ui.screen_recent.get(screen_recent_key(self, device, platform)).unwrap_or([])
+}
+
+///|
+/// Keeps `name` as the model of `device`'s `platform` chosen last (`rememberScreenModel`).
+pub fn AppModel::remember_screen_model(self : AppModel, device : String, platform : ScreenPlatform, name : String) -> Unit {
+  let kept = [name]
+  for n in self.screen_recent(device, platform) {
+    if n != name && kept.length() < recent_models_kept { kept.push(n) }
+  }
+  self.ui.screen_recent.set(screen_recent_key(self, device, platform), kept)
+}
+
+fn screen_recent_key(m : AppModel, device : String, platform : ScreenPlatform) -> String {
+  signals::untracked(fn() { m.ui.workspace_id.get() }) + "\n" + device + "\n" + (if platform == ScreenPlatform::ScreenIos { "ios" } else { "android" })
+}

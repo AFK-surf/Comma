@@ -46,7 +46,7 @@
     <string name="people_invite_email_note">我们会发邮件邀请对方，对方用该邮箱注册 Comma 后即可加入。</string>
     <string name="people_start">开始</string>
     <string name="people_start_failed">没能开始，请稍后再试。</string>
-    <string name="people_start_failed_credits">额度不足，没能开始。充值后再试。</string>
+    <string name="people_start_failed_credits">额度不足，没能开始。补充额度后再试。</string>
     <string name="people_start_failed_started">这个协作任务已经开始了。</string>
     <string name="people_start_failed_input">没能开始：请检查成员和要说的话，再试一次。</string>
     <string name="people_request_to">%1$s 的 Comma</string>

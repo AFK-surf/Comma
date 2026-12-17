@@ -181,14 +181,6 @@ pub fn fixture_threads() -> Array[(String, Array[Message])] {
 }
 
 ///|
-/// Settings › Model & API's agents: the Router and the Task model, both Comma's built-in.
-pub fn fixture_models() -> Array[ModelChoice] {
-  [
-    ModelChoice::{ id: "comma-builtin", name: "Comma built-in", hint: "" },
-  ]
-}
-
-///|
 /// A task by id.
 pub fn find_task(tasks : Array[TaskItem], id : String) -> Option[TaskItem] {
   for t in tasks {
@@ -254,19 +246,50 @@ pub fn filter_tasks(tasks : Array[TaskItem], filter : Option[TaskState]) -> Arra
       None => out.push(t)
     }
   }
-  // (insertion sort: a handful of rows, stable)
+  stable_sorted(out)
+}
+
+// (`xs` in `before`'s order, stable: as they come when they already are (the core lists them newest first), else a
+// bottom-up merge, O(n log n) where an insertion sort of a few thousand Tasks in another order took O(n²))
+fn stable_sorted(xs : Array[TaskItem]) -> Array[TaskItem] {
+  let n = xs.length()
   let mut i = 1
-  while i < out.length() {
-    let cur = out[i]
-    let mut j = i - 1
-    while j >= 0 && before(cur, out[j]) {
-      out[j + 1] = out[j]
-      j -= 1
-    }
-    out[j + 1] = cur
+  while i < n && !before(xs[i], xs[i - 1]) {
     i += 1
   }
-  out
+  if i >= n {
+    return xs
+  }
+  let mut src = xs
+  let mut dst = xs.copy()
+  let mut width = 1
+  while width < n {
+    let mut lo = 0
+    while lo < n {
+      let mid = if lo + width < n { lo + width } else { n }
+      let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+      let mut a = lo
+      let mut b = mid
+      let mut k = lo
+      while k < hi {
+        // (the right one first only when it is strictly before: equal ones keep their order)
+        if a < mid && (b >= hi || !before(src[b], src[a])) {
+          dst[k] = src[a]
+          a += 1
+        } else {
+          dst[k] = src[b]
+          b += 1
+        }
+        k += 1
+      }
+      lo = hi
+    }
+    let was = src
+    src = dst
+    dst = was
+    width = width * 2
+  }
+  src
 }
 
 fn before(a : TaskItem, b : TaskItem) -> Bool {

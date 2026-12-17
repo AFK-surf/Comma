@@ -69,6 +69,13 @@ pub fn people_sorted(m : comma_app_state::AppModel) -> Array[comma_app_state::Pe
   out
 }
 
+///|
+/// People listed by name in the order of the host's own collation (Invar's `ui::locale_compare`, the system's, as
+/// Electron's `localeCompare()`), here and in the core: each app's, once its host is installed.
+pub fn order_names_as_host() -> Unit {
+  comma_i18n::set_name_order(Some(fn(a : String, b : String) { ui::locale_compare(a, b) }))
+}
+
 // (whether `a` comes after `b` by the name shown, as `localeCompare` orders them: comma_i18n `name_after`)
 fn name_after(a : comma_app_state::PersonRow, b : comma_app_state::PersonRow) -> Bool {
   comma_i18n::name_after(sort_name(a), sort_name(b))

@@ -14,23 +14,27 @@ defmodule CommaWeb.Coding.SandboxAdmission do
   alias Comma.Data.Workspace
   alias Comma.Repo
 
-  def admitted?(tenant_id, group_id) when is_binary(tenant_id) and is_binary(group_id) do
-    case workspace_group_id(group_id) do
-      {:ok, workspace_group_id} -> workspace_admitted?(tenant_id, workspace_group_id)
-      :error -> false
-    end
+  def admitted?(tenant_id, group_id), do: check(tenant_id, group_id) == :ok
+
+  @doc """
+  `:ok`, `{:error, :restricted}` when the Workspace may not start a sandbox,
+  or `{:error, :unavailable}` when its Group could not be read (no decision).
+  """
+  def check(tenant_id, group_id) when is_binary(tenant_id) and is_binary(group_id) do
+    with {:ok, workspace_group_id} <- workspace_group_id(group_id),
+         do: workspace_admitted?(tenant_id, workspace_group_id)
   end
 
-  def admitted?(_tenant_id, _group_id), do: true
+  def check(_tenant_id, _group_id), do: :ok
 
   # A Collaborative Task Group answers for its host's home Group; one that
-  # names none, or a Group that cannot be read, is admitted to nothing.
+  # names none is admitted to nothing. A Group that cannot be read decides nothing.
   defp workspace_group_id(group_id) do
     case Salix.Control.Groups.get(group_id) do
       {:ok, %{"purpose" => "collaboration"} = group} ->
         case get_in(group, ["billing_owner", "home_group_id"]) do
           home when is_binary(home) and home != "" -> {:ok, home}
-          _ -> :error
+          _ -> {:error, :restricted}
         end
 
       {:ok, _group} ->
@@ -40,7 +44,7 @@ defmodule CommaWeb.Coding.SandboxAdmission do
         {:ok, group_id}
 
       _ ->
-        :error
+        {:error, :unavailable}
     end
   end
 
@@ -54,9 +58,9 @@ defmodule CommaWeb.Coding.SandboxAdmission do
       )
 
     case Enum.find(workspaces, fn {status, _owner} -> status not in ~w(suspended deleted) end) do
-      nil when workspaces != [] -> false
-      nil -> true
-      {_status, owner} -> owner_admitted?(owner)
+      nil when workspaces != [] -> {:error, :restricted}
+      nil -> :ok
+      {_status, owner} -> if owner_admitted?(owner), do: :ok, else: {:error, :restricted}
     end
   end
 

@@ -3,7 +3,7 @@ import "comma_app"
 
 // Task requests that arrived, as the desktop shows them (W9; message-notifications.ts `showTaskRequests`,
 // TaskRequestInbox.tsx `handledByDesktopNotification`): counted by what the host asks the system for (banners) and
-// how often Comma sounds; whether the system shows or sounds each is its own (Invar has no receipt, no per-banner sound).
+// how often Comma sounds; whether the system shows each is its own (Invar has no receipt); the banners are silent.
 
 fn rq_arrivals() -> Array[comma_app_state::RequestArrival] {
   [
@@ -13,7 +13,7 @@ fn rq_arrivals() -> Array[comma_app_state::RequestArrival] {
 }
 
 test "request notices: away with both switches on: a banner each, tagged, worded and opening the request, Comma sounding once" {
-  let (banners, sounds) = request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=false, sound=true, os=DesktopOs::Windows)
+  let (banners, sounds) = request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=false, sound=true)
   debug_assert(banners.length() == 2 && sounds, "two banners, one sound")
   debug_assert(banners[0].tag == "comma:task-request:r1" && banners[0].opens == comma_app_state::REQUEST_NOTICE + "r1" && banners[0].body == "Please review", "the first")
   debug_assert(banners[0].title == comma_app::msg("task_requests_arrived", args=[("name", "Kai")]), "its title")
@@ -22,7 +22,7 @@ test "request notices: away with both switches on: a banner each, tagged, worded
 
 test "request notices: the four cells of System notifications and Request sound, away" {
   let cell = fn(allowed : Bool, sound : Bool) {
-    let (b, s) = request_banner_plan(rq_arrivals(), allowed~, front=false, refused=false, sound~, os=DesktopOs::MacOS)
+    let (b, s) = request_banner_plan(rq_arrivals(), allowed~, front=false, refused=false, sound~)
     (b.length(), s)
   }
   debug_assert(cell(true, true) == (2, true), "on, on: banners, one sound")
@@ -31,11 +31,10 @@ test "request notices: the four cells of System notifications and Request sound,
   debug_assert(cell(false, false) == (0, false), "off, off: nothing")
 }
 
-test "request notices: in front, refused by the system, or on Linux for now: no banner, Comma sounds once where Request sound is on" {
-  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=true, refused=false, sound=true, os=DesktopOs::Windows) == ([], true), "in front")
-  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=true, sound=true, os=DesktopOs::Windows) == ([], true), "refused")
-  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=false, sound=true, os=DesktopOs::Linux) == ([], true), "Linux")
-  debug_assert(request_banner_plan([], allowed=true, front=false, refused=false, sound=true, os=DesktopOs::Windows) == ([], false), "none arrived: nothing")
+test "request notices: in front or refused by the system: no banner, Comma sounds once where Request sound is on" {
+  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=true, refused=false, sound=true) == ([], true), "in front")
+  debug_assert(request_banner_plan(rq_arrivals(), allowed=true, front=false, refused=true, sound=true) == ([], true), "refused")
+  debug_assert(request_banner_plan([], allowed=true, front=false, refused=false, sound=true) == ([], false), "none arrived: nothing")
 }
 
 test "request notices: both switches are read when the host carries the arrivals out: an arrival said with them on, then System notifications and Request sound turned off, shows and sounds nothing; the other way round, shows and sounds" {
@@ -57,10 +56,10 @@ test "request notices: both switches are read when the host carries the arrivals
   debug_assert(arrived.length() == 1, "arrived with both on")
   set("systemNotifications", "false")
   set("requestSound", "false")
-  let (b1, s1) = request_delivery(arrived, m, front=false, refused=false, os=DesktopOs::Windows)
+  let (b1, s1) = request_delivery(arrived, m, front=false, refused=false)
   debug_assert(b1.length() == 0 && !s1, "turned off before the host: no banner, no sound")
   set("systemNotifications", "true")
   set("requestSound", "true")
-  let (b2, s2) = request_delivery(arrived, m, front=false, refused=false, os=DesktopOs::Windows)
+  let (b2, s2) = request_delivery(arrived, m, front=false, refused=false)
   debug_assert(b2.length() == 1 && s2, "turned on before the host: the banner and the sound")
 }

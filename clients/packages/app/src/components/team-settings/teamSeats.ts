@@ -2,6 +2,7 @@
 // seat is one org member, the owner included, bought by the month through Stripe. The server decides every write and
 // the seat limit; these helpers only word what it said and keep one key per seat change the person asked for.
 import type { TeamAdminOverview } from "@comma/core-client";
+import { formatDisplayCredits } from "@comma/core/billing-display";
 import { formatUsd } from "./teamMembers";
 import { codeOf, type Messages } from "./teamSettingsPrimitives";
 
@@ -93,7 +94,7 @@ export function seatProration(
 export function seatPriceLine(m: Messages, locale: string): string {
   return m.team_settings_seats_price({
     price: seatMonthly(locale, 1),
-    credits: new Intl.NumberFormat(locale, { notation: "compact" }).format(seatCredits),
+    credits: formatDisplayCredits(seatCredits, locale),
     amount: formatUsd(locale, seatCredits),
   });
 }

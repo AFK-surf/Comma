@@ -39,48 +39,6 @@ pub enum HotFileTier {
   T1
 }
 
-pub fn hot_file_source_str(source : HotFileSource) -> String {
-  match source {
-    HotFileSource::Screenshot => "screenshot"
-    HotFileSource::ClipboardFileUrl => "clipboard_file_url"
-    HotFileSource::DownloadComplete => "download_complete"
-    HotFileSource::CommaAttachment => "comma_attachment"
-    HotFileSource::AxDocument => "ax_document"
-    HotFileSource::UserDirWrite => "user_dir_write"
-    HotFileSource::SpotlightRecent => "spotlight_recent"
-  }
-}
-
-pub fn hot_file_source_parse(s : String) -> Option[HotFileSource] {
-  match s {
-    "screenshot" => Some(HotFileSource::Screenshot)
-    "clipboard_file_url" => Some(HotFileSource::ClipboardFileUrl)
-    "download_complete" => Some(HotFileSource::DownloadComplete)
-    "comma_attachment" => Some(HotFileSource::CommaAttachment)
-    "ax_document" => Some(HotFileSource::AxDocument)
-    "user_dir_write" => Some(HotFileSource::UserDirWrite)
-    "spotlight_recent" => Some(HotFileSource::SpotlightRecent)
-    _ => None
-  }
-}
-
-pub fn t0_sources() -> Array[HotFileSource] {
-  [
-    HotFileSource::Screenshot,
-    HotFileSource::ClipboardFileUrl,
-    HotFileSource::DownloadComplete,
-    HotFileSource::CommaAttachment,
-  ]
-}
-
-pub fn t1_sources() -> Array[HotFileSource] {
-  [
-    HotFileSource::AxDocument,
-    HotFileSource::UserDirWrite,
-    HotFileSource::SpotlightRecent,
-  ]
-}
-
 pub fn tier_of_source(source : HotFileSource) -> HotFileTier {
   match source {
     HotFileSource::Screenshot
@@ -121,16 +79,6 @@ pub enum HotFileRejection {
   ExcludedDirectory
   Hidden
   PartialOrInstaller
-}
-
-pub fn hot_file_rejection_str(r : HotFileRejection) -> String {
-  match r {
-    HotFileRejection::NotAbsolute => "not_absolute"
-    HotFileRejection::TooLong => "too_long"
-    HotFileRejection::ExcludedDirectory => "excluded_directory"
-    HotFileRejection::Hidden => "hidden"
-    HotFileRejection::PartialOrInstaller => "partial_or_installer"
-  }
 }
 
 pub struct HotFileAdmission {
@@ -806,27 +754,6 @@ pub fn HotFilePool::set_stat(self : HotFilePool, path : String, stat : Option[Ho
     }
     None => ()
   }
-}
-
-/// Finds an existing pool entry with the same inode key (for rename/hardlink deduplication).
-pub fn HotFilePool::find_by_inode(self : HotFilePool, inode_key : String) -> Option[HotFile] {
-  self.expire((self.now_ms)())
-  let mut i = self.order.length() - 1
-  while i >= 0 {
-    match self.entries_map.get(self.order[i]) {
-      Some(e) =>
-        match e.stat {
-          Some(s) =>
-            if s.inode_key == inode_key {
-              return Some(e)
-            }
-          None => ()
-        }
-      None => ()
-    }
-    i = i - 1
-  }
-  None
 }
 
 /// Removes stale older entries sharing the same inode key as `keep_path`.

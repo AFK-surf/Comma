@@ -543,6 +543,8 @@ pub struct SurfaceState {
   deck_focus_id : signals::Signal[(Int, String)]
   // Pre-mount / rapid sequential drafts queued for the floating Router composer so none are overwritten.
   draft_queue : Array[String]
+  // The models of a computer's chosen lately (screen_models.pion), by Workspace, device and platform.
+  screen_recent : Map[String, Array[String]]
   mut serial : Int
 }
 
@@ -599,6 +601,7 @@ pub fn SurfaceState::new() -> SurfaceState {
     deck_user_act: signals::signal(0),
     deck_focus_id: signals::signal((0, "")),
     draft_queue: [],
+    screen_recent: Map::new(),
     serial: 0,
   }
 }
@@ -723,21 +726,31 @@ pub let chat_sync_warning_key : String = "chat-sync-warning"
 
 ///|
 /// The shown conversation's sync warning (`thread`: "home" or a conversation's id; `kind`: "suspect-empty", "stale",
-/// "" none) as a warning toast that stays with Retry now, said again in place, let go when "" (ConversationView.tsx
-/// `syncWarning`, `chat_suspect_empty`, `chat_stale`, `chat_retry_sync`).
+/// "" none): content the server may have lost is a warning toast that stays with Retry now, let go when it ends; a read
+/// out of date retries by itself, so it raises nothing here, only the quiet status of `chat_sync_paused_set`
+/// (ConversationView.tsx `syncWarning`, `chat_suspect_empty`, `chat_retry_sync`).
 pub fn AppModel::chat_sync_warning(self : AppModel, thread : String, kind : String) -> Unit {
-  if kind == "" {
+  if kind != "suspect-empty" {
     self.unsay(chat_sync_warning_key)
     return
   }
   self.say(
     "",
-    said=if kind == "suspect-empty" { "chat_suspect_empty" } else { "chat_stale" },
+    said="chat_suspect_empty",
     tone=NoticeTone::NoticeWarning,
     actions=[("chat_retry_sync", AppAction::More(MoreAct::Do(MoreCmd::RetryChatSync(thread))))],
     key=chat_sync_warning_key,
     stays=true,
   )
+}
+
+///|
+/// The shown conversations whose read is out of date and retrying by itself (ConversationView.tsx `syncPausedStatus`,
+/// each surface's own): set only when they change.
+pub fn AppModel::chat_sync_paused_set(self : AppModel, threads : Array[String]) -> Unit {
+  if signals::untracked(fn() { self.chat_sync_paused.get() }) != threads {
+    self.chat_sync_paused.set(threads)
+  }
 }
 
 ///|
@@ -941,35 +954,6 @@ fn AppModel::set_attachment(self : AppModel, id : Int, stage : AttachStage) -> U
   self.ui.attachments.set(next)
 }
 
-///|
-/// This workspace's cards snoozed past now, the soonest back first (`readSnoozedReviewItems`).
-pub fn AppModel::deck_snoozes(self : AppModel) -> Array[ReviewSnooze] {
-  let now = self.clock.get()
-  let out : Array[ReviewSnooze] = []
-  for s in self.ui.review_snoozed.get() {
-    if s.until > now {
-      out.push(s)
-    }
-  }
-  // (the soonest first, ties in the order made: a handful at most)
-  let sorted : Array[ReviewSnooze] = []
-  let taken : Array[Bool] = []
-  for _ in out {
-    taken.push(false)
-  }
-  for _ in out {
-    let mut best = -1
-    for i, x in out {
-      if !taken[i] && (best < 0 || x.until < out[best].until) {
-        best = i
-      }
-    }
-    taken[best] = true
-    sorted.push(out[best])
-  }
-  sorted
-}
-
 // (a whole number of ms as kept, None when it is not one)
 fn parse_ms(t : String) -> Option[Int64] {
   if t == "" || t.length() > 18 {
@@ -984,18 +968,6 @@ fn parse_ms(t : String) -> Option[Int64] {
     v = v * 10L + (c - 0x30).to_int64()
   }
   Some(v)
-}
-
-///|
-/// Whether the card kept under `key` is snoozed now.
-pub fn AppModel::deck_snoozed(self : AppModel, key : String) -> Bool {
-  let now = self.clock.get()
-  for s in self.ui.review_snoozed.get() {
-    if s.key == key && s.until > now {
-      return true
-    }
-  }
-  false
 }
 
 // (a snooze's field as kept: no tab or line break in it)

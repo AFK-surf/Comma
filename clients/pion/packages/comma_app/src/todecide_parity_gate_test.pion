@@ -310,7 +310,7 @@ test "to decide: an automation proposal's spec and prompt" {
     comma_ui::layer_node(root, layer)
     let _ = root.box(fn(b : view::View) -> Unit {
       let _ = b.fill().padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
-      let _ = deck_review_card(b, Frame::{ layer, model: m }, review)
+      let _ = deck_review_card_live(b, Frame::{ layer, model: m }, fn() { review }, source_fn=fn() { "" })
     })
   }, w=520.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(300.0)
@@ -345,28 +345,33 @@ test "to decide: the card opens its Task or source; its footer does not" {
   t.dispose()
 }
 
-test "to decide: Mark as done accepts the review on the server; refused, the Task opens and nothing is said done" {
+test "to decide: in a Team workspace's HomeReel, Mark as done accepts the review on the server and says it done without Undo; refused, the Task opens and nothing is said done" {
+  ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[td_task("t-ok", "Approve the copy", "Copy approved."), td_task("t-no", "Merge the branch", "Ready to merge.")])
+  // (only a Team workspace shows its Tasks waiting for review among the decisions)
+  m.workspace_team.set(true)
   let fx = effects_of(m)
-  let t = task_cards_page(m)
+  let t = td_page(m)
+  hd_open_reel(t, m)
   let done = msg("home_review_action_approve_task")
-  let buttons = t.all(view::Role::Button, label=done)
-  debug_assert(buttons.length() == 2, "Mark as done on each Task")
-  let (x, y, w, h) = buttons[0].rect
-  t.tap(x + w / 2.0, y + h / 2.0)
-  t.run_for(200.0)
+  hd_press(t, done)
   debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTask("t-ok"))), "asked the server")
-  debug_assert(m.review_tasks().length() == 2 && m.ui.settled.get() == None, "not said done before the server answers")
+  let said = msg("home_review_done_approved", args=[("title", "Approve the copy")])
+  debug_assert(m.review_tasks().length() == 2 && !td_shows(t, said), "not said done before the server answers")
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ReviewAccepted("t-ok", true)))
-  t.run_for(400.0)
-  debug_assert(m.review_tasks().length() == 1 && td_shows(t, msg("home_review_done_approved", args=[("title", "Approve the copy")])), "accepted: gone, said done")
-  debug_assert(t.query(view::Role::Button, label=msg("home_review_undo")) is None, "an accepted review has no Undo")
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AcceptReview("t-no")))
+  t.run_shown(400.0)
+  // (the settled note HomeReel draws: its words, and no Undo)
+  debug_assert(m.review_tasks().length() == 1 && td_shows(t, said), "accepted: gone, said done in HomeReel: " + td_words(t).join(" | "))
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_undo")) is None && !td_shows(t, msg("home_review_undo")), "an accepted review has no Undo")
+  hd_press(t, done)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTask("t-no"))), "asked the server for the second")
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ReviewAccepted("t-no", false)))
-  t.run_for(300.0)
+  t.run_shown(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(m.tasks_view.get(), None, Some("t-no")), "refused: the Task opens")
   debug_assert(match m.ui.settled.get() { Some(r) => r.id != "t-no"; None => true } && m.review_tasks().length() == 1, "never said done")
+  debug_assert(!td_shows(t, msg("home_review_done_approved", args=[("title", "Merge the branch")])), "nothing drawn says it done")
   t.dispose()
+  ui::set_reduced_motion(None)
 }
 
 test "to decide: a briefing row's Leave it waits 5 s with Undo; Undo keeps it; the window's end or leaving Home sends it" {
@@ -410,23 +415,21 @@ test "to decide: snooze state persists in device preferences and Restore brings 
   let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
-  let (label, time, until) = snooze_presets(m.clock.get())[1]
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SnoozeDeck("routine:" + TD_GMAIL_URL, until, "Reply to Dana about the contract", label + " " + time)))
+  let until = m.clock.get() + 86400000L
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SnoozeDeck("routine:" + TD_GMAIL_URL, until, "Reply to Dana about the contract", "Tomorrow 9:00 AM")))
   let kept = m.pref(comma_app_state::review_snoozed_pref, "")
   debug_assert(kept.contains("w\troutine:" + TD_GMAIL_URL) && kept.contains("Reply to Dana about the contract"), "kept: [" + kept + "]")
   let m2 = comma_app_state::AppModel::new(tasks=[])
   m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::review_snoozed_pref, kept)])))
   m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
   m2.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
-  debug_assert(m2.deck_snoozes().length() == 1, "still snoozed after a restart")
+  debug_assert(m2.ui.review_snoozed.get().length() == 1 && m2.ui.review_snoozed.get()[0].until == until, "still snoozed after a restart")
   m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RestoreSnooze("routine:" + TD_GMAIL_URL)))
-  debug_assert(m2.deck_snoozes().length() == 0, "restored")
+  debug_assert(m2.ui.review_snoozed.get().length() == 0, "restored")
   debug_assert(!m2.pref(comma_app_state::review_snoozed_pref, "").contains("routine:" + TD_GMAIL_URL), "and no longer kept")
 }
 
-test "to decide: resolve_desk_folds still folds at 820; Home keeps two-column layout without right Decisions rail" {
-  debug_assert(comma_app_state::resolve_desk_folds(comma_app_state::rail_folds_open, 820.0).tasks, "820: folded")
-  debug_assert(!comma_app_state::resolve_desk_folds(comma_app_state::rail_folds_open, 821.0).tasks, "821: back")
+test "to decide: Home keeps two-column layout without right Decisions rail" {
   let m = comma_app_state::AppModel::new()
   let t = td_page(m)
   debug_assert(t.query(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", "Decisions")])) is None, "no right Decisions collapse handle on Home")

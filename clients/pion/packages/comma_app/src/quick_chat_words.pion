@@ -62,6 +62,8 @@ let qcw_shimmer_s : Double = 2.0
 
 let qcw_cancel_s : Double = 0.15
 
+let qcw_frame_s : Double = 1.0 / 60.0
+
 let qcw_tempo : Double = 2.2
 
 // (CSS's text-shadow: 0 0 16px rgb(0 0 0 / 0.6): a sigma of 8)
@@ -484,6 +486,28 @@ fn qcw_settle(elapsed : Double, duration : Double) -> Double {
 
 // --- What shows ------------------------------------------------------------------------------------------------------
 
+///|
+/// The two round buttons as the panel takes them (pointed, pressed, Send enabled), told to the effect window's layer,
+/// which draws them while what leaves is drawn there: one window draws the words and the buttons, so they fade as one.
+pub struct QuickChatControls {
+  close_hover : signals::Signal[Bool]
+  close_pressed : signals::Signal[Bool]
+  send_hover : signals::Signal[Bool]
+  send_pressed : signals::Signal[Bool]
+  send_enabled : signals::Signal[Bool]
+}
+
+///|
+pub fn QuickChatControls::new() -> QuickChatControls {
+  QuickChatControls::{
+    close_hover: signals::signal(false),
+    close_pressed: signals::signal(false),
+    send_hover: signals::signal(false),
+    send_pressed: signals::signal(false),
+    send_enabled: signals::signal(false),
+  }
+}
+
 // (a line of a send as it left: its words, its place counted from the top, how opaque it was in the fades)
 #derive(Eq)
 struct QcwLeaving {
@@ -501,7 +525,8 @@ struct QcwLeaving {
 /// The Mac's host drew the words in its overlay, so they left with the wave while its panels, and the keyboard with
 /// them, had already gone (QuickChatController.swift end). Keep the same owner from listening through dismissal:
 /// a closed panel can still be on screen when the effect window presents its next frame. The panel owns input and
-/// the editor, even when the click-through twin paints the transcript. They share the scroll position.
+/// the editor, even when the click-through twin paints the transcript and the round buttons. They share the scroll
+/// position and the buttons' state (`controls`).
 pub fn quick_chat_words_layer(
   stage : view::View,
   model : comma_app_state::AppModel,
@@ -517,7 +542,12 @@ pub fn quick_chat_words_layer(
   twin~ : Bool = false,
   left_here~ : () -> Bool = fn() { true },
   scroll~ : Option[signals::Signal[Double]] = None,
+  controls~ : Option[QuickChatControls] = None,
 ) -> () -> Unit {
+  let controls = match controls {
+    Some(c) => c
+    None => QuickChatControls::new()
+  }
   // (where the two native hosts differ, Windows' way is Windows' alone)
   let windows = model.platform == comma_app_state::Platform::Windows
   // (the tree's own clock: the same in the app, a test's run and an offscreen picture)
@@ -594,13 +624,32 @@ pub fn quick_chat_words_layer(
   }
 
   let reveal_at = signals::ref_new(0.0)
+  // (the buttons' looks as they rest, a session over or begun again: nothing pointed or pressed carried into the next)
+  let looks_gen = signals::ref_new(0)
+  let controls_reset = fn() {
+    looks_gen.v = looks_gen.v + 1
+    for sig in [controls.close_hover, controls.close_pressed, controls.send_hover, controls.send_pressed] {
+      if sig.untracked() {
+        sig.set(false)
+      }
+    }
+  }
+  // (the display's frame, as its frames come: one 60th till two have)
+  let frame_s = signals::ref_new(qcw_frame_s)
+  let drawn_last = signals::ref_new(-1.0)
   // The words live in a separate window. Sample its own display frames, including
   // while the last transcript fades, and release the clock when the panel closes.
   stage.reacts(fn() {
     if open_now(st_now()) { Some(stage.drawn_while(fn(_) { true })) } else { None }
   }, fn(at : Option[Double]) {
     guard at is Some(ms) else { return }
-    clock.set(ms / 1000.0)
+    // (never back: a frame's time can lag the tree's, which would hold a fade a frame)
+    let s = ms / 1000.0
+    if drawn_last.v >= 0.0 && s > drawn_last.v {
+      frame_s.v = qcw_min(s - drawn_last.v, qcw_frame_s)
+    }
+    drawn_last.v = s
+    if s > clock.untracked() { clock.set(s) }
     let st = signals::untracked(st_now)
     let total = st.text.length()
     // Preserve the original 16 ms transcript cadence even on a faster display.
@@ -700,11 +749,17 @@ pub fn quick_chat_words_layer(
           }
           leaving.set(Some((t, QcwLeaving::{ lines, size, bottom, opacity })))
         }
+      // (started a display frame back, once: the native fade is sampled at the next frame, so this one already
+      // fades; read only on the clock from here, which never goes back, it never holds or brightens again)
       comma_app_state::QuickChatOverlayPhase::QcLeaving(false) =>
         if cancel_since.untracked() is None {
-          cancel_since.set(Some(t))
+          cancel_since.set(Some(clock.untracked() - frame_s.v))
         }
       comma_app_state::QuickChatOverlayPhase::QcClosed => {
+        clock.set(0.0)
+        drawn_last.v = -1.0
+        frame_s.v = qcw_frame_s
+        controls_reset()
         leaving.set(None)
         cancel_since.set(None)
         scroll_back.set(0.0)
@@ -713,9 +768,10 @@ pub fn quick_chat_words_layer(
       }
       _ => {
         if leaving.untracked() is Some(_) || cancel_since.untracked() is Some(_) {
-          // (summoned again as it left: it starts over)
+          // (summoned again as it left: it starts over, its buttons as they rest)
           leaving.set(None)
           cancel_since.set(None)
+          controls_reset()
           shown.set(st.text.length())
         }
         if st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing {
@@ -897,7 +953,7 @@ pub fn quick_chat_words_layer(
           // Tint the existing glyphs. Moving a clipped second copy over them
           // can misregister at fractional display times and doubles the text.
           .glyphs_by(view::Live::By(fn() -> Option[(Double, Double)] {
-            if !hint().2 || ui::reduced_motion() { return None }
+            if !hint().2 || gone() || ui::reduced_motion() { return None }
             let ph = ((clock.get() - shimmer_since.v) % qcw_shimmer_s) / qcw_shimmer_s / 0.7
             if ph >= 1.0 { None } else { Some((ph, fading())) }
           }), fn(state : Option[(Double, Double)], at : view::GlyphAt) {
@@ -971,7 +1027,172 @@ pub fn quick_chat_words_layer(
       })
     })
 
-    // (the twin draws only the transcript and hint: no editor, tip or buttons)
+    // The two round buttons, 32 across, 12 apart, their middle 28 under the words' bottom (QuickChatControls.swift,
+    // controls.rs). Both faces stay opaque over the Dock. Hover darkens close and brightens send.
+    // With nothing to send, dim the arrow and blend the fill toward gray. The looks move in 0.12 s.
+    // On press Windows shrinks each button by 6%. The Mac keeps its size.
+    // Drawn by the layer that draws the words: the effect window's twin while what leaves is drawn there, which reads
+    // them as the panel takes them (`controls`), so they fade with the hint at a close and go at once at a send
+    // (QuickChatControls.swift:61); the panel's stay where they are, unseen, and take the pointer.
+    let row_alpha = fn() {
+      if !left_here() || cancel_since.get() is Some(_) && kept_editing.v {
+        return 0.0
+      }
+      match phase() {
+        comma_app_state::QuickChatOverlayPhase::QcLeaving(true) => 0.0
+        _ => if leaving.get() is Some(_) { 0.0 } else { fading() }
+      }
+    }
+    // (the two side by side in the middle of the window's width, their middle 28 under the words' bottom)
+    let row = area.box(fn(r : view::View) -> Unit {
+      let _ = r
+      .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(QC_WORDS_BELOW - 28.0 - qcw_button / 2.0)))
+      .height(view::Live::Is(Some(qcw_button)))
+      .row(view::Live::Is(true))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .gap(view::Live::Is(qcw_button_gap))
+      .alpha(view::Live::By(fn() { if !twin && !left_here() { if gone() { 0.0 } else { 1.0 } } else { row_alpha() } }))
+      .points(view::Live::By(fn() { !twin && !gone() }))
+    })
+    if !twin {
+      stage.reacts(sendable, fn(on : Bool) { controls.send_enabled.set(on) })
+    }
+    let button = fn(
+      label : String,
+      press : () -> Unit,
+      enabled : () -> Bool,
+      hovered : signals::Signal[Bool],
+      held : signals::Signal[Bool],
+      fill : (Double, Double) -> Int64,
+      edge : Option[(Double, Int64)],
+      icon : Array[Array[(Double, Double)]],
+      icon_ink : Int64,
+      icon_alpha : Double,
+    ) {
+      let hover = signals::ref_new(0.0)
+      let pressed = signals::ref_new(0.0)
+      let dim = signals::ref_new(if signals::untracked(enabled) { 0.0 } else { 1.0 })
+      let last = signals::ref_new(-1.0)
+      let gen = signals::ref_new(looks_gen.v)
+      let face = fn(b : view::View) -> Unit {
+        // (each look moves toward where it goes, all the way in 0.12 s)
+        let looks = fn() -> (Double, Double, Double) {
+          if gen.v != looks_gen.v {
+            gen.v = looks_gen.v
+            hover.v = 0.0
+            pressed.v = 0.0
+            last.v = -1.0
+          }
+          let t = clock.get()
+          let step = if last.v < 0.0 { 1.0 } else { qcw_min(qcw_max((t - last.v) / qcw_button_s, 0.0), 1.0) }
+          last.v = t
+          let on = enabled()
+          let towards = fn(v : Double, to : Bool) {
+            let target = if to { 1.0 } else { 0.0 }
+            v + qcw_min(qcw_max(target - v, -step), step)
+          }
+          let (pointed, down) = if twin { (hovered.get(), held.get()) } else { (b.pointed(), b.pressed() && b.pointed() && ui::pointing() != ui::Pointing::Mouse) }
+          hover.v = towards(hover.v, pointed && on)
+          pressed.v = towards(pressed.v, down && on)
+          dim.v = towards(dim.v, !on)
+          (hover.v, pressed.v, dim.v)
+        }
+        let _ = b
+        .width(view::Live::Is(Some(qcw_button)))
+        .height(view::Live::Is(Some(qcw_button)))
+        .scale(view::Live::By(fn() { 1.0 - (if windows { 0.06 } else { 0.0 }) * looks().1 }))
+        comma_ui::face(b, fn() { qcw_button / 2.0 }, fn() {
+          let (h, _, d) = looks()
+          fill(h, 1.0 - 0.65 * d)
+        }, edge=fn() {
+          match edge {
+            Some(e) => e
+            None => (0.0, 0L)
+          }
+        })
+        let _ = b.box(fn(ic : view::View) -> Unit {
+          let lines : Array[paint::Line] = []
+          let o = (qcw_button - qcw_icon) / 2.0
+          for path in icon {
+            let pts : Array[(Double, Double)] = []
+            for p in path {
+              pts.push((o + p.0, o + p.1))
+            }
+            lines.push(paint::line(pts, width=qcw_stroke, color=icon_ink))
+          }
+          let _ = ic
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .group_alpha(view::Live::By(fn() { icon_alpha * (1.0 - 0.65 * looks().2) }))
+          .lines(view::Live::Is(lines))
+        })
+      }
+      let _ = row.box(fn(slot : view::View) -> Unit {
+        let _ = slot
+        .width(view::Live::Is(Some(qcw_button)))
+        .height(view::Live::Is(Some(qcw_button)))
+        if twin {
+          let _ = slot.box(fn(b : view::View) -> Unit {
+            let _ = b.points(view::Live::Is(false))
+            face(b)
+          })
+          return
+        }
+        let _ = comma_ui::plain_button_node(
+          slot,
+          fn() { label },
+          fn() {
+            if enabled() {
+              press()
+            }
+          },
+          fn(b : view::View) -> Unit {
+            let _ = b
+            .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+            // (unseen where the twin draws it, yet pointed at and pressed here)
+            .alpha(view::Live::By(fn() { if left_here() { 1.0 } else { 0.0 } }))
+            .takes_unseen(view::Live::By(fn() { !left_here() }))
+            face(b)
+            b.reacts(fn() { (b.pointed(), b.pressed() && b.pointed() && ui::pointing() != ui::Pointing::Mouse) }, fn(at : (Bool, Bool)) {
+              hovered.set(at.0)
+              held.set(at.1)
+            })
+          },
+          disabled=fn() { !enabled() },
+          cursor=fn() { Some(view::Cursor::Arrow) },
+          hover_ground=false,
+        )
+      })
+    }
+    // Composite each native face over the same neutral gray. The disabled
+    // state dims the ink and fill without letting a Dock icon show through.
+    let base = comma_tokens::light.utility_gray_700
+    button(
+      msg("quick_chat_close"),
+      fn() { model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close)) },
+      fn() { true },
+      controls.close_hover,
+      controls.close_pressed,
+      fn(h : Double, _) { comma_ui::mix(0x000000FFL, 0.32 + 0.12 * h, base) },
+      Some((0.5, 0xFFFFFF24L)),
+      [[(2.4, 2.4), (10.6, 10.6)], [(10.6, 2.4), (2.4, 10.6)]],
+      0xFFFFFFFFL,
+      0.86,
+    )
+    button(
+      msg("quick_chat_send"),
+      send,
+      if twin { fn() { controls.send_enabled.get() } } else { sendable },
+      controls.send_hover,
+      controls.send_pressed,
+      fn(h : Double, opacity : Double) { comma_ui::mix(0xFFFFFFFFL, (0.9 + 0.1 * h) * opacity, base) },
+      None,
+      [[(6.5, 11.6), (6.5, 1.6)], [(2.2, 5.9), (6.5, 1.6), (10.8, 5.9)]],
+      0x000000FFL,
+      0.85,
+    )
+
+    // (the twin draws only the transcript, the hint and the buttons: no editor or tip)
     if twin {
       return
     }
@@ -1146,129 +1367,6 @@ pub fn quick_chat_words_layer(
       .words_centered(view::Live::Is(true))
       .words_halo(view::Live::Is(qcw_tip_halo))
     })
-
-    // The two round buttons, 32 across, 12 apart, their middle 28 under the words' bottom (QuickChatControls.swift,
-    // controls.rs). Both faces stay opaque over the Dock. Hover darkens close and brightens send.
-    // With nothing to send, dim the arrow and blend the fill toward gray. The looks move in 0.12 s.
-    // On press Windows shrinks each button by 6%. The Mac keeps its size.
-    // (the two side by side in the middle of the window's width, their middle 28 under the words' bottom)
-    let row = area.box(fn(r : view::View) -> Unit {
-      let _ = r
-      .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(QC_WORDS_BELOW - 28.0 - qcw_button / 2.0)))
-      .height(view::Live::Is(Some(qcw_button)))
-      .row(view::Live::Is(true))
-      .lies_along(view::Live::Is(view::Lies::Middle))
-      .gap(view::Live::Is(qcw_button_gap))
-      .alpha(view::Live::By(fn() { if gone() { 0.0 } else { 1.0 } }))
-      .points(view::Live::By(fn() { !gone() }))
-    })
-    let button = fn(
-      x_off : Double,
-      label : String,
-      press : () -> Unit,
-      enabled : () -> Bool,
-      fill : (Double, Double) -> Int64,
-      edge : Option[(Double, Int64)],
-      icon : Array[Array[(Double, Double)]],
-      icon_ink : Int64,
-      icon_alpha : Double,
-    ) {
-      let hover = signals::ref_new(0.0)
-      let pressed = signals::ref_new(0.0)
-      let dim = signals::ref_new(if signals::untracked(enabled) { 0.0 } else { 1.0 })
-      let last = signals::ref_new(-1.0)
-      let _ = x_off
-      let _ = row.box(fn(slot : view::View) -> Unit {
-        let _ = slot
-        .width(view::Live::Is(Some(qcw_button)))
-        .height(view::Live::Is(Some(qcw_button)))
-        let _ = comma_ui::plain_button_node(
-          slot,
-          fn() { label },
-          fn() {
-            if enabled() {
-              press()
-            }
-          },
-          fn(b : view::View) -> Unit {
-            // (each look moves toward where it goes, all the way in 0.12 s)
-            let looks = fn() -> (Double, Double, Double) {
-              let t = clock.get()
-              let step = if last.v < 0.0 { 1.0 } else { qcw_min(qcw_max((t - last.v) / qcw_button_s, 0.0), 1.0) }
-              last.v = t
-              let on = enabled()
-              let towards = fn(v : Double, to : Bool) {
-                let target = if to { 1.0 } else { 0.0 }
-                v + qcw_min(qcw_max(target - v, -step), step)
-              }
-              hover.v = towards(hover.v, b.pointed() && on)
-              pressed.v = towards(pressed.v, b.pressed() && b.pointed() && on && ui::pointing() != ui::Pointing::Mouse)
-              dim.v = towards(dim.v, !on)
-              (hover.v, pressed.v, dim.v)
-            }
-            let _ = b
-            .width(view::Live::Is(Some(qcw_button)))
-            .height(view::Live::Is(Some(qcw_button)))
-            .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
-            .scale(view::Live::By(fn() { 1.0 - (if windows { 0.06 } else { 0.0 }) * looks().1 }))
-            comma_ui::face(b, fn() { qcw_button / 2.0 }, fn() {
-              let (h, _, d) = looks()
-              fill(h, 1.0 - 0.65 * d)
-            }, edge=fn() {
-              match edge {
-                Some(e) => e
-                None => (0.0, 0L)
-              }
-            })
-            let _ = b.box(fn(ic : view::View) -> Unit {
-              let lines : Array[paint::Line] = []
-              let o = (qcw_button - qcw_icon) / 2.0
-              for path in icon {
-                let pts : Array[(Double, Double)] = []
-                for p in path {
-                  pts.push((o + p.0, o + p.1))
-                }
-                lines.push(paint::line(pts, width=qcw_stroke, color=icon_ink))
-              }
-              let _ = ic
-              .over(view::Live::Is(true))
-              .points(view::Live::Is(false))
-              .group_alpha(view::Live::By(fn() { icon_alpha * (1.0 - 0.65 * looks().2) }))
-              .lines(view::Live::Is(lines))
-            })
-          },
-          disabled=fn() { !enabled() },
-          cursor=fn() { Some(view::Cursor::Arrow) },
-          hover_ground=false,
-        )
-      })
-    }
-    let half = (qcw_button + qcw_button_gap) / 2.0
-    // Composite each native face over the same neutral gray. The disabled
-    // state dims the ink and fill without letting a Dock icon show through.
-    let base = comma_tokens::light.utility_gray_700
-    button(
-      -half,
-      msg("quick_chat_close"),
-      fn() { model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close)) },
-      fn() { true },
-      fn(h : Double, _) { comma_ui::mix(0x000000FFL, 0.32 + 0.12 * h, base) },
-      Some((0.5, 0xFFFFFF24L)),
-      [[(2.4, 2.4), (10.6, 10.6)], [(10.6, 2.4), (2.4, 10.6)]],
-      0xFFFFFFFFL,
-      0.86,
-    )
-    button(
-      half,
-      msg("quick_chat_send"),
-      send,
-      sendable,
-      fn(h : Double, opacity : Double) { comma_ui::mix(0xFFFFFFFFL, (0.9 + 0.1 * h) * opacity, base) },
-      None,
-      [[(6.5, 11.6), (6.5, 1.6)], [(2.2, 5.9), (6.5, 1.6), (10.8, 5.9)]],
-      0x000000FFL,
-      0.85,
-    )
   })
   if twin {
     return send

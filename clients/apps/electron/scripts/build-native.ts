@@ -65,6 +65,7 @@ import {
   copyNativeFile,
   snapshotPaths,
 } from "./native-build-cache";
+import { restoreHelpers } from "./helper-snapshot";
 import { buildNativeAddon } from "./native-addon-build";
 import {
   type NativeBuildOutput,
@@ -966,6 +967,10 @@ async function buildNative() {
   }
 
   if (!incremental) rmSync(nativeDistRoot(appDir), { force: true, recursive: true });
+  const snapshot =
+    platform === "darwin" && !incremental && !process.argv.includes("--force")
+      ? restoreHelpers(repoRoot, nativeDistRoot(appDir))
+      : undefined;
   mkdirSync(platformOutputDir, { recursive: true });
   if (platform !== "darwin") {
     await bundleStation();
@@ -979,8 +984,9 @@ async function buildNative() {
   }
 
   mkdirSync(outputDir, { recursive: true });
-  await buildMacOSNative();
+  await buildMacOSNative(snapshot?.hit === true);
   verifyNativeOutputs();
+  snapshot?.stage?.();
 }
 
 /**
@@ -1016,7 +1022,7 @@ async function buildMacOSNodeAddons() {
  * build at the same time (native-build-pool.ts). The expected times are from
  * a 4-core CI Mac and only set the order.
  */
-async function buildMacOSNative() {
+async function buildMacOSNative(restored: boolean) {
   const jobs = nativeBuildJobs();
   const task = (
     name: string,
@@ -1028,18 +1034,23 @@ async function buildMacOSNative() {
     run: (output) => taskOutput.run(output, build),
   });
   const started = performance.now();
+  const helpers = restored
+    ? []
+    : [
+        task("NotchHost", 35, buildNotchHost),
+        task("ComputerUseHost", 30, buildComputerUseHelper),
+        task("MenuBarHost", 22, buildMenuBarHost),
+        task("MacAppsHost", 22, buildMacAppsHost),
+        task("ProactiveFileCardHost", 20, buildProactiveFileCardHost),
+        task("QuickChatHost", 13, buildQuickChatHost),
+        task("MicCaptureHost", 11, buildMicCaptureHost),
+        task("SleepGuard", 6, buildSleepGuard),
+      ];
   const finished = await runNativeBuildPool(
     [
-      task("NotchHost", 35, buildNotchHost),
-      task("ComputerUseHost", 30, buildComputerUseHelper),
-      task("MenuBarHost", 22, buildMenuBarHost),
-      task("MacAppsHost", 22, buildMacAppsHost),
-      task("ProactiveFileCardHost", 20, buildProactiveFileCardHost),
-      task("QuickChatHost", 13, buildQuickChatHost),
-      task("MicCaptureHost", 11, buildMicCaptureHost),
+      ...helpers,
       task("Node addons", 10, buildMacOSNodeAddons),
       task("station", 8, bundleStation),
-      task("SleepGuard", 6, buildSleepGuard),
       task("synch", 2, fetchSynch),
       task("AirDrop", 2, buildAirDrop),
     ],

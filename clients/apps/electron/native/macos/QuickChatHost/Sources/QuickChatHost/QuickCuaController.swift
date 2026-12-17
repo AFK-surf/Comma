@@ -32,7 +32,10 @@ import QuickChatCore
 /// all of it fades, and turning Reduce Motion on or off takes effect at once.
 @MainActor
 final class QuickCuaController {
-    static let pauseLength: Double = 0.75
+    static let pauseLength: Double = 0.55
+    static let shortPauseLength: Double = 0.38
+    static let shortSpeechLimit: Double = 1.1
+    static let prewarmLength: Double = 0.20
     static let settleLimit: TimeInterval = 3.5
     /// With live words shown by the pause, wait up to this long for the server's final words before falling back to them.
     static let fastSettleLimit: TimeInterval = 2.0
@@ -65,6 +68,7 @@ final class QuickCuaController {
         var keys: [Int]
         let activeApp: String?
         var words: String?
+        var lastWarmedDraft: String?
         var closed = false
         var cancelLimit: (() -> Void)?
 
@@ -515,6 +519,11 @@ final class QuickCuaController {
                 textQuiet = nil
                 segments.last?.closed = true
                 settle()
+                if model.phase != .idle {
+                    emit(.cuaWarm(epoch: epoch, draft: nil))
+                }
+            case .prewarm:
+                prewarm()
             case .paused:
                 paused()
             }
@@ -605,7 +614,21 @@ final class QuickCuaController {
             }
         }
         settle()
+        if let head = segments.first(where: { $0.words == nil }) {
+            let draft = words(of: head.keys)
+            if !draft.isEmpty && draft != head.lastWarmedDraft {
+                head.lastWarmedDraft = draft
+                emit(.cuaWarm(epoch: epoch, draft: draft))
+            }
+        }
         maybeRotate()
+    }
+
+    /// Short-silence prewarm: warms Main with the current unowned draft without sealing or splitting the utterance.
+    private func prewarm() {
+        guard model.phase != .idle, source != nil else { return }
+        let liveDraft = openWords
+        emit(.cuaWarm(epoch: epoch, draft: liveDraft.isEmpty ? nil : liveDraft))
     }
 
     /// A pause: seals the current utterance on the source and binds its unowned pieces to a FIFO segment.
@@ -626,7 +649,8 @@ final class QuickCuaController {
         settle()
         if segment.words == nil {
             let liveDraft = words(of: segment.keys)
-            emit(.cuaWarm(epoch: epoch, draft: liveDraft.isEmpty ? nil : liveDraft))
+            segment.lastWarmedDraft = liveDraft.isEmpty ? nil : liveDraft
+            emit(.cuaWarm(epoch: epoch, draft: segment.lastWarmedDraft))
             let fast = !liveDraft.isEmpty && !source.isClipFallbackActive
             let limit = fast ? Self.fastSettleLimit : Self.settleLimit
             segment.cancelLimit = schedule(limit) { [weak self, weak segment] in

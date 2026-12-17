@@ -91,7 +91,6 @@ test "Home: the empty chat, greeting rail and the task panel's running popover (
   t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "tapping a running task in the popover opens it")
   t.dispose()
-  debug_assert(initial_deck_width(1440.0) == 417.0 && initial_deck_width(1024.0) == 400.0, "the deck's first width")
 }
 
 test "Chat: bubbles, code, table and chips on the fixture chat" {

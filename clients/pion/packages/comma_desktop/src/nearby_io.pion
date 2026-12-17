@@ -12,6 +12,8 @@
 //   arguments.
 // - This computer's receiver (`Serve`, lan-platform.ts `listen`): `POST /v1/nearby/invite` on every interface, a free
 //   port; each invite held open until the render thread answers it (`LanLink::answer`) or its sender goes away.
+// - A send's files checked (`Prepare`, sender.ts `send`): each a regular file, at most 1 GiB together; a `/drive/…` one
+//   found in the local Drive folder, never through a link (vfs-source.ts).
 // - Received files checked (`Stat`): each inside the receiver's directory, a file or a folder (a link refused), and
 //   whether a folder holds anything; a preview rendered by Quick Look on a Mac (`Preview`, airdrop-preview.ts).
 
@@ -123,6 +125,8 @@ pub enum NearbyCmd {
   Preview(String, Int, String, Int, String)
   // (received files spent: an invite link's saved file)
   Remove(ImmArray[String])
+  // (a send's tag, its files as asked, the local Drive folder ("" none))
+  Prepare(Int, ImmArray[String], String)
 }
 
 ///|
@@ -146,6 +150,8 @@ pub enum NearbyEv {
   Stated(String, String)
   // (the request id, the index, the PNG's bytes ("" none), its width and height)
   Previewed(String, Int, String, Int, Int)
+  // (the send's tag, `{"files":[…]}` the paths to send, or `{"error":…}` why not)
+  Prepared(Int, String)
 }
 
 ///|
@@ -172,6 +178,7 @@ pub fn nearby_step(w : World, cmd : NearbyCmd, emit : (NearbyEv) -> Unit) -> Uni
     NearbyCmd::Post(tag, curl, addresses, port, body, link) => emit(NearbyEv::Posted(tag, lan_post(w, curl, addresses.to_array(), port, body, link)))
     NearbyCmd::Serve(link) => lan_serve(w, link, emit)
     NearbyCmd::Stat(id, dir, paths) => emit(NearbyEv::Stated(id, stat_received(w, dir, paths.to_array())))
+    NearbyCmd::Prepare(tag, paths, root) => emit(NearbyEv::Prepared(tag, send_files(w, paths.to_array(), root)))
     NearbyCmd::Preview(id, index, path, px, scratch) => {
       let (png, pw, ph) = quick_look(w, path, px, scratch)
       emit(NearbyEv::Previewed(id, index, png, pw, ph))
@@ -683,4 +690,44 @@ pub fn png_size(b : Bytes) -> Option[(Int, Int)] {
   }
   let be = fn(at : Int) { (b[at].to_int() << 24) | (b[at + 1].to_int() << 16) | (b[at + 2].to_int() << 8) | b[at + 3].to_int() }
   Some((be(16), be(20)))
+}
+
+///|
+/// A send's files as sender.ts `send` checks them (`/drive/…` resolved as vfs-source.ts does against the Drive folder
+/// `root`): `{"files":[…]}`, or `{"error":…}` with the first one that cannot go.
+pub fn send_files(w : World, paths : Array[String], root : String) -> String {
+  let said = fn(k : String, v : json::Json) { comma_protocol::encode(comma_protocol::jobj([(k, v)])) }
+  let files : Array[json::Json] = []
+  let mut total = 0L
+  for asked in paths {
+    let mut path = asked
+    if asked == "/drive" || asked.starts_with("/drive/") {
+      let rel = if asked.length() > 7 { asked.slice(7, asked.length()).to_string() } else { "" }
+      let mut ok = asked.starts_with("/drive/") && comma_app_state::js_string_length(asked) <= 4096 && !asked.contains("\\")
+      for part in asked.slice(1, asked.length()).split("/") {
+        let x = part.to_string()
+        if x == "" || x == "." || x == ".." { ok = false }
+        for i in 0..<x.length() { if x.code_unit_at(i) == 0 { ok = false } }
+      }
+      if !ok { return said("error", comma_protocol::jstr("Use an absolute /drive/... file path. Copy Task VFS files into Drive with fs.copy_file first.")) }
+      if root == "" { return said("error", comma_protocol::jstr("Drive is unavailable. Open Drive and try again.")) }
+      let gone = said("error", comma_protocol::jstr("The Drive file is not available locally. It may still be syncing, or may have been moved or deleted."))
+      let real_root = match ls_realpath(root) { Some(r) => r; None => return gone }
+      if fs_lstat(w, real_root + "/" + rel) is Err(_) { return gone }
+      match ls_realpath(real_root + "/" + rel) {
+        Some(r) if r == real_root + "/" + rel => path = r
+        Some(_) => return said("error", comma_protocol::jstr("Drive path must remain inside its mapped local folder without symbolic links."))
+        None => return gone
+      }
+    }
+    let f = match fs_lstat(w, path) {
+      Ok(st) => st.split("|")
+      Err(_) => return said("error", comma_protocol::jstr("ENOENT: no such file or directory, lstat '" + path + "'"))
+    }
+    if f.length() < 2 || f[0].to_string() != "file" { return said("error", comma_protocol::jstr("AirDrop sends regular files. " + asked + " is a directory or symbolic link.")) }
+    total += f[1].to_string().to_int64().unwrap_or(0L)
+    files.push(comma_protocol::jstr(path))
+  }
+  if total > 1073741824L { return said("error", comma_protocol::jstr("AirDrop files must not exceed 1 GiB in total.")) }
+  said("files", json::Json::Array(files))
 }

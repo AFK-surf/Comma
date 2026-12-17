@@ -1,0 +1,7 @@
+// The widget runtime level this client carries (chat-contract dynamic-ui/level.ts `showsDynamicUiVersion`).
+
+test "dynamic UI level: versions 1 to 3 show; 0, 4 and below 0 show their summary" {
+  debug_assert(DYNAMIC_UI_LEVEL == 3L, "level 3")
+  debug_assert(shows_dynamic_ui_version(1L) && shows_dynamic_ui_version(3L), "1 and 3 show")
+  debug_assert(!shows_dynamic_ui_version(0L) && !shows_dynamic_ui_version(4L) && !shows_dynamic_ui_version(-1L), "0, 4, -1 do not")
+}

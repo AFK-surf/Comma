@@ -35,22 +35,27 @@ test "quick cua dictation: the speech edges and the clips' cuts each come from t
   let edges : Array[Int] = []
   let mut cuts = 0
   let mut cut_after_quiet = false
-  // (1 s of a room's hum, 0.5 s of speech, 1 s of hum again: 20 ms buffers)
+  // (1 s of a room's hum, exactly 1.1 s of speech, 1 s of hum again: 20 ms buffers)
   let frames : Array[Double] = []
   for _i in 0..<50 { frames.push(0.005) }
-  for _i in 0..<25 { frames.push(0.3) }
+  for _i in 0..<55 { frames.push(0.3) }
   for _i in 0..<50 { frames.push(0.005) }
+  let mut prewarm_idx = -1
+  let mut pause_idx = -1
   for i, rms in frames {
     let scaled = if rms * 3.2 > 1.0 { 1.0 } else { rms * 3.2 }
     smooth = smooth * 0.65 + scaled * 0.35
     let (edge, cut) = qc_hear_pauses(cua, clip, rms, smooth, 0.02, true)
     if edge != 0 { edges.push(edge) }
+    if edge == 2 { prewarm_idx = i }
+    if edge == -1 { pause_idx = i }
     if cut {
       cuts += 1
-      cut_after_quiet = i >= 75 + 30
+      cut_after_quiet = i >= 105 + 30
     }
   }
-  debug_assert(edges == [1, -1], "speech began once and paused once: " + edges.length().to_string())
+  debug_assert(edges == [1, 2, -1], "speech began once, prewarmed at 200ms, and paused at 380ms: " + edges.length().to_string())
+  debug_assert(prewarm_idx == 105 + 9 && pause_idx == 105 + 18, "55 voiced buffers: prewarm on the 10th quiet buffer, pause on the 19th")
   debug_assert(cuts == 1 && cut_after_quiet, "one clip cut, after 0.6 s of hum: " + cuts.to_string())
   // Live (no clips): the edges alone.
   let cua2 = comma_bridge::SpeechPause::new()
@@ -62,7 +67,31 @@ test "quick cua dictation: the speech edges and the clips' cuts each come from t
     if edge != 0 { edges2 += 1 }
     if cut { cuts2 += 1 }
   }
-  debug_assert(edges2 == 2 && cuts2 == 0, "live: edges, no cuts")
+  debug_assert(edges2 == 3 && cuts2 == 0, "live: began + prewarm + pause edges, no cuts")
+}
+
+test "quick cua dictation prewarm: 200ms edge returns 2 without cutting clip and resets after mid-sentence speech" {
+  let cua = comma_bridge::SpeechPause::new()
+  let clip = comma_protocol::SpeechPause::new()
+  let frames : Array[Double] = []
+  for _i in 0..<50 { frames.push(0.005) }
+  for _i in 0..<25 { frames.push(0.3) }
+  for _i in 0..<18 { frames.push(0.005) }
+  for _i in 0..<20 { frames.push(0.3) }
+  for _i in 0..<35 { frames.push(0.005) }
+  let edges : Array[Int] = []
+  let edge_idx : Array[Int] = []
+  let mut cut_on_prewarm = false
+  for i, rms in frames {
+    let (edge, cut) = qc_hear_pauses(cua, clip, rms, 0.0, 0.02, false)
+    if edge != 0 {
+      edges.push(edge)
+      edge_idx.push(i)
+    }
+    if edge == 2 && cut { cut_on_prewarm = true }
+  }
+  debug_assert(edges == [1, 2, 2, -1] && !cut_on_prewarm, "revocable 200ms prewarm without clip cut")
+  debug_assert(edge_idx == [50, 75 + 9, 113 + 9, 113 + 18], "exact 200ms prewarm and 380ms pause frames")
 }
 
 test "quick cua: Esc is held only once its window is up; a window that never came holds none" {

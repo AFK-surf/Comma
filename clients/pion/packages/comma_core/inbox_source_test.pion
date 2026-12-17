@@ -1,0 +1,41 @@
+// Where the Inbox's list comes from (tasks.ts `#value`'s `source` and `lastSyncedAt`): a list read in this run is
+// live, said with when it was answered, and stays so while only its stream ends; nothing kept and nothing read is still
+// loading, whatever the stream does; one that failed with nothing kept is the error; a failure after a read keeps
+// showing what was read as the cache; a list kept empty is a list.
+
+import "comma_protocol"
+
+test "Inbox source: nothing kept and the read failed is the error" {
+  let h = tlr_host()
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 502, "{\"error\":\"upstream_unavailable\"}"), "list asked")
+  debug_assert(h.core.inbox().source == "error" && h.core.inbox().read_at == 0L, "error, never read: " + h.core.inbox().source)
+}
+
+test "Inbox source: cold, the stream open before the list is answered is still loading" {
+  let h = tlr_host()
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+  debug_assert(h.core.inbox().source == "", "loading until read: " + h.core.inbox().source)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "list asked")
+  debug_assert(h.core.inbox().source == "live-sync" && h.core.inbox().items.length() == 0, "an empty list read is a list: " + h.core.inbox().source)
+  let e = comma_protocol::ApiError::{ code: "upstream_unavailable", message: "", status: None }
+  h.core.on_task_list_error("ws_1", h.core.tasks.list_req_gen, e)
+  debug_assert(h.core.inbox().source == "cache", "the empty list kept is the cache, not the error: " + h.core.inbox().source)
+}
+
+test "Inbox source: a list read is said with when it was answered; its stream ending keeps it live; a failure after it shows it as the cache" {
+  let h = lv_host_with(lv_page(["a"], None))
+  let v = h.core.inbox()
+  debug_assert(v.read_at == h.core.now_ms() && v.read_at > 0L, "read now")
+  debug_assert(v.source == "live-sync", "read in this run: " + v.source)
+  debug_assert(h.stream_end("/v1/comma/groups/g_1/conversations/events", Some("reset")), "stream ended")
+  debug_assert(h.core.inbox().source == "live-sync" && !h.core.inbox().live, "only the stream down: still live-sync")
+  let e = comma_protocol::ApiError::{ code: "upstream_unavailable", message: "", status: None }
+  h.core.on_task_list_error("ws_1", h.core.tasks.list_req_gen, e)
+  debug_assert(h.core.inbox().source == "cache" && h.core.inbox().read_at == v.read_at, "kept, shown as the cache: " + h.core.inbox().source)
+}
+
+test "Inbox source: signed out it is unavailable" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  debug_assert(h.core.inbox().source == "unavailable", "signed out: " + h.core.inbox().source)
+}

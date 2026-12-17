@@ -1,7 +1,9 @@
 // The shown conversation's sync warning, end to end over the demo core: Electron shows the channel's `syncWarning`
-// (an empty read where messages were held: "suspect-empty"; a read failing long: "stale") as a warning toast that
-// stays, with Retry now, for the active surface's conversation alone, and lets it go once the read recovers
-// (`packages/app/src/components/chat/conversation/ConversationView.tsx` `syncWarning`, `createSyncWarningRetry`).
+// for the active surface's conversation alone: an empty read where messages were held ("suspect-empty") as a warning
+// toast that stays, with Retry now, let go once the read recovers; a read failing long ("stale") only as the quiet
+// status beside the title, through its retries, gone once it reads
+// (`packages/app/src/components/chat/conversation/ConversationView.tsx` `syncWarning`, `syncPausedStatus`,
+// `createSyncWarningRetry`).
 
 import "comma_app_state"
 
@@ -55,4 +57,83 @@ test "sync warning: only the shown conversation's: leaving Home's chat lets its 
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   r.b.sync()
   debug_assert(sync_gone(m), "no conversation of it shown: let go")
+}
+
+let SW_SIDE_EVENTS : String = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-smoke"
+
+// (a stream lost, its next opened once the wait after it is over: nothing said changes while it tries again)
+fn lose_stream(r : Run, path : String, wait : Int64) -> Unit {
+  debug_assert(r.app.host.stream_end(path, Some("offline")), "the stream lost: \{path}")
+  r.app.settle()
+  r.b.sync()
+  let said = r.b.model.chat_sync_paused.get()
+  r.app.host.advance(wait + 250L)
+  debug_assert(r.app.host.stream_accept(path, 200, ""), "opened again after \{wait} ms: \{path}")
+  r.app.settle()
+  r.b.sync()
+  debug_assert(r.b.model.chat_sync_paused.get() == said, "trying again changes nothing said: no blink")
+}
+
+// (lost until out of date: waits of 1, 2, 4 and 8 s)
+fn lose_until_stale(r : Run, path : String) -> Unit {
+  for wait in [1000L, 2000L, 4000L, 8000L] {
+    lose_stream(r, path, wait)
+  }
+}
+
+fn paused(r : Run) -> Array[String] {
+  r.b.model.chat_sync_paused.get()
+}
+
+fn paused_said(r : Run) -> String {
+  paused(r).join(",")
+}
+
+test "sync warning: Home's read failing long is the quiet status alone, kept through its retries, gone once it reads" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let held = demo_msg("a-1", 1, "agent", "Held", "")
+  reply_snapshot(r, [held])
+  for wait in [1000L, 2000L, 4000L] {
+    lose_stream(r, REPLY_EVENTS, wait)
+    debug_assert(paused(r) == [], "a short retry after \{wait} ms says nothing")
+  }
+  lose_stream(r, REPLY_EVENTS, 8000L)
+  debug_assert(paused(r) == ["home"], "out of date from an 8 s wait: said quietly at Home")
+  debug_assert(sync_notice(m) is None, "never as a toast, never with Retry now")
+  reply_snapshot(r, [held])
+  r.b.sync()
+  debug_assert(paused(r) == [] && sync_notice(m) is None, "read: gone")
+}
+
+test "sync warning: the right sidebar's Task out of date is said for it alone, beside Home's, and goes as its tab closes" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  reply_snapshot(r, [demo_msg("a-1", 1, "agent", "Held", "")])
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-smoke")))
+  r.app.settle()
+  r.b.sync()
+  debug_assert(r.b.model.side_task() == "t-smoke", "t-smoke beside Home")
+  lose_until_stale(r, SW_SIDE_EVENTS)
+  debug_assert(paused(r) == ["t-smoke"], "the sidebar's Task alone, Home reading well: \{paused_said(r)}")
+  lose_until_stale(r, REPLY_EVENTS)
+  debug_assert(paused(r) == ["home", "t-smoke"], "both, each its own: \{paused_said(r)}")
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("task:t-smoke")))
+  r.app.settle()
+  r.b.sync()
+  debug_assert(paused(r) == ["home"], "its tab closed: the Task's let go, Home's kept: \{paused_said(r)}")
+}
+
+test "sync warning: out of date raises no toast and lets the lost-content one go; the quiet status set changes only when it does" {
+  let r = signed_in()
+  let m = r.b.model
+  m.chat_sync_warning("home", "suspect-empty")
+  debug_assert(sync_notice(m) is Some(_) && !sync_gone(m), "lost content: the toast")
+  m.chat_sync_warning("home", "stale")
+  debug_assert(sync_gone(m), "out of date: the toast let go, nothing raised")
+  m.chat_sync_paused_set(["home"])
+  let before = m.chat_sync_paused.get()
+  m.chat_sync_paused_set(["home"])
+  debug_assert(physical_equal(m.chat_sync_paused.get(), before), "the same set: not set again")
 }

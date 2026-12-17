@@ -14,10 +14,6 @@ import "json"
 pub let QUICK_CHAT_RETRY_MS : Int64 = 1000L
 
 ///|
-/// Maximum retained Quick Chat send status entries in `Core` (terminal entries beyond this cap are evicted).
-pub let QUICK_CHAT_MAX_KEPT_SENDS : Int = 64
-
-///|
 /// Lifecycle state of one Quick Chat send identified by its `client_request_id`.
 #derive(Eq)
 pub enum QuickChatSendStatus {

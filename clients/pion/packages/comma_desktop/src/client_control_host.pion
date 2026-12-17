@@ -1,0 +1,570 @@
+// The client control's modules other than the in-app browser's (client_control.pion), run on the render thread as the
+// Electron app's client-control/index.ts runs them over Main's own owners (electron-main.module.ts):
+// - `global-settings` and `client-settings`: read from and written through the model as Settings reads and writes
+//   them (its preferences, `AppAction`s, the core's language), each answered with what holds after and a `revision`
+//   raised by every change of them, whoever made it (followed as they change). An input the schema refuses (comma_app_state's
+//   `global_settings_patch_ok`, `client_settings_patch_ok`: strict, at least one key; `systemNotifications`,
+//   `onboardingCompletedUserIds`, `routerProfileNoticeSeen` and `usageAnalyticsEnabled` stay the person's) is a 400
+//   `Invalid API input.`, as for every API here. Document folders can only be taken away here: a patch naming one not
+//   already allowed (or one twice) is refused whole, a 500, as the Electron app's `update` throws (only Settings'
+//   folder picker grants one).
+// - `app restart`: answered first (`relaunching`: whether this app may restart itself now), the restart asked only
+//   once the serving thread has written all of that answer (`BlAnsweredThen`, then `written`), as the Electron app quits
+//   on a turn after its answer; at most once, never where the answer could not go out.
+// - `devices set-access`: this computer's station's access for a workspace set as Settings › Devices sets it, answered
+//   with what it allows once the station answered, a 500 where it runs none or refused.
+// - `airdrop`: the input checked as its schema (client_control.pion `cc_airdrop_input`), then asked of nearby_host.pion
+//   as the Electron app's registry asks `AirDropService` and `AirDropSender`: what cannot start answered as a failed
+//   operation (`airDropResult`), a `files` of a receiver no longer current a 500; a `cancel` answered once the
+//   operation has ended.
+// - `POST /v1/mcp/mac-apps` (handed over as module `/v1/mcp`): the Mac apps' MCP (mac_apps_host.pion), a 404
+//   `Unknown MCP server.` where this Mac has none, as the Electron app serves it only then.
+// A call let go of (its time up, its asker gone, stopping) is never run, and one whose answer comes after is not
+// answered: the serving thread answers it.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+
+/// The client control's module calls on the render thread: who answers them (id, status, JSON, whether `written` is
+/// to be told once it went out), the station's access change, whether and how this app restarts itself.
+pub struct ClientControlHost {
+  bridge : comma_bridge::Bridge
+  calls : ui::EventQueue[ClientControlCall]
+  written : ui::EventQueue[(Int, Bool)]
+  reply : (Int, Int, String, Bool) -> Unit
+  set_scope : (String, String, (Result[Unit, String]) -> Unit) -> Unit
+  can_relaunch : () -> Bool
+  relaunch : () -> Bool
+  now_ms : () -> Int64
+  airdrop : Option[NearbyHost]
+  mac_apps : Option[MacAppsHost]
+  // (the restarts answered, waiting for their answer to have gone out; whether the restart was asked)
+  restarts : Array[Int]
+  mut relaunched : Bool
+  // (raised by every change of the settings as last counted; whether one of them changed since: counted as the next
+  // frame begins, an update's or a read's at once)
+  mut revision : Int
+  mut last_state : String
+  mut dirty : Bool
+}
+
+let client_control_hook : Array[Int] = []
+
+let client_control_watch : Array[() -> Unit] = []
+
+///|
+/// The module calls for `bridge`, from `calls`, answered through `reply`; `written` the serials whose answer went out;
+/// `set_scope` the station's access change (none: refused); the host before it let go.
+pub fn install_client_control(bridge : comma_bridge::Bridge, calls : ui::EventQueue[ClientControlCall], written : ui::EventQueue[(Int, Bool)], reply : (Int, Int, String, Bool) -> Unit, set_scope~ : (String, String, (Result[Unit, String]) -> Unit) -> Unit = fn(_w, _s, done) { done(Err("local_connector_unavailable")) }, can_relaunch~ : () -> Bool = fn() { true }, relaunch~ : () -> Bool = fn() { hostapi::relaunch() }, now_ms~ : () -> Int64 = fn() { ui::clock_now().to_int64() }, airdrop~ : Option[NearbyHost] = None, mac_apps~ : Option[MacAppsHost] = None) -> ClientControlHost {
+  for hook in client_control_hook {
+    ui::remove_before_frame(hook)
+  }
+  client_control_hook.clear()
+  for stop in client_control_watch {
+    stop()
+  }
+  client_control_watch.clear()
+  let h = ClientControlHost::{ bridge, calls, written, reply, set_scope, can_relaunch, relaunch, now_ms, airdrop, mac_apps, restarts: [], relaunched: false, revision: 0, last_state: "", dirty: false }
+  h.last_state = signals::untracked(fn() { cc_json(json::Json::obj(cc_global_pairs(bridge, true))) })
+  client_control_hook.push(ui::on_before_frame(fn() { h.frame() }))
+  // (the settings followed as they change, whoever changes them: Settings, the host turning one back, a permission)
+  client_control_watch.push(signals::effect(fn() {
+    let _ = cc_global_pairs(bridge, true)
+    h.dirty = true
+  }))
+  h
+}
+
+fn ClientControlHost::frame(self : ClientControlHost) -> Unit {
+  if self.dirty { self.sync_revision() }
+  let _ = self.calls.drain(fn(c : ClientControlCall) { self.take(c) })
+  let _ = self.written.drain(fn(x : (Int, Bool)) {
+    for i, r in self.restarts {
+      if r == x.0 {
+        let _ = self.restarts.remove(i)
+        // (asked only where the answer went out and the app may still restart; held as asked only once it is under way)
+        if x.1 && !self.relaunched && (self.can_relaunch)() {
+          if (self.relaunch)() { self.relaunched = true } else { hostapi::log("client control: this app could not restart itself") }
+        }
+        return
+      }
+    }
+  })
+}
+
+fn cc_json(v : json::Json) -> String { comma_protocol::encode(v) }
+
+fn cc_tf(b : Bool) -> String { if b { "true" } else { "false" } }
+
+// (an input of no keys: `{}` strict)
+fn cc_empty(v : json::Json) -> Bool {
+  match v.as_obj() {
+    Some(o) => o.keys().length() == 0
+    None => false
+  }
+}
+
+fn ClientControlHost::live(self : ClientControlHost, c : ClientControlCall) -> Bool {
+  c.canceled.load() == 0 && (self.now_ms)() < c.deadline
+}
+
+fn ClientControlHost::take(self : ClientControlHost, c : ClientControlCall) -> Unit {
+  if !self.live(c) {
+    return
+  }
+  let input = json::parse(c.input).unwrap_or(json::Json::null())
+  let ok = fn(v : json::Json) { (self.reply)(c.id, 200, cc_json(v), false) }
+  let ok_if = fn(valid : Bool, run : () -> json::Json) {
+    if valid { ok(run()) } else { (self.reply)(c.id, 400, "{\"error\":\"Invalid API input.\"}", false) }
+  }
+  match (c.module_id, c.api) {
+    ("global-settings", "get") => ok_if(cc_empty(input), fn() { self.global_state(false) })
+    ("global-settings", "update") => ok_if(comma_app_state::global_settings_patch_ok(input), fn() { cc_apply_global(self.bridge, input); self.global_state(true) })
+    ("client-settings", "get") => ok_if(cc_empty(input), fn() { cc_client_state(self.bridge) })
+    ("client-settings", "update") =>
+      if !comma_app_state::client_settings_patch_ok(input) {
+        ok_if(false, fn() { json::Json::null() })
+      } else if !cc_roots_kept(self.bridge, input) {
+        (self.reply)(c.id, 500, "{\"error\":\"Client-control request failed.\"}", false)
+      } else {
+        cc_apply_client(self.bridge, input)
+        self.sync_revision()
+        ok(cc_client_state(self.bridge))
+      }
+    ("app", "restart") =>
+      if !cc_empty(input) {
+        ok_if(false, fn() { json::Json::null() })
+      } else if self.relaunched {
+        // (a restart already under way: it is this one's too)
+        ok(json::Json::obj([("relaunching", json::Json::bool(true))]))
+      } else if (self.can_relaunch)() {
+        self.restarts.push(c.id)
+        (self.reply)(c.id, 200, "{\"relaunching\":true}", true)
+      } else {
+        ok(json::Json::obj([("relaunching", json::Json::bool(false))]))
+      }
+    ("devices", "set-access") => {
+      let ws = match (input.as_obj(), input.get_str("workspaceId"), input.get_bool("allow_operations")) {
+        (Some(o), Some(ws), Some(_)) if o.keys().length() == 2 && comma_app_state::js_string_length(ws) >= 1 && comma_app_state::js_string_length(ws) <= 256 => ws
+        _ => return ok_if(false, fn() { json::Json::null() })
+      }
+      let access = if input.get_bool("allow_operations") == Some(true) { "" } else { "local_file_read" }
+      (self.set_scope)(ws, access, fn(res : Result[Unit, String]) {
+        if self.live(c) {
+          match res {
+            Ok(_) => ok(json::Json::obj([("allows_operations", json::Json::bool(access == ""))]))
+            Err(_) => (self.reply)(c.id, 500, "{\"error\":\"Client-control request failed.\"}", false)
+          }
+        }
+      })
+    }
+    ("airdrop", api) if self.airdrop is Some(_) =>
+      match (self.airdrop, cc_airdrop_input(api, input)) {
+        (Some(n), Some(v)) => {
+          let at = fn(k : String) { v.get_str(k).unwrap_or("") }
+          match api {
+            "status" => ok(n.cc_status())
+            "find" => ok(n.cc_find())
+            "send" => {
+              let paths : Array[String] = []
+              for p in v.get_array("paths").unwrap_or([]) { paths.push(p.as_str().unwrap_or("")) }
+              ok(n.cc_send(at("requestId"), at("peerId"), paths))
+            }
+            "operation" => ok(n.cc_operation(at("operationId")))
+            "cancel" => n.cc_cancel(at("operationId"), fn(r : json::Json) { if self.live(c) { ok(r) } })
+            _ =>
+              match n.cc_files(at("receiverId"), v.get_i64("after").unwrap_or(0L), v.get_i64("limit").unwrap_or(50L)) {
+                Some(r) => ok(r)
+                None => (self.reply)(c.id, 500, "{\"error\":\"Client-control request failed.\"}", false)
+              }
+          }
+        }
+        _ => ok_if(false, fn() { json::Json::null() })
+      }
+    ("/v1/mcp", "mac-apps") =>
+      match self.mac_apps {
+        Some(m) => m.mcp(c.input, fn(status : Int, body : String) { if self.live(c) { (self.reply)(c.id, status, body, false) } }, canceled=c.canceled, deadline=c.deadline)
+        None => (self.reply)(c.id, 404, "{\"error\":\"Unknown MCP server.\"}", false)
+      }
+    _ => (self.reply)(c.id, 404, cc_json(json::Json::obj([("error", json::Json::str("Unknown API: " + c.module_id + "." + c.api))])), false)
+  }
+}
+
+// (the settings as they are now (without `revision`): the revision raised where they differ from the last counted)
+fn ClientControlHost::sync_revision(self : ClientControlHost) -> Unit {
+  self.dirty = false
+  let state = signals::untracked(fn() { cc_json(json::Json::obj(cc_global_pairs(self.bridge, true))) })
+  if state != self.last_state {
+    self.revision = self.revision + 1
+    self.last_state = state
+  }
+}
+
+// (counted once more as it is said: what no signal tells (the core's language) too)
+fn ClientControlHost::global_state(self : ClientControlHost, with_client : Bool) -> json::Json {
+  self.sync_revision()
+  cc_global_state(self.bridge, with_client, revision=self.revision)
+}
+
+// (a patch's document folders all already allowed, none twice (app-preferences.ts `#update`): an agent only takes
+// folders away)
+fn cc_roots_kept(b : comma_bridge::Bridge, p : json::Json) -> Bool {
+  let roots = match p.get("proactivity") {
+    Some(pr) =>
+      match pr.get("authorizedDocRoots") {
+        Some(json::Json::Array(xs)) => xs
+        _ => return true
+      }
+    None => return true
+  }
+  let allowed = comma_app_state::proactivity_list(signals::untracked(fn() { b.model.pref(comma_app_state::proactivity_doc_roots_pref, "") }))
+  let seen : Array[String] = []
+  for x in roots {
+    match x {
+      json::Json::Str(r) => {
+        if seen.contains(r) || !allowed.contains(r) { return false }
+        seen.push(r)
+      }
+      _ => return false
+    }
+  }
+  true
+}
+
+// --- State as the Electron app's `AppPreferences` says it ---
+
+fn cc_one_of(v : String, xs : Array[String]) -> Option[json::Json] {
+  if xs.contains(v) { Some(json::Json::str(v)) } else { None }
+}
+
+// (a number kept as text: an integer as it is, else `d`)
+fn cc_int_pref(raw : String, d : Int) -> Int {
+  match json::parse(raw) {
+    Ok(json::Json::Int(i)) => i.to_int()
+    Ok(json::Json::Float(f)) if f == f.floor() => f.to_int()
+    _ => d
+  }
+}
+
+// (a permission as `systemPermissionStatusSchema` says it, or as `systemNotificationsStatusSchema` with `notifications`)
+fn cc_permission(p : comma_app_state::PermStatus, notifications : Bool) -> String {
+  match p {
+    comma_app_state::PermStatus::PermGranted => if notifications { "available" } else { "authorized" }
+    comma_app_state::PermStatus::PermDenied => "denied"
+    comma_app_state::PermStatus::PermUnknown => if notifications { "undetermined" } else { "notDetermined" }
+    comma_app_state::PermStatus::PermUnreadable => "unknown"
+  }
+}
+
+// (a global shortcut's registration: `unset` where this app cannot hold one, it is off, none is kept or it is a double
+// tap; else as the shell said it (`unavailable` refused, `""` held))
+fn cc_shortcut_status(said : String, kept : String, supported~ : Bool = true, enabled~ : Bool = true) -> String {
+  if !supported || !enabled || kept == "" || kept.starts_with("tap:") { "unset" } else if said == "unavailable" { "unavailable" } else { "registered" }
+}
+
+/// The global settings (`appPreferences.state()` without `clientSettings`, `with_client`: with it, as `update` gives
+/// them) as this app holds them, `revision` as the client control's host counts it. The language is the signed-in
+/// account's where it has one, as everywhere in this app.
+pub fn cc_global_state(b : comma_bridge::Bridge, with_client : Bool, revision~ : Int = 0) -> json::Json {
+  signals::untracked(fn() {
+    let pairs = cc_global_pairs(b, with_client)
+    pairs.push(("revision", json::Json::int(revision.to_int64())))
+    json::Json::obj(pairs)
+  })
+}
+
+// (the global settings' fields, read as they are tracked)
+fn cc_global_pairs(b : comma_bridge::Bridge, with_client : Bool) -> Array[(String, json::Json)] {
+  let m = b.model
+  {
+    let d = m.desktop.get()
+    let flag = fn(k : String, dflt : Bool) { json::Json::bool(m.pref_on(k, dflt)) }
+    let name = m.pref("airDropName", "")
+    let pairs : Array[(String, json::Json)] = [
+      ("airDropName", if name == "" { json::Json::null() } else { json::Json::str(name) }),
+      ("keepAwakeWhenLidClosed", flag("keepAwakeWhenLidClosed", false)),
+      ("launchAtLogin", json::Json::bool(d.launch_at_login)),
+      ("launchAtLoginStatus", json::Json::str(if d.launch_at_login_requires_approval { "requires-approval" } else if d.launch_at_login { "enabled" } else { "not-registered" })),
+      ("notchSideWidth", json::Json::int(comma_app_state::notch_side_width_of(m.pref("notchSideWidth", "")).to_int64())),
+      ("notificationSound", flag("notificationSound", true)),
+      ("notifyRouterMessages", flag("routerNotifications", true)),
+      ("quickChatEnabled", flag("quickChatEnabled", true)),
+      ("showComputerUseInNotch", flag("showComputerUseInNotch", false)),
+      ("showInAirDrop", flag("showInAirDrop", true)),
+      ("showInDock", flag("showInDock", true)),
+      ("showInMenuBar", json::Json::bool(d.in_menu_bar)),
+      ("showInNotch", flag("showInNotch", false)),
+      ("systemNotifications", flag("systemNotifications", true)),
+    ]
+    // (what the host found, where it said it)
+    match cc_one_of(m.pref("keepAwakeWhenLidClosedStatus", ""), ["available", "not-registered", "requires-approval", "unavailable"]) { Some(v) => pairs.push(("keepAwakeWhenLidClosedStatus", v)); None => () }
+    let quick = m.pref(comma_app_state::quick_chat_pref, "")
+    pairs.push(("openCommaShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)))))
+    pairs.push(("pointToAskShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("pointToAskShortcutStatus", ""), m.point_to_ask_shortcut()))))
+    pairs.push(("quickChatShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("quickChatShortcutStatus", ""), quick, supported=m.can("quick_chat"), enabled=m.pref_on("quickChatEnabled", true)))))
+    let perms = m.host_permissions.get()
+    if perms.available {
+      pairs.push(("systemNotificationsStatus", json::Json::str(cc_permission(perms.notifications, true))))
+      pairs.push(("systemLocationStatus", json::Json::str(cc_permission(perms.location, false))))
+      pairs.push(("systemMicrophoneStatus", json::Json::str(cc_permission(perms.microphone, false))))
+    }
+    pairs.push(("quickChatSupported", json::Json::bool(m.can("quick_chat"))))
+    // (`computerMesh` as the core read it at launch, kept till a restart; as it is now before the core has read it)
+    let launch = m.settings_feed.get().mesh_at_launch
+    pairs.push(("computerMeshAtLaunch", json::Json::str(if launch != "" { launch } else { m.pref("computerMesh", "on") })))
+    if with_client { pairs.push(("clientSettings", cc_client_body(b))) }
+    pairs
+  }
+}
+
+// (an accelerator, `tap:<modifier>` or "" as `globalShortcutSchema`, `{tap}` or null)
+fn cc_shortcut_json(accel : String) -> json::Json {
+  if accel.starts_with("tap:") { return json::Json::obj([("tap", json::Json::str(accel.slice(4, accel.length()).to_string()))]) }
+  let parts : Array[String] = []
+  for p in accel.split("+") { parts.push(p.to_string()) }
+  if accel == "" || parts.length() < 2 { return json::Json::null() }
+  let last = parts[parts.length() - 1]
+  let key = if last == "Space" { "space" } else if last == "," { "comma" } else { comma_protocol::ascii_lower(last) }
+  let mods = [("alt", parts.contains("Alt")), ("control", parts.contains("Ctrl")), ("meta", parts.contains("Cmd")), ("shift", parts.contains("Shift"))]
+  let ms : Array[(String, json::Json)] = []
+  for x in mods { ms.push((x.0, json::Json::bool(x.1))) }
+  json::Json::obj([("key", json::Json::str(key)), ("modifiers", json::Json::obj(ms))])
+}
+
+// (an app shortcut's keys as `appShortcuts` keeps them, as `commaClientAppKeybindingSchema` or null)
+fn cc_binding_json(t : String) -> Option[json::Json] {
+  if t == "-" { return Some(json::Json::null()) }
+  if t.starts_with("seq:") {
+    let codes : Array[json::Json] = []
+    for c in t.slice(4, t.length()).to_string().split(" ") { codes.push(json::Json::str(c.to_string())) }
+    return Some(json::Json::obj([("codes", json::Json::arr(codes)), ("kind", json::Json::str("sequence"))]))
+  }
+  if !t.starts_with("chord:") { return None }
+  let rest = t.slice(6, t.length()).to_string()
+  let at = rest.index_of(":")
+  if at < 0 { return None }
+  let mods : Array[String] = []
+  for x in rest.slice(0, at).to_string().split("+") { mods.push(x.to_string()) }
+  let m = json::Json::obj([("alt", json::Json::bool(mods.contains("alt"))), ("control", json::Json::bool(mods.contains("ctrl"))), ("meta", json::Json::bool(mods.contains("cmd"))), ("shift", json::Json::bool(mods.contains("shift")))])
+  Some(json::Json::obj([("kind", json::Json::str("chord")), ("stroke", json::Json::obj([("code", json::Json::str(rest.slice(at + 1, rest.length()).to_string())), ("modifiers", m)]))]))
+}
+
+fn cc_strings(xs : Array[String]) -> json::Json {
+  let out : Array[json::Json] = []
+  for x in xs { out.push(json::Json::str(x)) }
+  json::Json::arr(out)
+}
+
+// (the language chosen as `localePreference` names it)
+fn cc_locale(b : comma_bridge::Bridge) -> String {
+  match comma_core::locale_name(b.ports.core.settings().locale) {
+    "zh" => "zh-CN"
+    "en" => "en"
+    _ => "system"
+  }
+}
+
+/// The client settings (`commaClientSettingsSchema`, every key) as this app holds them.
+pub fn cc_client_state(b : comma_bridge::Bridge) -> json::Json {
+  signals::untracked(fn() { cc_client_body(b) })
+}
+
+fn cc_client_body(b : comma_bridge::Bridge) -> json::Json {
+  let m = b.model
+  {
+    let flag = fn(k : String, dflt : Bool) { json::Json::bool(m.pref_on(k, dflt)) }
+    let st = m.studio.get()
+    let family = m.pref("fontFamily", "")
+    let appearance = json::Json::obj([
+      ("customChroma", json::Json::Float(st.chroma)),
+      ("customHue", json::Json::Float(st.hue)),
+      ("customLightness", json::Json::Float(st.lightness)),
+      ("customScheme", json::Json::str(st.scheme.pref_id())),
+      ("fontFamily", if family == "" { json::Json::null() } else { json::Json::str(family) }),
+      ("fontSize", json::Json::str(m.pref("fontSize", "default"))),
+      ("pointerCursors", flag("pointerCursors", false)),
+      ("reducedMotion", flag("reducedMotion", false)),
+      ("theme", json::Json::str(m.theme.get().pref_id())),
+      ("windowTranslucency", flag("windowTranslucency", comma_ui::window_translucency_default)),
+      ("windowTransparency", json::Json::int(cc_int_pref(m.pref("windowTransparency", ""), comma_ui::window_transparency_default).to_int64())),
+    ])
+    let overrides : Array[(String, json::Json)] = []
+    for p in m.pref(comma_app_state::shortcuts_pref, "").split(",") {
+      let kv = p.to_string()
+      let at = kv.index_of("=")
+      if at > 0 {
+        match cc_binding_json(kv.slice(at + 1, kv.length()).to_string()) { Some(v) => overrides.push((kv.slice(0, at).to_string(), v)); None => () }
+      }
+    }
+    let rail : Array[String] = []
+    for x in m.pref(comma_app::rail_order_pref, "").split(",") {
+      let id = x.to_string()
+      if id.starts_with("nav_") { rail.push(comma_protocol::percent_decode(id.slice(4, id.length()).to_string(), false)) }
+    }
+    let seen : Array[String] = []
+    for x in m.pref("onboardingCompletedUserIds", "").split("\n") { if x.to_string() != "" { seen.push(x.to_string()) } }
+    let proactivity = json::Json::obj([
+      ("sensorEnabled", flag("proactivitySensorEnabled", false)),
+      ("fileLocalMatchEnabled", flag("proactivityFileLocalMatchEnabled", true)),
+      ("fileCloudRankEnabled", flag("proactivityFileCloudRankEnabled", comma_app_state::proactivity_cloud_rank_default)),
+      ("authorizedDocRoots", cc_strings(comma_app_state::proactivity_list(m.pref(comma_app_state::proactivity_doc_roots_pref, "")))),
+      ("blockedAppBundleIds", cc_strings(comma_app_state::proactivity_list(m.pref(comma_app_state::proactivity_blocked_apps_pref, "")))),
+      ("blockedWindowPatterns", cc_strings(comma_app_state::proactivity_list(m.pref(comma_app_state::proactivity_blocked_windows_pref, "")))),
+    ])
+    let pairs : Array[(String, json::Json)] = [
+      ("appShortcutOverrides", json::Json::obj(overrides)),
+      ("appearance", appearance),
+      ("localePreference", json::Json::str(cc_locale(b))),
+      ("defaultHomeView", json::Json::str(m.pref("defaultHomeView", "home"))),
+    ]
+    for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "meetingHideRecorder", "slashNewTaskRemember", "routerProfileNoticeSeen"] {
+      pairs.push((k, flag(k, false)))
+    }
+    for k in ["meetingSmartSummary", "requestSound", comma_app_state::usage_analytics_pref] {
+      pairs.push((k, flag(k, true)))
+    }
+    pairs.push(("computerMesh", json::Json::str(m.pref("computerMesh", "on"))))
+    pairs.push(("meetingStartRecording", json::Json::str(m.pref("meetingStartRecording", "reminder"))))
+    pairs.push(("openCommaShortcut", cc_shortcut_json(m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default))))
+    pairs.push(("pointToAskShortcut", cc_shortcut_json(m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default))))
+    pairs.push(("quickChatShortcut", cc_shortcut_json(m.pref(comma_app_state::quick_chat_pref, ""))))
+    pairs.push(("sidebarNavOrder", cc_strings(rail)))
+    pairs.push(("onboardingCompletedUserIds", cc_strings(seen)))
+    pairs.push(("proactivity", proactivity))
+    json::Json::obj(pairs)
+  }
+}
+
+// --- Changes, made as Settings makes them ---
+
+fn cc_set(b : comma_bridge::Bridge, k : String, v : String) -> Unit {
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v))))
+}
+
+// (the keys of `p` among `keys` that are booleans, kept under their preference: `keys`' (patch key, preference))
+fn cc_set_flags(b : comma_bridge::Bridge, p : json::Json, keys : Array[(String, String)]) -> Unit {
+  for k in keys {
+    match p.get_bool(k.0) { Some(x) => cc_set(b, k.1, cc_tf(x)); None => () }
+  }
+}
+
+/// A checked global settings patch (`global_settings_patch_ok`) made.
+pub fn cc_apply_global(b : comma_bridge::Bridge, p : json::Json) -> Unit {
+  cc_set_flags(b, p, [("keepAwakeWhenLidClosed", "keepAwakeWhenLidClosed"), ("notificationSound", "notificationSound"), ("notifyRouterMessages", "routerNotifications"), ("quickChatEnabled", "quickChatEnabled"), ("showInAirDrop", "showInAirDrop"), ("showInDock", "showInDock"), ("showComputerUseInNotch", "showComputerUseInNotch"), ("showInNotch", "showInNotch")])
+  match p.get_bool("launchAtLogin") { Some(on) => b.act(comma_app_state::AppAction::SetLaunchAtLogin(on)); None => () }
+  match p.get_bool("showInMenuBar") { Some(on) => b.act(comma_app_state::AppAction::SetMenuBarIcon(on)); None => () }
+  match p.get("notchSideWidth") { Some(n) => cc_set(b, "notchSideWidth", cc_int_pref(comma_protocol::encode(n), 0).to_string()); None => () }
+  match p.get("airDropName") {
+    Some(json::Json::Str(s)) => cc_set(b, "airDropName", comma_app_state::airdrop_name_checked(s).unwrap_or(""))
+    Some(_) => cc_set(b, "airDropName", "")
+    None => ()
+  }
+}
+
+fn cc_scheme(id : String) -> comma_app_state::Scheme {
+  match id {
+    "light" => comma_app_state::Scheme::Light
+    "dark" => comma_app_state::Scheme::Dark
+    _ => comma_app_state::Scheme::System
+  }
+}
+
+// (a global shortcut or null as this app keeps it; `quick`: Quick Chat's, a `{tap}` alone its double tap)
+fn cc_accel(v : json::Json, quick~ : Bool = false) -> String {
+  match (v, v.as_obj(), v.get_str("tap")) {
+    (json::Json::Null, _, _) => ""
+    (_, Some(o), Some(t)) if quick && o.keys().length() == 1 => "tap:" + t
+    _ => comma_app_state::global_shortcut_accelerator(v)
+  }
+}
+
+/// A checked client settings patch (`client_settings_patch_ok`) made; `appearance` and `proactivity` change only the
+/// fields they name.
+pub fn cc_apply_client(b : comma_bridge::Bridge, p : json::Json) -> Unit {
+  let m = b.model
+  let flags : Array[(String, String)] = []
+  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"] {
+    flags.push((k, k))
+  }
+  cc_set_flags(b, p, flags)
+  for k in ["defaultHomeView", "computerMesh", "meetingStartRecording"] {
+    match p.get_str(k) { Some(v) => cc_set(b, k, v); None => () }
+  }
+  // (the language: one of the app's told to the profile as Settings tells it, shown at once; the system's this device's
+  // own choice, which a language the signed-in account has still wins, as it does over every device choice here)
+  match p.get_str("localePreference") {
+    Some("system") => (b.ports.dispatch)(comma_core::CoreCmd::SetLocale(comma_core::LocalePref::SystemLocale))
+    Some(l) => b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLanguage(l))))
+    None => ()
+  }
+  match p.get("appearance") {
+    Some(a) => {
+      let (st, theme) = signals::untracked(fn() { (m.studio.get(), m.theme.get()) })
+      let num = fn(k : String, d : Double) -> Double {
+        match a.get(k) { Some(json::Json::Int(i)) => i.to_double(); Some(json::Json::Float(f)) => f; _ => d }
+      }
+      let studio = comma_app_state::Studio::{ hue: num("customHue", st.hue), chroma: num("customChroma", st.chroma), lightness: num("customLightness", st.lightness), scheme: match a.get_str("customScheme") { Some(s) => cc_scheme(s); None => st.scheme } }
+      // (Theme Studio's sample, then the theme: a sample made picks the custom theme unless the patch names another)
+      if studio != st { b.act(comma_app_state::AppAction::SetStudio(studio)) }
+      match a.get_str("theme") {
+        Some(t) => b.act(comma_app_state::AppAction::SetThemeChoice(comma_app_state::theme_choice_of(t)))
+        None => if studio != st { b.act(comma_app_state::AppAction::SetThemeChoice(theme)) }
+      }
+      cc_set_flags(b, a, [("pointerCursors", "pointerCursors"), ("reducedMotion", "reducedMotion"), ("windowTranslucency", "windowTranslucency")])
+      match a.get_str("fontSize") { Some(v) => cc_set(b, "fontSize", v); None => () }
+      match a.get("fontFamily") { Some(json::Json::Str(f)) => cc_set(b, "fontFamily", f); Some(_) => cc_set(b, "fontFamily", ""); None => () }
+      match a.get("windowTransparency") { Some(n) => cc_set(b, "windowTransparency", cc_int_pref(comma_protocol::encode(n), 0).to_string()); None => () }
+    }
+    None => ()
+  }
+  // (the complete override map: the bindings this app can hold)
+  match p.get("appShortcutOverrides") {
+    Some(json::Json::Object(o)) => {
+      let parts : Array[String] = []
+      for id in o.keys() {
+        match comma_app_state::app_binding_kept(o.get(id).unwrap_or(json::Json::null())) { Some(t) => parts.push(id + "=" + t); None => () }
+      }
+      cc_set(b, comma_app_state::shortcuts_pref, parts.join(","))
+    }
+    _ => ()
+  }
+  for k in [("openCommaShortcut", comma_app_state::open_comma_pref), ("pointToAskShortcut", comma_app_state::point_to_ask_pref), ("quickChatShortcut", comma_app_state::quick_chat_pref)] {
+    match p.get(k.0) { Some(v) => cc_set(b, k.1, cc_accel(v, quick=k.0 == "quickChatShortcut")); None => () }
+  }
+  // (the rail's order kept as given (app-preferences.ts keeps the array; the rail takes the places it has, once each,
+  // the others after): each id as the rail names it, a `,` or `%` in one escaped)
+  match p.get("sidebarNavOrder") {
+    Some(json::Json::Array(ids)) => {
+      let out : Array[String] = []
+      for id in ids {
+        match id { json::Json::Str(s) => out.push("nav_" + s.replace("%", "%25").replace(",", "%2C")); _ => () }
+      }
+      cc_set(b, comma_app::rail_order_pref, out.join(","))
+    }
+    _ => ()
+  }
+  match p.get("proactivity") {
+    Some(pr) => {
+      cc_set_flags(b, pr, [("sensorEnabled", "proactivitySensorEnabled"), ("fileLocalMatchEnabled", "proactivityFileLocalMatchEnabled"), ("fileCloudRankEnabled", "proactivityFileCloudRankEnabled")])
+      for k in [("authorizedDocRoots", comma_app_state::proactivity_doc_roots_pref), ("blockedAppBundleIds", comma_app_state::proactivity_blocked_apps_pref), ("blockedWindowPatterns", comma_app_state::proactivity_blocked_windows_pref)] {
+        match pr.get(k.0) {
+          Some(json::Json::Array(xs)) => {
+            let items : Array[String] = []
+            for x in xs { match x { json::Json::Str(s) => items.push(s); _ => () } }
+            cc_set(b, k.1, comma_app_state::proactivity_list_text(items))
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+}

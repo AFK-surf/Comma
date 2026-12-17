@@ -1,18 +1,23 @@
 defmodule CommaWeb.ProactiveAttentionV2 do
   @moduledoc """
-  Default-off, strictly shadow-only Oban worker for personal Proactive V2.
+  Dormant, shadow-only Oban worker for personal Proactive V2.
+  `CommaWeb.MemberSourceIngest` does not enqueue this worker.
 
-  Runs on `:comma_recommendations` so shadow evaluation never contends with
-  `:comma_external` polling. Coalesces active-hour (`09:00-22:00` local) wakes
-  to the next local hour boundary and runs gated daily Dreaming during night
-  quiet hours (`22:00-09:00` local, targeting `03:00`) only when notes are
-  dirty (or before an active-hour wake for non-local/UTC timezones).
+  Runs on `:comma_recommendations` at low priority (`3`) so shadow evaluation
+  yields to Routine generation and never contends with `:comma_external`
+  polling. Coalesces active-hour (`09:00-22:00` local) wakes to the next local
+  hour boundary plus a deterministic per-profile stagger (`0-599s`), and runs
+  gated daily Dreaming during night quiet hours (`22:00-09:00` local, scheduling
+  at `max(03:00 + stagger, now, last_dream_at + 24h)` strictly before
+  quiet-hours end) only when notes are dirty (or before an active-hour wake for
+  non-local/UTC timezones).
 
   Produces zero Home messages, zero `MailInteraction` writes, zero `proactive_tr`
   writes, zero `MemberSourceItem.attention` mutations, and zero external IM sends.
   """
   use Oban.Worker,
     queue: :comma_recommendations,
+    priority: 3,
     max_attempts: 2,
     unique: [
       period: :infinity,
@@ -24,6 +29,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
 
   alias Comma.{MemberSourceItems, ProactiveText, ProactiveV2, Repo}
   alias Comma.Data.{MemberSourceItem, ProactiveV2State, RecommendationProfile}
+  alias CommaProduct.Telemetry
 
   alias CommaWeb.{
     HomeMail,
@@ -39,20 +45,20 @@ defmodule CommaWeb.ProactiveAttentionV2 do
 
   @wake_item_limit 200
   @station_row_limit 30
-  @raw_owner_limit 40
-  @raw_owner_lookback_days 5
   @dream_raw_limit 200
   @wake_max_tokens 8_192
   @dream_max_tokens 16_384
   @llm_timeout_ms 60_000
   @dream_target_hour 3
+  @stagger_window_seconds 600
 
   @impl Oban.Worker
   def timeout(_job), do: 150_000
 
   @doc """
-  Enqueues a coalesced shadow run for `profile` when shadow mode is enabled and
-  `profile.user_id` is allowlisted. O(1) no-op otherwise (zero DB queries).
+  Enqueues a coalesced, deterministically staggered shadow run for `profile`
+  when it has at least one enabled source and (when `:workspace` is supplied)
+  belongs to a single-owner personal Workspace outside active billing cooldown.
   """
   def maybe_enqueue(profile, opts \\ [])
 
@@ -61,19 +67,35 @@ defmodule CommaWeb.ProactiveAttentionV2 do
         opts
       )
       when is_binary(profile_id) and is_list(opts) do
-    if not ProactiveV2.shadow_enabled_for?(user_id) do
-      :ok
-    else
-      now = SystemsClock.utc_now()
-      now_ms = DateTime.to_unix(now, :millisecond)
-      bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+    workspace = Keyword.get(opts, :workspace)
 
-      if not bypass_billing? and ProactiveCheck.billing_cooldown_active?(profile_id, now) do
-        {:ok, :billing_cooldown}
-      else
-        {phase, scheduled_ms} = next_schedule(profile.timezone, now_ms, opts)
-        schedule_job(profile_id, phase, scheduled_ms)
-      end
+    cond do
+      MemberSourceItems.enabled_source_ids(profile) == [] ->
+        emit_outcome(:enqueue_skipped)
+        {:ok, :no_sources}
+
+      not is_nil(workspace) and not ProactiveOwner.personal_workspace_owner?(workspace, user_id) ->
+        emit_outcome(:enqueue_skipped)
+        {:ok, :not_personal_owner}
+
+      true ->
+        now = SystemsClock.utc_now()
+        now_ms = DateTime.to_unix(now, :millisecond)
+        bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+
+        if not bypass_billing? and ProactiveCheck.billing_cooldown_active?(profile_id, now) do
+          emit_outcome(:enqueue_skipped)
+          {:ok, :billing_cooldown}
+        else
+          case next_schedule(profile_id, profile.timezone, now_ms, opts) do
+            {phase, scheduled_ms} ->
+              schedule_job(profile_id, phase, scheduled_ms)
+
+            nil ->
+              emit_outcome(:enqueue_skipped)
+              {:ok, :outside_dream_window}
+          end
+        end
     end
   end
 
@@ -85,7 +107,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
     now_ms = DateTime.to_unix(now, :millisecond)
 
     with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
-         true <- ProactiveV2.shadow_enabled_for?(profile.user_id),
+         true <- MemberSourceItems.enabled_source_ids(profile) != [],
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
          {:ok, workspace} <-
            Comma.Workspaces.authorize_capability(
@@ -124,6 +146,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
           if is_nil(ProactiveCheck.quiet_hours_from_ms(tz, now_ms)) do
             run_dream(workspace, profile, tz, local_date, now)
           else
+            emit_outcome(:skipped_gate)
             Logger.info("proactive_v2_shadow kind=dream_skip reason=outside_quiet_hours")
             :ok
           end
@@ -132,11 +155,16 @@ defmodule CommaWeb.ProactiveAttentionV2 do
           handle_active_hours(workspace, ctx, profile, tz, local_date, now, now_ms)
       end
     else
-      _ -> :ok
+      _ ->
+        emit_outcome(:skipped_gate)
+        :ok
     end
   end
 
-  def perform(_job), do: :ok
+  def perform(_job) do
+    emit_outcome(:skipped_gate)
+    :ok
+  end
 
   # --- Phases
 
@@ -152,23 +180,39 @@ defmodule CommaWeb.ProactiveAttentionV2 do
          phase
        ) do
     state = ProactiveV2.get_state(profile.id)
-    target = dream_slot_ms(tz, now_ms, quiet_end_ms)
+    dirty? = ProactiveV2.dream_dirty?(state)
+    target = dream_slot_ms(profile.id, tz, now_ms, quiet_end_ms, state)
 
     cond do
       phase != "dream" ->
         # A delayed regular wake landing inside quiet hours hands off Dreaming to the dedicated phase job.
-        if ProactiveV2.dream_due?(state, DateTime.from_unix!(target * 1_000, :microsecond)) do
+        if dirty? and is_integer(target) do
           schedule_job(profile.id, "dream", target)
         end
 
+        emit_outcome(:skipped_gate)
         :ok
 
-      not ProactiveV2.dream_due?(state, now) ->
+      not dirty? or is_nil(target) ->
+        emit_outcome(:skipped_gate)
         Logger.info("proactive_v2_shadow kind=dream_skip reason=not_due")
         :ok
 
       not force_dream? and now_ms < target ->
-        {:snooze, max(div(target - now_ms, 1_000), 60)}
+        emit_outcome(:skipped_gate)
+        snooze_s = max(div(target - now_ms + 999, 1_000), 1)
+
+        if now_ms + snooze_s * 1_000 < quiet_end_ms do
+          {:snooze, snooze_s}
+        else
+          Logger.info("proactive_v2_shadow kind=dream_skip reason=not_due")
+          :ok
+        end
+
+      not ProactiveV2.dream_due?(state, now) ->
+        emit_outcome(:skipped_gate)
+        Logger.info("proactive_v2_shadow kind=dream_skip reason=not_due")
+        :ok
 
       true ->
         run_dream(workspace, profile, tz, local_date, now)
@@ -190,6 +234,26 @@ defmodule CommaWeb.ProactiveAttentionV2 do
   end
 
   defp run_dream(workspace, profile, tz, local_date, now) do
+    emit_outcome(:dream_started)
+
+    outcome =
+      try do
+        do_run_dream(workspace, profile, tz, local_date, now)
+      rescue
+        e ->
+          emit_outcome(:dream_failed)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          emit_outcome(:dream_failed)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    emit_outcome(outcome)
+    :ok
+  end
+
+  defp do_run_dream(workspace, profile, tz, local_date, now) do
     fences = profile_fences(profile)
     enabled = MemberSourceItems.enabled_source_ids(profile)
     enabled_tks = ProactiveV2.enabled_toolkits(profile)
@@ -214,7 +278,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
     case ProactiveV2.reserve_call(profile.id, :dream, reserve_payload, now) do
       {:error, reason} ->
         Logger.info("proactive_v2_shadow kind=dream_skip reason=#{error_tag(reason)}")
-        :ok
+        :dream_skipped
 
       {:ok, reserved} ->
         since = DateTime.add(now, -ProactiveV2.dream_raw_lookback_hours() * 3600, :second)
@@ -247,7 +311,9 @@ defmodule CommaWeb.ProactiveAttentionV2 do
         try do
           with {:ok, raw_decoded} <-
                  invoke_llm(workspace, messages, @dream_max_tokens, "comma_proactive_v2_dream"),
-               {:ok, %{note_ops: ops}} <- Guards.decode_dream_response(raw_decoded) do
+               {:ok, %{note_ops: raw_ops}} <- Guards.decode_dream_response(raw_decoded) do
+            {ops, note_redacted_rejected} = Guards.sanitize_note_ops(raw_ops)
+
             commit_payload = %{
               expected_reset_generation: reserved.reset_generation,
               expected_revocation_generation: reserved.revocation_generation,
@@ -257,6 +323,8 @@ defmodule CommaWeb.ProactiveAttentionV2 do
               call_increment: 0,
               note_ops: ops,
               events_by_alias: alias_map.by_alias,
+              redact_text: &Guards.redact_text/1,
+              redact_url: &Guards.redact_url/1,
               reset_dirty: true
             }
 
@@ -265,17 +333,16 @@ defmodule CommaWeb.ProactiveAttentionV2 do
                 n = res.notes
 
                 Logger.info(
-                  "proactive_v2_shadow kind=dream added=#{n.added} corrected=#{n.corrected} closed=#{n.closed} invalidated=#{n.invalidated} merged=#{n.merged} rejected=#{n.rejected} truncated=#{n.truncated}"
+                  "proactive_v2_shadow kind=dream added=#{n.added} corrected=#{n.corrected} closed=#{n.closed} invalidated=#{n.invalidated} merged=#{n.merged} rejected=#{n.rejected + note_redacted_rejected} truncated=#{n.truncated}"
                 )
 
-                :ok
+                :dream_committed
 
               {:error, reason}
               when reason in [
                      :profile_reset,
                      :source_revoked,
                      :stale_state,
-                     :shadow_disabled,
                      :profile_not_found
                    ] ->
                 release_quietly(profile.id, :dream, reserved.lease_until, failed: false)
@@ -284,7 +351,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
                   "proactive_v2_shadow kind=dream_discarded reason=#{error_tag(reason)}"
                 )
 
-                :ok
+                :discarded
 
               {:error, reason} ->
                 release_quietly(profile.id, :dream, reserved.lease_until, failed: true)
@@ -293,25 +360,65 @@ defmodule CommaWeb.ProactiveAttentionV2 do
                   "proactive_v2_shadow kind=dream_failed reason=#{error_tag(reason)}"
                 )
 
-                :ok
+                :dream_failed
             end
           else
             {:error, reason} ->
               release_quietly(profile.id, :dream, reserved.lease_until, failed: true)
-              Logger.warning("proactive_v2_shadow kind=dream_failed reason=#{error_tag(reason)}")
-              :ok
+
+              if shadow_skip_reason?(reason) do
+                Logger.info("proactive_v2_shadow kind=dream_skip reason=#{error_tag(reason)}")
+                :dream_skipped
+              else
+                Logger.warning(
+                  "proactive_v2_shadow kind=dream_failed reason=#{error_tag(reason)}"
+                )
+
+                :dream_failed
+              end
           end
         rescue
           _ ->
             release_quietly(profile.id, :dream, reserved.lease_until, failed: true)
             Logger.warning("proactive_v2_shadow kind=dream_failed reason=exception")
-            :ok
+            :dream_failed
         end
     end
   end
 
   defp run_wake(workspace, ctx, profile, tz, local_date, now, now_ms) do
-    notes_enabled? = ProactiveV2.notes_enabled?()
+    emit_outcome(:wake_started)
+
+    {outcome, post_action} =
+      try do
+        do_run_wake(workspace, ctx, profile, tz, local_date, now, now_ms)
+      rescue
+        e ->
+          emit_outcome(:wake_failed)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          emit_outcome(:wake_failed)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    emit_outcome(outcome)
+
+    case post_action do
+      {:schedule_dream_safe, state} ->
+        schedule_tonight_dream_safely(profile.id, tz, state, now_ms)
+
+      {:schedule_dream, state} ->
+        maybe_schedule_tonight_dream(profile.id, tz, state, now_ms)
+
+      nil ->
+        :ok
+    end
+
+    :ok
+  end
+
+  defp do_run_wake(workspace, ctx, profile, tz, local_date, now, now_ms) do
     fences = profile_fences(profile)
     enabled = MemberSourceItems.enabled_source_ids(profile)
     enabled_tks = ProactiveV2.enabled_toolkits(profile)
@@ -320,7 +427,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
 
     %{state: state, open_notes: open_notes} =
       ProactiveV2.load_context(profile.id,
-        include_notes: notes_enabled?,
+        include_notes: true,
         allowed_sources: allowed_sources,
         allowed_toolkits: allowed_toolkits,
         now: now,
@@ -330,7 +437,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
     if ProactiveV2.daily_calls_for(state, ProactiveV2.budget_date(now)) >=
          ProactiveV2.daily_call_cap() do
       Logger.info("proactive_v2_shadow kind=wake_skip reason=daily_cap")
-      :ok
+      {:wake_skipped_policy, nil}
     else
       cursor_at = state && state.cursor_at
       cursor_item_id = state && state.cursor_item_id
@@ -357,26 +464,20 @@ defmodule CommaWeb.ProactiveAttentionV2 do
         end)
 
       recalled =
-        if notes_enabled? do
-          ProactiveV2.recall_warm(profile.id, new_item_events ++ station_events, enabled,
-            enabled_toolkits: enabled_tks,
-            today: local_date,
-            open_notes: open_notes
-          )
-        else
-          %{archived: [], invalidated: []}
-        end
+        ProactiveV2.recall_warm(profile.id, new_item_events ++ station_events, enabled,
+          enabled_toolkits: enabled_tks,
+          today: local_date,
+          open_notes: open_notes
+        )
 
       has_due_note? =
-        notes_enabled? and
-          Enum.any?(open_notes ++ recalled.archived, fn n ->
-            n.check_at != nil and Date.compare(n.check_at, local_date) != :gt
-          end)
+        Enum.any?(open_notes ++ recalled.archived, fn n ->
+          n.check_at != nil and Date.compare(n.check_at, local_date) != :gt
+        end)
 
       if new_items == [] and not fresh_station? and not has_due_note? do
         Logger.info("proactive_v2_shadow kind=wake_skip reason=idle")
-        maybe_schedule_tonight_dream(profile.id, tz, state, now_ms)
-        :ok
+        {:wake_skipped_idle, {:schedule_dream, state}}
       else
         reserve_payload =
           Map.merge(fences, %{
@@ -387,7 +488,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
         case ProactiveV2.reserve_call(profile.id, :wake, reserve_payload, now) do
           {:error, reason} ->
             Logger.info("proactive_v2_shadow kind=wake_skip reason=#{error_tag(reason)}")
-            :ok
+            {:wake_skipped_policy, nil}
 
           {:ok, reserved} ->
             execute_reserved_wake(
@@ -397,8 +498,6 @@ defmodule CommaWeb.ProactiveAttentionV2 do
               local_date,
               now,
               now_ms,
-              notes_enabled?,
-              enabled,
               allowed_sources,
               allowed_toolkits,
               reserved,
@@ -419,8 +518,6 @@ defmodule CommaWeb.ProactiveAttentionV2 do
          local_date,
          now,
          now_ms,
-         notes_enabled?,
-         enabled,
          allowed_sources,
          allowed_toolkits,
          reserved,
@@ -429,20 +526,13 @@ defmodule CommaWeb.ProactiveAttentionV2 do
          new_items,
          new_events
        ) do
-    new_id_set = MapSet.new(new_events, & &1.id)
+    alias_map = Guards.build_alias_map(new_events)
 
-    owner_events =
-      if notes_enabled?,
-        do: [],
-        else: load_recent_owner_events(profile.id, enabled, now, new_id_set)
+    recent_decisions =
+      ProactiveV2.recent_shadow_decisions(reserved.state, allowed_sources, allowed_toolkits, now)
 
-    alias_map = Guards.build_alias_map(new_events ++ owner_events)
-
-    new_aliased =
-      Enum.filter(alias_map.ordered, fn {_a, ev} -> MapSet.member?(new_id_set, ev.id) end)
-
-    owner_aliased =
-      Enum.reject(alias_map.ordered, fn {_a, ev} -> MapSet.member?(new_id_set, ev.id) end)
+    current_event_versions =
+      MapSet.new(new_events, &{ProactiveV2.normalize_event_id(&1.id), &1.ts_ms})
 
     messages =
       Guards.wake_messages(%{
@@ -450,9 +540,9 @@ defmodule CommaWeb.ProactiveAttentionV2 do
         timezone: tz,
         now: now,
         local_date: local_date,
-        notes_enabled: notes_enabled?,
-        new_events: new_aliased,
-        recent_owner_events: owner_aliased,
+        new_events: alias_map.ordered,
+        recent_decisions: recent_decisions,
+        current_event_versions: current_event_versions,
         open_notes: open_notes,
         recalled_archived: recalled.archived,
         recalled_invalidated: recalled.invalidated
@@ -462,11 +552,13 @@ defmodule CommaWeb.ProactiveAttentionV2 do
       with {:ok, raw_decoded} <-
              invoke_llm(workspace, messages, @wake_max_tokens, "comma_proactive_v2_shadow"),
            {:ok, %{notifications: raw_notifs, note_ops: note_ops}} <-
-             Guards.decode_wake_response(raw_decoded, notes_enabled?) do
+             Guards.decode_wake_response(raw_decoded) do
         all_notes = open_notes ++ recalled.archived ++ recalled.invalidated
         notes_by_id = Map.new(all_notes, &{&1.id, &1})
         existing_digests = reserved.state.sent_digests || []
         existing_today = reserved.daily_decisions
+        proposed_target_note_ids = Guards.extract_proposed_target_note_ids(raw_notifs)
+        {safe_note_ops, note_redacted_rejected} = Guards.sanitize_note_ops(note_ops)
 
         {decisions, new_digests, rejected_count} =
           Enum.reduce(raw_notifs, {[], [], 0}, fn raw, {ds, digs, rej} ->
@@ -476,6 +568,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
                    allowed_sources: allowed_sources,
                    allowed_toolkits: allowed_toolkits,
                    sent_digests: existing_digests ++ digs,
+                   current_event_versions: current_event_versions,
                    today: local_date,
                    timezone: tz,
                    now_ms: now_ms,
@@ -500,9 +593,12 @@ defmodule CommaWeb.ProactiveAttentionV2 do
           local_date: local_date,
           call_increment: 0,
           advance_cursor: advance_cursor,
-          apply_notes: notes_enabled?,
-          note_ops: if(notes_enabled?, do: note_ops, else: []),
+          apply_notes: true,
+          note_ops: safe_note_ops,
           events_by_alias: alias_map.by_alias,
+          redact_text: &Guards.redact_text/1,
+          redact_url: &Guards.redact_url/1,
+          proposed_target_note_ids: proposed_target_note_ids,
           shadow_decisions: Enum.reverse(decisions),
           new_digests: Enum.reverse(new_digests)
         }
@@ -512,40 +608,45 @@ defmodule CommaWeb.ProactiveAttentionV2 do
             n = res.notes
 
             Logger.info(
-              "proactive_v2_shadow kind=wake notes_enabled=#{notes_enabled?} events=#{length(new_events)} accepted=#{res.accepted_decisions} rejected=#{rejected_count + res.dropped_cap_decisions} note_added=#{n.added} note_overflow=#{n.overflowed}"
+              "proactive_v2_shadow kind=wake events=#{length(new_events)} accepted=#{res.accepted_decisions} rejected=#{rejected_count + res.dropped_cap_decisions} retired=#{n.retired} note_added=#{n.added} note_rejected=#{n.rejected + note_redacted_rejected} note_overflow=#{n.overflowed}"
             )
 
-            maybe_schedule_tonight_dream(profile.id, tz, res.state, now_ms)
-            :ok
+            {wake_commit_outcome(raw_notifs, res.accepted_decisions),
+             {:schedule_dream_safe, res.state}}
 
           {:error, reason}
           when reason in [
                  :profile_reset,
                  :source_revoked,
                  :stale_state,
-                 :shadow_disabled,
                  :profile_not_found
                ] ->
             release_quietly(profile.id, :wake, reserved.lease_until, failed: false)
             Logger.info("proactive_v2_shadow kind=wake_discarded reason=#{error_tag(reason)}")
-            :ok
+            {:discarded, nil}
 
           {:error, reason} ->
             release_quietly(profile.id, :wake, reserved.lease_until, failed: true)
             Logger.warning("proactive_v2_shadow kind=wake_failed reason=#{error_tag(reason)}")
-            :ok
+            {:wake_failed, nil}
         end
       else
         {:error, reason} ->
-          release_quietly(profile.id, :wake, reserved.lease_until, failed: true)
-          Logger.warning("proactive_v2_shadow kind=wake_failed reason=#{error_tag(reason)}")
-          :ok
+          if shadow_skip_reason?(reason) do
+            release_quietly(profile.id, :wake, reserved.lease_until, failed: false)
+            Logger.info("proactive_v2_shadow kind=wake_skip reason=#{error_tag(reason)}")
+            {:wake_skipped_policy, nil}
+          else
+            release_quietly(profile.id, :wake, reserved.lease_until, failed: true)
+            Logger.warning("proactive_v2_shadow kind=wake_failed reason=#{error_tag(reason)}")
+            {:wake_failed, nil}
+          end
       end
     rescue
       _ ->
         release_quietly(profile.id, :wake, reserved.lease_until, failed: true)
         Logger.warning("proactive_v2_shadow kind=wake_failed reason=exception")
-        :ok
+        {:wake_failed, nil}
     end
   end
 
@@ -609,7 +710,14 @@ defmodule CommaWeb.ProactiveAttentionV2 do
           ts_ms = row.last_activity_at || row.created_at || now_ms
           status = ProactiveText.blank_to_nil(row.status) || "active"
 
-          text = join_unique_parts(row.title, row.note)
+          text =
+            join_unique_parts(Guards.redact_text(row.title), Guards.redact_text(row.note))
+            |> Guards.redact_text()
+
+          url =
+            if is_binary(row.url) and String.starts_with?(row.url, "https://"),
+              do: Guards.redact_url(row.url),
+              else: nil
 
           %{
             id: "station:#{row.station_id}:#{row.thread}",
@@ -621,7 +729,7 @@ defmodule CommaWeb.ProactiveAttentionV2 do
             trust: "trusted",
             public: false,
             ts_ms: ts_ms,
-            url: if(is_binary(row.url) and String.starts_with?(row.url, "https://"), do: row.url),
+            url: url,
             text: text
           }
         end)
@@ -629,17 +737,6 @@ defmodule CommaWeb.ProactiveAttentionV2 do
       _ ->
         []
     end
-  end
-
-  defp load_recent_owner_events(profile_id, enabled, now, exclude_ids) do
-    since = DateTime.add(now, -@raw_owner_lookback_days * 86_400, :second)
-
-    profile_id
-    |> ProactiveV2.recent_owner_items(enabled, since, @raw_owner_limit + MapSet.size(exclude_ids))
-    |> Enum.reject(&ProactiveTrust.untrusted?/1)
-    |> Enum.map(&item_to_event/1)
-    |> Enum.reject(&MapSet.member?(exclude_ids, &1.id))
-    |> Enum.take(-@raw_owner_limit)
   end
 
   @doc false
@@ -654,17 +751,19 @@ defmodule CommaWeb.ProactiveAttentionV2 do
            facts["groupDm"] != true)
 
     speaker =
-      ProactiveText.blank_to_nil(facts["author"] || facts["sender"] || facts["from"]) ||
-        if(owner?, do: "you", else: "other")
+      (ProactiveText.blank_to_nil(facts["author"] || facts["sender"] || facts["from"]) ||
+         if(owner?, do: "you", else: "other"))
+      |> Guards.redact_text()
 
     channel =
-      ProactiveText.blank_to_nil(
-        facts["channel"] || facts["channelName"] || facts["repo"] || item.app || item.toolkit
-      ) || "source"
+      (ProactiveText.blank_to_nil(
+         facts["channel"] || facts["channelName"] || facts["repo"] || item.app || item.toolkit
+       ) || "source")
+      |> Guards.redact_text()
 
     url =
       if not untrusted? and is_binary(item.url) and String.starts_with?(item.url, "https://"),
-        do: item.url,
+        do: Guards.redact_url(item.url),
         else: nil
 
     %{
@@ -678,7 +777,9 @@ defmodule CommaWeb.ProactiveAttentionV2 do
       public: public?,
       ts_ms: occurred_at_ms(facts, item.changed_at),
       url: url,
-      text: join_unique_parts(item.title, item.excerpt)
+      text:
+        join_unique_parts(Guards.redact_text(item.title), Guards.redact_text(item.excerpt))
+        |> Guards.redact_text()
     }
   end
 
@@ -711,41 +812,50 @@ defmodule CommaWeb.ProactiveAttentionV2 do
     end
   end
 
-  defp next_schedule(timezone, now_ms, opts) do
+  defp next_schedule(profile_id, timezone, now_ms, opts) do
     quiet_end_ms = ProactiveCheck.quiet_hours_until_ms(timezone, %{}, "ordinary", now_ms)
 
     cond do
-      is_integer(quiet_end_ms) and ProactiveV2.dream_enabled?() ->
-        {"dream", dream_slot_ms(timezone, now_ms, quiet_end_ms)}
-
       is_integer(quiet_end_ms) ->
-        {nil, quiet_end_ms}
+        state = ProactiveV2.get_state(profile_id)
+
+        case dream_slot_ms(profile_id, timezone, now_ms, quiet_end_ms, state) do
+          slot_ms when is_integer(slot_ms) -> {"dream", slot_ms}
+          nil -> nil
+        end
 
       Keyword.get(opts, :immediate, false) == true ->
         {nil, now_ms}
 
       true ->
-        {nil, next_hour_ms(now_ms, timezone)}
+        {nil, next_hour_ms(now_ms, timezone) + stagger_ms(profile_id)}
     end
   end
 
+  defp schedule_tonight_dream_safely(profile_id, tz, state, now_ms) do
+    maybe_schedule_tonight_dream(profile_id, tz, state, now_ms)
+  rescue
+    _ ->
+      Logger.warning("proactive_v2_shadow kind=dream_schedule_failed reason=exception")
+      :ok
+  catch
+    _, _ ->
+      Logger.warning("proactive_v2_shadow kind=dream_schedule_failed reason=exception")
+      :ok
+  end
+
   defp maybe_schedule_tonight_dream(profile_id, tz, state, now_ms) do
-    if ProactiveV2.dream_enabled?() do
-      case ProactiveCheck.quiet_hours_from_ms(tz, now_ms) do
-        quiet_from_ms when is_integer(quiet_from_ms) and quiet_from_ms > now_ms ->
-          quiet_end_ms =
-            ProactiveCheck.quiet_hours_until_ms(tz, %{}, "ordinary", quiet_from_ms + 1_000) ||
-              quiet_from_ms + 11 * 3_600_000
-
-          target = dream_slot_ms(tz, quiet_from_ms + 1_000, quiet_end_ms)
-
-          if ProactiveV2.dream_due?(state, DateTime.from_unix!(target * 1_000, :microsecond)) do
-            schedule_job(profile_id, "dream", target)
-          end
-
-        _ ->
-          :ok
-      end
+    with true <- ProactiveV2.dream_dirty?(state),
+         quiet_from_ms when is_integer(quiet_from_ms) and quiet_from_ms > now_ms <-
+           ProactiveCheck.quiet_hours_from_ms(tz, now_ms),
+         quiet_end_ms <-
+           ProactiveCheck.quiet_hours_until_ms(tz, %{}, "ordinary", quiet_from_ms + 1_000) ||
+             quiet_from_ms + 11 * 3_600_000,
+         target_ms when is_integer(target_ms) <-
+           dream_slot_ms(profile_id, tz, quiet_from_ms + 1_000, quiet_end_ms, state) do
+      schedule_job(profile_id, "dream", target_ms)
+    else
+      _ -> :ok
     end
   end
 
@@ -757,9 +867,42 @@ defmodule CommaWeb.ProactiveAttentionV2 do
         do: %{"profile_id" => profile_id, "phase" => phase},
         else: %{"profile_id" => profile_id}
 
-    args
-    |> new(scheduled_at: scheduled_at)
-    |> then(&Oban.insert(Comma.Oban, &1))
+    result =
+      try do
+        args
+        |> new(scheduled_at: scheduled_at)
+        |> then(&Oban.insert(Comma.Oban, &1))
+      rescue
+        e ->
+          emit_outcome(:enqueue_failed)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          emit_outcome(:enqueue_failed)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    case result do
+      {:ok, %Oban.Job{conflict?: true}} -> emit_outcome(:coalesced)
+      {:ok, %Oban.Job{}} -> emit_outcome(:enqueued)
+      {:error, _} -> emit_outcome(:enqueue_failed)
+      _ -> :ok
+    end
+
+    result
+  end
+
+  defp emit_outcome(outcome), do: Telemetry.emit_proactive_v2_outcome(outcome)
+
+  defp wake_commit_outcome(_raw_notifs, accepted) when is_integer(accepted) and accepted > 0,
+    do: :wake_committed_accepted
+
+  defp wake_commit_outcome([], _accepted), do: :wake_committed_empty
+  defp wake_commit_outcome(_raw_notifs, _accepted), do: :wake_committed_all_rejected
+
+  @doc false
+  def stagger_ms(profile_id) when is_binary(profile_id) do
+    :erlang.phash2({:proactive_v2, profile_id}, @stagger_window_seconds) * 1_000
   end
 
   @doc false
@@ -777,15 +920,17 @@ defmodule CommaWeb.ProactiveAttentionV2 do
     end
   end
 
-  defp dream_slot_ms(timezone, now_ms, quiet_end_ms) do
+  defp dream_slot_ms(profile_id, timezone, now_ms, quiet_end_ms, state) do
     with {:ok, end_utc} <- DateTime.from_unix(quiet_end_ms, :millisecond),
          {:ok, end_local} <- DateTime.shift_zone(end_utc, timezone),
-         {:ok, target_dt} <-
+         {:ok, base_dt} <-
            build_local_dt(DateTime.to_date(end_local), @dream_target_hour, timezone) do
-      target_ms = DateTime.to_unix(target_dt, :millisecond)
-      max(target_ms, now_ms) |> min(quiet_end_ms)
+      base_ms = DateTime.to_unix(base_dt, :millisecond) + stagger_ms(profile_id)
+      due_ms = ProactiveV2.dream_due_at_ms(state) || base_ms
+      slot_ms = Enum.max([base_ms, now_ms, due_ms])
+      if slot_ms < quiet_end_ms, do: slot_ms, else: nil
     else
-      _ -> quiet_end_ms
+      _ -> nil
     end
   end
 
@@ -805,22 +950,43 @@ defmodule CommaWeb.ProactiveAttentionV2 do
     end
   end
 
-  defp error_tag(:daily_cap), do: "daily_cap"
-  defp error_tag(:not_due), do: "not_due"
-  defp error_tag(:already_reserved), do: "already_reserved"
-  defp error_tag(:profile_reset), do: "profile_reset"
-  defp error_tag(:source_revoked), do: "source_revoked"
-  defp error_tag(:stale_state), do: "stale_state"
-  defp error_tag(:shadow_disabled), do: "shadow_disabled"
-  defp error_tag(:profile_not_found), do: "profile_not_found"
-  defp error_tag(:invalid_response_shape), do: "invalid_response_shape"
-  defp error_tag(:invalid_briefing_content), do: "invalid_briefing_content"
-  defp error_tag(:insufficient_credits), do: "insufficient_credits"
-  defp error_tag(:model_timed_out), do: "model_timed_out"
-  defp error_tag(:model_request_failed), do: "model_request_failed"
-  defp error_tag(:not_found), do: "not_found"
-  defp error_tag({:billing_unavailable, _}), do: "billing_unavailable"
-  defp error_tag({:provider_unavailable, _, _}), do: "provider_unavailable"
-  defp error_tag({:model_error, _}), do: "model_error"
-  defp error_tag(_), do: "unknown_error"
+  @policy_skip_reasons ~w(model_not_in_plan hosted_model_policy_conflict hosted_model_policy_unavailable)
+
+  defp shadow_skip_reason?({:shadow_route_ineligible, _}), do: true
+  defp shadow_skip_reason?({:billing_unavailable, r}) when r in @policy_skip_reasons, do: true
+  defp shadow_skip_reason?({:provider_unavailable, r, _}) when r in @policy_skip_reasons, do: true
+  defp shadow_skip_reason?(_), do: false
+
+  @doc false
+  def error_tag(:daily_cap), do: "daily_cap"
+  def error_tag(:not_due), do: "not_due"
+  def error_tag(:already_reserved), do: "already_reserved"
+  def error_tag(:profile_reset), do: "profile_reset"
+  def error_tag(:source_revoked), do: "source_revoked"
+  def error_tag(:stale_state), do: "stale_state"
+  def error_tag(:profile_not_found), do: "profile_not_found"
+  def error_tag(:invalid_response_shape), do: "invalid_response_shape"
+  def error_tag(:invalid_briefing_content), do: "invalid_briefing_content"
+  def error_tag(:insufficient_credits), do: "insufficient_credits"
+  def error_tag(:model_timed_out), do: "model_timed_out"
+  def error_tag(:model_request_failed), do: "model_request_failed"
+  def error_tag(:not_found), do: "not_found"
+  def error_tag({:shadow_route_ineligible, :non_platform_route}), do: "non_platform_route"
+  def error_tag({:shadow_route_ineligible, :platform_deduct_route}), do: "platform_deduct_route"
+
+  def error_tag({:shadow_route_ineligible, :platform_record_unavailable}),
+    do: "platform_record_unavailable"
+
+  def error_tag({:shadow_route_ineligible, :billing_owner_missing}), do: "billing_owner_missing"
+  def error_tag({:shadow_route_ineligible, :billing_owner_mismatch}), do: "billing_owner_mismatch"
+
+  def error_tag({:billing_unavailable, r}) when r in @policy_skip_reasons, do: r
+  def error_tag({:provider_unavailable, r, _}) when r in @policy_skip_reasons, do: r
+  def error_tag({:billing_unavailable, "account_inactive"}), do: "account_inactive"
+  def error_tag({:billing_unavailable, "missing_account"}), do: "missing_account"
+  def error_tag({:billing_unavailable, "sandbox_restricted"}), do: "sandbox_restricted"
+  def error_tag({:billing_unavailable, _}), do: "billing_unavailable"
+  def error_tag({:provider_unavailable, _, _}), do: "provider_unavailable"
+  def error_tag({:model_error, _}), do: "model_error"
+  def error_tag(_), do: "unknown_error"
 end

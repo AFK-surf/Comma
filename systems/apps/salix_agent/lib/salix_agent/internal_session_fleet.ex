@@ -1,4 +1,5 @@
 defmodule SalixAgent.InternalSessionFleet do
+  require SystemsClock
   require SystemsRuntime.Proc
 
   @moduledoc """
@@ -9,7 +10,7 @@ defmodule SalixAgent.InternalSessionFleet do
   Cross-node routing must happen before this module is called.
   """
 
-  alias SalixAgent.InternalSessionActor
+  alias SalixAgent.{InternalSessionActor, OwnershipCell}
 
   @spec ensure_started(String.t(), String.t(), keyword()) :: {:ok, pid()} | {:error, term()}
   def ensure_started(agent_id, session_id, opts \\ []) do
@@ -515,21 +516,73 @@ defmodule SalixAgent.InternalSessionFleet do
   another node owns it.
   """
   @spec claimed_owner_epoch(String.t()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def claimed_owner_epoch(agent_id) when is_binary(agent_id) do
+  def claimed_owner_epoch(agent_id) when is_binary(agent_id), do: claimed_owner_epoch(agent_id, 3)
+
+  defp claimed_owner_epoch(agent_id, attempts) do
     with :ok <- ensure_agent_owner_local(agent_id, []),
          [{pid, _}] <- SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id) do
-      _ = SystemsRuntime.Server.get_state(pid, 5_000)
+      state = SystemsRuntime.Server.get_state(pid, 5_000)
 
-      case SalixAgent.OwnershipCell.fetch(agent_id) do
-        {:ok, epoch} -> {:ok, epoch}
-        _ -> {:error, :fenced}
+      case OwnershipCell.fetch(agent_id) do
+        {:ok, epoch} ->
+          {:ok, epoch}
+
+        :absent when attempts > 1 ->
+          # Release clears the cell before the Server leaves the Registry.
+          # It can also start between the claim barrier and the cell read.
+          if passivating?(state, pid) and await_owner_exit(pid, 5_000) == :ok do
+            claimed_owner_epoch(agent_id, attempts - 1)
+          else
+            {:error, :fenced}
+          end
+
+        _ ->
+          {:error, :fenced}
       end
     else
-      [] -> {:error, :fenced}
-      {:error, _} = error -> error
+      [] ->
+        if attempts > 1 and OwnershipCell.fetch(agent_id) == :absent do
+          claimed_owner_epoch(agent_id, attempts - 1)
+        else
+          {:error, :fenced}
+        end
+
+      {:error, _} = error ->
+        error
     end
   catch
-    :exit, reason -> {:error, {:unavailable, {:exit, reason}}}
+    :exit, reason ->
+      case OwnershipCell.fetch(agent_id) do
+        :fenced ->
+          {:error, :fenced}
+
+        status ->
+          if status == :absent and attempts > 1 and passivation_exit?(reason) do
+            claimed_owner_epoch(agent_id, attempts - 1)
+          else
+            {:error, {:unavailable, {:exit, reason}}}
+          end
+      end
+  end
+
+  defp passivating?({:passivating, _}, _pid), do: true
+
+  defp passivating?(_, pid),
+    do: match?({:passivating, _}, SystemsRuntime.Server.get_state(pid, 5_000))
+
+  defp passivation_exit?({reason, _}), do: reason in [:normal, :noproc]
+  defp passivation_exit?(reason), do: reason in [:normal, :noproc]
+
+  defp await_owner_exit(pid, timeout) do
+    monitor = SystemsRuntime.Proc.monitor(pid)
+
+    SystemsClock.vreceive do
+      {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+    after
+      timeout ->
+        SystemsRuntime.Proc.demonitor(monitor, [:flush])
+        :timeout
+    end
   end
 
   defp ensure_agent_owner_local(agent_id, opts) do

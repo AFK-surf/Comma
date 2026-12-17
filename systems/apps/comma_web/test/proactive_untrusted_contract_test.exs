@@ -135,6 +135,10 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
                 send(test_pid, {:unexpected_external, label, :github_file, q})
                 []
               end,
+              github_issue: fn q ->
+                send(test_pid, {:unexpected_external, label, :github_issue, q})
+                []
+              end,
               slack_search: fn q ->
                 send(test_pid, {:unexpected_external, label, :slack_search, q})
                 []
@@ -166,6 +170,7 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
                %{"source" => "github_workflow_runs", "query" => "AFK-surf/Cue"},
                %{"source" => "github_run_jobs", "query" => "AFK-surf/Cue#123"},
                %{"source" => "github_file", "query" => "AFK-surf/Cue:mix.exs"},
+               %{"source" => "github_issue", "query" => "AFK-surf/Cue#123"},
                %{"source" => "slack_search", "query" => "in:#comma-app-alerts DeepSeek"}
              ]
            }}

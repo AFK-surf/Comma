@@ -20,7 +20,7 @@ fn ib_model(rows : Array[comma_app_state::TaskItem], unread : Array[String], has
 }
 
 fn ib_feed(m : comma_app_state::AppModel, rows : Array[comma_app_state::TaskItem], unread : Array[String], has_more~ : Bool = false, loading_more~ : Bool = false, more_error~ : String = "") -> Unit {
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more, loading_more, more_error }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more, loading_more, more_error, source: "", synced_at: 0L }))
 }
 
 fn ib_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {

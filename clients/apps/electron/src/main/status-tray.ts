@@ -7,6 +7,7 @@ import {
   taskStatusBucket,
   type CommaLocale,
 } from "@comma/i18n";
+import { formatDisplayCredits } from "@comma/core/billing-display";
 import type { ProductInboxItem, ProductInboxListResult } from "@comma/core/contract";
 import {
   defaultCommaClientSettings,
@@ -566,8 +567,7 @@ function usageRows(
   }
 ): StatusTrayMenuItem[] {
   const language = { locale };
-  const credits = (value: number) =>
-    formatNumber(value, locale, { notation: "compact", maximumFractionDigits: 1 });
+  const credits = (value: number) => formatDisplayCredits(value, locale);
   // How much is used, with its bar, and when it resets. Past its reset the
   // figure is from before it: the row says it reset (or ended) instead, with
   // no figure or bar, until a read lands.

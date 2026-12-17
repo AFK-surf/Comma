@@ -25,27 +25,31 @@ public enum LiveControlPrivacyPolicy {
 }
 
 public struct LiveControlWindowInfo: Sendable, Equatable {
-    public let windowID: Int, pid: pid_t, appName: String, bundleID: String, bounds: CGRect
+    public let windowID: Int, pid: pid_t, appName: String, bundleID: String, bounds: CGRect, windowLayer: Int
     var isExcluded: Bool { LiveControlPrivacyPolicy.shouldExclude(bundleID: bundleID, appName: appName) }
-    public init(windowID: Int, pid: pid_t, appName: String, bundleID: String, bounds: CGRect) {
-        self.windowID = windowID; self.pid = pid; self.appName = appName; self.bundleID = bundleID; self.bounds = bounds
+    public init(windowID: Int, pid: pid_t, appName: String, bundleID: String, bounds: CGRect, windowLayer: Int = 0) {
+        self.windowID = windowID; self.pid = pid; self.appName = appName; self.bundleID = bundleID; self.bounds = bounds; self.windowLayer = windowLayer
     }
 }
 public struct LiveControlFrameRequest: Sendable, Equatable {
-    public var crop: String, maxWidth: Int, quality: Double, zoomRect: CGRect?, minFrameSeq: UInt64?, minCaptureTsMs: Int64?, waitTimeoutMs: Int
+    public var crop: String, maxWidth: Int, quality: Double, zoomRect: CGRect?, minFrameSeq: UInt64?, minCaptureTsMs: Int64?, waitTimeoutMs: Int, axBaseSeq: UInt64?
+    public var idleGraceMs: Int = 0
     public init(crop: String = "active_window", maxWidth: Int = 1280, quality: Double = 0.75, zoomRect: CGRect? = nil,
-                minFrameSeq: UInt64? = nil, minCaptureTsMs: Int64? = nil, waitTimeoutMs: Int = 250) {
-        self.crop = crop; self.maxWidth = min(2560, max(160, maxWidth)); self.quality = min(1.0, max(0.1, quality))
+                minFrameSeq: UInt64? = nil, minCaptureTsMs: Int64? = nil, waitTimeoutMs: Int = 250, axBaseSeq: UInt64? = nil, idleGraceMs: Int = 0) {
+        self.idleGraceMs = idleGraceMs
+        self.crop = crop; self.maxWidth = min(2560, max(160, maxWidth)); self.quality = min(1.0, max(0.1, quality)); self.axBaseSeq = axBaseSeq
         self.zoomRect = zoomRect; self.minFrameSeq = minFrameSeq; self.minCaptureTsMs = minCaptureTsMs; self.waitTimeoutMs = min(1000, max(0, waitTimeoutMs))
     }
 }
 public struct LiveControlFrame: Sendable, Equatable {
     public let jpegData: Data, imageWidth: Int, imageHeight: Int, captureTsMs: Int64, frameSeq: UInt64, displayID: UInt32, cropOriginPt: CGPoint, cropSizePt: CGSize
-    public var geomGen: Int, activeWindow: LiveControlWindowInfo?, cursorPt: CGPoint?
+    public var geomGen: Int, activeWindow: LiveControlWindowInfo?, cursorPt: CGPoint?, ax: LiveControlAXPayload?
     public init(jpegData: Data, imageWidth: Int, imageHeight: Int, captureTsMs: Int64, frameSeq: UInt64, displayID: UInt32 = 0,
-                cropOriginPt: CGPoint, cropSizePt: CGSize, geomGen: Int = 1, activeWindow: LiveControlWindowInfo? = nil, cursorPt: CGPoint? = nil) {
+                cropOriginPt: CGPoint, cropSizePt: CGSize, geomGen: Int = 1, activeWindow: LiveControlWindowInfo? = nil,
+                cursorPt: CGPoint? = nil, ax: LiveControlAXPayload? = nil) {
         self.jpegData = jpegData; self.imageWidth = imageWidth; self.imageHeight = imageHeight; self.captureTsMs = captureTsMs; self.frameSeq = frameSeq
-        self.displayID = displayID; self.cropOriginPt = cropOriginPt; self.cropSizePt = cropSizePt; self.geomGen = geomGen; self.activeWindow = activeWindow; self.cursorPt = cursorPt
+        self.displayID = displayID; self.cropOriginPt = cropOriginPt; self.cropSizePt = cropSizePt
+        self.geomGen = geomGen; self.activeWindow = activeWindow; self.cursorPt = cursorPt; self.ax = ax
     }
 }
 public enum LiveControlFrameResult: Sendable, Equatable { case frame(LiveControlFrame); case rejected(reason: String) }
@@ -61,17 +65,20 @@ public struct LiveControlSnappedAX: Sendable, Equatable {
     public init(role: String, label: String, pt: CGPoint) { self.role = role; self.label = label; self.pt = pt }
 }
 public enum LiveControlAction: Sendable, Equatable {
-    case click(x: Double, y: Double, button: MouseButton, clicks: Int); case drag(x: Double, y: Double, x2: Double, y2: Double)
+    case click(x: Double, y: Double, button: MouseButton, clicks: Int)
+    case drag(x: Double, y: Double, x2: Double, y2: Double)
     case scroll(x: Double, y: Double, dx: Int32, dy: Int32); case type(x: Double?, y: Double?, text: String, submit: Bool)
     case key(String); case openApp(String); case openURL(String); case wait(ms: Int); case invalid(String)
     var isWindowScoped: Bool { switch self { case .click, .drag, .scroll, .type, .key: true; default: false } }
 }
 public struct LiveControlActionRequest: Sendable, Equatable {
-    public let actionID: String, action: LiveControlAction, expectedFrameSeq: UInt64?, expectedGeomGen: Int?, anchorWindowID: Int?, anchorWindowBounds: CGRect?, returnFrameAfterMs: Int?
+    public let actionID: String, action: LiveControlAction, expectedFrameSeq: UInt64?, expectedGeomGen: Int?
+    public let anchorWindowID: Int?, anchorWindowBounds: CGRect?, returnFrameAfterMs: Int?, axBaseSeq: UInt64?
     public init(actionID: String, action: LiveControlAction, expectedFrameSeq: UInt64? = nil, expectedGeomGen: Int? = nil,
-                anchorWindowID: Int? = nil, anchorWindowBounds: CGRect? = nil, returnFrameAfterMs: Int? = nil) {
+                anchorWindowID: Int? = nil, anchorWindowBounds: CGRect? = nil, returnFrameAfterMs: Int? = nil, axBaseSeq: UInt64? = nil) {
         self.actionID = actionID; self.action = action; self.expectedFrameSeq = expectedFrameSeq; self.expectedGeomGen = expectedGeomGen
-        self.anchorWindowID = anchorWindowID; self.anchorWindowBounds = anchorWindowBounds; self.returnFrameAfterMs = returnFrameAfterMs
+        self.anchorWindowID = anchorWindowID; self.anchorWindowBounds = anchorWindowBounds
+        self.returnFrameAfterMs = returnFrameAfterMs; self.axBaseSeq = axBaseSeq
     }
 }
 public enum LiveControlOutcome: String, Sendable, Equatable { case posted, rejected, unknown }
@@ -82,12 +89,33 @@ public struct LiveControlActionReceipt: Sendable, Equatable {
 public struct LiveControlRejectedError: Error, Sendable { public let reason: String; public init(_ reason: String) { self.reason = reason } }
 public struct LiveControlPartialExecutionError: Error, Sendable { public let reason: String; public init(_ reason: String) { self.reason = reason } }
 public protocol LiveControlFrameSource: Sendable {
-    func captureFrame(cropRect: CGRect, maxWidth: Int, quality: Double, minFrameSeq: UInt64?, minCaptureTsMs: Int64?, timeoutMs: Int) async throws -> LiveControlFrame
+    func captureFrame(cropRect: CGRect, maxWidth: Int, quality: Double, minFrameSeq: UInt64?, minCaptureTsMs: Int64?, timeoutMs: Int, idleGraceMs: Int) async throws -> LiveControlFrame
     func stopCapture()
+    func warmUp(cropRect: CGRect, maxWidth: Int) async
+    var latestFrameSeq: UInt64 { get }
+    var captureClockMs: Int64? { get }
 }
+public extension LiveControlFrameSource {
+    func warmUp(cropRect: CGRect, maxWidth: Int) async {}
+    var latestFrameSeq: UInt64 { 0 }
+    var captureClockMs: Int64? { nil }
+}
+public enum LiveControlWindowHit: Sendable, Equatable { case window(LiveControlWindowInfo), blockedVault, none }
 public protocol LiveControlWindowResolver: Sendable {
     func activeWindow() -> LiveControlWindowInfo?; func window(id: Int) -> LiveControlWindowInfo?
     func displayBounds(containing rect: CGRect?) -> CGRect; func currentGeomGen() -> Int
+    func displayID(containing rect: CGRect?) -> UInt32
+    func windowAt(point: CGPoint) -> LiveControlWindowHit
+    func visibleWindows() -> [LiveControlWindowInfo]
+}
+public extension LiveControlWindowResolver {
+    func visibleWindows() -> [LiveControlWindowInfo] { activeWindow().map { [$0] } ?? [] }
+    func windowAt(point: CGPoint) -> LiveControlWindowHit {
+        guard let w = activeWindow(), w.bounds.contains(point) else { return .none }
+        if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: w.bundleID, appName: w.appName) { return .blockedVault }
+        return w.isExcluded ? .none : .window(w)
+    }
+    func displayID(containing rect: CGRect?) -> UInt32 { LiveControlMacAdapters.captureDisplay(containing: rect).id }
 }
 public protocol LiveControlAXSnapper: Sendable { func elementAt(point: CGPoint, timeoutMs: Int) -> LiveControlAXCandidate? }
 public protocol LiveControlInputSink: Sendable {
@@ -97,6 +125,18 @@ public protocol LiveControlInputSink: Sendable {
     func typeText(window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool, shouldContinue: @escaping () -> String?) throws
     func pressKey(window: LiveControlWindowInfo, combo: String, shouldContinue: @escaping () -> String?) throws
     func openApp(_ nameOrBundle: String) throws; func openURL(_ url: URL) throws
+    func openApp(_ nameOrBundle: String, shouldContinue: @escaping () -> String?) throws
+    func openURL(_ url: URL, shouldContinue: @escaping () -> String?) throws
+}
+public extension LiveControlInputSink {
+    func openApp(_ nameOrBundle: String, shouldContinue: @escaping () -> String?) throws {
+        if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+        try openApp(nameOrBundle)
+    }
+    func openURL(_ url: URL, shouldContinue: @escaping () -> String?) throws {
+        if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+        try openURL(url)
+    }
 }
 public protocol LiveControlCursorSink: Sendable {
     func glide(to point: CGPoint, kind: ActionOverlayKind, window: LiveControlWindowInfo?)
@@ -114,31 +154,44 @@ public extension LiveControlCursorSink {
 }
 public protocol LiveControlClock: Sendable { func nowMs() -> Int64; func sleep(ms: Int) async }
 public final class LiveControlExecutor: @unchecked Sendable {
-    private struct ObservedFrame { let frameSeq: UInt64; let geomGen: Int; let resolverGeomGen: Int; let activeWindow: LiveControlWindowInfo? }
-    private struct GeomKey: Equatable { let resolverGen: Int; let displayID: UInt32; let x: Int; let y: Int; let w: Int; let h: Int }
+    private struct ObservedFrame {
+        let frameSeq: UInt64, geomGen: Int, resolverGeomGen: Int, displayID: UInt32
+        let activeWindow: LiveControlWindowInfo?, cropRect: CGRect, visibleWindows: [LiveControlWindowInfo]
+    }
+    private struct GeomKey: Equatable {
+        let resolverGen: Int, displayID: UInt32, x: Int, y: Int, w: Int, h: Int
+        let winID: Int?, winPID: pid_t?, wx: Int, wy: Int, ww: Int, wh: Int
+    }
     private static let idempotencyCapacity = 64, snapRadiusPt: CGFloat = 12, highResWidthPt: CGFloat = 1600, maxDrift: CGFloat = 0.25
     private let frameSource: LiveControlFrameSource, windowResolver: LiveControlWindowResolver, axSnapper: LiveControlAXSnapper
     private let inputSink: LiveControlInputSink, cursorSink: LiveControlCursorSink, clock: LiveControlClock
     private let isScreenLocked: @Sendable () -> Bool
     private let isSecureInput: @Sendable () -> Bool, isLeaseValid: @Sendable () -> Bool, defaultCrop: String, defaultMaxWidth: Int, defaultQuality: Double
+    private let axMode: LiveControlAXMode, axDiff: LiveControlAXDiff?
     private let stateLock = NSLock()
+    private var _acting = false
     private var _userTakenOver = false, _stopped = false, ring: [String] = [], ringHead = 0, ringSet: Set<String> = []
+    private enum WarmUpState { case idle, warmed([LiveControlWindowInfo]), consumed }
+    private var warmUpState: WarmUpState = .idle
     private var lastObserved: ObservedFrame?, lastGeomKey: GeomKey?, effectiveGeomGen = 0
     public init(
         frameSource: LiveControlFrameSource, windowResolver: LiveControlWindowResolver, axSnapper: LiveControlAXSnapper,
         inputSink: LiveControlInputSink, cursorSink: LiveControlCursorSink, clock: LiveControlClock = LiveControlMonotonicClock(),
         isSecureInput: @escaping @Sendable () -> Bool = { false }, isLeaseValid: @escaping @Sendable () -> Bool = { true },
         isScreenLocked: @escaping @Sendable () -> Bool = LiveControlMacAdapters.defaultIsScreenLocked,
-        defaultCrop: String = "active_window", defaultMaxWidth: Int = 1280, defaultQuality: Double = 0.75
+        defaultCrop: String = "active_window", defaultMaxWidth: Int = 1280, defaultQuality: Double = 0.75,
+        axMode: LiveControlAXMode = .off, axDiff: LiveControlAXDiff? = nil
     ) {
         self.frameSource = frameSource; self.windowResolver = windowResolver; self.axSnapper = axSnapper; self.inputSink = inputSink
         self.cursorSink = cursorSink; self.clock = clock; self.isSecureInput = isSecureInput; self.isLeaseValid = isLeaseValid
         self.isScreenLocked = isScreenLocked
         self.defaultCrop = defaultCrop; self.defaultMaxWidth = defaultMaxWidth; self.defaultQuality = defaultQuality
+        self.axMode = axMode; self.axDiff = axDiff
     }
+    public var isActing: Bool { stateLock.withLock { _acting } }
     public var isUserTakenOver: Bool { stateLock.withLock { _userTakenOver } }
-    public func triggerUserTakeover() { stateLock.withLock { _userTakenOver = true }; frameSource.stopCapture(); cursorSink.reset() }
-    public func stop() { stateLock.withLock { _stopped = true }; frameSource.stopCapture(); cursorSink.reset() }
+    public func triggerUserTakeover() { stateLock.withLock { _userTakenOver = true; warmUpState = .consumed }; axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
+    public func stop() { stateLock.withLock { _stopped = true; warmUpState = .consumed }; axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
     public static func computeCropRect(request: LiveControlFrameRequest, activeWindow: LiveControlWindowInfo?, displayBounds: CGRect) -> CGRect {
         if let z = request.zoomRect, z.width > 0, z.height > 0 { let c = displayBounds.isEmpty ? z : z.intersection(displayBounds); return c.isNull || c.isEmpty ? z : c }
         if request.crop == "active_window", let w = activeWindow, w.bounds.width > 0, w.bounds.height > 0, displayBounds.width > highResWidthPt {
@@ -146,23 +199,89 @@ public final class LiveControlExecutor: @unchecked Sendable {
         }
         return displayBounds
     }
+    private func visibleWindows(including activeWin: LiveControlWindowInfo?) -> [LiveControlWindowInfo] {
+        var visibleWindows = windowResolver.visibleWindows()
+        if let activeWin, !activeWin.isExcluded, !visibleWindows.contains(where: { $0.windowID == activeWin.windowID }) { visibleWindows.append(activeWin) }
+        return visibleWindows
+    }
+    public func warmUp() async {
+        guard checkPreconditions() == nil else { return }
+        let win = windowResolver.activeWindow(), display = windowResolver.displayBounds(containing: win?.bounds)
+        let request = LiveControlFrameRequest(crop: defaultCrop, maxWidth: defaultMaxWidth, quality: defaultQuality)
+        let initialWindows = visibleWindows(including: win)
+        guard stateLock.withLock({
+            guard !_stopped, !_userTakenOver, lastObserved == nil, case .idle = warmUpState else { return false }
+            warmUpState = .warmed(initialWindows)
+            return true
+        }) else { return }
+        if let win, !win.isExcluded { axDiff?.prewarm(pid: win.pid) }
+        await frameSource.warmUp(cropRect: Self.computeCropRect(request: request, activeWindow: win, displayBounds: display), maxWidth: request.maxWidth)
+        if visibleWindows(including: windowResolver.activeWindow()) != initialWindows {
+            stateLock.withLock {
+                if case .warmed = warmUpState { warmUpState = .consumed }
+            }
+        }
+    }
     public func requestFrame(_ request: LiveControlFrameRequest) async -> LiveControlFrameResult {
-        if let blocked = checkPreconditions() { return .rejected(reason: blocked) }
-        let activeWin = windowResolver.activeWindow(), display = windowResolver.displayBounds(containing: activeWin?.bounds)
-        let cropRect = Self.computeCropRect(request: request, activeWindow: activeWin, displayBounds: display)
+        if let blocked = checkPreconditions() { axDiff?.reset(); return .rejected(reason: blocked) }
+        func resolveWindows() -> (LiveControlWindowInfo?, CGRect, [LiveControlWindowInfo]) {
+            let win = windowResolver.activeWindow(), display = windowResolver.displayBounds(containing: win?.bounds)
+            return (win, Self.computeCropRect(request: request, activeWindow: win, displayBounds: display), self.visibleWindows(including: win))
+        }
+        var (activeWin, cropRect, visibleWindows) = resolveWindows()
+        // Even a failed capture can start the stream. Only the first request can use the warmup window list.
+        let needsFreshFrame = stateLock.withLock {
+            let warmed: [LiveControlWindowInfo]?
+            if case let .warmed(windows) = warmUpState { warmed = windows } else { warmed = nil }
+            warmUpState = .consumed
+            return (lastObserved?.visibleWindows ?? warmed) != visibleWindows
+        }
+        var minCaptureTsMs = request.minCaptureTsMs
+        if needsFreshFrame, let now = frameSource.captureClockMs {
+            minCaptureTsMs = max(minCaptureTsMs ?? 0, now + 1)
+        }
+        func beginScan() -> LiveControlAXDiff.PendingScan? { axMode == .off ? nil : axDiff?.beginScan(window: activeWin, cropRect: cropRect) }
+        var axScan = request.idleGraceMs > 0 ? nil : beginScan()
+        func capture(minSeq: UInt64?, minTs: Int64?, timeout: Int, grace: Int) async throws -> LiveControlFrame {
+            let frame = try await frameSource.captureFrame(cropRect: cropRect, maxWidth: request.maxWidth, quality: request.quality,
+                minFrameSeq: minSeq, minCaptureTsMs: minTs, timeoutMs: timeout, idleGraceMs: grace)
+            if let reason = checkPreconditions() { axDiff?.reset(); throw LiveControlRejectedError(reason) }
+            return frame
+        }
         do {
-            var f = try await frameSource.captureFrame(cropRect: cropRect, maxWidth: request.maxWidth, quality: request.quality,
-                minFrameSeq: request.minFrameSeq, minCaptureTsMs: request.minCaptureTsMs, timeoutMs: request.waitTimeoutMs)
-            if let blocked = checkPreconditions() { return .rejected(reason: blocked) }
-            let rGen = windowResolver.currentGeomGen(), o = f.cropOriginPt, sz = f.cropSizePt
-            let key = GeomKey(resolverGen: rGen, displayID: f.displayID, x: Int(o.x.rounded()), y: Int(o.y.rounded()), w: Int(sz.width.rounded()), h: Int(sz.height.rounded()))
+            var requestedCrop = cropRect
+            var f = try await capture(minSeq: request.minFrameSeq, minTs: minCaptureTsMs, timeout: request.waitTimeoutMs, grace: request.idleGraceMs)
+            if request.idleGraceMs > 0 {
+                (activeWin, cropRect, visibleWindows) = resolveWindows()
+                if cropRect != requestedCrop {
+                    requestedCrop = cropRect
+                    f = try await capture(minSeq: f.frameSeq + 1, minTs: max(minCaptureTsMs ?? 0, f.captureTsMs), timeout: max(80, request.waitTimeoutMs), grace: 0)
+                    (activeWin, cropRect, visibleWindows) = resolveWindows()
+                    guard cropRect == requestedCrop else { throw LiveControlRejectedError("capture_failed") }
+                }
+                axScan = beginScan()
+            }
+            let rGen = windowResolver.currentGeomGen(), o = f.cropOriginPt, sz = f.cropSizePt, wb = activeWin?.bounds ?? .zero
+            let key = GeomKey(
+                resolverGen: rGen, displayID: f.displayID, x: Int(o.x.rounded()), y: Int(o.y.rounded()), w: Int(sz.width.rounded()), h: Int(sz.height.rounded()),
+                winID: activeWin?.windowID, winPID: activeWin?.pid, wx: Int(wb.minX.rounded()), wy: Int(wb.minY.rounded()), ww: Int(wb.width.rounded()), wh: Int(wb.height.rounded())
+            )
             f.geomGen = stateLock.withLock {
                 if effectiveGeomGen == 0 || lastGeomKey != key { effectiveGeomGen += 1; lastGeomKey = key }
-                lastObserved = ObservedFrame(frameSeq: f.frameSeq, geomGen: effectiveGeomGen, resolverGeomGen: rGen, activeWindow: activeWin)
                 return effectiveGeomGen
             }
+            f.ax = axScan?.collect(waitUpToMs: 35, mode: axMode, geomGen: f.geomGen, zoomRect: request.zoomRect, frameSeq: f.frameSeq, axBaseSeq: request.axBaseSeq)
+            if axScan?.waitedForScan == true, let blocked = checkPreconditions() { axScan?.cancel(); axDiff?.reset(); return .rejected(reason: blocked) }
+            let observed = ObservedFrame(frameSeq: f.frameSeq, geomGen: f.geomGen, resolverGeomGen: rGen, displayID: f.displayID,
+                                         activeWindow: activeWin, cropRect: CGRect(origin: o, size: sz), visibleWindows: visibleWindows)
+            guard stateLock.withLock({
+                guard !_stopped && !_userTakenOver else { return false }
+                lastObserved = observed
+                return true
+            }) else { return .rejected(reason: "user_takeover") }
             f.activeWindow = activeWin; f.cursorPt = cursorSink.currentPoint(); return .frame(f)
-        } catch let rej as LiveControlRejectedError { return .rejected(reason: rej.reason) } catch { return .rejected(reason: "capture_failed") }
+        } catch let rej as LiveControlRejectedError { axScan?.cancel(); return .rejected(reason: rej.reason) }
+        catch { axScan?.cancel(); return .rejected(reason: "capture_failed") }
     }
     public func execute(act: LiveControlActionRequest) async -> LiveControlActionReceipt {
         let startTs = clock.nowMs()
@@ -172,86 +291,132 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 postActionTsMs: o == .posted ? (p ?? clock.nowMs()) : nil, elapsedMs: max(0, clock.nowMs() - startTs), nextFrame: nf
             )
         }
-        if let blocked = checkPreconditions() { return finish(.rejected, blocked) }
+        if let blocked = checkPreconditions() { axDiff?.reset(); return finish(.rejected, blocked) }
         guard recordActionID(act.actionID) else { return finish(.rejected, "duplicate_action_id") }
         let obs = stateLock.withLock { lastObserved }
         if act.action.isWindowScoped, act.expectedFrameSeq == nil { return finish(.rejected, "stale_target") }
         if let expSeq = act.expectedFrameSeq, obs?.frameSeq != expSeq { return finish(.rejected, "stale_target") }
         if act.action.isWindowScoped, act.expectedGeomGen == nil { return finish(.rejected, "geom_changed") }
         if let expGen = act.expectedGeomGen, obs == nil || obs!.geomGen != expGen || windowResolver.currentGeomGen() != obs!.resolverGeomGen { return finish(.rejected, "geom_changed") }
-        var delta = CGPoint.zero; var targetWin: LiveControlWindowInfo?
-        if let obsWin = obs?.activeWindow, (act.anchorWindowID == nil || act.anchorWindowID == obsWin.windowID),
-           let w = windowResolver.window(id: obsWin.windowID), w.pid == obsWin.pid, w.bounds.width > 0, w.bounds.height > 0 {
-            let orig = act.anchorWindowBounds ?? obsWin.bounds
-            if orig.width > 0, orig.height > 0, abs(w.bounds.width - orig.width) / orig.width <= Self.maxDrift, abs(w.bounds.height - orig.height) / orig.height <= Self.maxDrift {
-                delta = CGPoint(x: w.bounds.minX - orig.minX, y: w.bounds.minY - orig.minY); targetWin = w
+        if act.action.isWindowScoped, let anchor = act.anchorWindowID, anchor != obs?.activeWindow?.windowID { return finish(.rejected, "stale_target") }
+        func currentTarget(_ seen: LiveControlWindowInfo, anchorBounds: CGRect? = nil) throws -> (LiveControlWindowInfo, CGPoint) {
+            guard let win = windowResolver.window(id: seen.windowID), win.pid == seen.pid, !win.isExcluded, !win.bounds.isEmpty else {
+                throw LiveControlRejectedError("stale_target")
             }
+            if let display = obs?.displayID, display != 0, windowResolver.displayID(containing: win.bounds) != display { throw LiveControlRejectedError("geom_changed") }
+            let orig = anchorBounds ?? seen.bounds
+            guard orig.width > 0, orig.height > 0, abs(win.bounds.width - orig.width) / orig.width <= Self.maxDrift,
+                  abs(win.bounds.height - orig.height) / orig.height <= Self.maxDrift else { throw LiveControlRejectedError("stale_target") }
+            return (win, CGPoint(x: win.bounds.minX - orig.minX, y: win.bounds.minY - orig.minY))
         }
-        func verify(_ pt: CGPoint) throws -> (LiveControlWindowInfo, CGPoint) {
-            guard let win = targetWin, win.bounds.insetBy(dx: -Self.snapRadiusPt, dy: -Self.snapRadiusPt).contains(pt) else { throw LiveControlRejectedError("stale_target") }
-            return (win, pt)
+        func keyboardTarget() throws -> LiveControlWindowInfo {
+            guard let anchor = obs?.activeWindow else { throw LiveControlRejectedError("stale_target") }
+            return try currentTarget(anchor, anchorBounds: act.anchorWindowBounds).0
         }
         let guardFn: () -> String? = { [weak self] in self?.checkPreconditions() }; var snapped: LiveControlSnappedAX?
+        func verify(_ point: CGPoint, in win: LiveControlWindowInfo) throws {
+            guard win.bounds.insetBy(dx: -Self.snapRadiusPt, dy: -Self.snapRadiusPt).contains(point) else { throw LiveControlRejectedError("stale_target") }
+        }
+        func canTarget(_ hit: LiveControlWindowHit, in win: LiveControlWindowInfo) throws -> Bool {
+            switch hit {
+            case .blockedVault: throw LiveControlRejectedError("permission_denied")
+            case let .window(hit): return hit.windowID == win.windowID && hit.pid == win.pid
+            case .none: return true
+            }
+        }
+        func targetAt(_ raw: CGPoint, snap: Bool = false) throws -> (LiveControlWindowInfo, CGPoint) {
+            if windowResolver.windowAt(point: raw) == .blockedVault { throw LiveControlRejectedError("permission_denied") }
+            guard let obs, let seen = obs.visibleWindows.first(where: { $0.bounds.contains(raw) }) ?? obs.activeWindow else {
+                throw LiveControlRejectedError("stale_target")
+            }
+            let win: LiveControlWindowInfo, delta: CGPoint
+            if let anchor = obs.activeWindow, seen.windowID == anchor.windowID {
+                (win, delta) = try currentTarget(anchor, anchorBounds: act.anchorWindowBounds)
+            } else {
+                guard !obs.cropRect.isEmpty, obs.cropRect.contains(raw) else { throw LiveControlRejectedError("stale_target") }
+                (win, delta) = try currentTarget(seen)
+            }
+            let point = CGPoint(x: raw.x + delta.x, y: raw.y + delta.y)
+            guard try canTarget(windowResolver.windowAt(point: point), in: win) else { throw LiveControlRejectedError("stale_target") }
+            try verify(point, in: win)
+            if snap, let candidate = resolveAXSnap(at: point, windowID: win.windowID), try (candidate.pt == point || canTarget(windowResolver.windowAt(point: candidate.pt), in: win)) {
+                try verify(candidate.pt, in: win)
+                snapped = candidate
+                return (win, candidate.pt)
+            }
+            return (win, point)
+        }
+        var movedPt: CGPoint?
         do {
-            var movedPt: CGPoint?
+            stateLock.withLock { _acting = true }
+            defer { stateLock.withLock { _acting = false } }
             switch act.action {
             case let .click(x, y, button, clicks):
-                let (pt, snap) = resolveAXSnap(at: CGPoint(x: x + delta.x, y: y + delta.y), windowID: targetWin?.windowID)
-                snapped = snap; let (win, checked) = try verify(pt)
+                let raw = CGPoint(x: x, y: y)
+                let (win, checked) = try targetAt(raw, snap: true)
                 movedPt = checked
                 cursorSink.glide(to: checked, kind: .click(button: button, clicks: clicks), window: win)
                 try inputSink.click(window: win, point: checked, button: button, clicks: clicks, shouldContinue: guardFn)
             case let .drag(x, y, x2, y2):
-                let (win, from) = try verify(CGPoint(x: x + delta.x, y: y + delta.y)); let to = CGPoint(x: x2 + delta.x, y: y2 + delta.y)
+                let (win, from) = try targetAt(CGPoint(x: x, y: y))
+                let to = CGPoint(x: x2 + from.x - x, y: y2 + from.y - y)
+                if windowResolver.windowAt(point: to) == .blockedVault { return finish(.rejected, "permission_denied") }
                 movedPt = to
                 cursorSink.drag(from: from, to: to, window: win)
                 try inputSink.drag(window: win, from: from, to: to, shouldContinue: guardFn)
             case let .scroll(x, y, dx, dy):
-                let (win, pt) = try verify(CGPoint(x: x + delta.x, y: y + delta.y))
+                let (win, pt) = try targetAt(CGPoint(x: x, y: y))
                 movedPt = pt
                 let dir = abs(dy) >= abs(dx) ? (dy < 0 ? "up" : "down") : (dx < 0 ? "left" : "right")
                 cursorSink.glide(to: pt, kind: .scroll(direction: dir), window: win)
                 try inputSink.scroll(window: win, point: pt, dx: dx, dy: dy, shouldContinue: guardFn)
             case let .type(x, y, text, submit):
-                guard let win = targetWin else { return finish(.rejected, "stale_target") }
-                var resolvedPt: CGPoint?
+                let win: LiveControlWindowInfo
                 if let x, let y {
-                    let (pt, snap) = resolveAXSnap(at: CGPoint(x: x + delta.x, y: y + delta.y), windowID: win.windowID)
-                    snapped = snap; _ = try verify(pt); resolvedPt = pt; movedPt = pt
-                    cursorSink.glide(to: pt, kind: .click(button: .left, clicks: 1), window: win)
+                    (win, movedPt) = try targetAt(CGPoint(x: x, y: y), snap: true)
+                    if let movedPt { cursorSink.glide(to: movedPt, kind: .click(button: .left, clicks: 1), window: win) }
+                } else {
+                    win = try keyboardTarget()
                 }
-                try inputSink.typeText(window: win, point: resolvedPt, text: text, submit: submit, shouldContinue: guardFn)
+                try inputSink.typeText(window: win, point: movedPt, text: text, submit: submit, shouldContinue: guardFn)
             case let .key(combo):
-                guard let win = targetWin else { return finish(.rejected, "stale_target") }
+                let win = try keyboardTarget()
                 guard !combo.isEmpty else { return finish(.rejected, "unsupported_action") }
                 try inputSink.pressKey(window: win, combo: combo, shouldContinue: guardFn)
             case let .openApp(appName):
-                guard !appName.isEmpty else { return finish(.rejected, "unsupported_action") }; try inputSink.openApp(appName)
+                let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return finish(.rejected, "unsupported_action") }
+                let stripped = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+                if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: trimmed, appName: stripped) { return finish(.rejected, "permission_denied") }
+                try inputSink.openApp(trimmed, shouldContinue: guardFn)
             case let .openURL(raw):
                 guard let u = URL(string: raw), let s = u.scheme?.lowercased(), (s == "http" || s == "https"), u.host?.isEmpty == false else { return finish(.rejected, "unsupported_action") }
-                try inputSink.openURL(u)
+                try inputSink.openURL(u, shouldContinue: guardFn)
             case let .wait(ms): await clock.sleep(ms: min(2000, max(0, ms)))
             case let .invalid(reason): return finish(.rejected, reason)
             }
-            let postTs = clock.nowMs(); var piggyback: LiveControlFrame?
-            if let afterMs = act.returnFrameAfterMs, checkPreconditions() == nil {
-                let d = min(300, max(0, afterMs)); if d > 0 { await clock.sleep(ms: d) }
-                if checkPreconditions() == nil, case let .frame(f) = await requestFrame(LiveControlFrameRequest(
-                    crop: defaultCrop, maxWidth: defaultMaxWidth, quality: defaultQuality,
-                    minFrameSeq: (stateLock.withLock { lastObserved?.frameSeq ?? 0 }) + 1, minCaptureTsMs: postTs, waitTimeoutMs: 120
-                )) { piggyback = f }
-            }
-            return finish(.posted, nil, snapped, movedPt, postTs, piggyback)
         } catch let rej as LiveControlRejectedError { return finish(.rejected, rej.reason, snapped) }
         catch let part as LiveControlPartialExecutionError { return finish(.unknown, part.reason, snapped) }
         catch { return finish(.unknown, "transport_error", snapped) }
+        let postTs = frameSource.captureClockMs ?? clock.nowMs()
+        var piggyback: LiveControlFrame?
+        if let afterMs = act.returnFrameAfterMs, checkPreconditions() == nil {
+            let delay = min(300, max(0, afterMs))
+            if case let .frame(frame) = await requestFrame(LiveControlFrameRequest(
+                crop: defaultCrop, maxWidth: defaultMaxWidth, quality: defaultQuality,
+                minFrameSeq: max(stateLock.withLock { lastObserved?.frameSeq ?? 0 }, frameSource.latestFrameSeq) + 1, minCaptureTsMs: postTs,
+                waitTimeoutMs: max(220, delay + 140), axBaseSeq: act.axBaseSeq, idleGraceMs: delay
+            )) { piggyback = frame }
+        }
+        return finish(.posted, nil, snapped, movedPt, postTs, piggyback)
     }
+    private func isStoppedOrTakenOver() -> Bool { stateLock.withLock { _userTakenOver || _stopped } }
     private func checkPreconditions() -> String? {
-        let (t, s) = stateLock.withLock { (_userTakenOver, _stopped) }
-        if t || s { return "user_takeover" }
+        if isStoppedOrTakenOver() { return "user_takeover" }
         if !isLeaseValid() { return "lease_lost" }
         if isScreenLocked() { return "screen_locked" }
-        return isSecureInput() ? "secure_input" : nil
+        if isSecureInput() { return "secure_input" }
+        return isStoppedOrTakenOver() ? "user_takeover" : nil
     }
     private func recordActionID(_ id: String) -> Bool {
         guard !id.isEmpty else { return true }
@@ -261,10 +426,10 @@ public final class LiveControlExecutor: @unchecked Sendable {
             ringSet.insert(id); return true
         }
     }
-    private func resolveAXSnap(at pt: CGPoint, windowID: Int?) -> (CGPoint, LiveControlSnappedAX?) {
-        guard let wid = windowID, let c = axSnapper.elementAt(point: pt, timeoutMs: 30), c.interactive, !c.ambiguous, let cwid = c.windowID, cwid == wid else { return (pt, nil) }
-        let target = c.center; guard hypot(target.x - pt.x, target.y - pt.y) <= Self.snapRadiusPt else { return (pt, nil) }
-        return (target, LiveControlSnappedAX(role: c.role, label: c.label, pt: target))
+    private func resolveAXSnap(at pt: CGPoint, windowID: Int) -> LiveControlSnappedAX? {
+        guard let c = axSnapper.elementAt(point: pt, timeoutMs: 30), c.interactive, !c.ambiguous, c.windowID == windowID else { return nil }
+        let target = c.center; guard hypot(target.x - pt.x, target.y - pt.y) <= Self.snapRadiusPt else { return nil }
+        return LiveControlSnappedAX(role: c.role, label: c.label, pt: target)
     }
 }
 public struct LiveControlMonotonicClock: LiveControlClock {
@@ -277,15 +442,20 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
     private static let roles: Set<String> = [
         "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXMenuItem", "AXTab", "AXSlider", "AXDisclosureTriangle",
     ]
+    internal struct DisplayGeometry: Equatable, Sendable {
+        let id: CGDirectDisplayID, bounds: CGRect, pixelWidth: Int, pixelHeight: Int
+    }
     private let geomLock = NSLock(); private var lastGeomFingerprint: Int?; private var geomGen = 1
+    internal var displayProvider: @Sendable () -> [DisplayGeometry] = LiveControlMacAdapters.activeDisplays
     private let cursorOwnerID = UUID()
     private let cursorLock = NSLock(); private var cursorGeneration: UInt64 = 0; private var cursorStopped = false
     @MainActor internal var isVirtualDesktopCursorActive: (@MainActor () -> Bool)?
     public init() {}
-    private final class CommitTracker { var posted = false }
-    private func mouse(_ w: LiveControlWindowInfo, _ shouldContinue: @escaping () -> String?, _ tracker: CommitTracker) -> BackgroundMouseDispatcher {
-        var d = BackgroundMouseDispatcher(targetPID: w.pid, windowNumber: w.windowID, windowLayer: 0, windowFrame: w.bounds, modifierFlags: [])
+    final class CommitTracker { var posted = false }
+    func mouse(_ w: LiveControlWindowInfo, _ shouldContinue: @escaping () -> String?, _ tracker: CommitTracker) -> BackgroundMouseDispatcher {
+        var d = BackgroundMouseDispatcher(targetPID: w.pid, windowNumber: w.windowID, windowLayer: w.windowLayer, windowFrame: w.bounds, modifierFlags: [])
         d.skipPrimerWhenFrontmostFocused = true
+        if w.windowLayer > 0 { d.isFrontmostFocused = { true } }
         d.onPost = { tracker.posted = true }
         d.interruption = { guard let r = shouldContinue() else { return nil }; return tracker.posted ? (LiveControlPartialExecutionError(r) as Error) : LiveControlRejectedError(r) }
         return d
@@ -300,8 +470,9 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         catch let e as LiveControlPartialExecutionError { try? h.release(at: lf); throw e } catch { try? h.release(at: lt); throw error }
     }
     public func scroll(window: LiveControlWindowInfo, point: CGPoint, dx: Int32, dy: Int32, shouldContinue: @escaping () -> String?) throws {
-        if let reason = shouldContinue() { throw LiveControlRejectedError(reason) }
-        RemoteWindowInput(pid: window.pid, windowNumber: window.windowID, windowFrame: window.bounds, flags: []).postScroll(at: point, dx: -dx, dy: -dy)
+        try mouse(window, shouldContinue, CommitTracker()).scroll(
+            at: translatedWindowLocalPoint(screenPoint: point, windowFrame: window.bounds), dx: -dx, dy: -dy
+        )
     }
     public func typeText(window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool, shouldContinue: @escaping () -> String?) throws {
         let tr = CommitTracker(); func abort(_ r: String) -> Error { tr.posted ? LiveControlPartialExecutionError(r) : LiveControlRejectedError(r) }
@@ -318,14 +489,48 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
     public func pressKey(window: LiveControlWindowInfo, combo: String, shouldContinue: @escaping () -> String?) throws {
         try BackgroundKeyboardDispatcher(targetPID: window.pid).press(keyCombination: combo, shouldContinue: shouldContinue)
     }
-    public func openApp(_ name: String) throws {
-        let ws = NSWorkspace.shared; let l = name.lowercased()
-        if let url = ws.urlForApplication(withBundleIdentifier: name) { ws.openApplication(at: url, configuration: .init()); return }
-        if let app = ws.runningApplications.first(where: { $0.localizedName?.lowercased() == l || $0.bundleIdentifier?.lowercased() == l }) { app.activate(options: []); return }
-        let p = "/Applications/\(name).app"; guard FileManager.default.fileExists(atPath: p) else { throw LiveControlRejectedError("stale_target") }
-        ws.openApplication(at: URL(fileURLWithPath: p), configuration: .init())
+    private static let appAliases = [
+        "微信": "WeChat", "访达": "Finder", "备忘录": "Notes", "日历": "Calendar", "终端": "Terminal",
+        "浏览器": "Google Chrome", "谷歌浏览器": "Google Chrome", "chrome": "Google Chrome", "飞书": "Lark", "钉钉": "DingTalk",
+        "企业微信": "WeCom", "邮件": "Mail", "信息": "Messages", "短信": "Messages", "音乐": "Music", "照片": "Photos",
+        "计算器": "Calculator", "预览": "Preview", "提醒事项": "Reminders", "地图": "Maps", "活动监视器": "Activity Monitor",
+        "vscode": "Visual Studio Code", "vs code": "Visual Studio Code", "系统设置": "System Settings", "设置": "System Settings",
+    ]
+    public func openApp(_ name: String) throws { try openApp(name, shouldContinue: { nil }) }
+    public func openApp(_ name: String, shouldContinue: @escaping () -> String?) throws {
+        let ws = NSWorkspace.shared, trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let basename = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+        let canonical = Self.appAliases[basename.lowercased()] ?? basename
+        func checkVault(_ bundleID: String?, _ appName: String?) throws {
+            if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: bundleID, appName: appName) { throw LiveControlRejectedError("permission_denied") }
+        }
+        try checkVault(trimmed, canonical)
+        func open(_ url: URL) throws {
+            try checkVault(Bundle(url: url)?.bundleIdentifier, url.deletingPathExtension().lastPathComponent)
+            if let reason = shouldContinue() { throw LiveControlRejectedError(reason) }
+            ws.openApplication(at: url, configuration: .init())
+        }
+        if let url = ws.urlForApplication(withBundleIdentifier: trimmed) { try open(url); return }
+        let key = canonical.lowercased()
+        if let app = ws.runningApplications.first(where: { $0.localizedName?.lowercased() == key || $0.bundleIdentifier?.lowercased() == key }) {
+            try checkVault(app.bundleIdentifier, app.localizedName)
+            if let reason = shouldContinue() { throw LiveControlRejectedError(reason) }
+            app.activate(options: []); return
+        }
+        let fm = FileManager.default
+        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path] {
+            if let file = (try? fm.contentsOfDirectory(atPath: dir))?.first(where: { $0.lowercased() == key + ".app" }) {
+                try open(URL(fileURLWithPath: dir).appendingPathComponent(file)); return
+            }
+        }
+        if key == "finder" { try open(URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")); return }
+        throw LiveControlRejectedError("stale_target")
     }
-    public func openURL(_ url: URL) throws { guard NSWorkspace.shared.open(url) else { throw LiveControlRejectedError("unsupported_action") } }
+    public func openURL(_ url: URL) throws { try openURL(url, shouldContinue: { nil }) }
+    public func openURL(_ url: URL, shouldContinue: @escaping () -> String?) throws {
+        if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+        guard NSWorkspace.shared.open(url) else { throw LiveControlRejectedError("unsupported_action") }
+    }
     public static func isSessionLocked(_ session: [String: Any]?) -> Bool {
         guard let session else { return true }
         return (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true
@@ -339,22 +544,50 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
     static func resolveActiveWindow(frontmostPID: pid_t, frontmostBundleID: String?, frontmostName: String?, windows: [LiveControlWindowInfo]) -> LiveControlWindowInfo? {
         guard !LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: frontmostBundleID, appName: frontmostName) else { return nil }
         let skipOwn = LiveControlPrivacyPolicy.shouldExclude(bundleID: frontmostBundleID, appName: frontmostName)
-        return windows.first { (skipOwn || $0.pid == frontmostPID) && !$0.isExcluded }
+        return windows.first { $0.windowLayer == 0 && (skipOwn || $0.pid == frontmostPID) && !$0.isExcluded }
     }
     public func activeWindow() -> LiveControlWindowInfo? {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        return Self.resolveActiveWindow(frontmostPID: app.processIdentifier, frontmostBundleID: app.bundleIdentifier, frontmostName: app.localizedName, windows: Self.listWindows())
+        return Self.resolveActiveWindow(frontmostPID: app.processIdentifier, frontmostBundleID: app.bundleIdentifier, frontmostName: app.localizedName, windows: visibleWindows())
     }
     public func window(id: Int) -> LiveControlWindowInfo? {
         // A vault may have come to the front since the last observed frame.
         let app = NSWorkspace.shared.frontmostApplication
-        return Self.resolveWindow(id: id, frontmostBundleID: app?.bundleIdentifier, frontmostName: app?.localizedName, windows: Self.listWindows())
+        return Self.resolveWindow(id: id, frontmostBundleID: app?.bundleIdentifier, frontmostName: app?.localizedName, windows: visibleWindows())
     }
     static func resolveWindow(id: Int, frontmostBundleID: String?, frontmostName: String?, windows: [LiveControlWindowInfo]) -> LiveControlWindowInfo? {
         guard !LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: frontmostBundleID, appName: frontmostName) else { return nil }
         return windows.first { $0.windowID == id && !$0.isExcluded }
     }
+    typealias WindowRow = (info: LiveControlWindowInfo, alpha: Double, isInteractiveOverlay: Bool)
+    private static func isTargetable(_ row: WindowRow) -> Bool {
+        let layer = row.info.windowLayer, minSize: CGFloat = layer == 0 ? 40 : 12
+        return row.alpha > 0 && (layer == 0 || ((1...101).contains(layer) && row.isInteractiveOverlay))
+            && row.info.bounds.width >= minSize && row.info.bounds.height >= minSize && !row.info.isExcluded
+    }
+    public func visibleWindows() -> [LiveControlWindowInfo] {
+        Self.listWindows()?.filter(Self.isTargetable).map(\.info) ?? []
+    }
+    public func windowAt(point: CGPoint) -> LiveControlWindowHit {
+        let app = NSWorkspace.shared.frontmostApplication
+        return Self.resolveWindowAt(point: point, frontmostBundleID: app?.bundleIdentifier, frontmostName: app?.localizedName, windows: Self.listWindows())
+    }
+    static func resolveWindowAt(point: CGPoint, frontmostBundleID: String?, frontmostName: String?, windows: @autoclosure () -> [WindowRow]?) -> LiveControlWindowHit {
+        guard !LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: frontmostBundleID, appName: frontmostName), let windows = windows() else { return .blockedVault }
+        let atPoint = windows.lazy.filter { $0.alpha > 0 && $0.info.windowLayer >= 0 && $0.info.bounds.contains(point) }
+        if atPoint.contains(where: { LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: $0.info.bundleID, appName: $0.info.appName) }) { return .blockedVault }
+        return atPoint.first(where: Self.isTargetable).map { .window($0.info) } ?? .none
+    }
     public func displayBounds(containing rect: CGRect?) -> CGRect { Self.captureDisplay(containing: rect).frame }
+    public func displayID(containing rect: CGRect?) -> UInt32 {
+        if let rect, !rect.isEmpty {
+            let ds = displayProvider()
+            let area: (CGRect) -> CGFloat = { let i = $0.intersection(rect); return (i.isNull || i.isEmpty) ? 0 : i.width * i.height }
+            if let best = ds.max(by: { area($0.bounds) < area($1.bounds) }), area(best.bounds) > 0 { return best.id }
+            if let first = ds.first { return first.id }
+        }
+        return Self.captureDisplay(containing: rect).id
+    }
     package static func captureDisplay(containing rect: CGRect?) -> (id: CGDirectDisplayID, frame: CGRect) {
         let main = CGMainDisplayID()
         var count: UInt32 = 0, ids = [CGDirectDisplayID](repeating: 0, count: 16)
@@ -365,27 +598,36 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
             return a.width * a.height < b.width * b.height
         } ?? (main, CGDisplayBounds(main))
     }
-    public func currentGeomGen() -> Int {
-        var h = Hasher(); var count: UInt32 = 0; var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        if CGGetActiveDisplayList(16, &ids, &count) == .success {
-            for d in ids.prefix(Int(count)) {
-                let b = CGDisplayBounds(d); let m = CGDisplayCopyDisplayMode(d)
-                h.combine(d); h.combine(Int(b.minX)); h.combine(Int(b.minY)); h.combine(Int(b.width)); h.combine(Int(b.height)); h.combine(m?.pixelWidth ?? 0); h.combine(m?.pixelHeight ?? 0)
-            }
+    internal static func activeDisplays() -> [DisplayGeometry] {
+        var count: UInt32 = 0; var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).sorted().map { d in
+            let m = CGDisplayCopyDisplayMode(d)
+            return DisplayGeometry(id: d, bounds: CGDisplayBounds(d), pixelWidth: m?.pixelWidth ?? 0, pixelHeight: m?.pixelHeight ?? 0)
         }
-        for w in Self.listWindows() { h.combine(w.windowID); h.combine(Int(w.bounds.minX)); h.combine(Int(w.bounds.minY)); h.combine(Int(w.bounds.width)); h.combine(Int(w.bounds.height)) }
-        let fp = h.finalize(); return geomLock.withLock { if let prev = lastGeomFingerprint, prev != fp { geomGen += 1 }; lastGeomFingerprint = fp; return geomGen }
     }
-    private static func listWindows() -> [LiveControlWindowInfo] {
-        guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] else { return [] }
+    internal func currentGeomGen(displays: [DisplayGeometry]) -> Int {
+        var h = Hasher()
+        for d in displays.sorted(by: { $0.id < $1.id }) {
+            h.combine(d.id); h.combine(Int(d.bounds.minX)); h.combine(Int(d.bounds.minY))
+            h.combine(Int(d.bounds.width)); h.combine(Int(d.bounds.height)); h.combine(d.pixelWidth); h.combine(d.pixelHeight)
+        }
+        let fp = h.finalize()
+        return geomLock.withLock { if let prev = lastGeomFingerprint, prev != fp { geomGen += 1 }; lastGeomFingerprint = fp; return geomGen }
+    }
+    public func currentGeomGen() -> Int { currentGeomGen(displays: displayProvider()) }
+    private static func listWindows() -> [WindowRow]? {
+        guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] else { return nil }
         let apps = Dictionary(uniqueKeysWithValues: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) })
         return raw.compactMap { i in
-            guard (i[kCGWindowLayer] as? NSNumber)?.intValue == 0, let wid = (i[kCGWindowNumber] as? NSNumber)?.intValue, let pid = (i[kCGWindowOwnerPID] as? NSNumber)?.int32Value,
-                  let b = i[kCGWindowBounds], let rect = CGRect(dictionaryRepresentation: b as! CFDictionary), rect.width >= 40, rect.height >= 40 else { return nil }
+            guard let layer = (i[kCGWindowLayer] as? NSNumber)?.intValue, let wid = (i[kCGWindowNumber] as? NSNumber)?.intValue,
+                  let pid = (i[kCGWindowOwnerPID] as? NSNumber)?.int32Value, let b = i[kCGWindowBounds],
+                  let rect = CGRect(dictionaryRepresentation: b as! CFDictionary) else { return nil }
             let app = apps[pid]
             let name = (i[kCGWindowOwnerName] as? String) ?? app?.localizedName ?? ""
-            let window = LiveControlWindowInfo(windowID: wid, pid: pid, appName: name, bundleID: app?.bundleIdentifier ?? "", bounds: rect)
-            return window.isExcluded ? nil : window
+            let window = LiveControlWindowInfo(windowID: wid, pid: pid, appName: name, bundleID: app?.bundleIdentifier ?? "", bounds: rect, windowLayer: layer)
+            let alpha = (i[kCGWindowAlpha] as? NSNumber)?.doubleValue ?? 1
+            return (window, alpha, app?.activationPolicy == .regular)
         }
     }
     private static func axRectRole(_ el: AXUIElement) -> (String, CGRect)? {
@@ -437,6 +679,7 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         let ripple = VirtualDesktopClickRipple.shared
         let needsInitial = cursor.ownerToken != cursorOwnerID || cursor.visibleAXScreenPoint == nil
         cursor.onPoseApplied = nil
+        cursor.ownerToken = cursorOwnerID
         ripple.confinementAppKitBounds = nil
         cursor.confinementAppKitBounds = nil
         ripple.hideCursorBadge()
@@ -446,7 +689,6 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
                 cursor.hidePanel()
                 cursor.syncPose(toScreenPoint: initialCenter)
             }
-            cursor.ownerToken = cursorOwnerID
             cursor.setSuspended(false)
             if cursor.visibleAXScreenPoint == nil { cursor.showPanel() }
         } else if cursor.suspended {

@@ -37,13 +37,16 @@ struct MoreWire {
   // Pending LeaveTeam initiated from the UI: (workspace_id, org_name).
   mut leaving_ws : Option[(String, String)]
   mut sys : comma_app_state::SystemFilesFeed
-  mut keepalive : Option[comma_app_state::Keepalive]
-  // Pending Always-On mutation initiated from the UI: (workspace_id, task_id, "set" | "end", was_active).
-  mut keepalive_pending : Option[(String, String, String, Bool)]
+  // Pending Always-On mutations initiated from the UI, each settled by its own Task: (workspace_id, task_id,
+  // "set" | "end", was_active).
+  keepalive_pending : Array[(String, String, String, Bool)]
   // Workspace-level Always-On keepalive tracking.
   mut ws_keepalive_ver : Int
   mut ws_keepalive_for : String
-  mut keepalive_renew_seq : Int
+  // Each Task's count of SetKeepalive successes: a dialog open for one Task closes on its own Task's alone.
+  keepalive_renew_seq : Map[String, Int]
+  // Every SetKeepalive success: the workspace notice's while it names no Task.
+  mut keepalive_renew_all : Int
   mut ws_release_pending : Option[String]
   mut skills : (Array[comma_app_state::SkillRow], Bool)
   // Plugins' Skills tab and the skill page open, each as last told.
@@ -114,6 +117,11 @@ struct MoreWire {
   team_asked : Array[String]
   mut sys_open : String
   mut keepalive_for : String
+  // The Task last read, turned on or ended: the workspace's notice falls back to its lease until the workspace's
+  // read catches up (never the open Task's details: those are `keepalive_for`'s alone).
+  mut keepalive_last : String
+  // The Task open when the keepalive reads last looked (`open_conv`).
+  mut keepalive_conv : String
   mut models_read : Bool
   mut roster_for : String
   mut lost : comma_app_state::LostWorkspace
@@ -178,11 +186,11 @@ fn MoreWire::new() -> MoreWire {
     collab_pending: [],
     leaving_ws: None,
     sys: comma_app_state::system_files_none,
-    keepalive: None,
-    keepalive_pending: None,
+    keepalive_pending: [],
     ws_keepalive_ver: -1,
     ws_keepalive_for: "",
-    keepalive_renew_seq: 0,
+    keepalive_renew_seq: Map::new(),
+    keepalive_renew_all: 0,
     ws_release_pending: None,
     skills: ([], false),
     skill_catalog: ([], comma_app_state::SkillsStatus::SkillsLoading),
@@ -226,6 +234,8 @@ fn MoreWire::new() -> MoreWire {
     team_asked: [],
     sys_open: "",
     keepalive_for: "",
+    keepalive_last: "",
+    keepalive_conv: "",
     models_read: false,
     roster_for: "",
     lost: comma_app_state::LostWorkspace::Clear,
@@ -291,11 +301,11 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.forward_from = ("", "", "")
   self.leaving_ws = None
   self.sys = comma_app_state::system_files_none
-  self.keepalive = None
-  self.keepalive_pending = None
+  self.keepalive_pending.clear()
   self.ws_keepalive_ver = -1
   self.ws_keepalive_for = ""
-  self.keepalive_renew_seq = 0
+  self.keepalive_renew_seq.clear()
+  self.keepalive_renew_all = 0
   self.ws_release_pending = None
   self.skills = ([], false)
   self.skill_catalog = ([], comma_app_state::SkillsStatus::SkillsLoading)
@@ -329,6 +339,8 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.team_asked.clear()
   self.sys_open = ""
   self.keepalive_for = ""
+  self.keepalive_last = ""
+  self.keepalive_conv = ""
   self.models_read = false
   self.roster_for = ""
   self.lost = comma_app_state::LostWorkspace::Clear
@@ -512,18 +524,17 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::ReadWorkspaceKeepalive(ws))
       } else {
         x.keepalive_for = t
+        x.keepalive_last = t
         team(comma_core::TeamCmd::ReadTaskKeepalive(ws, t))
       }
     comma_app_state::MoreCmd::SetKeepalive(t, days) => {
-      x.keepalive_for = t
-      let was_active = match x.keepalive { Some(k) => k.active; None => false }
-      x.keepalive_pending = Some((ws, t, "set", was_active))
+      x.keepalive_last = t
+      x.keepalive_pending.push((ws, t, "set", self.keepalive_active(ws, t)))
       team(comma_core::TeamCmd::SetTaskKeepalive(ws, t, days))
     }
     comma_app_state::MoreCmd::EndKeepalive(t) => {
-      x.keepalive_for = t
-      let was_active = match x.keepalive { Some(k) => k.active; None => false }
-      x.keepalive_pending = Some((ws, t, "end", was_active))
+      x.keepalive_last = t
+      x.keepalive_pending.push((ws, t, "end", self.keepalive_active(ws, t)))
       team(comma_core::TeamCmd::EndTaskKeepalive(ws, t))
     }
     comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive => {
@@ -2026,6 +2037,40 @@ fn Bridge::shared_docs_from_core(self : Bridge) -> Unit {
   }
 }
 
+// (whether `t`'s lease is on now, as its own read says, else as the workspace's leases name it)
+fn Bridge::keepalive_active(self : Bridge, ws : String, t : String) -> Bool {
+  match self.ports.core.task_keepalive(ws, t) {
+    Some(tk) => tk.active
+    None =>
+      match self.ports.core.workspace_keepalive(ws) {
+        Some(wk) => wk.active && wk.task_ids.contains(t)
+        None => false
+      }
+  }
+}
+
+// (Task `t`'s own keepalive, from its own read alone)
+fn Bridge::task_keepalive_of(self : Bridge, ws : String, t : String) -> Option[comma_app_state::Keepalive] {
+  let core = self.ports.core
+  match core.task_keepalive(ws, t) {
+    Some(tk) =>
+      Some(comma_app_state::Keepalive::{
+        task: t,
+        task_ids: if tk.active { [t] } else { [] },
+        active: tk.active,
+        until: opt_s(tk.until),
+        eligible: tk.eligible,
+        quota: match tk.quota { Some(q) => Some((q.limit.to_int(), q.occupied.to_int())); None => None },
+        cap_credits: tk.member_cap_credits,
+        remaining_credits: tk.member_remaining_credits,
+        busy: core.team_change("keepalive:" + ws + "/" + t) == Some(comma_core::SendState::Sending),
+        renew_seq: self.wire.keepalive_renew_seq.get(t).unwrap_or(0),
+        sandbox_kind: opt_s(tk.sandbox_kind),
+      })
+    None => None
+  }
+}
+
 fn Bridge::team_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let x = self.wire
@@ -2062,6 +2107,10 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
       match core.workspace_keepalive_change(rws) {
         Some(comma_core::SendState::Sent) => {
           x.ws_release_pending = None
+          // (the open Task's own lease went with them: read again, `subscribeWorkspaceKeepaliveChanged`)
+          if x.keepalive_for != "" && !signals::untracked(fn() { self.model.more.guest_session.get() }) {
+            (self.ports.dispatch)(comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadTaskKeepalive(rws, x.keepalive_for)))
+          }
           self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
             comma_app::msg("sandbox_keepalive_stopped"),
             "",
@@ -2080,68 +2129,80 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
       }
     None => ()
   }
-  // Single-task renew/stop settlement (`PUT`/`DELETE /coding/tasks/:task/keepalive`).
-  match x.keepalive_pending {
-    Some((kws, kt, op, was_active)) =>
-      match core.team_change("keepalive:" + kws + "/" + kt) {
-        Some(comma_core::SendState::Sent) => {
-          x.keepalive_pending = None
-          if op == "end" {
-            self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-              comma_app::msg("sandbox_keepalive_stopped"),
-              "",
-              comma_app_state::NoticeTone::NoticeDone,
-            )))
-          } else {
-            x.keepalive_renew_seq = x.keepalive_renew_seq + 1
-            let date = match core.task_keepalive(kws, kt) {
-              Some(k) => comma_app::keepalive_day(opt_s(k.until))
-              None => ""
-            }
-            let key = if was_active { "sandbox_keepalive_renewed" } else { "sandbox_keepalive_enabled" }
-            self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-              comma_app::msg(key, args=[("date", date)]),
-              "",
-              comma_app_state::NoticeTone::NoticeDone,
-            )))
-          }
-          // Refresh workspace-level keepalive so all leases stay in sync (`SandboxKeepaliveNotice.tsx:149`).
-          (self.ports.dispatch)(comma_core::CoreCmd::ReadWorkspaceKeepalive(kws))
-        }
-        Some(comma_core::SendState::SendFailed(code)) => {
-          x.keepalive_pending = None
-          let limit = match core.workspace_keepalive(kws) {
-            Some(wk) => match wk.quota { Some(q) => q.limit.to_int(); None => 0 }
-            None =>
-              match core.task_keepalive(kws, kt) {
-                Some(k) => match k.quota { Some(q) => q.limit.to_int(); None => 0 }
-                None => 0
-              }
-          }
-          let words = if op == "end" {
-            comma_app::msg("sandbox_keepalive_stop_failed")
-          } else {
-            comma_app::keepalive_error_words(code, was_active, limit)
-          }
+  // Single-task renew/stop settlement (`PUT`/`DELETE /coding/tasks/:task/keepalive`), each by its own Task.
+  let still : Array[(String, String, String, Bool)] = []
+  let settled : Array[(String, String, String, Bool, Option[String])] = []
+  for p in x.keepalive_pending {
+    let (kws, kt, op, was_active) = p
+    match core.team_change("keepalive:" + kws + "/" + kt) {
+      Some(comma_core::SendState::Sent) => settled.push((kws, kt, op, was_active, None))
+      Some(comma_core::SendState::SendFailed(code)) => settled.push((kws, kt, op, was_active, Some(code)))
+      _ => still.push(p)
+    }
+  }
+  if settled.length() > 0 {
+    x.keepalive_pending.clear()
+    for p in still {
+      x.keepalive_pending.push(p)
+    }
+  }
+  for p in settled {
+    let (kws, kt, op, was_active, failed) = p
+    match failed {
+      None =>
+        if op == "end" {
           self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-            words,
+            comma_app::msg("sandbox_keepalive_stopped"),
             "",
-            comma_app_state::NoticeTone::NoticeFailed,
+            comma_app_state::NoticeTone::NoticeDone,
           )))
-          // Refresh workspace keepalive on error too (`SandboxKeepaliveNotice.tsx:168`).
-          (self.ports.dispatch)(comma_core::CoreCmd::ReadWorkspaceKeepalive(kws))
+        } else {
+          x.keepalive_renew_seq.set(kt, x.keepalive_renew_seq.get(kt).unwrap_or(0) + 1)
+          x.keepalive_renew_all = x.keepalive_renew_all + 1
+          let date = match core.task_keepalive(kws, kt) {
+            Some(k) => comma_app::keepalive_day(opt_s(k.until))
+            None => ""
+          }
+          let key = if was_active { "sandbox_keepalive_renewed" } else { "sandbox_keepalive_enabled" }
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+            comma_app::msg(key, args=[("date", date)]),
+            "",
+            comma_app_state::NoticeTone::NoticeDone,
+          )))
         }
-        _ => ()
+      Some(code) => {
+        let limit = match core.workspace_keepalive(kws) {
+          Some(wk) => match wk.quota { Some(q) => q.limit.to_int(); None => 0 }
+          None =>
+            match core.task_keepalive(kws, kt) {
+              Some(k) => match k.quota { Some(q) => q.limit.to_int(); None => 0 }
+              None => 0
+            }
+        }
+        let words = if op == "end" {
+          comma_app::msg("sandbox_keepalive_stop_failed")
+        } else {
+          comma_app::keepalive_error_words(code, was_active, limit)
+        }
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+          words,
+          "",
+          comma_app_state::NoticeTone::NoticeFailed,
+        )))
       }
-    None => ()
+    }
+    // (this Task's own key let go whichever way it went, so it can be pressed again; then the workspace's leases read
+    // again (`SandboxKeepaliveNotice.tsx:149,168`))
+    self.fed(comma_app_state::MoreFeed::KeepaliveSettled(kt, failed is None && op == "set"))
+    (self.ports.dispatch)(comma_core::CoreCmd::ReadWorkspaceKeepalive(kws))
   }
   // Workspace-level Always-On sandbox keepalive (preferred), falling back to open-task keepalive
   // when workspace keepalive has not yet refreshed after a task-level SetKeepalive.
-  let open_task_active = x.keepalive_for != "" &&
-    (match core.task_keepalive(ws, x.keepalive_for) { Some(tk) => tk.active; None => false })
+  let open_task_active = x.keepalive_last != "" &&
+    (match core.task_keepalive(ws, x.keepalive_last) { Some(tk) => tk.active; None => false })
   let k = match core.workspace_keepalive(ws) {
     Some(wk) if wk.active || !open_task_active => {
-      let target = if wk.task_ids.length() > 0 { wk.task_ids[0] } else { x.keepalive_for }
+      let target = if wk.task_ids.length() > 0 { wk.task_ids[0] } else { x.keepalive_last }
       let ws_busy = core.workspace_keepalive_change(ws) == Some(comma_core::SendState::Sending)
       let task_busy = target != "" && core.team_change("keepalive:" + ws + "/" + target) == Some(comma_core::SendState::Sending)
       let quota = match wk.quota {
@@ -2158,41 +2219,21 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
         cap_credits: wk.member_cap_credits,
         remaining_credits: wk.member_remaining_credits,
         busy: ws_busy || task_busy,
-        renew_seq: x.keepalive_renew_seq,
+        renew_seq: if target != "" { x.keepalive_renew_seq.get(target).unwrap_or(0) } else { x.keepalive_renew_all },
+        // (the open Task's sandbox, as its own read says: the workspace's names none)
+        sandbox_kind: if x.keepalive_last == "" { "" } else { match core.task_keepalive(ws, x.keepalive_last) { Some(tk) => opt_s(tk.sandbox_kind); None => "" } },
       })
     }
-    _ =>
-      if x.keepalive_for != "" {
-        let t = x.keepalive_for
-        let busy = core.team_change("keepalive:" + ws + "/" + t) == Some(comma_core::SendState::Sending)
-        match core.task_keepalive(ws, t) {
-          Some(tk) => {
-            let quota = match tk.quota {
-              Some(q) => Some((q.limit.to_int(), q.occupied.to_int()))
-              None => None
-            }
-            Some(comma_app_state::Keepalive::{
-              task: t,
-              task_ids: if tk.active { [t] } else { [] },
-              active: tk.active,
-              until: opt_s(tk.until),
-              eligible: tk.eligible,
-              quota,
-              cap_credits: tk.member_cap_credits,
-              remaining_credits: tk.member_remaining_credits,
-              busy,
-              renew_seq: x.keepalive_renew_seq,
-            })
-          }
-          None => None
-        }
-      } else {
-        None
-      }
+    _ => if x.keepalive_last != "" { self.task_keepalive_of(ws, x.keepalive_last) } else { None }
   }
-  if k != x.keepalive {
-    x.keepalive = k
+  // (compared with what the model shows now, not a copy here: leaving a Task clears the model's alone)
+  if k != signals::untracked(fn() { self.model.more.keepalive.get() }) {
     self.fed(comma_app_state::MoreFeed::KeepaliveRead(k))
+  }
+  // The open Task's own keepalive: its own read alone (none until it is answered), never another Task's lease.
+  let tk = if x.keepalive_for == "" { None } else { self.task_keepalive_of(ws, x.keepalive_for) }
+  if tk != signals::untracked(fn() { self.model.more.task_keepalive.get() }) {
+    self.fed(comma_app_state::MoreFeed::TaskKeepaliveRead(tk))
   }
   // The Team Workspace.
   let tf = match (core.team_overview(ws), core.team_members(ws)) {
@@ -2295,6 +2336,7 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
         },
         can_invite: o.capabilities.can_invite.unwrap_or(true),
         console_url: opt_s(o.cft_dashboard_url),
+        billing_tier: opt_s(o.billing_tier),
         default_cap: match o.usage_pool {
           Some(pool) => pool.default_member_cap_credits
           None => None
@@ -2523,18 +2565,6 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
   }
 }
 
-fn kind_of_mime(mime : String, block : String) -> String {
-  if mime.starts_with("image/") || block == "image" {
-    "image"
-  } else if mime.starts_with("video/") {
-    "video"
-  } else if mime.starts_with("audio/") {
-    "audio"
-  } else {
-    "file"
-  }
-}
-
 fn block_size_of(block : json::Json) -> Int64 {
   // (`attachment.size ?? attachment.blobRef?.size`: a declared `size` decides first, one of 0 or less is -1, an empty
   // file, never unknown)
@@ -2746,10 +2776,10 @@ fn status_feed(thread : String, ps : Option[comma_protocol::ParticipantStatus]) 
   }
 }
 
-// The shown conversation's sync warning as a toast that stays until its read recovers (ConversationView.tsx
-// `syncWarning`: the active surface's alone; "suspect-empty" `chat_suspect_empty`, "stale" `chat_stale`; its button
-// `chat_retry_sync` reads it again): said again in place when its words change, let go when it ends or another
-// conversation is shown.
+// The shown conversations' sync warnings (ConversationView.tsx `syncWarning`, each surface's own): the route's
+// "suspect-empty" a toast that stays until its read recovers (`chat_suspect_empty`, its button `chat_retry_sync` reads
+// it again); "stale", the route's and the right sidebar's Task's each, the quiet status beside its title (`chat_stale`);
+// let go when it ends or the conversation is no longer shown.
 fn Bridge::sync_warning_from_core(self : Bridge) -> Unit {
   let (thread, conv) = match signals::untracked(fn() { self.model.route.get() }) {
     comma_app_state::Route::Home => ("home", self.ports.core.home_chat().conversation_id.unwrap_or(""))
@@ -2771,6 +2801,16 @@ fn Bridge::sync_warning_from_core(self : Bridge) -> Unit {
     }
   }
   self.model.chat_error_said(thread, refused)
+  let side = signals::untracked(fn() { self.model.side_task() })
+  let side_kind = if side == "" || side == conv { "" } else { match self.ports.core.chat_view(side) { Some(v) => v.sync_warning; None => "" } }
+  let paused : Array[String] = []
+  if kind == "stale" {
+    paused.push(thread)
+  }
+  if side_kind == "stale" {
+    paused.push(side)
+  }
+  self.model.chat_sync_paused_set(paused)
   let seen = if kind == "" { "" } else { thread + "\u{0}" + kind }
   if seen == self.sync_warning_seen {
     return
@@ -3826,13 +3866,21 @@ fn Bridge::wire_reads(self : Bridge) -> Unit {
   // even on cold-start Tasks where no task conversation has ever been opened.
   if ws != "" && ws != x.ws_keepalive_for {
     x.ws_keepalive_for = ws
-    x.keepalive = None
     (self.ports.dispatch)(comma_core::CoreCmd::ReadWorkspaceKeepalive(ws))
+  }
+  // (the open Task closed: the next one opened, the same again included, is read anew)
+  if self.open_conv != x.keepalive_conv {
+    if x.keepalive_conv != "" && x.keepalive_for == x.keepalive_conv {
+      x.keepalive_for = ""
+    }
+    x.keepalive_conv = self.open_conv
   }
   if self.open_conv != x.keepalive_for && self.open_conv != "" && ws != "" {
     x.keepalive_for = self.open_conv
-    x.keepalive = None
-    (self.ports.dispatch)(comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadTaskKeepalive(ws, self.open_conv)))
+    // (a guest's session never asks: `definitelyGuest`)
+    if !signals::untracked(fn() { self.model.more.guest_session.get() }) {
+      (self.ports.dispatch)(comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadTaskKeepalive(ws, self.open_conv)))
+    }
     if !x.models_read {
       x.models_read = true
       self.settings_effect(comma_app_state::SettingsCmd::OpenArea("models"))

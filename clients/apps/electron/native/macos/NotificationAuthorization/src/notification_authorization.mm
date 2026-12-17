@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 
 namespace {
 
@@ -287,7 +288,55 @@ napi_value RequestLocationAuthorization(napi_env env, napi_callback_info) {
   return LocationQuery(env, YES);
 }
 
+// macOS's answer for "System Audio Recording Only" (TCC kTCCServiceAudioCapture),
+// read without asking: 0 granted, 1 denied, 2 it would ask. A Core Audio process
+// tap needs this grant, Screen Recording does not give it, and a tap without it
+// reports no error. No public call reads it; ComputerUseHost's SystemAudioTap
+// reads it the same way.
+const char *SystemAudioStatusName() {
+  if (@available(macOS 14.2, *)) {
+    typedef int (*Preflight)(CFStringRef, CFDictionaryRef);
+    static void *tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_NOW);
+    static Preflight preflight =
+        tcc != nullptr ? reinterpret_cast<Preflight>(dlsym(tcc, "TCCAccessPreflight")) : nullptr;
+    if (preflight == nullptr) return "unavailable";
+    switch (preflight(CFSTR("kTCCServiceAudioCapture"), nullptr)) {
+      case 0:
+        return "authorized";
+      case 1:
+        return "denied";
+      case 2:
+        return "notDetermined";
+      default:
+        return "unavailable";
+    }
+  }
+  // Process taps, and their grant, start with macOS 14.2.
+  return "unavailable";
+}
+
+// The grant is tracked per bundle, so this too runs in Comma's own process: the
+// tap is made there. The query waits on tccd, so it runs off the JS thread.
+napi_value SystemAudioAuthorizationStatus(napi_env env, napi_callback_info) {
+  napi_threadsafe_function settle = nullptr;
+  napi_value promise = BeginQuery(env, &settle);
+  if ([[NSBundle mainBundle] bundleIdentifier] == nil) {
+    Settle(settle, "unavailable");
+    return promise;
+  }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    Settle(settle, SystemAudioStatusName());
+  });
+  return promise;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
+  napi_value system_audio_status_function = nullptr;
+  napi_create_function(env, "systemAudioAuthorizationStatus", NAPI_AUTO_LENGTH,
+                       SystemAudioAuthorizationStatus, nullptr, &system_audio_status_function);
+  napi_set_named_property(env, exports, "systemAudioAuthorizationStatus",
+                          system_audio_status_function);
+
   napi_value location_status_function = nullptr;
   napi_create_function(env, "locationAuthorizationStatus", NAPI_AUTO_LENGTH,
                        LocationAuthorizationStatus, nullptr, &location_status_function);

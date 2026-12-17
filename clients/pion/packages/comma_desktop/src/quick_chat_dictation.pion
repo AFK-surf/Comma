@@ -298,15 +298,16 @@ pub enum QcDictEv {
   Stopped(Int, Int)
   // Speech began (true) or paused (false): Quick Control Computer's own `comma_bridge::SpeechPause` (`qc_hear_pauses`).
   Speech(Int, Int, Bool, Int)
+  // Revocable 200ms short-silence prewarm edge for Quick Control Computer (session_id, capture_gen, slot_id).
+  Prewarm(Int, Int, Int)
 }
 
 ///|
 /// One buffer's loudness (`rms` linear, `smooth` the level's 0…1 smoothing) to the two pause detectors, each with its own
-/// state, in their own units: Quick Control Computer's on the raw RMS (its speech's edge: 1 began, -1 paused, 0 none),
+/// state, in their own units: Quick Control Computer's on the raw RMS (1 began, 2 prewarm, -1 paused, 0 none),
 /// and in clip mode (`clips`) Quick Chat's clips' on the smoothed level (true: cut a clip here).
 pub fn qc_hear_pauses(cua : comma_bridge::SpeechPause, clip : comma_protocol::SpeechPause, rms : Double, smooth : Double, seconds : Double, clips : Bool) -> (Int, Bool) {
-  let spoke = cua.speaking()
-  let edge = if cua.hear(rms, seconds) { -1 } else if !spoke && cua.speaking() { 1 } else { 0 }
+  let edge = cua.hear_edge(rms, seconds)
   let cut = clips && clip.hear(if smooth <= 0.001 { -60.0 } else { -60.0 + smooth * 60.0 }, seconds)
   (edge, cut)
 }
@@ -924,7 +925,9 @@ fn qc_run_dictation(
       }
       let slot_id = utterance_id
       if cua && edge < 0 { seal() }
-      if cua && edge != 0 {
+      if cua && edge == 2 {
+        emit(QcDictEv::Prewarm(sid, gen, slot_id))
+      } else if cua && edge != 0 {
         emit(QcDictEv::Speech(sid, gen, edge > 0, slot_id))
       }
     }
@@ -1077,6 +1080,7 @@ pub struct QuickChatDictation {
   // Where the speech's edges go (session, began, slot), and the session whose words or their finality changed, for who
   // listens with it.
   mut on_speech : (Int, Bool, Int) -> Unit
+  mut on_prewarm : (Int, Int) -> Unit
   mut on_heard : (Int) -> Unit
   mut on_done : (Int, Int) -> Unit
   slots : Map[Int, QcUtterance]
@@ -1152,6 +1156,7 @@ pub fn QuickChatDictation::new(
     on_new_words: fn() { () },
     divert: fn(_a : comma_app_state::QuickChatAct) { false },
     on_speech: fn(_sid : Int, _began : Bool, _u : Int) { () },
+    on_prewarm: fn(_sid : Int, _u : Int) { () },
     on_heard: fn(_sid : Int) { () },
     on_done: fn(_, _) { () },
     slots: Map::new(),
@@ -1218,6 +1223,12 @@ fn QuickChatDictation::tell(self : QuickChatDictation, a : comma_app_state::Quic
 /// Where the speech's edges of a session go (session, began, slot).
 pub fn QuickChatDictation::set_on_speech(self : QuickChatDictation, f : (Int, Bool, Int) -> Unit) -> Unit {
   self.on_speech = f
+}
+
+///|
+/// Where short-silence prewarm edges of a session go (session, slot).
+pub fn QuickChatDictation::set_on_prewarm(self : QuickChatDictation, f : (Int, Int) -> Unit) -> Unit {
+  self.on_prewarm = f
 }
 
 ///|
@@ -1606,7 +1617,8 @@ pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_
     }
     match ticket_opt {
       Some(ticket) => {
-        let url = comma_protocol::dictation_socket_url(ticket, utterances=sid >= quick_cua_sid_base)
+        let is_cua = sid >= quick_cua_sid_base
+        let url = comma_protocol::dictation_socket_url(ticket, utterances=is_cua, fast=is_cua)
         // nosem: javascript.lang.security.detect-insecure-websocket -- the server builds this URL from its own origin (https gives wss://)
         if url.starts_with("ws://") || url.starts_with("wss://") {
           self.live_connects = self.live_connects + 1
@@ -1935,6 +1947,11 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
       if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 {
         if !began { (self.on_heard)(sid) }
         (self.on_speech)(sid, began, u)
+      }
+    QcDictEv::Prewarm(sid, gen, u) =>
+      if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 {
+        (self.on_heard)(sid)
+        (self.on_prewarm)(sid, u)
       }
     QcDictEv::Stopped(sid, gen) =>
       // If mic worker exited while finishing after an unrecovered live transport drop (no `ModeClips` handoff),

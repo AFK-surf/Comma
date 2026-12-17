@@ -331,33 +331,6 @@ test "browser: only http and https addresses open; a user name in one or another
   for bad in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,hi", "https://user:pass@bank.example/", "https://", "   "] {
     debug_assert(browser_url(bad) is Err(_), "refused: " + bad)
   }
-  debug_assert(web_origin("https://Meet.Google.com:443/x?y") == "https://meet.google.com" && web_origin("ftp://x") == "", "origins")
-  debug_assert(navigation_allowed("https://app.example/x", ["https://app.example"]) && !navigation_allowed("https://evil.example/", ["https://app.example"]), "the app's own pages leave only for their origins")
-}
-
-test "browser: cookies exported from another browser are read, matched to a page and set by script, HttpOnly said left out" {
-  let txt = "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t4102444800\tsid\tabc\n#HttpOnly_app.example.com\tFALSE\t/\tTRUE\t0\tsecret\tzzz\nold.example.com\tFALSE\t/\tFALSE\t1\tgone\tx\nbroken line\n"
-  let cs = parse_cookies(txt)
-  debug_assert(cs.length() == 3 && cs[0].subdomains && cs[0].domain == "example.com" && cs[1].http_only, "the lines read, comments and broken lines left out")
-  let now = 1800000000L
-  let page = cookies_for("https://app.example.com/inbox", cs, now)
-  debug_assert(page.length() == 2, "the domain's shared cookie and the host's own; the expired one left out")
-  debug_assert(cookies_for("http://app.example.com/", cs, now).length() == 0, "Secure ones not over HTTP")
-  let (script, skipped) = cookie_script(page)
-  debug_assert(script.contains("sid=abc") && !script.contains("zzz") && skipped == ["secret"], "HttpOnly is never claimed imported")
-  let js = parse_cookies("[{\"domain\":\".example.com\",\"name\":\"a\",\"value\":\"1\",\"path\":\"/\",\"secure\":true,\"httpOnly\":false,\"expirationDate\":4102444800.5}]")
-  debug_assert(js.length() == 1 && js[0].expires == 4102444800L && js[0].secure, "the JSON export read")
-  // (a part that would end its attribute: never set, said left out)
-  let evil = [
-    Cookie::{ ..cs[0], name: "inj", value: "x; domain=evil.example" },
-    Cookie::{ ..cs[0], name: "pathy", path: "/; secure=0" },
-    Cookie::{ ..cs[0], name: "ctl", value: "a\nb" },
-    Cookie::{ ..cs[0], name: "bad=name", value: "1" },
-  ]
-  let (evil_script, evil_skipped) = cookie_script(evil)
-  debug_assert(evil_skipped == ["inj", "pathy", "ctl", "bad=name"] && !evil_script.contains("evil.example") && !evil_script.contains("document.cookie"), "no attribute is injected: " + evil_script)
-  debug_assert(script.contains("max-age=") && script.contains("Date.now()"), "an end time as the seconds left when it runs")
-  debug_assert(js_string("a\"</script>\n") == "\"a\\\"\\u003c/script>\\n\"", "a script string cannot end its element")
 }
 
 test "passkeys: a page asks only for its own site over HTTPS; the answer is a PublicKeyCredential's JSON" {

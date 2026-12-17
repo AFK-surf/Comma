@@ -780,6 +780,10 @@ test "reply thread: Reply is offered on a committed message alone, and answers t
   t.click(view::Role::MenuItem, label=msg("chat_reply"))
   t.run_for(200.0)
   debug_assert(m.reply_target.get() == Some(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "m4", from: "Worker", excerpt: "Delta says the changelog is written" }), "Reply picks the message pressed")
+  match t.focused() {
+    Some(f) => debug_assert(f.role == view::Role::TextField, "the composer focused, the reply typed at once: " + t.focus_said())
+    None => debug_assert(false, "nothing focused after Reply")
+  }
   rtg_done(t)
 }
 

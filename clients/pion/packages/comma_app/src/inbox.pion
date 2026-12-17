@@ -26,10 +26,6 @@ fn inbox_role() -> comma_tokens::TypeRole {
 }
 
 ///|
-/// styles.css `--task-list-item-dot-width`: the unread dot's track, the title moved past it.
-pub let task_list_item_dot_width : Double = 16.0
-
-///|
 /// A rail toolbar icon button (taskToolbarIconButtonClassName: `size-6 rounded-full border border-primary bg-fg-button
 /// text-markdown-icon-primary shadow-xs`, its glyph `size-3`; a 40 hit area); `on`: `bg-tertiary text-primary` (the
 /// Inbox's filter while it narrows).
@@ -73,6 +69,25 @@ pub fn content_header(parent : view::View, body : (view::View) -> Unit) -> view:
 /// The header's title (`m-0 text-sm font-medium leading-5 tracking-[-0.14px] text-primary`).
 pub fn header_title(parent : view::View, words : () -> String) -> view::View {
   words_node(parent, words, inbox_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+}
+
+///|
+/// What the Inbox says of its list's source (InboxView.tsx `sourceLabels[result.source]`, then ` · ` and how long ago
+/// it was read where that is known); "" before the list is known.
+pub fn inbox_source_words(m : comma_app_state::AppModel) -> String {
+  match m.inbox_feed.get() {
+    Some(f) => {
+      let key = comma_app_state::inbox_source_key(f.source)
+      if key == "" {
+        ""
+      } else if f.synced_at > 0L {
+        msg(key) + " · " + relative_words(f.synced_at, m.clock.get())
+      } else {
+        msg(key)
+      }
+    }
+    None => ""
+  }
 }
 
 ///|
@@ -905,6 +920,12 @@ pub fn inbox_rail(
         inbox_filter_menu(tools, f, on_menu_open~, register_menu~)
       })
     })
+    // (InboxView.tsx's `inbox-source`, `app-sr-only`: where the list comes from and when it was read, said to assistive
+    // technology and never drawn; none until the list is known)
+    let _ = rail.box(fn(src : view::View) -> Unit {
+      let _ = src.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+      .says(view::Live::By(fn() { let w = inbox_source_words(m); if w == "" { None } else { Some(view::said(view::Role::Status, label=w)) } }))
+    })
     let _ = rail.box(fn(list : view::View) -> Unit {
       let _ = list.fill()
       // (the arrows step through the rows while the list has the keys, as a list box does)
@@ -1341,12 +1362,6 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
       let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("chat_attachments_go_with_next") })
     })
   })
-}
-
-///|
-/// How many notifications are unread (the rail's Inbox dot).
-pub fn inbox_unread_count(m : comma_app_state::AppModel) -> Int {
-  m.inbox_unread.get().length()
 }
 
 // --- Requests in the Inbox (inbox/TaskRequestInbox.tsx, inbox/CftReplyReview.tsx) -------------------------------------

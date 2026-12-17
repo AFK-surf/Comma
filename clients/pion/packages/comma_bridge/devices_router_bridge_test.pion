@@ -1,0 +1,117 @@
+// Add device's Guided setup with Comma over the fake host (useDeviceSettingsCategory.tsx `openRouter`): pressed from
+// Settings over a page that never showed Home, the workspace's Router chat is resolved for it; once ready, the words the
+// core kept for it come first and the prompt after them, kept by the core, never sent; Settings closes and the floating
+// Router opens. A chat that cannot be had leaves Settings open with the failure said.
+
+import "comma_app_state"
+import "comma_core"
+
+let drb_prompt : String = "Help me add a device to this workspace."
+
+let drb_chat_path : String = "/v1/comma/groups/g_p/assistant-chat"
+
+// (signed in over the fake host, on the Inbox with Settings › Devices open before the workspace is known)
+fn drb_signed_in() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_d\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_d\",\"token\":\"t-d\",\"user\":{\"id\":\"u_d\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_d\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  (host, b, settle)
+}
+
+fn drb_asked_chat(host : comma_core::FakeHost, from : Int) -> Bool {
+  for i, r in host.sent {
+    if i >= from && r.req.method == "POST" && r.req.path == drb_chat_path {
+      return true
+    }
+  }
+  false
+}
+
+test "devices router bridge: the Router chat resolved for the ask; the core's kept words first, the prompt after, unsent" {
+  let (host, b, settle) = drb_signed_in()
+  let m = b.model
+  debug_assert(m.ui.workspace_id.get() == "ws_p" && m.can_ask_router(), "in the workspace")
+  debug_assert(!drb_asked_chat(host, 0) && m.home_chat.get() == "", "Home never shown: its chat not asked for yet")
+  // (words this device kept for Home's Router chat, not yet read by the model)
+  host.cmd(comma_core::CoreCmd::SetComposer("home:ws_p", "Ping Dana"))
+  let before = host.sent.length()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AskRouter(drb_prompt)))
+  settle()
+  debug_assert(drb_asked_chat(host, before) && m.router_ask_pending(), "the chat asked for, the ask waiting")
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Devices), "Settings open meanwhile")
+  debug_assert(host.respond("POST", drb_chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "ready")
+  settle()
+  let both = "Ping Dana\n\n" + drb_prompt
+  debug_assert(m.draft_for("home") == both, "kept words first, the prompt after: " + m.draft_for("home"))
+  let mut kept = ""
+  for d in host.core.drafts() {
+    if d.0 == "home:ws_p" {
+      kept = d.1
+    }
+  }
+  debug_assert(kept == both, "kept by the core: " + kept)
+  debug_assert(m.settings.get() == None && m.router_open() && !m.router_ask_pending(), "Settings closed, the floating Router open")
+  for r in host.sent {
+    debug_assert(!(r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_p/conversations/r_home/messages")), "nothing sent")
+  }
+}
+
+test "devices router bridge: a chat that cannot be had is said, Settings stays open, nothing written" {
+  let (host, b, settle) = drb_signed_in()
+  let m = b.model
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AskRouter(drb_prompt)))
+  settle()
+  debug_assert(host.respond("POST", drb_chat_path, 500, "{\"error\":{\"code\":\"internal\"}}"), "refused")
+  settle()
+  debug_assert(m.router_ask_failed() && !m.router_ask_pending(), "failed")
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Devices) && m.draft_for("home") == "" && !m.router_open(), "Settings open, no draft, no Router")
+}
+
+test "devices router bridge: asked again after a failure, the Router chat is resolved again and the ask done" {
+  let (host, b, settle) = drb_signed_in()
+  let m = b.model
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AskRouter(drb_prompt)))
+  settle()
+  debug_assert(host.respond("POST", drb_chat_path, 500, "{\"error\":{\"code\":\"internal\"}}"), "refused")
+  settle()
+  debug_assert(m.router_ask_failed() && m.home_chat.get() == "failed", "failed")
+  let before = host.sent.length()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AskRouter(drb_prompt)))
+  settle()
+  debug_assert(drb_asked_chat(host, before) && m.router_ask_pending() && !m.router_ask_failed(), "the chat asked for again, waiting")
+  debug_assert(host.respond("POST", drb_chat_path, 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "ready")
+  settle()
+  debug_assert(m.draft_for("home") == drb_prompt && m.settings.get() == None && m.router_open() && !m.router_ask_pending(), "prefilled, Settings closed, the floating Router open")
+  for r in host.sent {
+    debug_assert(!(r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_p/conversations/r_home/messages")), "nothing sent")
+  }
+}

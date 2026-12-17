@@ -25,9 +25,6 @@ pub let SENSOR_HELLO_TIMEOUT_MS : Int64 = 10_000L
 pub let SENSOR_REQUEST_TIMEOUT_MS : Int64 = 1_000L
 
 ///|
-pub let SENSOR_STOP_BUDGET_MS : Int64 = 500L
-
-///|
 /// Constant-time string comparison for bearer/sensor authentication tokens.
 /// Never short-circuits on content bytes; length equality is folded into the mask.
 pub fn constant_time_token_eq(a : String, b : String) -> Bool {

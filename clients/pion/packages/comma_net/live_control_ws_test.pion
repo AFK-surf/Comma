@@ -107,3 +107,11 @@ test "live_control socket close does not stop voice audio and rejects binary fra
     _ => panic("expected LiveControlClosed")
   }
 }
+
+test "live_control rollout uses channel defaults and exact operator overrides" {
+  for channel in [comma_protocol::CommaChannel::Staging, comma_protocol::CommaChannel::Prod, comma_protocol::CommaChannel::Dev] {
+    let staging = channel == comma_protocol::CommaChannel::Staging
+    debug_assert(live_control_for(channel, None) == staging && live_control_for(channel, Some("other")) == staging, "channel default")
+    debug_assert(live_control_for(channel, Some("1")) && !live_control_for(channel, Some("0")), "operator override")
+  }
+}

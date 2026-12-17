@@ -401,7 +401,12 @@ public final class VirtualDesktopClickRipple {
         return (panel, root)
     }
 
+    func updateSharingType(_ sharingType: NSWindow.SharingType) {
+        for panel in activePanels { panel.sharingType = sharingType }
+    }
+
     private func show(_ panel: NSPanel) {
+        panel.sharingType = DaemonCursor.shared.overlaySharingType
         applyOrdering(
             Self.resolvedRippleOrdering(
                 confinementAppKitBounds: confinementAppKitBounds,
@@ -469,7 +474,7 @@ public final class VirtualDesktopClickRipple {
         group.fillMode = .forwards
         group.isRemovedOnCompletion = false
         // Hidden until its delay passes, and after it ends.
-        layer.path = shape.fromValue as! CGPath
+        layer.path = (shape.fromValue as! CGPath)
         layer.opacity = 0
         layer.add(group, forKey: "effect")
         return layer

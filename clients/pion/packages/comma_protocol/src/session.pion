@@ -4,8 +4,6 @@
 
 import "json"
 
-pub let SESSION_CONTRACT_VERSION : Int = 1
-
 // `sessionAuthorityKindSchema`.
 pub enum AuthorityKind {
   WebCookie

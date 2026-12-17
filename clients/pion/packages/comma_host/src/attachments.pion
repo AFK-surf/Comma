@@ -10,7 +10,8 @@
 // there, the files on their way shown as tiles meanwhile, and what is taken goes to the composer it was let go on or
 // pasted into, whichever is open by then (`take_files`). The same thread reads the Office files previewed (comma_app
 // office_preview.pion) and compares the pixels of a reply's before and after pictures (comma_app image_compare.pion), one
-// thing at a time: Invar's PNG reader keeps a table of its own, so no two threads read pictures.
+// thing at a time, so one large picture's or document's memory is held at once. (Invar's `pixels` is safe on any
+// thread: its only shared table is behind a `Mutex`.)
 //
 // What a desktop pick of files on this computer takes (`admit_pick`) follows Electron's picker
 // (`apps/electron/src/main/modules/local-files/picker.ts` `pickForChat`, `routesByLocalPath`; the draft's room:

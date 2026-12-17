@@ -283,55 +283,12 @@ pub fn app_category_str(cat : AppCategory) -> String {
   }
 }
 
-pub fn lane_f_chat_apps() -> Array[String] {
-  [
-    "com.tinyspeck.slackmacgap",
-    "com.electron.lark",
-    "com.larksuite.larkApp",
-    "com.bytedance.macos.feishu",
-    "com.larksuite.macos.lark",
-    "com.tencent.xinWeChat",
-    "ru.keepcoder.Telegram",
-    "org.telegram.desktop",
-    "com.apple.MobileSMS",
-    "com.hnc.Discord",
-    "com.microsoft.teams2",
-    "net.whatsapp.WhatsApp",
-    "org.whispersystems.signal-desktop",
-    "com.tencent.qq",
-    "com.alibaba.DingTalkMac",
-  ]
-}
-
-pub fn lane_f_mail_apps() -> Array[String] {
-  [
-    "com.apple.mail",
-    "com.readdle.SparkDesktop",
-    "com.microsoft.Outlook",
-  ]
-}
-
 pub fn lane_f_issue_apps() -> Array[String] {
   [
     "com.linear",
     "com.atlassian.jira",
     "com.github.GitHubClient",
     "com.height.Height",
-  ]
-}
-
-pub fn lane_f_browser_apps() -> Array[String] {
-  [
-    "com.apple.Safari",
-    "com.apple.SafariTechnologyPreview",
-    "com.google.Chrome",
-    "com.google.Chrome.canary",
-    "company.thebrowser.Browser",
-    "com.microsoft.edgemac",
-    "com.brave.Browser",
-    "org.mozilla.firefox",
-    "com.vivaldi.Vivaldi",
-    "com.operasoftware.Opera",
   ]
 }
 
@@ -343,29 +300,20 @@ pub fn lane_f_doc_apps() -> Array[String] {
   ]
 }
 
-fn list_has(xs : Array[String], needle : String) -> Bool {
-  for x in xs {
-    if x == needle {
-      return true
-    }
-  }
-  false
-}
-
 pub fn app_category(bundle_id : String) -> AppCategory {
-  if list_has(lane_f_chat_apps(), bundle_id) {
+  if chat_bundle_ids().contains(bundle_id) {
     return AppCategory::Chat
   }
-  if list_has(lane_f_mail_apps(), bundle_id) {
+  if mail_bundle_ids().contains(bundle_id) {
     return AppCategory::Mail
   }
-  if list_has(lane_f_issue_apps(), bundle_id) {
+  if lane_f_issue_apps().contains(bundle_id) {
     return AppCategory::Issue
   }
-  if list_has(lane_f_browser_apps(), bundle_id) {
+  if browser_bundle_ids().contains(bundle_id) {
     return AppCategory::Browser
   }
-  if list_has(lane_f_doc_apps(), bundle_id) ||
+  if lane_f_doc_apps().contains(bundle_id) ||
     bundle_id.starts_with("com.microsoft.") ||
     bundle_id.starts_with("com.apple.iWork") {
     return AppCategory::Doc
@@ -1802,14 +1750,14 @@ pub fn is_l0_fresh_t0(file : HotFile, at_ms : Int64) -> Bool { file.tier == HotF
 fn has_any_ascii_word(lower : String, words : Array[String]) -> Bool { for w in words { if has_ascii_word(lower, w) || has_ascii_word(lower, w + "s") { return true } }; false }
 fn has_any_exact_ascii_word(lower : String, words : Array[String]) -> Bool { for w in words { if has_ascii_word(lower, w) { return true } }; false }
 fn l0_objects() -> Array[(String, Array[String], Array[String])] { [("image", ["截图", "截屏", "图片", "照片", "原图", "配图", "大图", "长图", "发张图", "发一张图", "发个图", "附个图"], ["screenshot", "image", "photo", "picture", "png", "jpg", "jpeg", "webp", "heic", "gif"]), ("video", ["视频", "录屏"], ["video", "recording", "mp4", "mov", "m4v", "avi", "mkv", "webm"]), ("audio", ["音频", "录音"], ["audio", "mp3", "m4a", "wav"]), ("archive", ["压缩包"], ["archive", "zip", "tar", "gz", "tgz", "7z", "rar"]), ("pdf", [], ["pdf"]), ("sheet", ["表格"], ["spreadsheet", "sheet", "xls", "xlsx", "csv"]), ("slide", ["幻灯片"], ["slide", "deck", "ppt", "pptx"]), ("doc", ["文档", "报告", "合同", "报价", "发票", "简历", "账单", "方案"], ["doc", "document", "docx", "contract", "invoice", "resume", "report"]), ("any", ["文件", "附件"], ["file", "attachment"])] }
-fn l0_en_fam(w : String) -> Option[String] { for r in l0_objects() { if list_has(r.2, w) || (w != "audios" && w.ends_with("s") && list_has(r.2, w.slice(0, w.length() - 1).to_string())) { return Some(r.0) } }; None }
+fn l0_en_fam(w : String) -> Option[String] { for r in l0_objects() { if r.2.contains(w) || (w != "audios" && w.ends_with("s") && r.2.contains(w.slice(0, w.length() - 1).to_string())) { return Some(r.0) } }; None }
 fn l0_compat(fam : String, req : String) -> Bool { req == "any" || req == fam || (fam == "pdf" && req == "doc") }
 fn l0_eval_clause(c : String, fam : Option[String]) -> Int {
   let cl = proactivity_ascii_lower(c); let b = cl.to_bytes(); let n = b.length(); let t : Array[String] = []; let mut i = 0
   while i < n { if is_ascii_alnum(b[i].to_int() & 0xFF) { let s = i; i += 1; while i < n && (is_ascii_alnum(b[i].to_int() & 0xFF) || ((b[i].to_int() & 0xFF) == 39 && i + 1 < n && is_ascii_alnum(b[i + 1].to_int() & 0xFF))) { i += 1 }; let w = Bytes::new(i - s); for k in 0..<(i - s) { w[k] = b[s + k] }; t.push(w.to_string()) } else { i += 1 } }
-  let fams : Array[String] = []; for r in l0_objects() { if contains_any(c, r.1) { fams.push(r.0) } }; for w in t { if l0_en_fam(w) is Some(f) && !list_has(fams, f) { fams.push(f) } }
+  let fams : Array[String] = []; for r in l0_objects() { if contains_any(c, r.1) { fams.push(r.0) } }; for w in t { if l0_en_fam(w) is Some(f) && !fams.contains(f) { fams.push(f) } }
   let mut hit = false; let mut cc = c; for ns in ["沙发", "开发", "头发", "出发", "爆发", "启发", "研发", "批发"] { while cc.contains(ns) { cc = cc.replace(ns, " ") } }; if (contains_any(cc, ["发你", "发给你", "发一下", "发过去", "发过来", "发出来", "发张", "发一张", "发份", "发个", "传你", "传给你", "传一下", "传过去", "附上", "附个", "附一下", "贴一下", "贴给你", "甩你", "转你", "转给你", "给你看", "同步给你"]) && fams.length() > 0) || has_any_exact_ascii_word(cl, ["please see attached", "please find attached", "attached is", "attached are", "attached here"]) { hit = true; if fam is Some(fm) { for req in fams { if !l0_compat(fm, req) { return -1 } } } }
-  let m = t.length(); for p in 0..<m { let (a, b1, c1) = (t[p], if p + 1 < m { t[p + 1] } else { "" }, if p + 2 < m { t[p + 2] } else { "" }); let end = if p == 0 && list_has(["sending", "attaching", "attach", "sharing", "uploading"], a) { 1 } else if a == "here's" { p + 1 } else if (a == "here" && (b1 == "is" || b1 == "are")) || (a == "i'll" && list_has(["send", "attach", "share"], b1)) || (a == "i'm" && list_has(["sending", "attaching", "sharing", "uploading"], b1)) { p + 2 } else if a == "i" && ((b1 == "will" && list_has(["send", "attach", "share"], c1)) || (b1 == "am" && list_has(["sending", "attaching", "sharing", "uploading"], c1))) { p + 3 } else { -1 }; if end < 0 { continue }; let mut j = end; if j < m && (t[j] == "you" || t[j] == "over") { j += 1 }; if j < m && list_has(["the", "my", "our", "this", "that", "a", "an"], t[j]) { j += 1 }; if j < m && l0_en_fam(t[j]) is Some(req) { hit = true; if fam is Some(fm) { if req == "any" { for r in fams { if !l0_compat(fm, r) { return -1 } } } else if !l0_compat(fm, req) { return -1 } } } }; if hit { 1 } else { 0 }
+  let m = t.length(); for p in 0..<m { let (a, b1, c1) = (t[p], if p + 1 < m { t[p + 1] } else { "" }, if p + 2 < m { t[p + 2] } else { "" }); let end = if p == 0 && ["sending", "attaching", "attach", "sharing", "uploading"].contains(a) { 1 } else if a == "here's" { p + 1 } else if (a == "here" && (b1 == "is" || b1 == "are")) || (a == "i'll" && ["send", "attach", "share"].contains(b1)) || (a == "i'm" && ["sending", "attaching", "sharing", "uploading"].contains(b1)) { p + 2 } else if a == "i" && ((b1 == "will" && ["send", "attach", "share"].contains(c1)) || (b1 == "am" && ["sending", "attaching", "sharing", "uploading"].contains(c1))) { p + 3 } else { -1 }; if end < 0 { continue }; let mut j = end; if j < m && (t[j] == "you" || t[j] == "over") { j += 1 }; if j < m && ["the", "my", "our", "this", "that", "a", "an"].contains(t[j]) { j += 1 }; if j < m && l0_en_fam(t[j]) is Some(req) { hit = true; if fam is Some(fm) { if req == "any" { for r in fams { if !l0_compat(fm, r) { return -1 } } } else if !l0_compat(fm, req) { return -1 } } } }; if hit { 1 } else { 0 }
 }
 fn l0_eval_text(text : String, fam : Option[String]) -> Bool {
   let norm = normalize_quotes_dashes(text); let lower = proactivity_ascii_lower(norm); if contains_any(norm, ["?", "？", "怎么", "如何", "咋", "能不能", "能否", "要不", "吗", "可以发", "可以传", "可以给", "可以帮"]) || has_any_exact_ascii_word(lower, ["how to", "can i", "can you", "could you", "should i", "would you", "will you", "do you", "did you", "have you", "are you", "thanks for", "thank you for"]) { return false }
@@ -1834,7 +1782,7 @@ fn has_dotted_ext_conflict(lower : String, ext : String) -> Bool {
 fn file_family_of(file : HotFile) -> String {
   if is_thumbnail_candidate(file.ext) || file.sources.contains(HotFileSource::Screenshot) { return "image" }
   if file.ext == "pdf" { return "pdf" }
-  for p in [("video", ["mp4", "mov", "m4v", "avi", "mkv", "webm"]), ("audio", ["m4a", "mp3", "wav"]), ("archive", ["zip", "tar", "gz", "tgz", "7z", "rar"]), ("sheet", ["xls", "xlsx", "csv", "tsv", "numbers", "ods"]), ("slide", ["ppt", "pptx", "key", "odp"]), ("doc", ["doc", "docx", "pages", "rtf", "txt", "md", "markdown", "odt", "epub"])] { if list_has(p.1, file.ext) { return p.0 } }
+  for p in [("video", ["mp4", "mov", "m4v", "avi", "mkv", "webm"]), ("audio", ["m4a", "mp3", "wav"]), ("archive", ["zip", "tar", "gz", "tgz", "7z", "rar"]), ("sheet", ["xls", "xlsx", "csv", "tsv", "numbers", "ods"]), ("slide", ["ppt", "pptx", "key", "odp"]), ("doc", ["doc", "docx", "pages", "rtf", "txt", "md", "markdown", "odt", "epub"])] { if p.1.contains(file.ext) { return p.0 } }
   "other"
 }
 pub fn has_l0_media_conflict(text : String, file : HotFile) -> Bool {
@@ -2022,7 +1970,7 @@ fn LaneFEngine::rank_remotely(
     Some(p) => p
     None => return k(LaneFDecision::Abstain("t1_unavailable", false))
   }
-  let browser = (input.anchor is Some(_)) && list_has(lane_f_browser_apps(), input.app_bundle_id)
+  let browser = (input.anchor is Some(_)) && browser_bundle_ids().contains(input.app_bundle_id)
   let at = (self.mono_ms)()
   let calls = match self.t1_calls_by_scope.get(input.scope_key) {
     Some(c) => c
@@ -2151,7 +2099,7 @@ fn LaneFEngine::rank_remotely(
     }
     let mut edge_match = false
     for e in file.source_edges {
-      if list_has(input.place_labels, e) {
+      if input.place_labels.contains(e) {
         edge_match = true
         break
       }

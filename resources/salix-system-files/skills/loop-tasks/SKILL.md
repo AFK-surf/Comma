@@ -33,6 +33,7 @@ A Loop Task stays active between runs; each Worker report is one run, and one fa
 
 1. Read `loop.sdk` for the host interface.
 2. Call `loop.build(source_path: "/.runtime/skills/loop-tasks/scripts/poll.c", path: ...)`.
+   For Slack sources, build `poll_slack.c` in the same directory instead.
 3. Pass the ELF path and the JSON object below as `config` to `loop.create`.
    Inside a Loop Task, use its existing cadence.
 
@@ -63,6 +64,7 @@ action. Use credential references in tool arguments.
 | `http` | Give `arguments` for `web.http_request`. Set `version_prefix` to a marker anywhere in the body or set a lowercase `version_header`. The first verified version sets the baseline. The default body cap is 4096 bytes. A complete token in the capped prefix can verify the version. |
 | `conversation` | Give `conversation_id` and optionally `after_seq` in `arguments`. The Loop supplies `connect_id: "internal"` and `query: "poll changes"` by default. Without a saved cursor or explicit `after_seq`, the first read uses `tail: 1` as the baseline. An empty conversation starts at sequence zero. Each later window reads up to four pages. A wake includes one sequence range and any oversized message ID. After the wake is accepted, the cursor advances past the oversized message. |
 | `thread` or `chat` | Set `provider` to `feishu` or `lark`. Give the thread or chat ID and connection in `arguments`. The Loop keeps the newest message ID and a hash of the first page. It reads at most three pages to find the previous ID. A missing anchor, excess changes or a `local_index` page produces a gap notice for the Worker. After delivery, the Loop saves the newest anchor. |
+| `thread` or `chat` with Slack | Build `poll_slack.c` instead of `poll.c`; that Loop takes only Slack sources. Set `provider` to `slack`. Give only `connect_id` and `channel`, and `ts` (the root) for a thread; the Loop owns paging and compaction. The first complete read sets a quiet baseline: the first page of a chat, or a thread read to its end within three pages. A chat compares only its first page and saves the newest `ts` and a hash of that page. A thread compares only its saved tail row and the replies after it, and saves the last `ts` it read and a hash of that row; older replies and root edits after the tail moved on do not wake. Each window reads at most three pages of 30. A missing anchor, a corrupt cursor, unread pages (more than three, or `has_more` without `next_cursor` when more pages are needed), more than 40 changed rows, or a new Slack `incomplete` range produces a gap notice. The same `incomplete` range (`reason` and `older_than`), or a lost thread anchor that stays lost, wakes once; it wakes again after it clears or changes. After delivery, the next window continues from the saved `ts`. |
 | `command` | Give `arguments` for `env.exec` with a timeout shorter than 60 seconds. Optionally set `expected_stdout` to at most 255 bytes. The match ignores one trailing LF or CRLF. Success is quiet. A nonzero exit or unexpected output wakes the Worker. Use a command safe to repeat after an interrupted window. |
 | `report` | Set `source_ref` to the watch Task conversation ID. Give the report window, output and destination in the instructions. The Loop wakes the Worker at each due time. |
 
@@ -84,6 +86,9 @@ Check supported sources inside the Loop. A verified unchanged window sends no
 `agent.notify`. If a Worker must check the source, such as a browser, end an
 unchanged wake with `end_turn(outcome: "done", no_reply: true)`. Send no
 internal or user-facing message for that wake.
+On an external runtime that offers `loop.quiet`, call `loop.quiet` as the
+last step of that turn instead. A lifecycle notice or scheduled report never
+ends quietly.
 On a standby or handoff request, call `loop.pause`. On a request to continue,
 call `loop.resume`.
 

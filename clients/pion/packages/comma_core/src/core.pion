@@ -377,6 +377,10 @@ pub struct TasksState {
   mut version : String
   // The next page of the list (the Inbox's Load more), when the server has more.
   mut next_cursor : Option[String]
+  // When the list's first page was last answered (the Inbox's `lastSyncedAt`; 0 none this session, for this workspace).
+  mut read_at : Int64
+  // A list is known for this workspace: kept from an earlier run (even an empty one) or read in this one.
+  mut kept : Bool
   // The next page being read (task_places.pion), and the facets the list is narrowed to.
   mut loading_more : Bool
   mut facets : comma_protocol::TaskFacets
@@ -508,6 +512,8 @@ pub struct Core {
   stations : StationsState
   // The chat Task panel's dismissals (task_panel_dismissals.pion).
   panel : PanelDismissals
+  // Moves with what the generated UI saved for the account (dynamic_ui_state.pion).
+  mut ui_state_ver : Int
   // Mini Apps: the list, settings pages, opened apps and the broker (miniapps.pion).
   mut mini : MiniAppsState
   mut ver_mini : Int
@@ -606,6 +612,8 @@ fn new_tasks_state() -> TasksState {
     down: false,
     version: "",
     next_cursor: None,
+    read_at: 0L,
+    kept: false,
     loading_more: false,
     facets: comma_protocol::no_task_facets(),
     paged: false,
@@ -707,6 +715,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     live: new_live_state(),
     stations: new_stations_state(),
     panel: new_panel_dismissals(),
+    ui_state_ver: 0,
     mini: new_mini_apps(),
     ver_mini: 0,
     extra: new_extra_state(),

@@ -253,6 +253,8 @@ test.describe("drive over the node", () => {
               )?.size
           )
           .toBe(DRIVE_E2E_LARGE_BYTES);
+        await page.getByTestId("drive-transfer-close").click();
+        await expect(page.getByTestId("drive-transfer-panel")).toBeHidden();
 
         // The own copy is newest and therefore already cached by the preview.
         // Keeping the older remote copy must discard that cache and fetch the

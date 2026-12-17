@@ -426,12 +426,6 @@ pub fn Core::take_mini_app_answers(self : Core, key : String) -> Array[(String, 
   mine
 }
 
-///|
-/// Whether answers wait for any frame.
-pub fn Core::mini_app_answers_waiting(self : Core) -> Bool {
-  self.mini.answers.length() > 0
-}
-
 // --- Lifecycle -----------------------------------------------------------------------------------------------------
 
 // Another account (or none): nothing opened for the last one runs on (miniapps.ts:561).

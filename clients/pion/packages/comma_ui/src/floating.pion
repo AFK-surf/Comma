@@ -314,6 +314,8 @@ pub struct MenuRow {
   // A heading alone (`section` its words), with no row under it yet: a submenu whose list is empty still opens
   // under its heading, as React Aria's `MenuSection` with a `Header` and no items does.
   heading : Bool
+  // Its section's heading ends in a `size-sm rounded-full bg-brand-400` dot, `ms-sm` (`.comma-remote-screen-booted`).
+  section_dot : Bool
   // A row of a menu of several choices (React Aria's `selectionMode="multiple"`, `selectionIndicator="check"`):
   // whether it is checked now, its tick following it; a press checks or unchecks it and the menu stays open.
   toggles : Option[() -> Bool]
@@ -321,8 +323,8 @@ pub struct MenuRow {
 
 ///|
 /// A row of a menu.
-pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int, shortcut~ : String = "", note~ : String = "", section~ : String = "", children~ : Array[MenuRow] = [], detail~ : String = "", end_icon? : comma_icons::Icon, key~ : String = "") -> MenuRow {
-  MenuRow::{ label, press, danger, checked, divided, disabled, icon, leading, face, shortcut, note, section, children, detail, end_icon, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key, heading: false, toggles: None }
+pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int, shortcut~ : String = "", note~ : String = "", section~ : String = "", children~ : Array[MenuRow] = [], detail~ : String = "", end_icon? : comma_icons::Icon, key~ : String = "", section_dot~ : Bool = false) -> MenuRow {
+  MenuRow::{ label, press, danger, checked, divided, disabled, icon, leading, face, shortcut, note, section, children, detail, end_icon, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key, heading: false, section_dot, toggles: None }
 }
 
 ///|
@@ -335,13 +337,13 @@ pub fn menu_toggle(label : String, on : () -> Bool, press : () -> Unit, leading?
 ///|
 /// A menu's heading with no row under it (`menuSectionHeaderClasses`): what a section says while it lists nothing.
 pub fn menu_heading(words : String) -> MenuRow {
-  MenuRow::{ label: words, press: fn() { () }, danger: false, checked: false, divided: false, disabled: true, icon: None, leading: None, face: None, shortcut: "", note: "", section: words, children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: true, toggles: None }
+  MenuRow::{ label: words, press: fn() { () }, danger: false, checked: false, divided: false, disabled: true, icon: None, leading: None, face: None, shortcut: "", note: "", section: words, children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: true, section_dot: false, toggles: None }
 }
 
 ///|
 /// A row of a menu that opens a submenu of `children` beside it.
 pub fn menu_submenu(label : String, children : Array[MenuRow], divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, shortcut~ : String = "", note~ : String = "", section~ : String = "", dot~ : Bool = false, sub_width~ : (Double, Double) = (0.0, 0.0), sub_bottom~ : Bool = false) -> MenuRow {
-  MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided, disabled, icon, leading, face: None, shortcut, note, section, children, detail: "", end_icon: None, dot, sub_width, sub_bottom, key: "", heading: false, toggles: None }
+  MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided, disabled, icon, leading, face: None, shortcut, note, section, children, detail: "", end_icon: None, dot, sub_width, sub_bottom, key: "", heading: false, section_dot: false, toggles: None }
 }
 
 ///|
@@ -486,14 +488,20 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
     if item.section != section && item.section != "" {
       let heading = item.section
       let _ = m.box(fn(hd : view::View) -> Unit {
+        let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
         let _ = hd.padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_xs)))
         match words {
           Some(w) => { let _ = hd.alpha(view::Live::By(w)) }
           None => ()
         }
         let _ = hd.box(fn(t : view::View) -> Unit {
-          let _ = t.words(view::Live::Is(heading), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { colors().text_quaternary }))
+          let _ = t.shrink(view::Live::Is(1.0)).words(view::Live::Is(heading), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { colors().text_quaternary }))
         })
+        if item.section_dot {
+          let _ = hd.box(fn(d : view::View) -> Unit {
+            let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(comma_tokens::palette_brand_400))
+          })
+        }
       })
     }
     section = item.section

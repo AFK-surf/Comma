@@ -139,7 +139,8 @@ defmodule CommaWeb.Application do
         [CommaWeb.StationPresence, CommaWeb.StationReleases, CommaWeb.DictationSocket] ++
         [
           CommaWeb.ProactiveFileThread,
-          {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveFileThread.Tasks}
+          {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveFileThread.Tasks},
+          {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveEvidence.Tasks}
         ] ++
         [{SystemsRuntime.TaskSupervisor, name: CommaWeb.LinearAgent.TaskSupervisor}] ++
         [{SystemsRuntime.DynamicSupervisor, name: CommaWeb.ChannelLinkWatches}] ++

@@ -1941,9 +1941,14 @@ defmodule SalixAgent.AgentControl do
 
   defp put_control_record(agent_id, record, opts) do
     SalixStore.ReadScope.invalidate({:record, Keys.ctl_agent(agent_id)})
+    SalixAgent.ExternalToolConfigCache.discard(agent_id)
 
-    AgentPGStore.put_config(agent_id, record, Keyword.fetch!(opts, :if_match))
-    |> settle_mutation()
+    result =
+      AgentPGStore.put_config(agent_id, record, Keyword.fetch!(opts, :if_match))
+      |> settle_mutation()
+
+    SalixAgent.ExternalToolConfigCache.discard(agent_id)
+    result
   end
 
   defp settle_mutation(result) do

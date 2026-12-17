@@ -223,7 +223,9 @@ pub fn shared_doc_key(conversation : String, file_name : String) -> String {
 ///|
 /// Workspace / Task always-on sandbox: target task, active lease task ids, on until (ISO), eligible to renew,
 /// optional seat quota `(limit, occupied)` (None absent vs Some((0, 0))), optional member credit cap & remaining
-/// credits, busy state, and renew_seq (incremented on each successful SetKeepalive so dialogs close only on success).
+/// credits, busy state, renew_seq (incremented on each successful SetKeepalive so dialogs close only on success), and
+/// the sandbox the target Task runs in (`sandboxKind`: "member_coding_sandbox" shared, "coding_sandbox" its own, ""
+/// not said).
 #derive(Eq)
 pub struct Keepalive {
   pub task : String
@@ -236,6 +238,18 @@ pub struct Keepalive {
   pub remaining_credits : Option[Int64]
   pub busy : Bool
   pub renew_seq : Int
+  pub sandbox_kind : String
+}
+
+///|
+/// Task `t`'s count of SetKeepalive successes in `seqs` (`MoreState.keepalive_task_seq`; 0 none).
+pub fn keepalive_task_seq_of(seqs : Array[(String, Int)], t : String) -> Int {
+  for e in seqs {
+    if e.0 == t {
+      return e.1
+    }
+  }
+  0
 }
 
 ///|
@@ -317,6 +331,9 @@ pub struct TeamFeed {
   pub seats_pending : Option[(Int, Bool, Bool)]
   pub can_invite : Bool
   pub console_url : String
+  // How the organization pays (`managed`, `self_serve`, `unmanaged`; "" unknown): a self-serve org adds to its pool by
+  // seats, never in the CFT console.
+  pub billing_tier : String
   // The default monthly cap of a member (None: none).
   pub default_cap : Option[Int64]
   // The page of the directory shown: its rows, and as the server answered it its view (`admin`, `directory`; "": no
@@ -373,6 +390,7 @@ pub let team_none : TeamFeed = TeamFeed::{
   seats_pending: None,
   can_invite: true,
   console_url: "",
+  billing_tier: "",
   default_cap: None,
   members: [],
   page_view: "",
@@ -814,7 +832,7 @@ pub fn skill_families_of(skills : Array[SkillCatalogRow]) -> Array[String] {
 /// fewer than two families; else the one `chosen`, or the first (Plugins.tsx `activeSkillCategoryId`).
 pub fn skill_family_shown(skills : Array[SkillCatalogRow], chosen : String, query : String) -> String {
   let fams = skill_families_of(skills)
-  if lower(query).trim(" ").to_string() != "" || fams.length() < 2 {
+  if ascii_lower(query).trim(" ").to_string() != "" || fams.length() < 2 {
     return ""
   }
   if fams.contains(chosen) { chosen } else { fams[0] }
@@ -824,10 +842,10 @@ pub fn skill_family_shown(skills : Array[SkillCatalogRow], chosen : String, quer
 /// The skills the tab lists (Plugins.tsx `filteredSkills`): of the family shown, `<name> <description>` holding the words.
 pub fn skills_listed(skills : Array[SkillCatalogRow], chosen : String, query : String) -> Array[SkillCatalogRow] {
   let fam = skill_family_shown(skills, chosen, query)
-  let q = lower(query).trim(" ").to_string()
+  let q = ascii_lower(query).trim(" ").to_string()
   let out : Array[SkillCatalogRow] = []
   for s in skills {
-    if (fam == "" || s.source == fam) && (q == "" || lower(s.name + " " + s.description).contains(q)) {
+    if (fam == "" || s.source == fam) && (q == "" || ascii_lower(s.name + " " + s.description).contains(q)) {
       out.push(s)
     }
   }
@@ -949,7 +967,7 @@ pub fn inline_media_type(name : String, mime : String) -> String {
 
 fn media_type_for_suffix(bare : String, dot : Int, mime : String) -> String {
   let by_ext = if dot >= 0 {
-    match lower_ascii(bare.slice(dot + 1, bare.length())) {
+    match ascii_lower(bare.slice(dot + 1, bare.length())) {
       "mp4" | "m4v" => "video/mp4"
       "webm" => "video/webm"
       "png" => "image/png"
@@ -961,7 +979,7 @@ fn media_type_for_suffix(bare : String, dot : Int, mime : String) -> String {
   } else {
     ""
   }
-  let declared = lower_ascii(cut_at(mime, 0x3B).0.trim(" \t\r\n").to_string())
+  let declared = ascii_lower(cut_at(mime, 0x3B).0.trim(" \t\r\n").to_string())
   let typed = match declared {
     "" | "application/octet-stream" => by_ext
     "video/x-m4v" => "video/mp4"
@@ -1288,6 +1306,11 @@ pub enum MoreFeed {
   // Settings › Voice's sample as this computer's player has it.
   VoiceSample(VoiceSample)
   KeepaliveRead(Option[Keepalive])
+  // The open Task's own keepalive (`GET /coding/tasks/:task/keepalive`), never the workspace's lease of another Task.
+  TaskKeepaliveRead(Option[Keepalive])
+  // A Task's SetKeepalive / EndKeepalive answered (either way): its `keepalive:<task>` busy key let go; and whether it
+  // was a SetKeepalive that took (counted for that Task: `keepalive_task_seq`).
+  KeepaliveSettled(String, Bool)
   Team(TeamFeed)
   // Pending invitations and any `"invite:<binding_id>"` keys still in flight.
   Invitations(Array[TeamInvitationRow], Array[String])
@@ -2186,6 +2209,10 @@ pub struct MoreState {
   // Settings › Voice's sample as the player has it (VoiceSample).
   voice_sample : signals::Signal[VoiceSample]
   keepalive : signals::Signal[Option[Keepalive]]
+  // The open Task's own keepalive (its `task` the Task's id), apart from the workspace's lease (`keepalive`).
+  task_keepalive : signals::Signal[Option[Keepalive]]
+  // Each Task's count of SetKeepalive successes this session: a dialog pinned to one Task closes on its own alone.
+  keepalive_task_seq : signals::Signal[Array[(String, Int)]]
   team : signals::Signal[TeamFeed]
   invitations : signals::Signal[Array[TeamInvitationRow]]
   mut pending_task_link : Option[(AppLink, Bool)]
@@ -2909,6 +2936,8 @@ pub fn MoreState::new() -> MoreState {
     shared_docs: signals::signal(shared_docs_none),
     voice_sample: signals::signal(VoiceSample::SampleIdle),
     keepalive: signals::signal(None),
+    task_keepalive: signals::signal(None),
+    keepalive_task_seq: signals::signal([]),
     team: signals::signal(team_none),
     invitations: signals::signal([]),
     pending_task_link: None,
@@ -3035,6 +3064,8 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.shared_docs.set(shared_docs_none)
   self.voice_sample.set(VoiceSample::SampleIdle)
   self.keepalive.set(None)
+  self.task_keepalive.set(None)
+  self.keepalive_task_seq.set([])
   self.team.set(team_none)
   self.invitations.set([])
   self.system_files.set(system_files_none)
@@ -3153,25 +3184,6 @@ pub fn team_write_key(c : MoreCmd) -> Option[String] {
     MoreCmd::BuySeats(_) | MoreCmd::OpenSeatPortal => Some("seats-page")
     _ => None
   }
-}
-
-///|
-/// Why the member write `key` was refused, as last read ("" not refused), and what its answer noted.
-pub fn AppModel::team_write(self : AppModel, key : String) -> (String, String) {
-  let t = self.more.team.get()
-  let mut failed = ""
-  let mut note = ""
-  for x in t.write_failed {
-    if x.0 == key {
-      failed = x.1
-    }
-  }
-  for x in t.write_notes {
-    if x.0 == key {
-      note = x.1
-    }
-  }
-  (failed, note)
 }
 
 fn without_pair(xs : Array[(String, String)], key : String) -> Array[(String, String)] {
@@ -3454,6 +3466,25 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         None => s.busy.set(without_busy(without_busy(busy, "keepalive:"), "keepalive:ws"))
       }
     }
+    MoreFeed::TaskKeepaliveRead(k) => s.task_keepalive.set(k)
+    MoreFeed::KeepaliveSettled(t, took) => {
+      let out : Array[String] = []
+      for b in busy {
+        if b != "keepalive:" + t {
+          out.push(b)
+        }
+      }
+      s.busy.set(out)
+      if took {
+        let seqs : Array[(String, Int)] = [(t, keepalive_task_seq_of(signals::untracked(fn() { s.keepalive_task_seq.get() }), t) + 1)]
+        for e in signals::untracked(fn() { s.keepalive_task_seq.get() }) {
+          if e.0 != t {
+            seqs.push(e)
+          }
+        }
+        s.keepalive_task_seq.set(seqs)
+      }
+    }
     MoreFeed::Team(t) => {
       s.team.set(t)
       let kept : Array[String] = []
@@ -3692,7 +3723,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
         s.guest_session.set(is_guest)
         // (Settings open on a category a guest's session has not, as a restored state may be: General instead)
         match signals::untracked(fn() { self.settings.get() }) {
-          Some(t) if is_guest && !guest_settings_tab(t) => self.settings.set(Some(SettingsTab::General))
+          Some(t) if is_guest && !guest_settings_tab(t) => self.set_settings_tab(Some(SettingsTab::General))
           _ => ()
         }
       }
@@ -4586,6 +4617,9 @@ fn AppModel::more_thread_left(self : AppModel) -> Unit {
   }
   if signals::untracked(fn() { s.keepalive.get() }) is Some(_) {
     s.keepalive.set(None)
+  }
+  if signals::untracked(fn() { s.task_keepalive.get() }) is Some(_) {
+    s.task_keepalive.set(None)
   }
   if signals::untracked(fn() { s.session_history.get() }) is Some(_) {
     s.session_history.set(None)

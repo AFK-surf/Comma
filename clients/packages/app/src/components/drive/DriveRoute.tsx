@@ -179,6 +179,7 @@ export function DriveRoute() {
     setTransfersOpen(false);
   }, []);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const transferToggleRef = useRef<HTMLButtonElement | null>(null);
   // File previews are tabs of the shell's one right sidebar, not a second
   // sidebar: registering this host is what points that sidebar at Drive.
   const { closeDrivePreview, openDrivePreview } = useChatSidebarActions();
@@ -857,6 +858,7 @@ export function DriveRoute() {
             onToggleTransfers={() =>
               transfersOpen ? setTransfersOpen(false) : openTransfers()
             }
+            transferToggleRef={transferToggleRef}
             onUploadFiles={openFilePicker}
             onUploadFolder={() => folderInputRef.current?.click()}
             originDeviceId={snapshot.originDeviceId}
@@ -995,6 +997,7 @@ export function DriveRoute() {
       ) : null}
       {syncPickerOpen ? (
         <DriveSyncFoldersDialog
+          localFreeBytes={snapshot.localFreeBytes}
           onClose={() => setSyncPickerOpen(false)}
           onConfirm={async (spaceIds) => {
             const selected = snapshot.spaces.filter((space) => spaceIds.has(space.id));
@@ -1055,6 +1058,7 @@ export function DriveRoute() {
         />
       ) : null}
       <DriveTransferPanel
+        anchorRef={transferToggleRef}
         onClose={dismissTransfers}
         onRetry={onRetryTransfer}
         onReveal={canReveal ? onRevealTransfer : undefined}

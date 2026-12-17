@@ -519,6 +519,40 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
     assert length(InternalSession.get(current.state, :messages)) == 1
   end
 
+  # The short queue is for the competing checkout. Let Postgrex connect and
+  # finish the test clock's setup before the holder enters that queue.
+  defp start_checkout_repo!(timeout) do
+    owner = self()
+    ref = make_ref()
+
+    {:ok, repo} =
+      Repo.start_link(
+        Keyword.merge(Repo.config(),
+          name: nil,
+          pool_size: 1,
+          timeout: timeout,
+          queue_target: 5,
+          queue_interval: 10,
+          after_connect: fn conn ->
+            :ok = SystemsRuntime.DbClock.after_connect(conn)
+            send(owner, ref)
+          end
+        )
+      )
+
+    settle_receive(^ref)
+    pool = Ecto.Adapter.lookup_meta(repo).pid
+
+    # The callback runs before the connection is checked back into the pool.
+    assert Enum.any?(1..10_000, fn _ ->
+             :erlang.yield()
+             match?([%{ready_conn_count: 1}], DBConnection.get_connection_metrics(pool))
+           end),
+           "isolated Postgrex connection never became available after setup"
+
+    repo
+  end
+
   test "pre-transaction checkout drop retries with backoff and commits when pool clears", %{
     agent: agent
   } do
@@ -530,16 +564,7 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
        name: reporter, metrics: Salix.Telemetry.metrics(), start_async: false}
     )
 
-    {:ok, isolated_repo} =
-      Repo.start_link(
-        Keyword.merge(Repo.config(),
-          name: nil,
-          pool_size: 1,
-          timeout: 30,
-          queue_target: 5,
-          queue_interval: 10
-        )
-      )
+    isolated_repo = start_checkout_repo!(30)
 
     original_repo = Repo.get_dynamic_repo()
     owner = self()
@@ -615,16 +640,7 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
        name: reporter, metrics: Salix.Telemetry.metrics(), start_async: false}
     )
 
-    {:ok, isolated_repo} =
-      Repo.start_link(
-        Keyword.merge(Repo.config(),
-          name: nil,
-          pool_size: 1,
-          timeout: 25,
-          queue_target: 5,
-          queue_interval: 10
-        )
-      )
+    isolated_repo = start_checkout_repo!(25)
 
     original_repo = Repo.get_dynamic_repo()
     owner = self()

@@ -65,5 +65,6 @@ Never assert prompt wording, CSS class names, source or workflow text, AST shape
 Get the human owner's decision before weakening an existing product, API, operational, security, or data guarantee. Record it in the contract.
 Stop after three review rounds with the same class of blocker. Ask the owner to resolve the structural issue.
 Merge after reviewer convergence and applicable CI on the current head. Recheck affected contracts against direct evidence.
+Merge only through the Monoid Garden queue (`afk-ai/Comma`), never with `gh pr merge`; see `.github/CI.md`.
 A test that cannot fail on its defect does not close a blocker.
 Never remove a worktree or checkout that holds uncommitted changes or work owned by others.

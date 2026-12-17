@@ -74,7 +74,7 @@ defmodule SalixWeb.StationTaskMemory do
           if allowed_entry?(entry) do
             case read_entry(router_agent_id, entry) do
               {:ok, body} ->
-                trimmed = String.trim(body)
+                trimmed = body |> strip_portrait_section(path) |> String.trim()
 
                 if trimmed == "" do
                   {:cont, acc}
@@ -108,6 +108,61 @@ defmodule SalixWeb.StationTaskMemory do
   end
 
   def snapshot_for_agent(_tenant_id, _group_id, _router_agent_id), do: ""
+
+  # Metadata forbids `<` and `>` and separates colon-metadata from trailing
+  # whitespace so an unclosed `<!-- comma:portrait:` cannot swallow a following
+  # comment open and the two branches cannot overlap on whitespace.
+  @portrait_token_re ~r/<!--\s*(?:comma:portrait(?:\s*|:[^<>]*)|\/comma:portrait\s*)-->/s
+  @portrait_start_token_re ~r/\A<!--\s*comma:portrait(?:\s*|:[^<>]*)-->\z/s
+  @portrait_end_token_re ~r/\A<!--\s*\/comma:portrait\s*-->\z/s
+  @any_portrait_marker_re ~r/<!--\s*\/?comma:portrait(?::|\s|-->|\z)/s
+
+  # Strips managed portrait spans (including multiline comments) from
+  # `/memory/semantic/user.md` without depending on `comma_core`, hiding from
+  # any nested, stray, or unclosed marker to EOF.
+  defp strip_portrait_section(body, "/memory/semantic/user.md") do
+    body
+    |> String.trim_leading("\uFEFF")
+    |> then(&Regex.split(@portrait_token_re, &1, include_captures: true))
+    |> strip_portrait_tokens(:outside, [])
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+  end
+
+  defp strip_portrait_section(body, _path), do: body
+
+  defp strip_portrait_tokens([], _state, acc), do: acc
+
+  defp strip_portrait_tokens([chunk | rest], :outside, acc) do
+    cond do
+      Regex.match?(@portrait_end_token_re, chunk) ->
+        acc
+
+      Regex.match?(@portrait_start_token_re, chunk) ->
+        strip_portrait_tokens(rest, :inside, acc)
+
+      match = Regex.run(@any_portrait_marker_re, chunk, return: :index) ->
+        [{pos, _}] = match
+        [binary_part(chunk, 0, pos) | acc]
+
+      true ->
+        strip_portrait_tokens(rest, :outside, [chunk | acc])
+    end
+  end
+
+  defp strip_portrait_tokens([chunk | rest], :inside, acc) do
+    cond do
+      Regex.match?(@portrait_end_token_re, chunk) ->
+        strip_portrait_tokens(rest, :outside, acc)
+
+      Regex.match?(@portrait_start_token_re, chunk) or
+          Regex.match?(@any_portrait_marker_re, chunk) ->
+        acc
+
+      true ->
+        strip_portrait_tokens(rest, :inside, acc)
+    end
+  end
 
   defp candidate_paths(vfs) do
     keys = Map.keys(vfs)

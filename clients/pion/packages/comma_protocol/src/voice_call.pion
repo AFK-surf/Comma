@@ -8,8 +8,6 @@ pub let VOICE_SUBPROTOCOL : String = "comma.voice.v1"
 
 pub let VOICE_AUDIO_FORMAT : String = "pcm16_24k"
 
-pub let VOICE_SAMPLE_RATE : Int = 24000
-
 pub let VOICE_CLIENT : String = "comma-desktop/1"
 
 pub let MAX_VOICE_FRAME_BYTES : Int = 16384
@@ -107,10 +105,6 @@ pub struct VoiceCallAudioStats {
   pub underruns : Int
   pub buffer_ms : Int
   pub jitter_ms : Int
-}
-
-pub fn voice_call_audio_stats_zero() -> VoiceCallAudioStats {
-  VoiceCallAudioStats::{ underruns: 0, buffer_ms: 0, jitter_ms: 0 }
 }
 
 pub fn encode_voice_start(audio_format : String, client : String, local_device_id~ : String = "", text_only~ : Bool = false) -> String {

@@ -99,7 +99,7 @@ defmodule SalixStore.GroupTriage do
            select(
              """
              SELECT tenant_id, provider, connect_id, group_id, router_agent_id, enabled,
-                    updated_by, inserted_at, updated_at
+                    retired_at, last_resync_epoch, updated_by, inserted_at, updated_at
              FROM #{t.sources}
              WHERE tenant_id = $1 AND group_id = $2
              ORDER BY provider, connect_id
@@ -110,6 +110,7 @@ defmodule SalixStore.GroupTriage do
            select(
              """
              SELECT tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
+                    knowledge_project_id, authority_generation, min_evidence_at_ms,
                     inserted_at, updated_at
              FROM #{t.chats}
              WHERE tenant_id = $1 AND group_id = $2
@@ -128,15 +129,28 @@ defmodule SalixStore.GroupTriage do
 
   @doc """
   Creates or updates one source: `tenant_id`, `provider`, `connect_id`,
-  `group_id`, `router_agent_id`, `enabled`, `updated_by`.
+  `group_id`, `router_agent_id`, `enabled`, `updated_by`, and optional
+  `knowledge_project_id`.
   """
   @spec upsert_source(map(), keyword()) :: {:ok, source()} | {:error, term()}
   def upsert_source(attrs, opts \\ []) when is_map(attrs) do
-    now = now(opts)
-
     with {:ok, attrs} <- source_attrs(attrs, family(opts)) do
+      {project_opt?, project_id} = extract_knowledge_project_opt(attrs, opts)
+
       transaction(fn ->
-        with {:ok, source} <- write_source(attrs, now),
+        with :ok <- acquire_admin_lock(attrs.tenant_id, attrs.provider),
+             {:ok, existing_source} <-
+               lock_source_for_update(attrs.t, attrs.tenant_id, attrs.provider, attrs.connect_id),
+             :ok <- ensure_not_retired(existing_source),
+             {:ok, chats} <-
+               lock_source_chats_for_update(
+                 attrs.t,
+                 attrs.tenant_id,
+                 attrs.provider,
+                 attrs.connect_id
+               ),
+             {now_dt, now_naive, now_ms} = post_lock_clock(opts),
+             {:ok, source} <- write_source(attrs, now_naive),
              :ok <-
                stale_unsettled(
                  attrs.t,
@@ -145,7 +159,19 @@ defmodule SalixStore.GroupTriage do
                  attrs.connect_id,
                  nil,
                  if(attrs.enabled, do: attrs.router_agent_id),
-                 now
+                 now_naive
+               ),
+             :ok <-
+               reconcile_source_chats_on_upsert(
+                 attrs.t,
+                 existing_source,
+                 source,
+                 chats,
+                 project_opt?,
+                 project_id,
+                 now_dt,
+                 now_naive,
+                 now_ms
                ) do
           {:ok, source}
         end
@@ -154,33 +180,46 @@ defmodule SalixStore.GroupTriage do
   end
 
   @doc """
-  Ends a removed connect's triage: its source and every chat of it stop, so
-  another source of the tenant can watch those chats, and its unsettled
-  batches are settled `stale`. Idempotent; `:ok` when the connect had none.
+  Ends a removed connect's triage: records a permanent `retired_at` tombstone
+  (even if the source row did not previously exist), disables its chats,
+  advances their watermarks, settles unsettled batches `stale`, and stops all
+  active channel knowledge entries for `connect_id`. Idempotent.
   """
   @spec retire_source(String.t(), String.t(), String.t(), keyword()) :: :ok | {:error, term()}
   def retire_source(tenant_id, provider, connect_id, opts \\ []) do
-    now = now(opts)
     t = family(opts)
+    group_id = present(Keyword.get(opts, :group_id)) || ""
 
     transaction(fn ->
-      with {:ok, _sources} <-
+      with :ok <- acquire_admin_lock(tenant_id, provider),
+           {:ok, existing_source} <-
+             lock_source_for_update(t, tenant_id, provider, connect_id),
+           {:ok, chats} <- lock_source_chats_for_update(t, tenant_id, provider, connect_id),
+           {now_dt, now_naive, now_ms} = post_lock_clock(opts),
+           :ok <-
+             upsert_retired_tombstone(
+               t,
+               existing_source,
+               tenant_id,
+               provider,
+               connect_id,
+               group_id,
+               now_dt,
+               now_naive
+             ),
+           {:ok, _} <-
              Repo.query(
                """
-               UPDATE #{t.sources} SET enabled = false, updated_at = $4
-               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND enabled = true
+               UPDATE #{t.chats}
+               SET enabled = false,
+                   min_evidence_at_ms = GREATEST(min_evidence_at_ms, $4),
+                   updated_at = $5
+               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
                """,
-               [tenant_id, provider, connect_id, now]
+               [tenant_id, provider, connect_id, now_ms, now_naive]
              ),
-           {:ok, _chats} <-
-             Repo.query(
-               """
-               UPDATE #{t.chats} SET enabled = false, updated_at = $4
-               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND enabled = true
-               """,
-               [tenant_id, provider, connect_id, now]
-             ),
-           :ok <- stale_unsettled(t, tenant_id, provider, connect_id, nil, nil, now) do
+           :ok <- stale_unsettled(t, tenant_id, provider, connect_id, nil, nil, now_naive),
+           :ok <- stop_channel_entries(chat_stop_keys(chats), now_dt) do
         {:ok, :retired}
       end
     end)
@@ -188,6 +227,207 @@ defmodule SalixStore.GroupTriage do
       {:ok, :retired} -> :ok
       {:error, _reason} = error -> error
     end
+  end
+
+  @doc """
+  Synchronizes PG channel knowledge authority after an S3 connect disable or
+  re-enable transition using strict `< / == / >` per-epoch idempotency tracked
+  via `last_resync_epoch`. Never re-enables an admin-paused source.
+  """
+  @spec resync_connect_authority(String.t(), String.t(), String.t(), pos_integer(), keyword()) ::
+          {:ok, :applied | :already_applied | :stale_epoch | :noop} | {:error, term()}
+  def resync_connect_authority(tenant_id, provider, connect_id, epoch, opts \\ [])
+      when is_binary(tenant_id) and is_binary(provider) and is_binary(connect_id) and
+             is_integer(epoch) and epoch > 0 do
+    t = family(opts)
+
+    transaction(fn ->
+      with :ok <- acquire_admin_lock(tenant_id, provider),
+           {:ok, source} <- lock_source_for_update(t, tenant_id, provider, connect_id) do
+        cond do
+          is_nil(source) ->
+            {:ok, :noop}
+
+          epoch < source.last_resync_epoch ->
+            {:ok, :stale_epoch}
+
+          epoch == source.last_resync_epoch ->
+            {:ok, :already_applied}
+
+          true ->
+            with {:ok, chats} <- lock_source_chats_for_update(t, tenant_id, provider, connect_id),
+                 {now_dt, now_naive, now_ms} = post_lock_clock(opts),
+                 {:ok, _} <-
+                   Repo.query(
+                     """
+                     UPDATE #{t.sources}
+                     SET last_resync_epoch = $4, updated_at = $5
+                     WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
+                     """,
+                     [tenant_id, provider, connect_id, epoch, now_naive]
+                   ),
+                 :ok <-
+                   advance_chats_for_resync(t, source, chats, now_naive, now_ms),
+                 :ok <-
+                   stale_unsettled(
+                     t,
+                     tenant_id,
+                     provider,
+                     connect_id,
+                     nil,
+                     nil,
+                     now_naive,
+                     present(Keyword.get(opts, :exclude_batch_id))
+                   ),
+                 :ok <- stop_channel_entries(chat_stop_keys(chats), now_dt) do
+              {:ok, :applied}
+            end
+        end
+      end
+    end)
+  end
+
+  @doc """
+  Full-binding monotonic post-Stage-1 convergence backfill across EVERY existing
+  chat binding (both `authority_generation == 0` and pre-existing `> 0` rows)
+  using a fixed `cutover_at_ms` watermark.
+
+  `resolve_project_fn.(tenant_id, group_id)` must return `{:ok, project_id}`,
+  `:none`, or `{:error, :unavailable}` (fail-closed without marking convergence
+  complete).
+  """
+  @spec reconcile_channel_authorities(
+          (String.t(), String.t() -> {:ok, String.t()} | :none | {:error, :unavailable}),
+          non_neg_integer(),
+          keyword()
+        ) :: {:ok, %{processed: non_neg_integer()}} | {:error, term()}
+  def reconcile_channel_authorities(resolve_project_fn, cutover_at_ms, opts \\ [])
+      when is_function(resolve_project_fn, 2) and is_integer(cutover_at_ms) and
+             cutover_at_ms >= 0 do
+    do_reconcile_all_pages(resolve_project_fn, cutover_at_ms, nil, 0, opts)
+  end
+
+  @doc """
+  Resumable keyset-paginated monotonic backfill over chat bindings, ordered by
+  `(tenant_id, provider, chat_id, connect_id)`. Deduplicates
+  `resolve_project_fn.(tenant_id, group_id)` per `(tenant_id, group_id)` within
+  each page and locks only the chats in the current page to avoid tenant-wide
+  long locks.
+  """
+  @spec reconcile_channel_authorities_page(
+          (String.t(), String.t() -> {:ok, String.t()} | :none | {:error, :unavailable}),
+          non_neg_integer(),
+          map() | nil,
+          keyword()
+        ) ::
+          {:ok, %{processed: non_neg_integer(), next_cursor: map() | nil}} | {:error, term()}
+  def reconcile_channel_authorities_page(
+        resolve_project_fn,
+        cutover_at_ms,
+        cursor \\ nil,
+        opts \\ []
+      )
+      when is_function(resolve_project_fn, 2) and is_integer(cutover_at_ms) and
+             cutover_at_ms >= 0 do
+    t = family(opts)
+    page_size = max(Keyword.get(opts, :page_size, 100), 1)
+
+    with {:ok, rows} <- fetch_reconcile_page_keys(t, cursor, page_size) do
+      page_rows = Enum.take(rows, page_size)
+      has_more? = length(rows) > page_size
+
+      next_cursor =
+        if has_more? do
+          [t_id, prov, c_id, conn_id] = List.last(page_rows)
+
+          %{
+            "tenant_id" => t_id,
+            "provider" => prov,
+            "chat_id" => c_id,
+            "connect_id" => conn_id
+          }
+        else
+          nil
+        end
+
+      groups =
+        page_rows
+        |> Enum.group_by(fn [t_id, prov, _c_id, _conn_id] -> {t_id, prov} end)
+        |> Enum.sort_by(fn {key, _} -> key end)
+
+      Enum.reduce_while(groups, {:ok, 0}, fn {{tenant_id, provider}, group_rows}, {:ok, acc} ->
+        chat_pairs =
+          Enum.map(group_rows, fn [_t_id, _prov, chat_id, connect_id] ->
+            {chat_id, connect_id}
+          end)
+
+        case reconcile_tenant_provider_chat_subset(
+               t,
+               tenant_id,
+               provider,
+               chat_pairs,
+               resolve_project_fn,
+               cutover_at_ms,
+               opts
+             ) do
+          {:ok, count} -> {:cont, {:ok, acc + count}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+      |> case do
+        {:ok, processed} -> {:ok, %{processed: processed, next_cursor: next_cursor}}
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  defp do_reconcile_all_pages(resolve_project_fn, cutover_at_ms, cursor, acc, opts) do
+    case reconcile_channel_authorities_page(resolve_project_fn, cutover_at_ms, cursor, opts) do
+      {:ok, %{processed: count, next_cursor: nil}} ->
+        {:ok, %{processed: acc + count}}
+
+      {:ok, %{processed: count, next_cursor: next_cursor}} ->
+        do_reconcile_all_pages(resolve_project_fn, cutover_at_ms, next_cursor, acc + count, opts)
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp fetch_reconcile_page_keys(t, nil, page_size) do
+    select(
+      """
+      SELECT tenant_id, provider, chat_id, connect_id
+      FROM #{t.chats}
+      ORDER BY tenant_id ASC, provider ASC, chat_id ASC, connect_id ASC
+      LIMIT $1
+      """,
+      [page_size + 1],
+      :rows
+    )
+  end
+
+  defp fetch_reconcile_page_keys(
+         t,
+         %{
+           "tenant_id" => tenant_id,
+           "provider" => provider,
+           "chat_id" => chat_id,
+           "connect_id" => connect_id
+         },
+         page_size
+       ) do
+    select(
+      """
+      SELECT tenant_id, provider, chat_id, connect_id
+      FROM #{t.chats}
+      WHERE (tenant_id, provider, chat_id, connect_id) > ($1, $2, $3, $4)
+      ORDER BY tenant_id ASC, provider ASC, chat_id ASC, connect_id ASC
+      LIMIT $5
+      """,
+      [tenant_id, provider, chat_id, connect_id, page_size + 1],
+      :rows
+    )
   end
 
   defp write_source(%{t: t} = attrs, now) do
@@ -204,7 +444,7 @@ defmodule SalixStore.GroupTriage do
         updated_by = EXCLUDED.updated_by,
         updated_at = EXCLUDED.updated_at
       RETURNING tenant_id, provider, connect_id, group_id, router_agent_id, enabled,
-                updated_by, inserted_at, updated_at
+                retired_at, last_resync_epoch, updated_by, inserted_at, updated_at
       """,
       [
         attrs.tenant_id,
@@ -221,51 +461,107 @@ defmodule SalixStore.GroupTriage do
 
   @doc """
   Adds a chat to a source, or enables it again: `tenant_id`, `provider`,
-  `connect_id`, `group_id`, `chat_id`, `chat_name`. A chat another active
-  source of the tenant watches is refused with the Group and connect that hold
-  it. If the holding source is disabled, its chat row is paused first so the
-  new source can claim the chat.
+  `connect_id`, `group_id`, `chat_id`, `chat_name`, and optional
+  `knowledge_project_id`. A chat another active source of the tenant watches is
+  refused with the Group and connect that hold it. If the holding source is
+  disabled, its chat row is paused first (and its channel entries stopped) so
+  the new source can claim the chat.
   """
   @spec add_or_enable_chat(map(), keyword()) ::
-          {:ok, map()} | {:error, {:chat_already_claimed, map()} | term()}
+          {:ok, map()} | {:error, {:chat_already_claimed, map()} | :source_retired | term()}
   def add_or_enable_chat(attrs, opts \\ []) when is_map(attrs) do
-    now = now(opts)
-
     with {:ok, attrs} <- chat_attrs(attrs, family(opts)) do
+      {project_opt?, project_id} = extract_knowledge_project_opt(attrs, opts)
+
       transaction(fn ->
-        with :ok <-
-               release_inactive_owner(
+        with :ok <- acquire_admin_lock(attrs.tenant_id, attrs.provider),
+             {:ok, owner_connect_ids} <-
+               find_other_enabled_chat_owners(
+                 attrs.t,
+                 attrs.tenant_id,
+                 attrs.provider,
+                 attrs.chat_id,
+                 attrs.connect_id
+               ),
+             connect_ids = Enum.uniq([attrs.connect_id | owner_connect_ids]) |> Enum.sort(),
+             {:ok, sources_by_cid} <-
+               lock_sources_by_ids_for_update(
+                 attrs.t,
+                 attrs.tenant_id,
+                 attrs.provider,
+                 connect_ids
+               ),
+             target_source = Map.get(sources_by_cid, attrs.connect_id),
+             :ok <- ensure_not_retired(target_source),
+             {:ok, chats_by_cid} <-
+               lock_chat_rows_by_connect_ids_for_update(
+                 attrs.t,
+                 attrs.tenant_id,
+                 attrs.provider,
+                 attrs.chat_id,
+                 connect_ids
+               ),
+             {now_dt, now_naive, now_ms} = post_lock_clock(opts),
+             {:ok, owner_stop_pairs} <-
+               release_locked_inactive_owners(
                  attrs.t,
                  attrs.tenant_id,
                  attrs.provider,
                  attrs.chat_id,
                  attrs.connect_id,
-                 now
-               ) do
-          select_one(
-            """
-            INSERT INTO #{attrs.t.chats}
-              (tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
-               inserted_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, true, $7, $7)
-            ON CONFLICT (tenant_id, provider, connect_id, chat_id) DO UPDATE SET
-              enabled = true,
-              chat_name = CASE WHEN EXCLUDED.chat_name = '' THEN #{attrs.t.chats}.chat_name
-                               ELSE EXCLUDED.chat_name END,
-              updated_at = EXCLUDED.updated_at
-            RETURNING tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
-                      inserted_at, updated_at
-            """,
-            [
-              attrs.tenant_id,
-              attrs.provider,
-              attrs.connect_id,
-              attrs.chat_id,
-              attrs.group_id,
-              attrs.chat_name,
-              now
-            ]
-          )
+                 sources_by_cid,
+                 chats_by_cid,
+                 now_naive,
+                 now_ms
+               ),
+             existing_chat = Map.get(chats_by_cid, attrs.connect_id),
+             {next_proj, next_gen, next_min_ms, self_stop_pairs} =
+               compute_enabled_chat_authority(
+                 attrs.tenant_id,
+                 attrs.provider,
+                 attrs.chat_id,
+                 attrs.connect_id,
+                 target_source,
+                 existing_chat,
+                 project_opt?,
+                 project_id,
+                 now_ms
+               ),
+             {:ok, chat} <-
+               select_one(
+                 """
+                 INSERT INTO #{attrs.t.chats}
+                   (tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
+                    knowledge_project_id, authority_generation, min_evidence_at_ms,
+                    inserted_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9, $10, $10)
+                 ON CONFLICT (tenant_id, provider, connect_id, chat_id) DO UPDATE SET
+                   enabled = true,
+                   chat_name = CASE WHEN EXCLUDED.chat_name = '' THEN #{attrs.t.chats}.chat_name
+                                    ELSE EXCLUDED.chat_name END,
+                   knowledge_project_id = EXCLUDED.knowledge_project_id,
+                   authority_generation = EXCLUDED.authority_generation,
+                   min_evidence_at_ms = EXCLUDED.min_evidence_at_ms,
+                   updated_at = EXCLUDED.updated_at
+                 RETURNING tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
+                           knowledge_project_id, authority_generation, min_evidence_at_ms,
+                           inserted_at, updated_at
+                 """,
+                 [
+                   attrs.tenant_id,
+                   attrs.provider,
+                   attrs.connect_id,
+                   attrs.chat_id,
+                   attrs.group_id,
+                   attrs.chat_name,
+                   next_proj,
+                   next_gen,
+                   next_min_ms,
+                   now_naive
+                 ]
+               ),
+             :ok <- stop_channel_entries(owner_stop_pairs ++ self_stop_pairs, now_dt) do
+          {:ok, chat}
         end
       end)
       |> claimed(attrs.t, attrs)
@@ -274,24 +570,53 @@ defmodule SalixStore.GroupTriage do
 
   @doc "Pauses or resumes one chat of a source. Resuming is refused while another active source holds it."
   @spec set_chat_enabled(String.t(), String.t(), String.t(), String.t(), boolean(), keyword()) ::
-          {:ok, map()} | {:error, :not_found | {:chat_already_claimed, map()} | term()}
+          {:ok, map()}
+          | {:error, :not_found | :source_retired | {:chat_already_claimed, map()} | term()}
   def set_chat_enabled(tenant_id, provider, connect_id, chat_id, false, opts) do
-    now = now(opts)
     t = family(opts)
 
     transaction(fn ->
-      with {:ok, chat} <-
-             select_one(
-               """
-               UPDATE #{t.chats} SET enabled = false, updated_at = $5
-               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
-               RETURNING tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
-                         inserted_at, updated_at
-               """,
-               [tenant_id, provider, connect_id, chat_id, now]
+      with :ok <- acquire_admin_lock(tenant_id, provider),
+           {:ok, source} <- lock_source_for_update(t, tenant_id, provider, connect_id),
+           :ok <- ensure_not_retired(source),
+           {:ok, chats_by_cid} <-
+             lock_chat_rows_by_connect_ids_for_update(
+               t,
+               tenant_id,
+               provider,
+               chat_id,
+               [connect_id]
              ),
-           :ok <- stale_unsettled(t, tenant_id, provider, connect_id, chat_id, nil, now) do
-        {:ok, chat}
+           {now_dt, now_naive, now_ms} = post_lock_clock(opts) do
+        case Map.get(chats_by_cid, connect_id) do
+          nil ->
+            {:ok, nil}
+
+          _existing_chat ->
+            with {:ok, chat} <-
+                   select_one(
+                     """
+                     UPDATE #{t.chats}
+                     SET enabled = false,
+                         min_evidence_at_ms = GREATEST(min_evidence_at_ms, $5),
+                         updated_at = $6
+                     WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+                     RETURNING tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
+                               knowledge_project_id, authority_generation, min_evidence_at_ms,
+                               inserted_at, updated_at
+                     """,
+                     [tenant_id, provider, connect_id, chat_id, now_ms, now_naive]
+                   ),
+                 :ok <-
+                   stale_unsettled(t, tenant_id, provider, connect_id, chat_id, nil, now_naive),
+                 :ok <-
+                   stop_channel_entries(
+                     [stop_key(tenant_id, provider, connect_id, chat_id)],
+                     now_dt
+                   ) do
+              {:ok, chat}
+            end
+        end
       end
     end)
     |> claimed(t, %{
@@ -303,8 +628,8 @@ defmodule SalixStore.GroupTriage do
   end
 
   def set_chat_enabled(tenant_id, provider, connect_id, chat_id, true, opts) do
-    now = now(opts)
     t = family(opts)
+    {project_opt?, project_id} = extract_knowledge_project_opt(%{}, opts)
 
     attrs = %{
       tenant_id: tenant_id,
@@ -314,29 +639,81 @@ defmodule SalixStore.GroupTriage do
     }
 
     transaction(fn ->
-      with {:ok, [_exists]} <-
-             select(
-               """
-               SELECT 1 FROM #{t.chats}
-               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
-               FOR UPDATE
-               """,
-               [tenant_id, provider, connect_id, chat_id],
-               :rows
+      with :ok <- acquire_admin_lock(tenant_id, provider),
+           {:ok, owner_connect_ids} <-
+             find_other_enabled_chat_owners(t, tenant_id, provider, chat_id, connect_id),
+           connect_ids = Enum.uniq([connect_id | owner_connect_ids]) |> Enum.sort(),
+           {:ok, sources_by_cid} <-
+             lock_sources_by_ids_for_update(t, tenant_id, provider, connect_ids),
+           target_source = Map.get(sources_by_cid, connect_id),
+           :ok <- ensure_not_retired(target_source),
+           {:ok, chats_by_cid} <-
+             lock_chat_rows_by_connect_ids_for_update(
+               t,
+               tenant_id,
+               provider,
+               chat_id,
+               connect_ids
              ),
-           :ok <- release_inactive_owner(t, tenant_id, provider, chat_id, connect_id, now) do
-        select_one(
-          """
-          UPDATE #{t.chats} SET enabled = true, updated_at = $5
-          WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
-          RETURNING tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
-                    inserted_at, updated_at
-          """,
-          [tenant_id, provider, connect_id, chat_id, now]
-        )
-      else
-        {:ok, []} -> {:ok, nil}
-        {:error, _reason} = error -> error
+           {now_dt, now_naive, now_ms} = post_lock_clock(opts) do
+        case Map.get(chats_by_cid, connect_id) do
+          nil ->
+            {:ok, nil}
+
+          existing_chat ->
+            with {:ok, owner_stop_pairs} <-
+                   release_locked_inactive_owners(
+                     t,
+                     tenant_id,
+                     provider,
+                     chat_id,
+                     connect_id,
+                     sources_by_cid,
+                     chats_by_cid,
+                     now_naive,
+                     now_ms
+                   ),
+                 {next_proj, next_gen, next_min_ms, self_stop_pairs} =
+                   compute_enabled_chat_authority(
+                     tenant_id,
+                     provider,
+                     chat_id,
+                     connect_id,
+                     target_source,
+                     existing_chat,
+                     project_opt?,
+                     project_id,
+                     now_ms
+                   ),
+                 {:ok, chat} <-
+                   select_one(
+                     """
+                     UPDATE #{t.chats}
+                     SET enabled = true,
+                         knowledge_project_id = $5,
+                         authority_generation = $6,
+                         min_evidence_at_ms = $7,
+                         updated_at = $8
+                     WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+                     RETURNING tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
+                               knowledge_project_id, authority_generation, min_evidence_at_ms,
+                               inserted_at, updated_at
+                     """,
+                     [
+                       tenant_id,
+                       provider,
+                       connect_id,
+                       chat_id,
+                       next_proj,
+                       next_gen,
+                       next_min_ms,
+                       now_naive
+                     ]
+                   ),
+                 :ok <- stop_channel_entries(owner_stop_pairs ++ self_stop_pairs, now_dt) do
+              {:ok, chat}
+            end
+        end
       end
     end)
     |> claimed(t, attrs)
@@ -360,17 +737,30 @@ defmodule SalixStore.GroupTriage do
 
     case select(
            """
-           SELECT s.group_id, s.router_agent_id, s.enabled, c.chat_name, c.enabled
+           SELECT s.group_id, s.router_agent_id, s.enabled, c.chat_name, c.enabled,
+                  c.knowledge_project_id, c.authority_generation, c.min_evidence_at_ms
            FROM #{t.sources} s
            JOIN #{t.chats} c
              ON c.tenant_id = s.tenant_id AND c.provider = s.provider AND c.connect_id = s.connect_id
            WHERE s.tenant_id = $1 AND s.provider = $2 AND s.connect_id = $3 AND c.chat_id = $4
-             AND s.enabled = true AND c.enabled = true
+             AND s.enabled = true AND s.retired_at IS NULL AND c.enabled = true
            """,
            [tenant_id, provider, connect_id, chat_id],
            :rows
          ) do
-      {:ok, [[group_id, router_agent_id, true, chat_name, true]]} ->
+      {:ok,
+       [
+         [
+           group_id,
+           router_agent_id,
+           true,
+           chat_name,
+           true,
+           knowledge_project_id,
+           authority_generation,
+           min_evidence_at_ms
+         ]
+       ]} ->
         {:ok,
          %{
            source: %{
@@ -379,9 +769,17 @@ defmodule SalixStore.GroupTriage do
              connect_id: connect_id,
              group_id: group_id,
              router_agent_id: router_agent_id,
-             enabled: true
+             enabled: true,
+             retired_at: nil
            },
-           chat: %{chat_id: chat_id, chat_name: chat_name, enabled: true}
+           chat: %{
+             chat_id: chat_id,
+             chat_name: chat_name,
+             enabled: true,
+             knowledge_project_id: knowledge_project_id,
+             authority_generation: authority_generation,
+             min_evidence_at_ms: min_evidence_at_ms
+           }
          }}
 
       {:ok, _none} ->
@@ -676,7 +1074,8 @@ defmodule SalixStore.GroupTriage do
         ON c.tenant_id = s.tenant_id AND c.provider = s.provider AND c.connect_id = s.connect_id
       WHERE s.tenant_id = b.tenant_id AND s.provider = b.provider
         AND s.connect_id = b.connect_id AND c.chat_id = b.chat_id
-        AND s.enabled = true AND c.enabled = true AND s.router_agent_id = b.router_agent_id
+        AND s.enabled = true AND s.retired_at IS NULL AND c.enabled = true
+        AND s.router_agent_id = b.router_agent_id
     )
     """
 
@@ -1176,14 +1575,33 @@ defmodule SalixStore.GroupTriage do
     with {:ok, base} <-
            keys(attrs, ~w(tenant_id provider connect_id group_id router_agent_id)a, t),
          true <- is_boolean(attrs[:enabled]) || {:error, :invalid} do
+      extra =
+        if Map.has_key?(attrs, :knowledge_project_id) do
+          %{knowledge_project_id: present(attrs[:knowledge_project_id])}
+        else
+          %{}
+        end
+
       {:ok,
-       Map.merge(base, %{t: t, enabled: attrs[:enabled], updated_by: present(attrs[:updated_by])})}
+       base
+       |> Map.merge(%{t: t, enabled: attrs[:enabled], updated_by: present(attrs[:updated_by])})
+       |> Map.merge(extra)}
     end
   end
 
   defp chat_attrs(attrs, t) do
     with {:ok, base} <- keys(attrs, ~w(tenant_id provider connect_id group_id chat_id)a, t) do
-      {:ok, Map.merge(base, %{t: t, chat_name: bounded(attrs[:chat_name] || "", 256)})}
+      extra =
+        if Map.has_key?(attrs, :knowledge_project_id) do
+          %{knowledge_project_id: present(attrs[:knowledge_project_id])}
+        else
+          %{}
+        end
+
+      {:ok,
+       base
+       |> Map.merge(%{t: t, chat_name: bounded(attrs[:chat_name] || "", 256)})
+       |> Map.merge(extra)}
     end
   end
 
@@ -1312,7 +1730,16 @@ defmodule SalixStore.GroupTriage do
   # answers, or that answer as another Router than `router_agent_id`, and
   # their private investigations still running: they are settled `stale` at
   # once and never claimed again, so nothing of them reaches the chat.
-  defp stale_unsettled(t, tenant_id, provider, connect_id, chat_id, router_agent_id, now) do
+  defp stale_unsettled(
+         t,
+         tenant_id,
+         provider,
+         connect_id,
+         chat_id,
+         router_agent_id,
+         now,
+         exclude_batch_id \\ nil
+       ) do
     case Repo.query(
            """
            UPDATE #{t.batches} SET
@@ -1321,54 +1748,681 @@ defmodule SalixStore.GroupTriage do
            WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
              AND ($4::text IS NULL OR chat_id = $4)
              AND ($5::text IS NULL OR router_agent_id <> $5)
+             AND ($7::text IS NULL OR id <> $7)
              AND (state IN ('collecting', 'claimed')
                   OR (state = 'applied' AND decision_kind = 'delegate'
                       AND reason_code = 'investigating'))
            """,
-           [tenant_id, provider, connect_id, chat_id, router_agent_id, now]
+           [tenant_id, provider, connect_id, chat_id, router_agent_id, now, exclude_batch_id]
          ) do
       {:ok, _result} -> :ok
       {:error, _reason} = error -> error
     end
   end
 
-  defp release_inactive_owner(t, tenant_id, provider, chat_id, connect_id, now) do
-    case select(
-           """
-           SELECT c.connect_id, c.group_id, COALESCE(s.enabled, false)
-           FROM #{t.chats} c
-           LEFT JOIN #{t.sources} s
-             ON s.tenant_id = c.tenant_id AND s.provider = c.provider AND s.connect_id = c.connect_id
-           WHERE c.tenant_id = $1 AND c.provider = $2 AND c.chat_id = $3
-             AND c.enabled = true AND c.connect_id <> $4
-           FOR UPDATE OF c
-           """,
-           [tenant_id, provider, chat_id, connect_id],
-           :rows
-         ) do
-      {:ok, []} ->
-        :ok
+  defp acquire_admin_lock(tenant_id, provider) do
+    with {:ok, _} <- Repo.query("SET LOCAL lock_timeout = '5s'", []),
+         {:ok, _} <-
+           Repo.query(
+             "SELECT pg_advisory_xact_lock(hashtextextended('group_triage_admin:' || $1 || ':' || $2, 0))",
+             [tenant_id, provider]
+           ) do
+      :ok
+    end
+  end
 
-      {:ok, [[owner_connect_id, owner_group_id, true]]} ->
-        {:error,
-         {:chat_already_claimed, %{group_id: owner_group_id, connect_id: owner_connect_id}}}
+  defp post_lock_clock(opts) do
+    dt =
+      case Keyword.get(opts, :now) do
+        fun when is_function(fun, 0) -> fun.()
+        %DateTime{} = at -> at
+        %NaiveDateTime{} = at -> DateTime.from_naive!(at, "Etc/UTC")
+        nil -> SystemsClock.utc_now()
+      end
 
-      {:ok, [[owner_connect_id, _owner_group_id, false]]} ->
-        case Repo.query(
-               """
-               UPDATE #{t.chats} SET enabled = false, updated_at = $5
-               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
-                 AND enabled = true
-               """,
-               [tenant_id, provider, owner_connect_id, chat_id, now]
-             ) do
-          {:ok, _} -> :ok
-          {:error, _reason} = error -> error
+    {dt, DateTime.to_naive(dt), DateTime.to_unix(dt, :millisecond)}
+  end
+
+  defp extract_knowledge_project_opt(attrs, opts) do
+    cond do
+      Keyword.has_key?(opts, :knowledge_project_id) ->
+        {true, present(Keyword.get(opts, :knowledge_project_id))}
+
+      is_map(attrs) and Map.has_key?(attrs, :knowledge_project_id) ->
+        {true, present(Map.get(attrs, :knowledge_project_id))}
+
+      true ->
+        {false, nil}
+    end
+  end
+
+  defp ensure_not_retired(%{retired_at: retired_at}) when not is_nil(retired_at),
+    do: {:error, :source_retired}
+
+  defp ensure_not_retired(_source), do: :ok
+
+  defp lock_source_for_update(t, tenant_id, provider, connect_id) do
+    select_one(
+      """
+      SELECT tenant_id, provider, connect_id, group_id, router_agent_id, enabled,
+             retired_at, last_resync_epoch, updated_by, inserted_at, updated_at
+      FROM #{t.sources}
+      WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
+      ORDER BY connect_id ASC
+      FOR UPDATE
+      """,
+      [tenant_id, provider, connect_id]
+    )
+  end
+
+  defp lock_sources_by_ids_for_update(t, tenant_id, provider, connect_ids) do
+    with {:ok, rows} <-
+           select(
+             """
+             SELECT tenant_id, provider, connect_id, group_id, router_agent_id, enabled,
+                    retired_at, last_resync_epoch, updated_by, inserted_at, updated_at
+             FROM #{t.sources}
+             WHERE tenant_id = $1 AND provider = $2 AND connect_id = ANY($3::text[])
+             ORDER BY connect_id ASC
+             FOR UPDATE
+             """,
+             [tenant_id, provider, connect_ids]
+           ) do
+      {:ok, Map.new(rows, &{&1.connect_id, &1})}
+    end
+  end
+
+  defp lock_source_chats_for_update(t, tenant_id, provider, connect_id) do
+    select(
+      """
+      SELECT tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
+             knowledge_project_id, authority_generation, min_evidence_at_ms,
+             inserted_at, updated_at
+      FROM #{t.chats}
+      WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
+      ORDER BY chat_id ASC, connect_id ASC
+      FOR UPDATE
+      """,
+      [tenant_id, provider, connect_id]
+    )
+  end
+
+  defp lock_chat_rows_by_connect_ids_for_update(t, tenant_id, provider, chat_id, connect_ids) do
+    with {:ok, rows} <-
+           select(
+             """
+             SELECT tenant_id, provider, connect_id, chat_id, group_id, chat_name, enabled,
+                    knowledge_project_id, authority_generation, min_evidence_at_ms,
+                    inserted_at, updated_at
+             FROM #{t.chats}
+             WHERE tenant_id = $1 AND provider = $2 AND chat_id = $3
+               AND connect_id = ANY($4::text[])
+             ORDER BY chat_id ASC, connect_id ASC
+             FOR UPDATE
+             """,
+             [tenant_id, provider, chat_id, connect_ids]
+           ) do
+      {:ok, Map.new(rows, &{&1.connect_id, &1})}
+    end
+  end
+
+  defp find_other_enabled_chat_owners(t, tenant_id, provider, chat_id, connect_id) do
+    with {:ok, rows} <-
+           select(
+             """
+             SELECT connect_id
+             FROM #{t.chats}
+             WHERE tenant_id = $1 AND provider = $2 AND chat_id = $3
+               AND enabled = true AND connect_id <> $4
+             ORDER BY connect_id ASC
+             """,
+             [tenant_id, provider, chat_id, connect_id],
+             :rows
+           ) do
+      {:ok, Enum.map(rows, fn [cid] -> cid end)}
+    end
+  end
+
+  defp release_locked_inactive_owners(
+         t,
+         tenant_id,
+         provider,
+         chat_id,
+         connect_id,
+         sources_by_cid,
+         chats_by_cid,
+         now_naive,
+         now_ms
+       ) do
+    others =
+      chats_by_cid
+      |> Map.values()
+      |> Enum.filter(&(&1.connect_id != connect_id and &1.enabled == true))
+      |> Enum.sort_by(& &1.connect_id)
+
+    Enum.reduce_while(others, {:ok, []}, fn owner_chat, {:ok, stop_acc} ->
+      owner_source = Map.get(sources_by_cid, owner_chat.connect_id)
+
+      owner_active? =
+        owner_source != nil and owner_source.enabled == true and is_nil(owner_source.retired_at)
+
+      if owner_active? do
+        {:halt,
+         {:error,
+          {:chat_already_claimed,
+           %{group_id: owner_chat.group_id, connect_id: owner_chat.connect_id}}}}
+      else
+        with {:ok, _} <-
+               Repo.query(
+                 """
+                 UPDATE #{t.chats}
+                 SET enabled = false,
+                     min_evidence_at_ms = GREATEST(min_evidence_at_ms, $5),
+                     updated_at = $6
+                 WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+                   AND enabled = true
+                 """,
+                 [tenant_id, provider, owner_chat.connect_id, chat_id, now_ms, now_naive]
+               ),
+             :ok <-
+               stale_unsettled(
+                 t,
+                 tenant_id,
+                 provider,
+                 owner_chat.connect_id,
+                 chat_id,
+                 nil,
+                 now_naive
+               ) do
+          {:cont,
+           {:ok, [stop_key(tenant_id, provider, owner_chat.connect_id, chat_id) | stop_acc]}}
+        else
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end
+    end)
+  end
+
+  defp compute_enabled_chat_authority(
+         tenant_id,
+         provider,
+         chat_id,
+         connect_id,
+         target_source,
+         existing_chat,
+         project_opt?,
+         project_id,
+         now_ms
+       ) do
+    source_active? =
+      target_source != nil and target_source.enabled == true and is_nil(target_source.retired_at)
+
+    existing_proj = existing_chat && present(existing_chat.knowledge_project_id)
+    existing_gen = (existing_chat && existing_chat.authority_generation) || 0
+    existing_min = (existing_chat && existing_chat.min_evidence_at_ms) || 0
+
+    target_proj = if project_opt?, do: project_id, else: existing_proj
+
+    was_authorized? =
+      existing_chat != nil and existing_chat.enabled == true and source_active? and
+        existing_proj != nil and existing_gen > 0
+
+    cond do
+      source_active? and target_proj != nil ->
+        if was_authorized? and existing_proj == target_proj do
+          # Same-state idempotent retry never rotates generation.
+          {existing_proj, existing_gen, existing_min, []}
+        else
+          stop_old =
+            if existing_chat != nil and existing_proj != target_proj,
+              do: [stop_key(tenant_id, provider, connect_id, chat_id)],
+              else: []
+
+          {target_proj, existing_gen + 1, max(existing_min, now_ms), stop_old}
         end
 
-      {:error, _reason} = error ->
-        error
+      true ->
+        stop_old =
+          if existing_chat != nil,
+            do: [stop_key(tenant_id, provider, connect_id, chat_id)],
+            else: []
+
+        {nil, existing_gen, max(existing_min, now_ms), stop_old}
     end
+  end
+
+  defp reconcile_source_chats_on_upsert(
+         t,
+         existing_source,
+         source,
+         chats,
+         project_opt?,
+         project_id,
+         now_dt,
+         now_naive,
+         now_ms
+       ) do
+    was_enabled? = existing_source != nil and existing_source.enabled == true
+
+    if not source.enabled do
+      with {:ok, _} <-
+             Repo.query(
+               """
+               UPDATE #{t.chats}
+               SET min_evidence_at_ms = GREATEST(min_evidence_at_ms, $4),
+                   updated_at = $5
+               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
+               """,
+               [source.tenant_id, source.provider, source.connect_id, now_ms, now_naive]
+             ) do
+        stop_channel_entries(chat_stop_keys(chats), now_dt)
+      end
+    else
+      Enum.reduce_while(chats, {:ok, []}, fn chat, {:ok, stop_acc} ->
+        if not chat.enabled do
+          {:cont, {:ok, stop_acc}}
+        else
+          existing_proj = present(chat.knowledge_project_id)
+          target_proj = if project_opt?, do: project_id, else: existing_proj
+
+          was_authorized? =
+            was_enabled? and chat.enabled == true and existing_proj != nil and
+              chat.authority_generation > 0
+
+          cond do
+            target_proj != nil and was_authorized? and existing_proj == target_proj ->
+              {:cont, {:ok, stop_acc}}
+
+            target_proj != nil ->
+              next_gen = chat.authority_generation + 1
+              next_min = max(chat.min_evidence_at_ms, now_ms)
+
+              case Repo.query(
+                     """
+                     UPDATE #{t.chats}
+                     SET knowledge_project_id = $5,
+                         authority_generation = $6,
+                         min_evidence_at_ms = $7,
+                         updated_at = $8
+                     WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+                     """,
+                     [
+                       chat.tenant_id,
+                       chat.provider,
+                       chat.connect_id,
+                       chat.chat_id,
+                       target_proj,
+                       next_gen,
+                       next_min,
+                       now_naive
+                     ]
+                   ) do
+                {:ok, _} ->
+                  stop_old =
+                    if existing_proj != target_proj,
+                      do: [stop_key(chat.tenant_id, chat.provider, chat.connect_id, chat.chat_id)],
+                      else: []
+
+                  {:cont, {:ok, stop_acc ++ stop_old}}
+
+                {:error, _reason} = error ->
+                  {:halt, error}
+              end
+
+            true ->
+              next_min = max(chat.min_evidence_at_ms, now_ms)
+
+              case Repo.query(
+                     """
+                     UPDATE #{t.chats}
+                     SET knowledge_project_id = NULL,
+                         min_evidence_at_ms = $5,
+                         updated_at = $6
+                     WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+                     """,
+                     [
+                       chat.tenant_id,
+                       chat.provider,
+                       chat.connect_id,
+                       chat.chat_id,
+                       next_min,
+                       now_naive
+                     ]
+                   ) do
+                {:ok, _} ->
+                  stop_old = [
+                    stop_key(chat.tenant_id, chat.provider, chat.connect_id, chat.chat_id)
+                  ]
+
+                  {:cont, {:ok, stop_acc ++ stop_old}}
+
+                {:error, _reason} = error ->
+                  {:halt, error}
+              end
+          end
+        end
+      end)
+      |> case do
+        {:ok, stop_pairs} -> stop_channel_entries(stop_pairs, now_dt)
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  defp upsert_retired_tombstone(
+         t,
+         nil,
+         tenant_id,
+         provider,
+         connect_id,
+         group_id,
+         now_dt,
+         now_naive
+       ) do
+    case Repo.query(
+           """
+           INSERT INTO #{t.sources}
+             (tenant_id, provider, connect_id, group_id, router_agent_id, enabled,
+              retired_at, last_resync_epoch, inserted_at, updated_at)
+           VALUES ($1, $2, $3, $4, '', false, $5, 0, $6, $6)
+           ON CONFLICT (tenant_id, provider, connect_id) DO UPDATE SET
+             enabled = false,
+             retired_at = COALESCE(#{t.sources}.retired_at, EXCLUDED.retired_at),
+             updated_at = EXCLUDED.updated_at
+           """,
+           [tenant_id, provider, connect_id, group_id, now_dt, now_naive]
+         ) do
+      {:ok, _} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp upsert_retired_tombstone(
+         t,
+         _existing,
+         tenant_id,
+         provider,
+         connect_id,
+         _group_id,
+         now_dt,
+         now_naive
+       ) do
+    case Repo.query(
+           """
+           UPDATE #{t.sources}
+           SET enabled = false,
+               retired_at = COALESCE(retired_at, $4),
+               updated_at = $5
+           WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
+           """,
+           [tenant_id, provider, connect_id, now_dt, now_naive]
+         ) do
+      {:ok, _} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp advance_chats_for_resync(t, source, chats, now_naive, now_ms) do
+    source_active? = source.enabled == true and is_nil(source.retired_at)
+
+    Enum.reduce_while(chats, :ok, fn chat, :ok ->
+      rotate? =
+        source_active? and chat.enabled == true and present(chat.knowledge_project_id) != nil
+
+      next_gen =
+        if rotate?, do: chat.authority_generation + 1, else: chat.authority_generation
+
+      case Repo.query(
+             """
+             UPDATE #{t.chats}
+             SET authority_generation = $5,
+                 min_evidence_at_ms = GREATEST(min_evidence_at_ms, $6),
+                 updated_at = $7
+             WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+             """,
+             [
+               chat.tenant_id,
+               chat.provider,
+               chat.connect_id,
+               chat.chat_id,
+               next_gen,
+               now_ms,
+               now_naive
+             ]
+           ) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp reconcile_tenant_provider_chat_subset(
+         t,
+         tenant_id,
+         provider,
+         chat_pairs,
+         resolve_project_fn,
+         cutover_at_ms,
+         opts
+       ) do
+    connect_ids =
+      chat_pairs
+      |> Enum.map(&elem(&1, 1))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    chat_ids = Enum.map(chat_pairs, &elem(&1, 0))
+    pair_connect_ids = Enum.map(chat_pairs, &elem(&1, 1))
+
+    transaction(fn ->
+      with :ok <- verify_reconcile_marker_fence(opts),
+           :ok <- acquire_admin_lock(tenant_id, provider),
+           {:ok, sources_by_cid} <-
+             lock_sources_by_ids_for_update(t, tenant_id, provider, connect_ids),
+           {:ok, chats} <-
+             select(
+               """
+               SELECT c.tenant_id, c.provider, c.connect_id, c.chat_id, c.group_id, c.chat_name,
+                      c.enabled, c.knowledge_project_id, c.authority_generation,
+                      c.min_evidence_at_ms, c.inserted_at, c.updated_at
+               FROM #{t.chats} AS c
+               JOIN unnest($3::text[], $4::text[]) AS k(chat_id, connect_id)
+                 ON c.chat_id = k.chat_id AND c.connect_id = k.connect_id
+               WHERE c.tenant_id = $1 AND c.provider = $2
+               ORDER BY c.chat_id ASC, c.connect_id ASC
+               FOR UPDATE OF c
+               """,
+               [tenant_id, provider, chat_ids, pair_connect_ids]
+             ),
+           {now_dt, now_naive, _now_ms} = post_lock_clock(opts),
+           {:ok, stop_pairs} <-
+             reconcile_locked_chats(
+               t,
+               sources_by_cid,
+               chats,
+               resolve_project_fn,
+               cutover_at_ms,
+               now_naive
+             ),
+           :ok <- stop_channel_entries(stop_pairs, now_dt) do
+        {:ok, length(chats)}
+      end
+    end)
+  end
+
+  defp verify_reconcile_marker_fence(opts) do
+    with {name, ev} when is_binary(name) and is_map(ev) <- Keyword.get(opts, :marker_fence) do
+      ms = if opts[:lock_timeout_ms] in 1..60_000, do: opts[:lock_timeout_ms], else: 5_000
+      t = "SELECT set_config('lock_timeout',$1,true), set_config('statement_timeout',$1,true)"
+      q = "SELECT 1 FROM salix_cutover_markers WHERE name=$1 AND evidence=$2 FOR SHARE"
+
+      with {:ok, _} <- Repo.query(t, ["#{ms}ms"]),
+           {:ok, %{rows: [[1]]}} <- Repo.query(q, [name, ev]) do
+        :ok
+      else
+        {:ok, %{rows: []}} -> {:error, :marker_advanced}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      nil -> :ok
+    end
+  end
+
+  defp reconcile_locked_chats(
+         t,
+         sources_by_cid,
+         chats,
+         resolve_project_fn,
+         cutover_at_ms,
+         now_naive
+       ) do
+    Enum.reduce_while(chats, {:ok, [], %{}}, fn chat, {:ok, stop_acc, resolved_cache} ->
+      source = Map.get(sources_by_cid, chat.connect_id)
+
+      active? =
+        source != nil and source.enabled == true and is_nil(source.retired_at) and
+          chat.enabled == true
+
+      existing_proj = present(chat.knowledge_project_id)
+      next_min = max(chat.min_evidence_at_ms, cutover_at_ms)
+
+      if active? do
+        cache_key = {chat.tenant_id, chat.group_id}
+
+        {resolution, next_cache} =
+          case Map.fetch(resolved_cache, cache_key) do
+            {:ok, cached} ->
+              {cached, resolved_cache}
+
+            :error ->
+              res = resolve_project_fn.(chat.tenant_id, chat.group_id)
+              {res, Map.put(resolved_cache, cache_key, res)}
+          end
+
+        case resolution do
+          {:ok, project_id} when is_binary(project_id) and project_id != "" ->
+            {next_gen, stop_old} =
+              if existing_proj != nil and existing_proj == project_id and
+                   chat.authority_generation > 0 do
+                # Already authorized for the same project: keep generation unchanged.
+                {chat.authority_generation, []}
+              else
+                stop = [stop_key(chat.tenant_id, chat.provider, chat.connect_id, chat.chat_id)]
+
+                {chat.authority_generation + 1, stop}
+              end
+
+            case Repo.query(
+                   """
+                   UPDATE #{t.chats}
+                   SET knowledge_project_id = $5,
+                       authority_generation = $6,
+                       min_evidence_at_ms = $7,
+                       updated_at = $8
+                   WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+                   """,
+                   [
+                     chat.tenant_id,
+                     chat.provider,
+                     chat.connect_id,
+                     chat.chat_id,
+                     project_id,
+                     next_gen,
+                     next_min,
+                     now_naive
+                   ]
+                 ) do
+              {:ok, _} -> {:cont, {:ok, stop_acc ++ stop_old, next_cache}}
+              {:error, _reason} = error -> {:halt, error}
+            end
+
+          :none ->
+            stop_old = [stop_key(chat.tenant_id, chat.provider, chat.connect_id, chat.chat_id)]
+
+            case Repo.query(
+                   """
+                   UPDATE #{t.chats}
+                   SET knowledge_project_id = NULL,
+                       min_evidence_at_ms = $5,
+                       updated_at = $6
+                   WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+                   """,
+                   [
+                     chat.tenant_id,
+                     chat.provider,
+                     chat.connect_id,
+                     chat.chat_id,
+                     next_min,
+                     now_naive
+                   ]
+                 ) do
+              {:ok, _} -> {:cont, {:ok, stop_acc ++ stop_old, next_cache}}
+              {:error, _reason} = error -> {:halt, error}
+            end
+
+          {:error, :unavailable} ->
+            {:halt, {:error, :unavailable}}
+
+          _other ->
+            {:halt, {:error, :unavailable}}
+        end
+      else
+        stop_old = [stop_key(chat.tenant_id, chat.provider, chat.connect_id, chat.chat_id)]
+
+        case Repo.query(
+               """
+               UPDATE #{t.chats}
+               SET min_evidence_at_ms = $5,
+                   updated_at = $6
+               WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+               """,
+               [
+                 chat.tenant_id,
+                 chat.provider,
+                 chat.connect_id,
+                 chat.chat_id,
+                 next_min,
+                 now_naive
+               ]
+             ) do
+          {:ok, _} -> {:cont, {:ok, stop_acc ++ stop_old, resolved_cache}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end
+    end)
+    |> case do
+      {:ok, stop_acc, _cache} -> {:ok, stop_acc}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp chat_stop_keys(chats),
+    do: Enum.map(chats, &stop_key(&1.tenant_id, &1.provider, &1.connect_id, &1.chat_id))
+
+  defp stop_key(t, p, c, id), do: {t, p, c, id}
+
+  @doc false
+  def stop_channel_entries_query(tenant_id, provider, connect_id, chat_id, now_dt) do
+    sql =
+      "UPDATE triage_channel_context_entries SET state = 'resolved', resolved_at = $5, updated_at = $5, payload = payload || '{\"resolved_reason\":\"source_authority_stale\"}'::jsonb WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4 AND state = 'active'"
+
+    {sql, [tenant_id, provider, connect_id, chat_id, now_dt]}
+  end
+
+  defp stop_channel_entries([], _now_dt), do: :ok
+
+  defp stop_channel_entries(keys, now_dt) do
+    keys
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> Enum.reduce_while(:ok, fn {tid, prov, cid, chat_id}, :ok ->
+      {sql, params} = stop_channel_entries_query(tid, prov, cid, chat_id, now_dt)
+
+      case Repo.query(sql, params) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
   end
 
   defp transaction(fun) do

@@ -3665,7 +3665,7 @@ pub fn ProactivityHost::new(
     file_card_host=Some(file_card_presenter.host_state),
   )
   let hot_pool = HotFilePool::new(wall, home_directory)
-  let recall_pool = HotFilePool::new(wall, home_directory, max_entries=800, max_bytes=1_048_576)
+  let recall_pool = HotFilePool::new(wall, home_directory, max_entries=RECALL_POOL_MAX_ENTRIES, max_bytes=RECALL_POOL_MAX_BYTES)
   let working_set = WorkingSet::new(wall)
   // (the host itself, for the deps below: set once it is made)
   let me : signals::Ref[Option[ProactivityHost]] = signals::ref_new(None)
@@ -3888,16 +3888,6 @@ pub fn ProactivityHost::new(
     fn() { if me.v is Some(h) { h.clear_pending_ocr(); h.service.on_file_card_host_exited() } },
   )
   ph
-}
-
-///|
-pub fn ProactivityHost::set_on_file_decide_result(self : ProactivityHost, cb : (String, Option[FileDecideResponse]) -> Unit) -> Unit {
-  self.on_file_decide_result = Some(cb)
-}
-
-///|
-pub fn ProactivityHost::set_on_desktop_note_fired(self : ProactivityHost, cb : (DesktopNoteFire) -> Unit) -> Unit {
-  self.on_desktop_note_fired = Some(cb)
 }
 
 fn ProactivityHost::reset_wave3b_state(self : ProactivityHost) -> Unit {
@@ -4406,11 +4396,6 @@ pub fn ProactivityHost::set_on_open_task(self : ProactivityHost, cb : (MadeTask)
 }
 
 ///|
-pub fn ProactivityHost::set_on_open_draft_preview(self : ProactivityHost, cb : (String, Option[Int]) -> Unit) -> Unit {
-  self.on_open_draft_preview = Some(cb)
-}
-
-///|
 pub fn ProactivityHost::set_preview_manager(self : ProactivityHost, mgr : EphemeralPreviewManager) -> Unit {
   self.preview_manager = mgr
 }
@@ -4418,11 +4403,6 @@ pub fn ProactivityHost::set_preview_manager(self : ProactivityHost, mgr : Epheme
 ///|
 pub fn ProactivityHost::set_local_run(self : ProactivityHost, dom : LocalRunDomain) -> Unit {
   self.local_run = dom
-}
-
-///|
-pub fn ProactivityHost::set_safe_paster(self : ProactivityHost, paster : SafePaster) -> Unit {
-  self.safe_paster = paster
 }
 
 ///|

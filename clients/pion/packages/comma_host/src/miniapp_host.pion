@@ -1267,12 +1267,6 @@ fn MiniAppHost::sweep(self : MiniAppHost) -> Unit {
 }
 
 ///|
-/// How many pages this host holds (each a system web view).
-pub fn MiniAppHost::pages_held(self : MiniAppHost) -> Int {
-  self.pages.length()
-}
-
-///|
 /// What the page of app `id` shows now, as a PNG at its view's size in device pixels, once its `window.comma` is
 /// ready: None while it is grabbed (the first call asks for it), Some(empty) where the system grabs none.
 pub fn MiniAppHost::grab_page(self : MiniAppHost, app : String) -> Option[Bytes] {

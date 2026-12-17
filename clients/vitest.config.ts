@@ -846,6 +846,30 @@ function domProject(
   };
 }
 
+export const nodeProject = {
+  ...testTransform,
+  test: {
+    ...noDeadline,
+    ...mocksPerTest,
+    ...unitDependencies,
+    name: "node",
+    environment: "node",
+    // Every test file runs in a child process of its own, with modules,
+    // globals and environment variables of its own: no file sees state that
+    // another file left, so its result does not depend on which files ran
+    // before it. (The VM pools are faster but load node_modules once per
+    // worker and share them between files.) Processes, not worker threads:
+    // V8 keeps WebAssembly code (undici's HTTP parser, for one) in tables
+    // that every thread of a process shares, and a worker thread ending
+    // while another runs crashed the whole run (Check failed: end > addr).
+    pool: "forks" as const,
+    setupFiles: [
+      "./packages/test-utils/src/setup-network.ts",
+      "./packages/test-utils/src/setup-node.ts",
+    ],
+  },
+};
+
 export default defineConfig({
   ...testTransform,
   test: {
@@ -866,33 +890,16 @@ export default defineConfig({
       reporter: ["text", "lcov"],
     },
     projects: [
-      // Every test file runs in a child process of its own, with modules,
-      // globals and environment variables of its own: no file sees state that
-      // another file left, so its result does not depend on which files ran
-      // before it. (The VM pools are faster but load node_modules once per
-      // worker and share them between files.) Processes, not worker threads:
-      // V8 keeps WebAssembly code (undici's HTTP parser, for one) in tables
-      // that every thread of a process shares, and a worker thread ending
-      // while another runs crashed the whole run (Check failed: end > addr).
       {
-        ...testTransform,
+        ...nodeProject,
         test: {
-          ...noDeadline,
-          ...mocksPerTest,
-          ...unitDependencies,
-          name: "node",
-          environment: "node",
-          pool: "forks",
+          ...nodeProject.test,
           include: nodeUnitPlatform === "macos" ? macOSNodeFiles : nodeInclude,
           exclude:
             nodeUnitPlatform === "linux"
               ? [...testExclude, ...macOSNodeFiles]
               : testExclude,
           globalSetup: ["./scripts/install-electron.ts"],
-          setupFiles: [
-            "./packages/test-utils/src/setup-network.ts",
-            "./packages/test-utils/src/setup-node.ts",
-          ],
         },
       },
       domProject("jsdom", {

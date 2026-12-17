@@ -451,6 +451,7 @@ config :bridge_for_teams_core, BridgeForTeams.ContextLifecycle.Worker, enabled: 
 config :bridge_for_teams_core, BridgeForTeams.DailyBrief.DeliveryWorker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.OwnerNotifications.Worker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.DreamingDistillation.Worker, enabled: false
+config :bridge_for_teams_core, BridgeForTeams.ChannelContextBackfill, enabled: false
 
 # Ephemeral HTTP port for the web suite.
 config :bridge_for_teams_web,

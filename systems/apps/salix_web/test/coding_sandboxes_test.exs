@@ -2296,6 +2296,21 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert workload(a).spec["attachment_status"] == "failed"
     assert workload(a).generation == 1
     assert Enum.any?(Task.messages(), &String.contains?(&1["content"], "Not enough credits"))
+
+    # A member's shared sandbox is never a refused one of a Task: its state is said as it is.
+    {:ok, carrier} = Store.get(workload(a).id)
+
+    {:ok, _} =
+      Store.update(
+        carrier.id,
+        &{:ok,
+         Map.merge(&1.spec, %{
+           "billing_refused_generation" => carrier.generation,
+           "billing_refused_seq" => 1_000
+         })}
+      )
+
+    assert {"stopped", nil} = standing!(a)
   end
 
   test "a new reservation survives a publication gap on an older ready sandbox", %{reservation: r} do
@@ -5200,29 +5215,192 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
 
+    # With no Message to name the refused work, nothing is recorded.
     :ok = CodingSandboxes.wake(r.group_id, r.device_id)
     :ok = CodingSandboxes.wake(r.group_id, r.device_id)
     assert workload(r).generation == stopped.generation
     assert workload(r).spec["state"] == "stopped"
+    assert {"stopped", nil} = standing!(r)
     assert [%{"content" => text}] = Task.messages()
     assert text =~ "The sandbox cannot start: Not enough credits"
     # The sku authorized is the one this sandbox is metered on.
     assert_received {:authorized, %{sku: "sandbox-" <> _, provider: "l4es", action: :start}}
 
-    # A fee control that does not answer leaves it stopped too, and says so once.
+    # Each new delegation refused again is recorded by its own seq, though
+    # the Task was told once.
+    for _ <- 1..2 do
+      reply!(r)
+      work = List.last(Task.messages())["seq"]
+      :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+      assert List.last(Task.messages())["seq"] == work
+      assert workload(r).spec["billing_refused_generation"] == stopped.generation
+      assert workload(r).spec["billing_refused_seq"] == work
+      assert {"stopped", ^work} = standing!(r)
+    end
+
+    # A fee control that does not answer leaves it stopped too, says so once,
+    # and records no refusal.
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, BillingOutage)
     reply!(r)
     :ok = CodingSandboxes.wake(r.group_id, r.device_id)
     :ok = CodingSandboxes.wake(r.group_id, r.device_id)
     assert workload(r).generation == stopped.generation
-    assert [_, _, %{"content" => outage}] = Task.messages()
-    assert outage =~ "billing is temporarily unavailable"
+    assert {"stopped", nil} = standing!(r)
+    assert List.last(Task.messages())["content"] =~ "billing is temporarily unavailable"
 
     # Credits added, and a reply: the next wake starts it again.
     SystemsRuntime.delete_env(:salix_web, :vm_authorization_mod)
     reply!(r)
     :ok = CodingSandboxes.wake(r.group_id, r.device_id)
     assert workload(r).generation == stopped.generation + 1
+  end
+
+  defp standing!(r) do
+    {:ok, standing} = StationTasks.standing(r.group_id, r.conversation_id)
+    {standing.vm_status, Map.get(standing, :billing_refused_seq)}
+  end
+
+  test "a billing refusal holds for its generation only: credits added start the next one",
+       %{reservation: r} do
+    stopped = idle_stopped!(r)
+    billed!(r, "ba_sandbox")
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    reply!(r)
+    work = List.last(Task.messages())["seq"]
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert {"stopped", ^work} = standing!(r)
+
+    SystemsRuntime.delete_env(:salix_web, :vm_authorization_mod)
+    reply!(r)
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    next = workload(r)
+    assert next.generation == stopped.generation + 1
+    assert next.spec["billing_refused_generation"] == nil
+    assert next.spec["billing_refused_seq"] == nil
+    assert {"starting", nil} = standing!(r)
+
+    # A refusal recorded for an older generation, as an older release may
+    # leave, says nothing of this one, starting or stopped.
+    for state <- ["starting", "stopped"] do
+      {:ok, _} =
+        Store.update(next.id, fn w ->
+          {:ok,
+           Map.merge(w.spec, %{
+             "state" => state,
+             "billing_refused_generation" => stopped.generation,
+             "billing_refused_seq" => 1_000
+           })}
+        end)
+
+      assert {^state, nil} = standing!(r)
+    end
+  end
+
+  defmodule Restricted do
+    @moduledoc "A Workspace that may run no sandbox, as `check/2` says."
+    def check(_tenant, _group), do: {:error, :restricted}
+  end
+
+  defmodule AdmissionUnread do
+    @moduledoc "An admission whose Group cannot be read now."
+    def check(_tenant, _group), do: {:error, :unavailable}
+  end
+
+  test "a refusal is recorded only once the Task was told; an admission that cannot be read is none",
+       %{reservation: r} do
+    stopped = idle_stopped!(r)
+    on_exit(fn -> SystemsRuntime.delete_env(:salix_web, :sandbox_admission) end)
+    SystemsRuntime.put_env(:salix_web, :sandbox_admission, Restricted)
+    reply!(r)
+    work = List.last(Task.messages())["seq"]
+
+    # The notice was not written: nothing silences the wait.
+    Task.refuse_appends(:timeout)
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert workload(r).spec["billing_refused_generation"] == nil
+    assert {"stopped", nil} = standing!(r)
+
+    SystemsRuntime.Agent.update(Task, &Map.delete(&1, :refuse))
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert workload(r).spec["billing_refused_generation"] == stopped.generation
+    assert {"stopped", ^work} = standing!(r)
+
+    # A Group that cannot be read is no refusal: the old one is cleared, nothing starts.
+    SystemsRuntime.put_env(:salix_web, :sandbox_admission, AdmissionUnread)
+    reply!(r)
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert workload(r).generation == stopped.generation
+    assert workload(r).spec["billing_refused_seq"] == nil
+    assert {"stopped", nil} = standing!(r)
+    assert List.last(Task.messages())["content"] =~ "billing is temporarily unavailable"
+  end
+
+  test "a keepalive refusal is never a recorded one; a stop L4ES did not confirm is never silenced",
+       %{reservation: r} do
+    ledger!()
+    billed!(r, "ba_sandbox")
+    running!(r)
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    Answers.push("STOP", 503, %{"error" => "unavailable"})
+    failed = alive_due!(r, 16 * 60_000)
+    assert failed.spec["state"] == "failed"
+    assert failed.spec["billing_refused_generation"] == nil
+    assert [_ | _] = failed.spec["leftover"]
+    assert {"failed", nil} = standing!(r)
+
+    # A new delegation refused again, the Task told: the unconfirmed stop still shows.
+    reply!(r)
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert workload(r).spec["billing_refused_generation"] == failed.generation
+    assert {"failed", nil} = standing!(r)
+
+    # Credits added: the next generation cannot start until the stop is
+    # confirmed, and the refusal no longer holds.
+    SystemsRuntime.delete_env(:salix_web, :vm_authorization_mod)
+    reply!(r)
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert workload(r).generation == failed.generation
+    assert workload(r).spec["billing_refused_generation"] == nil
+    assert workload(r).spec["billing_refused_seq"] == nil
+
+    # The stop confirmed, a later refusal the Task was told is recorded.
+    {:ok, _} = Store.update(failed.id, &{:ok, Map.put(&1.spec, "leftover", [])})
+    assert {"failed", nil} = standing!(r)
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    reply!(r)
+    work = List.last(Task.messages())["seq"]
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert workload(r).generation == failed.generation
+    assert {"failed", ^work} = standing!(r)
+  end
+
+  test "a keepalive refusal whose notice was not written still shows as failed", %{reservation: r} do
+    ledger!()
+    billed!(r, "ba_sandbox")
+    running!(r)
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    Task.refuse_appends(:timeout)
+    failed = alive_due!(r, 16 * 60_000)
+    assert failed.spec["state"] == "failed"
+    assert failed.spec["billing_refused_generation"] == nil
+    assert {"failed", nil} = standing!(r)
+  end
+
+  test "a lost sandbox whose wake billing refused stands refused for that work",
+       %{reservation: r} do
+    lost = lost!(r)
+    assert lost.spec["state"] == "lost"
+    assert {"lost", nil} = standing!(r)
+
+    billed!(r, "ba_sandbox")
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+    reply!(r)
+    work = List.last(Task.messages())["seq"]
+    :ok = CodingSandboxes.wake(r.group_id, r.device_id)
+    assert workload(r).generation == lost.generation
+    assert workload(r).spec["billing_refused_generation"] == lost.generation
+    assert workload(r).spec["billing_refused_seq"] == work
+    assert {"lost", ^work} = standing!(r)
   end
 
   test "a Task with work for its stopped sandbox starts the same sandbox from its disk, as the next generation",
@@ -6030,11 +6208,14 @@ defmodule SalixWeb.CodingSandboxesTest do
 
     SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
 
+    work = List.last(Task.messages())["seq"]
     refused = reopen!(r)
     assert refused.generation == ended.generation
     assert refused.spec["state"] == "ended"
     assert refused.spec["reopened"] == nil
+    assert refused.spec["billing_refused_generation"] == ended.generation
     assert %{"metadata" => %{"kind" => "sandbox_notice"}} = List.last(Task.messages())
+    assert {"ended", ^work} = standing!(r)
   end
 
   @image_broke "reading system image: error decoding response body: end of file before message length reached"

@@ -187,3 +187,24 @@ test "live_control_step_label formats all action types without leaking typed tex
   debug_assert(live_control_step_label("wait", None) == "Waiting", "wait")
   debug_assert(live_control_step_label("zoom", None) == "Zooming in", "zoom")
 }
+
+test "live control step logs accept only typed metrics, safe IDs and known codes" {
+  let raw = "{\"type\":\"step\",\"step\":1,\"steps\":7,\"action_id\":\"a1\",\"command_id\":\"private-command\","
+    + "\"action\":{\"type\":\"type\",\"text\":\"private-input\",\"name\":\"private-label\",\"url\":\"https://example.com\"},"
+    + "\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\",\"reason\":\"private-receipt\",\"elapsed_ms\":7,"
+    + "\"next_frame\":{\"jpeg_base64\":\"private-screen\"}},\"model\":\"private-model\",\"frame_source\":\"private-frame\","
+    + "\"coord_space\":\"private-space\",\"fallback\":1,\"speculated\":\"private-draft\",\"queue_ms\":0,"
+    + "\"observe_ms\":-1,\"ttft_ms\":null,\"model_ms\":\"9\",\"act_ms\":null,\"elapsed_ms\":32}"
+  let message = match decode_live_control_message(raw, Some("private-session")) { Some(m) => m; None => panic("step") }
+  let expected = "{\"step\":1,\"queue_ms\":0,\"ttft_ms\":null,\"act_ms\":null,\"elapsed_ms\":32,"
+    + "\"action_type\":\"type\",\"outcome\":\"posted\",\"reason\":\"other\",\"mac_act_ms\":7}"
+  debug_assert(message.command_id == Some("private-command"), "command ID is available for routing")
+  debug_assert(message.step_log.unwrap_or(json::Json::Null).eq(json::parse(expected).unwrap_or(json::Json::Null)), "safe fields only")
+
+  let local = "{\"type\":\"step\",\"step\":2,\"action_id\":null,\"action\":{\"type\":\"wait\"},\"receipt\":null,\"elapsed_ms\":5}"
+  let sid = "12345678-1234-1234-1234-123456789abc"
+  let legacy = match decode_live_control_message(local, Some(sid)) { Some(m) => m; None => panic("legacy step") }
+  let fields = legacy.step_log.unwrap_or(json::Json::Null)
+  debug_assert(legacy.command_id is None && fields.get_str("session_id") == Some(sid), "legacy command and session ID")
+  debug_assert(fields.get("queue_ms") is None && fields.get("mac_act_ms") is None, "missing timings stay absent")
+}

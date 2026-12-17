@@ -48,13 +48,12 @@ public struct RemoteWindowInput {
         if let event = mouseEvent(type, at: point, button: button, clicks: clicks) { dispatcher.postMouseEvent(event) }
     }
 
+    public func scrollEvent(at point: CGPoint, dx: Int32, dy: Int32) -> CGEvent? {
+        try? dispatcher.makeScrollEvent(at: local(point), dx: dx, dy: dy)
+    }
+
     public func postScroll(at point: CGPoint, dx: Int32, dy: Int32) {
-        guard let event = CGEvent(
-            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0
-        ) else { return }
-        event.location = point
-        event.flags = dispatcher.modifierFlags
-        dispatcher.postMouseEvent(event)
+        if let event = scrollEvent(at: point, dx: dx, dy: dy) { dispatcher.postMouseEvent(event) }
     }
 
     /// Keys stay on the public per-process route, as BackgroundKeyboardDispatcher's do.

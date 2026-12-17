@@ -119,6 +119,9 @@ pub struct DriveLocalState {
   // device's name (`hostname()` without `.local`): what its enrollment in the Workspace's network is made of.
   domain : String
   device_name : String
+  // Bytes free to this account on the disk that holds the sync root (the system's own reading, by the host); -1 where
+  // none is known (the browser, the phone, a reading that failed): the sync picker then says no free space.
+  local_free_bytes : Int64
 }
 
 ///|
@@ -138,6 +141,7 @@ pub fn drive_local_off() -> DriveLocalState {
     space_paths: [],
     domain: "",
     device_name: "",
+    local_free_bytes: -1L,
   }
 }
 
@@ -329,5 +333,7 @@ pub fn fixture_drive_local() -> DriveLocalState {
     ],
     domain: "",
     device_name: "Lin's MacBook Pro",
+    // (made up: 324 GB free)
+    local_free_bytes: 347892350976L,
   }
 }

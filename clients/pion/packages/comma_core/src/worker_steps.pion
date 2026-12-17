@@ -473,16 +473,6 @@ pub fn Core::worker_asks(self : Core) -> Array[WorkerAsk] {
 }
 
 ///|
-/// The Worker histories read now (task, participant).
-pub fn Core::worker_histories(self : Core) -> Array[(String, String)] {
-  let out : Array[(String, String)] = []
-  for f in self.steps.follows {
-    out.push((f.ask.task, f.ask.participant))
-  }
-  out
-}
-
-///|
 /// The Task conversation ids whose bound Worker is actively working now, derived solely from currently-held live
 /// participant feeds (`self.steps.feeds` and `self.steps.active_feed`) so dropped or unfollowed Tasks never leak stale
 /// active status (matching `task-workers.ts` `#release` / `#workers`).

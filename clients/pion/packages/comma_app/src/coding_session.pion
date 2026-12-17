@@ -636,7 +636,7 @@ fn opening_pill(sec : view::View, icon : String, words : String, affordance : St
 // (CodingSandboxRows, after the model: the repository (opens on GitHub, its link copied), the session branch (its name
 // copied) with the branch it starts from, its terminal and its screen while the sandbox runs, and while it does not, a
 // line on what to do)
-fn sandbox_rows(sec : view::View, f : Frame, id : String, s : comma_app_state::SandboxView) -> Unit {
+fn sandbox_rows(sec : view::View, f : Frame, id : String, s : comma_app_state::SandboxView, ask : KeepaliveAsk) -> Unit {
   let m = f.model
   let repo = s.repo()
   let opening = fn() { match m.coding_task(id) { Some(c) => c.opening != ""; None => false } }
@@ -685,6 +685,7 @@ fn sandbox_rows(sec : view::View, f : Frame, id : String, s : comma_app_state::S
       opening_pill(sec, "MacbookIcon", msg("coding_screen_open"), "ChevronRightSmallIcon", fn() { ask_work(m, comma_app_state::WorkCmd::OpenScreen(id)) }, opening)
     }
   }
+  keepalive_section(sec, f, id, s, ask)
   if hint != "" && !in_menu {
     panel_note(sec, fn() { hint }, warns=s.state == "failed")
   }

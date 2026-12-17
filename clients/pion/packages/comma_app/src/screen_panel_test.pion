@@ -43,10 +43,12 @@ struct ScriptedScreen {
   shows : signals::Ref[Bool]
   mut debug : Option[ScreenDebugPort]
   facts : signals::Signal[ScreenFacts]
+  // How it asks the computer's station about its devices (screen_models_test.pion's).
+  mut asks : Option[ScreenAsks]
 }
 
 fn scripted_screen() -> ScriptedScreen {
-  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], shutdowns: [], presses: [], fit: false, retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false), debug: None, facts: signals::signal(screen_facts_none()) }
+  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], shutdowns: [], presses: [], fit: false, retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false), debug: None, facts: signals::signal(screen_facts_none()), asks: None }
 }
 
 fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
@@ -78,6 +80,7 @@ fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
     shutdown: fn(_d : String, _s : String, i : String, done : (Bool) -> Unit) { self.shutdowns.push((i, done)) },
     facts: fn(_d : String) { self.facts.get() },
     debug: self.debug,
+    asks: self.asks,
     look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
   }
 }
@@ -821,7 +824,7 @@ test "screen device: the screen menu marks an agent lease" {
 test "screen device: declared buttons only while controlling, confirm shutdown by instance, wait for success" {
   let sc = scripted_screen()
   let m = comma_app_state::AppModel::new(tasks=[])
-  let row = comma_app_state::ScreenChoice::{ id: "simulator:A", title: "Phone", instance: "one", buttons: ["lock", "volume"], poses: ["closed", "open", "book"], agent: true, closable: true }
+  let row = comma_app_state::ScreenChoice::{ id: "simulator:A", title: "Phone", instance: "one", buttons: ["lock", "volume"], poses: ["closed", "open", "book"], agent: true, closable: true, phone: false }
   let _ = m.dispatch(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", row.id)))
   sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row], pose: "book" })
   sc.now.set(ScreenNow::ScreenLive)
@@ -864,7 +867,7 @@ test "screen device: declared buttons only while controlling, confirm shutdown b
 }
 
 fn sp_phone(id : String) -> comma_app_state::ScreenChoice {
-  comma_app_state::ScreenChoice::{ id, title: "Phone", instance: "one", buttons: ["home", "lock", "volume", "rotate"], poses: ["closed", "book", "open"], agent: false, closable: true }
+  comma_app_state::ScreenChoice::{ id, title: "Phone", instance: "one", buttons: ["home", "lock", "volume", "rotate"], poses: ["closed", "book", "open"], agent: false, closable: true, phone: false }
 }
 
 test "screen device: the fitted video slot excludes every key on narrow and short stages" {
@@ -897,7 +900,8 @@ test "screen device: the local menu skips app and display and replaces its tab" 
   let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: "ws_1", local: "dev_1", loaded: true })))
   let row = sp_phone("simulator:A")
-  let next = comma_app_state::ScreenChoice::{ ..row, id: "android:B", title: "Second", instance: "two" }
+  // (another of its platform: a simulator's menu switches among simulators, ScreenMenus.tsx's device tab)
+  let next = comma_app_state::ScreenChoice::{ ..row, id: "simulator:B", title: "Second", instance: "two" }
   m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", row.id)))
   sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row, next, sp_phone("app"), sp_phone("display")] })
   sc.now.set(ScreenNow::ScreenLive)
@@ -908,7 +912,7 @@ test "screen device: the local menu skips app and display and replaces its tab" 
   t.tap_text("Second")
   t.run_for(400.0)
   let tabs = m.sidebar.tabs.get()
-  debug_assert(tabs.length() == 1 && tabs[0].id() == "screen:dev_1/android:B", "changed in this tab")
+  debug_assert(tabs.length() == 1 && tabs[0].id() == "screen:dev_1/simulator:B", "changed in this tab")
   t.dispose()
   set_screen_view(None)
 }

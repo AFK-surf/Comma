@@ -141,7 +141,8 @@ enum TeamReq {
   SeatPage(String, String)
   Leave(String)
   // (workspace/task, read | set | end)
-  Keepalive(String, String, String, Int)
+  // (workspace, its `ws/task` key, read | set | end, the workspace's keepalive generation, the Task's own)
+  Keepalive(String, String, String, Int, Int)
   // (group, root, load, the page's number from 1)
   SysList(String, String, Int, Int)
   // (group, load)
@@ -734,15 +735,15 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
     TeamCmd::LeaveTeam(ws) => self.team_change_go("leave:" + ws, "POST", comma_protocol::team_leave_path(ws), Some(comma_protocol::jobj([])), TeamReq::Leave(ws))
     TeamCmd::ReadTaskKeepalive(ws, task) => {
       let ka_gen = self.ws_ka_gen(ws)
-      let _ = self.team_request("GET", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws, ws + "/" + task, "read", ka_gen))
+      let _ = self.team_request("GET", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws, ws + "/" + task, "read", ka_gen, self.task_ka_gen(ws + "/" + task)))
     }
     TeamCmd::SetTaskKeepalive(ws, task, days) =>
       match comma_protocol::keepalive_body(if days == 0 { None } else { Some(days) }) {
-        Ok(body) => self.team_change_go("keepalive:" + ws + "/" + task, "PUT", comma_protocol::task_keepalive_path(ws, task), Some(body), TeamReq::Keepalive(ws, ws + "/" + task, "set", self.ws_ka_gen(ws)))
+        Ok(body) => self.team_change_go("keepalive:" + ws + "/" + task, "PUT", comma_protocol::task_keepalive_path(ws, task), Some(body), TeamReq::Keepalive(ws, ws + "/" + task, "set", self.ws_ka_gen(ws), 0))
         Err(_) => self.team_refuse("keepalive:" + ws + "/" + task, "invalid")
       }
     TeamCmd::EndTaskKeepalive(ws, task) =>
-      self.team_change_go("keepalive:" + ws + "/" + task, "DELETE", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws, ws + "/" + task, "end", self.ws_ka_gen(ws)))
+      self.team_change_go("keepalive:" + ws + "/" + task, "DELETE", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws, ws + "/" + task, "end", self.ws_ka_gen(ws), 0))
     TeamCmd::LoadSystemFiles =>
       match self.current_ws() {
         // (each load anew: what an earlier one still waits for carries its number and is let go, so a load whose
@@ -1158,9 +1159,10 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
         Err(_) => ()
       }
     }
-    TeamReq::Keepalive(ws, k, what, ka_gen) =>
+    TeamReq::Keepalive(ws, k, what, ka_gen, task_gen) =>
       if what == "read" {
-        if ka_gen < self.ws_ka_gen(ws) {
+        // (a read asked before the workspace's release, or before this Task's own change was answered, says the past)
+        if ka_gen < self.ws_ka_gen(ws) || task_gen < self.task_ka_gen(k) {
           return
         }
         match r {
@@ -1177,6 +1179,7 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
             match comma_protocol::decode_keepalive_set(v, "$") {
               Ok((until, quota)) => {
                 t.changes.set("keepalive:" + k, SendState::Sent)
+                self.bump_task_ka_gen(k)
                 let was = t.keepalives.get(k)
                 let base = match was {
                   Some(w) => w

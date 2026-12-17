@@ -991,4 +991,103 @@ defmodule CommaWeb.SlackLocalMirrorTest do
     assert bot_post["botUserIds"] == ["U0BOT0001"]
     assert bot_post["userNames"] == %{"U0BOT0001" => "Claude-Monoid"}
   end
+
+  test "ProactiveEvidence.linked/5 with allow_mirror: false bypasses the local Slack mirror" do
+    Req.Test.set_req_test_to_shared()
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    prev_http = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
+      plug: {Req.Test, __MODULE__}
+    )
+
+    unless SystemsRuntime.Proc.whereis(SalixStore.S3.Fake) do
+      start_supervised!(SalixStore.S3.Fake)
+    end
+
+    on_exit(fn ->
+      for {app, key, val} <- [
+            {:salix_store, :s3_backend, prev_s3},
+            {:comma_web, :recommendation_oauth_http_options, prev_http}
+          ] do
+        if is_nil(val),
+          do: SystemsRuntime.delete_env(app, key),
+          else: SystemsRuntime.put_env(app, key, val)
+      end
+    end)
+
+    channel_id = "CBYPASS#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    scope = %{"tenant_id" => "tnt_mirror", "workspace_id" => "T123", "channel_id" => channel_id}
+    assert {:ok, _} = SlackMirrorBackfillLedger.claim_channel(scope, 60_000)
+    assert :ok = SlackMirrorBackfillLedger.mark_exhausted(scope)
+
+    group_id = "grp_m_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    workspace = %{
+      "id" => "wsp_m",
+      "owner_user_id" => "usr_m",
+      "salix_tenant_id" => "tnt_mirror",
+      "default_group_id" => group_id
+    }
+
+    conn_id = "sl-m-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SalixStore.OAuth.put(conn_id, %{
+        "connection_id" => conn_id,
+        "tenant" => "tnt_mirror",
+        "provider" => "slack",
+        "status" => "active",
+        "access_token" => "xoxp-test",
+        "scopes" => ["channels:history"],
+        "comma_member" => %{"user_id" => "usr_m", "workspace_id" => "wsp_m"},
+        "metadata" => %{"metadata" => %{"authed_user_id" => "UOWNER", "team_id" => "T123"}}
+      })
+
+    {:ok, binding, nil} =
+      Salix.Control.OAuthBindings.put("tnt_mirror", group_id, "slack", "slack", conn_id)
+
+    source = %{
+      "appId" => "slack",
+      "kind" => "managed_oauth",
+      "connectionId" => binding["binding_id"],
+      "enabled" => true
+    }
+
+    matter = %{
+      "toolkit" => "slack",
+      "url" =>
+        "https://team.slack.com/archives/#{channel_id}/p1795020500000100?thread_ts=1795020000.000100",
+      "excerpt" => "ping"
+    }
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      Req.Test.json(conn, %{
+        "ok" => true,
+        "messages" => [
+          %{"ts" => "1795020000.000100", "user" => "UOWNER", "text" => "root"},
+          %{"ts" => "1795020500.000100", "user" => "UALICE", "text" => "Got it, thanks!"},
+          %{"ts" => "1795020600.000100", "user" => "UOWNER", "text" => "Live reply"}
+        ]
+      })
+    end)
+
+    assert [%{"kind" => "slack_thread", "replies" => 1, "owner_replied" => false}] =
+             CommaWeb.ProactiveEvidence.linked(workspace, "usr_m", [source], matter,
+               web: false,
+               retry: false
+             )
+
+    assert_received {:reader_replies, ^scope, "1795020000.000100", _}
+
+    assert [%{"kind" => "slack_thread", "replies" => 2, "owner_replied" => true}] =
+             CommaWeb.ProactiveEvidence.linked(workspace, "usr_m", [source], matter,
+               web: false,
+               allow_mirror: false,
+               retry: false
+             )
+
+    refute_received {:reader_replies, ^scope, _, _}
+  end
 end

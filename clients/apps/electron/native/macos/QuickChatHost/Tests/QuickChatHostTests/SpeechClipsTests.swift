@@ -670,7 +670,7 @@ struct LiveDictationTests {
         // B completes BEFORE A: must wait in FIFO and bind strictly to Finder, while A binds to Mail.
         dictation.probe.reply(4.0..<7.0, "Open Finder")
         for _ in 0..<10 { await Task.yield() }
-        #expect(events == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1)])
+        #expect(events == Array(repeating: HostEvent.cuaWarm(epoch: 1), count: 4))
         dictation.probe.reply(0.5..<3.5, "Open Mail")
         for _ in 0..<20 { await Task.yield() }
         let pairs = events.compactMap { e -> (String, String?)? in
@@ -778,7 +778,7 @@ struct LiveDictationTests {
         dictation.probe.reply(0.0..<1.5, "Open")
         for _ in 0..<10 { await Task.yield() }
         // Prefix clip must NOT finalize or submit before pause.
-        #expect(events.isEmpty)
+        #expect(events == [.cuaWarm(epoch: 1)])
 
         // User finishes speaking and pauses at 3.0 s; tail clip completes -> full sentence submits.
         dictation.source.hear(pcm(1.5), through: 3.0, paused: true)
@@ -900,12 +900,13 @@ struct LiveDictationTests {
         // First final arrives for utterance 0: must NOT submit yet before utterance_done(0).
         dictation.socket.say(.final(segment: 0, text: "Open", utterance: 0))
         for _ in 0..<10 { await Task.yield() }
-        #expect(events == [.cuaWarm(epoch: 1)])
+        let firstDraft: [HostEvent] = [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1), .cuaWarm(epoch: 1, draft: "Open")]
+        #expect(events == firstDraft)
 
         // Second final arrives 0.1 s later for the same utterance 0, followed by utterance_done(0).
         dictation.socket.say(.final(segment: 1, text: "Calendar", utterance: 0))
         for _ in 0..<10 { await Task.yield() }
-        #expect(events == [.cuaWarm(epoch: 1)])
+        #expect(events == firstDraft + [.cuaWarm(epoch: 1, draft: "Open Calendar")])
         dictation.socket.say(.utteranceDone(utterance: 0))
         for _ in 0..<20 { await Task.yield() }
         let pairs = events.compactMap { e -> (String, String?)? in

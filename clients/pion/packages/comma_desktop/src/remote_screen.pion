@@ -44,7 +44,9 @@ import "view"
 /// moved)` opens one debug action of a device's (`/screens/<id>/debug/<action>`, remote_screen_debug.pion) as `open`
 /// does a view, `moved(written)` told once its stream went to the mesh and as the mesh writes what was given it: its
 /// body written by `write`, then `finish(id)` ends its writing side; `ack_read(id, n)` takes up `n` bytes of a paced
-/// answer (`record-stop`'s), which is read only so far ahead.
+/// answer (`record-stop`'s), which is read only so far ahead. `ask(device, method, path, body, done)` asks `device`'s
+/// station about its devices (the core's `AskScreenStation`), `done` told once its answer's JSON or why not; `close`
+/// gives it up.
 pub struct ScreenWay {
   open : (String, String, String, String, (Bytes) -> Unit, (String, String) -> Unit) -> Int
   write : (Int, Bytes) -> Unit
@@ -55,6 +57,7 @@ pub struct ScreenWay {
   debug : (String, String, String, Array[(String, String)], (Bytes) -> Unit, (String, String) -> Unit, (Int64) -> Unit) -> Int
   finish : (Int) -> Unit
   ack_read : (Int, Int) -> Unit
+  ask : (String, String, String, String, (Result[json::Json, (String, String)]) -> Unit) -> Int
 }
 
 // The station's clipboard frame (`clipboard`, kind 4): a copy made on the screen, to a view that drives it.
@@ -124,6 +127,12 @@ pub struct ScreenView {
   mut input : Option[InputFrame]
   // What undoes each key and button held down on the computer, by what it is.
   held : Array[(String, json::Json)]
+  // (Invar's count of the primary button's presses in a row (`view::Drag.clicks`) that came before the run's first
+  // sent while it drives; -1 after another button's press or a let go (which watching starts with), the next sent a
+  // first, presses while it watches none. Each button's held press's count, its release's. Both forgotten as what is
+  // held is let go of)
+  mut clicks_before : Int
+  press_clicks : Map[Int, Int]
   // The frames of the view open now handed to its decoder and not done yet, and for how many seconds none was; its
   // codec, whether it showed one, its breaks and the frames let go in a row since.
   mut pending : Int
@@ -171,7 +180,7 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     stream_no: signals::signal(1),
     stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
     shown: false, live: false, tries: 0, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
-    closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], pending: 0, stalled: 0, codec: "",
+    closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], clicks_before: -1, press_clicks: Map::new(), pending: 0, stalled: 0, codec: "",
     played: false, failures: 0, let_go: 0, bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [],
     gone: false,
   }
@@ -228,7 +237,23 @@ fn ScreenView::stage(self : ScreenView, kc : view::View, pic : view::View, frame
   })
   let _ = pic.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) { self.size.set((w, h)) })
   let at = fn(x : Double, y : Double, w : Double, h : Double) { picture_fraction(x, y, w, h, self.picture.0, self.picture.1) }
-  let press = fn(down : Bool, p : (Double, Double), button : Int) {
+  // (the primary button's presses in a row (`event.detail`) while it drives: Invar's count of the window's presses,
+  // less those before the run's first sent (a run Invar starts anew, from its first); another button's breaks it)
+  let count = fn(button : Int, d : Option[view::Drag]) -> Int {
+    match d {
+      Some(d) if button == 0 => {
+        if self.clicks_before < 0 || d.clicks <= self.clicks_before {
+          self.clicks_before = d.clicks - 1
+        }
+        d.clicks - self.clicks_before
+      }
+      _ => {
+        self.clicks_before = -1
+        1
+      }
+    }
+  }
+  let press = fn(down : Bool, p : (Double, Double), button : Int, d : Option[view::Drag]) {
     frame.now()
     let mods = ui::mods_held()
     let what = "button:" + button.to_string()
@@ -251,19 +276,31 @@ fn ScreenView::stage(self : ScreenView, kc : view::View, pic : view::View, frame
       self.send(device_pointer(if down { "down" } else { "up" }, p))
       return
     }
+    // (only while it drives: a press then is counted and held, its release sent once, with its press's count)
     if down {
-      self.hold(what, screen_button(false, p, button))
+      if !self.control.untracked() || self.call < 0 {
+        return
+      }
+      let clicks = count(button, d)
+      self.press_clicks[button] = clicks
+      self.hold(what, screen_button(false, p, button, clicks~))
+      self.send(screen_button(true, p, button, mods~, clicks~))
     } else {
+      if !self.holds(what) {
+        return
+      }
+      let clicks = self.press_clicks.get(button).unwrap_or(1)
+      self.press_clicks.remove(button)
       self.unhold(what)
+      self.send(screen_button(false, p, button, mods~, clicks~))
     }
-    self.send(screen_button(down, p, button, mods~))
   }
   let _ = pic.on_drag(fn(d : view::Drag) {
     let p = at(d.x, d.y, d.w, d.h)
     match d.kind {
       view::DragIs::Down => {
         ui::key_catcher_focus_set(kc, true)
-        press(true, p, 0)
+        press(true, p, 0, Some(d))
       }
       view::DragIs::Moved =>
       if !self.touch {
@@ -273,7 +310,7 @@ fn ScreenView::stage(self : ScreenView, kc : view::View, pic : view::View, frame
         frame.moved(p)
         self.hold("button:0", device_pointer("up", p))
       }
-      view::DragIs::Up => press(false, p, 0)
+      view::DragIs::Up => press(false, p, 0, None)
       // (called off: its buttons let go of, as a capture lost)
       view::DragIs::Off => self.let_go(true)
     }
@@ -284,7 +321,7 @@ fn ScreenView::stage(self : ScreenView, kc : view::View, pic : view::View, frame
     match b.went {
       _ if self.touch => ()
       view::ButtonWent::ButtonMoved => frame.moved(p, mods=ui::mods_held())
-      went => press(went == view::ButtonWent::ButtonDown, p, if b.button == 2 { 1 } else { 2 })
+      went => press(went == view::ButtonWent::ButtonDown, p, if b.button == 2 { 1 } else { 2 }, None)
     }
   })
   let _ = pic.on_pointer_moved(fn() {
@@ -399,6 +436,9 @@ fn ScreenView::let_go(self : ScreenView, buttons_only : Bool) -> Unit {
       self.send(h.1)
     }
   }
+  // (a press after it is a first)
+  self.clicks_before = -1
+  self.press_clicks.clear()
 }
 
 fn ScreenView::typed(self : ScreenView, text : String) -> Unit {
@@ -1014,6 +1054,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
       }
     },
     debug: match files { Some(fl) => Some(screen_debug_port(of, fl, save, pick)); None => None },
+    asks: Some(screen_asks(way)),
     // (a card's: a view of its own, never one of the sidebar's by device, so neither closes the other; it takes the
     // person's input only once the card asks for Control. A device not listed, or another instance in its place, lets
     // its view go and is looked at anew, watching and bound to none, after 1, 2, 4, 8, then 15 s; a refusal stands)
@@ -1068,6 +1109,8 @@ struct CoreView {
   // A debug action's: told its stream went and what the mesh wrote of it, each time that moved (-1 not yet told).
   moved : (Int64) -> Unit
   mut told : Int64
+  // An ask's: told its answer's JSON as it ends well, before `ended`.
+  answered : (json::Json) -> Unit
 }
 
 ///|
@@ -1123,7 +1166,10 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
         continue
       }
       let end = match core.station_duplex(v.key) {
-        Some(d) if d.phase == comma_core::DuplexPhase::Ended => Some(("", ""))
+        Some(d) if d.phase == comma_core::DuplexPhase::Ended => {
+          (v.answered)(d.listed)
+          Some(("", ""))
+        }
         Some(d) if d.phase == comma_core::DuplexPhase::Failed => Some((d.error, d.message))
         None => Some(("cancelled", ""))
         _ => None
@@ -1138,9 +1184,9 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
       }
     }
   }
-  let add = fn(kind : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit) -> CoreView {
+  let add = fn(kind : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit, answered : (json::Json) -> Unit) -> CoreView {
     next.v = next.v + 1
-    let v = CoreView::{ id: next.v, key: kind + next.v.to_string(), bytes, ended, moved, told: -1L }
+    let v = CoreView::{ id: next.v, key: kind + next.v.to_string(), bytes, ended, moved, told: -1L, answered }
     views.push(v)
     if hook.v < 0 {
       hook.v = each_frame(pump)
@@ -1149,7 +1195,7 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
   }
   ScreenWay::{
     open: fn(device : String, task : String, screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
-      let v = add("screen-view-", bytes, ended, fn(_n : Int64) { () })
+      let v = add("screen-view-", bytes, ended, fn(_n : Int64) { () }, fn(_j : json::Json) { () })
       dispatch(comma_core::CoreCmd::OpenScreenView(v.key, "", device, screen, [(comma_mesh::SCREEN_HEADER, ask)].to_imm()))
       if task != "" {
         dispatch(comma_core::CoreCmd::KeepSandboxScreen(v.key, task))
@@ -1174,7 +1220,7 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
     },
     shutdown: fn(id : Int, instance : String, done : (Bool) -> Unit) {
       let source = key_of(id)
-      let job = add("screen-shutdown-", fn(_b : Bytes) { () }, fn(code : String, _why : String) { done(code == "") }, fn(_n : Int64) { () })
+      let job = add("screen-shutdown-", fn(_b : Bytes) { () }, fn(code : String, _why : String) { done(code == "") }, fn(_n : Int64) { () }, fn(_j : json::Json) { () })
       dispatch(comma_core::CoreCmd::CloseScreenDevice(job.key, source, instance))
     },
     listed: fn(id : Int) {
@@ -1184,7 +1230,7 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
       }
     },
     debug: fn(device : String, screen : String, action : String, query : Array[(String, String)], bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit) {
-      let v = add("screen-debug-", bytes, ended, moved)
+      let v = add("screen-debug-", bytes, ended, moved, fn(_j : json::Json) { () })
       dispatch(comma_core::CoreCmd::OpenScreenDebug(v.key, "", device, screen, action, query.to_imm()))
       v.id
     },
@@ -1199,6 +1245,51 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
       if key != "" {
         dispatch(comma_core::CoreCmd::DuplexAckRead(key, n))
       }
+    },
+    ask: fn(device : String, method : String, path : String, body : String, done : (Result[json::Json, (String, String)]) -> Unit) {
+      let got : signals::Ref[json::Json] = signals::ref_new(json::Json::Null)
+      let v = add("screen-ask-", fn(_b : Bytes) { () }, fn(code : String, why : String) { done(if code == "" { Ok(got.v) } else { Err((code, why)) }) }, fn(_n : Int64) { () }, fn(j : json::Json) { got.v = j })
+      dispatch(comma_core::CoreCmd::AskScreenStation(v.key, "", device, method, path, body))
+      v.id
+    },
+  }
+}
+
+// A station's answer read as `of` reads it (bad_response, `what`, where it is not one).
+fn screen_read[T](r : Result[json::Json, (String, String)], of : (json::Json) -> Option[T], what : String) -> Result[T, (String, String)] {
+  match r {
+    Ok(v) => match of(v) { Some(x) => Ok(x); None => Err(("bad_response", what)) }
+    Err(e) => Err(e)
+  }
+}
+
+// A host's asks of a computer's station about its devices over `way`, each told once (none once given up), its answer
+// read as screen_models.pion reads it.
+fn screen_asks(way : ScreenWay) -> comma_app::ScreenAsks {
+  let go = fn(device : String, method : String, path : String, body : String, done : (Result[json::Json, (String, String)]) -> Unit) -> () -> Unit {
+    let live = signals::ref_new(true)
+    let id = (way.ask)(device, method, path, body, fn(r : Result[json::Json, (String, String)]) {
+      if live.v {
+        live.v = false
+        done(r)
+      }
+    })
+    fn() {
+      if live.v {
+        live.v = false
+        (way.close)(id)
+      }
+    }
+  }
+  comma_app::ScreenAsks::{
+    list: fn(device : String, done : (Result[comma_app_state::ScreenListing, (String, String)]) -> Unit) {
+      go(device, "GET", comma_app_state::screen_list_path, "", fn(r : Result[json::Json, (String, String)]) { done(screen_read(r, comma_app_state::screen_listing_of, "The station's list is not one.")) })
+    },
+    start: fn(device : String, what : comma_app_state::ScreenStartable, done : (Result[String, (String, String)]) -> Unit) {
+      go(device, "POST", "/screens/start", comma_app_state::screen_start_body(what), fn(r : Result[json::Json, (String, String)]) { done(screen_read(r, comma_app_state::screen_started_of, "The station gave no id.")) })
+    },
+    phones: fn(device : String, change : comma_app_state::PhoneChange, done : (Result[comma_app_state::ScreenPhones, (String, String)]) -> Unit) {
+      go(device, "POST", "/screens/phones", comma_app_state::phone_change_body(change), fn(r : Result[json::Json, (String, String)]) { done(screen_read(r, comma_app_state::screen_phones_of, "The station's phones are not a list.")) })
     },
   }
 }
@@ -1220,7 +1311,7 @@ pub fn install_remote_screen(way : Option[ScreenWay], files~ : Option[ScreenFile
 }
 
 fn screen_choice(row : comma_core::ListedScreen) -> comma_app_state::ScreenChoice {
-  comma_app_state::ScreenChoice::{ id: row.id, title: row.title, agent: row.agent, instance: row.instance, closable: row.closable, buttons: row.buttons, poses: row.poses }
+  comma_app_state::ScreenChoice::{ id: row.id, title: row.title, agent: row.agent, instance: row.instance, closable: row.closable, buttons: row.buttons, poses: row.poses, phone: row.phone }
 }
 
 fn ScreenView::device_actions(self : ScreenView) -> Array[String] {

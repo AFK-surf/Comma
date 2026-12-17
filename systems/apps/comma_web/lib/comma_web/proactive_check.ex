@@ -50,6 +50,8 @@ defmodule CommaWeb.ProactiveCheck do
   @evidence_limit 16
   # One check hands over at most this many matters, earliest due first.
   @handoffs_per_check 3
+  # Bounded live re-check of GitHub/Slack links right before routing a matter.
+  @recheck_timeout_ms 4_000
   @history_bytes 2_400
   @history_window_ms 6 * 60 * 60 * 1000
   # Items a failed judgment returned wait at most this long behind new
@@ -2957,10 +2959,12 @@ defmodule CommaWeb.ProactiveCheck do
     # still waits unchanged: revocation, a source turned off or a newer
     # collection may have withdrawn it meanwhile.
     # Provider reads happen before the item rows are locked.
-    # The links the screening read travel as `linked`. A matter whose links
-    # were not read before the screening is read now; that read is evidence
-    # the screening did not have (`linked_after_screening`), and the Router
-    # may withhold the matter for it.
+    # The links the screening read travel as `linked`, and GitHub/Slack links
+    # are re-checked once right before handoff so mid-screening merges or
+    # replies attach only changed/new entries as `linked_after_screening`.
+    # A matter whose links were not read before the screening is read now as
+    # `linked_after_screening`, evidence the screening did not have, for which
+    # the Router may withhold the matter.
     direct_code? = direct_code_eligible?(item, message, now_ms)
 
     evidence =
@@ -2969,7 +2973,7 @@ defmodule CommaWeb.ProactiveCheck do
           %{}
 
         Map.has_key?(item, "linked") ->
-          %{"linked" => item["linked"]}
+          recheck_linked(workspace, profile, item)
 
         true ->
           %{
@@ -4779,6 +4783,59 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp message_age_ms(_message, _now_ms), do: nil
 
+  defp recheck_linked(workspace, profile, item) do
+    previous = item["linked"]
+
+    fresh =
+      if CommaWeb.ProactiveEvidence.has_provider_targets?(profile.sources, item) do
+        run_bounded_recheck(
+          fn deadline ->
+            CommaWeb.ProactiveEvidence.linked(
+              workspace,
+              profile.user_id,
+              profile.sources,
+              item,
+              web: false,
+              allow_mirror: false,
+              retry: false,
+              strict_channel_after: true,
+              deadline: deadline
+            )
+          end,
+          @recheck_timeout_ms
+        )
+      else
+        []
+      end
+
+    case CommaWeb.ProactiveEvidence.changed_entries(previous, fresh) do
+      [] -> %{"linked" => previous}
+      changed -> %{"linked" => previous, "linked_after_screening" => changed}
+    end
+  end
+
+  @doc false
+  def run_bounded_recheck(fun, timeout_ms)
+      when is_function(fun, 1) and is_integer(timeout_ms) and timeout_ms > 0 do
+    case SystemsRuntime.Proc.whereis(CommaWeb.ProactiveEvidence.Tasks) do
+      nil ->
+        []
+
+      _pid ->
+        deadline = CommaWeb.RecommendationMemberRead.deadline(timeout_ms)
+
+        task =
+          SystemsRuntime.TaskSupervisor.async_nolink(CommaWeb.ProactiveEvidence.Tasks, fn ->
+            fun.(deadline)
+          end)
+
+        case SystemsClock.yield(task, timeout_ms) || SystemsRuntime.Task.ignore(task) do
+          {:ok, result} when is_list(result) -> result
+          _ -> []
+        end
+    end
+  end
+
   defp route(ctx, home, owner, conversation, item, message, evidence, opts) do
     ref = reference(item)
     key = MailInteraction.key(item["sourceId"], ref["source_ref"])
@@ -4834,8 +4891,9 @@ defmodule CommaWeb.ProactiveCheck do
         "source_url" => item["url"],
         "read" => read_recipe,
         "text" => text,
-        # What the matter's links said when it was screened, or, for a matter
-        # whose links the screening did not read, when it was handed over.
+        # What the matter's links said when it was screened, plus any changed or
+        # newly read GitHub/Slack entries from the pre-handoff re-check (or the
+        # full read for a matter whose links were not read before screening).
         "linked" => evidence["linked"],
         "linked_after_screening" => evidence["linked_after_screening"],
         "research" => evidence["research"],

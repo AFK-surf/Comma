@@ -107,6 +107,13 @@ pub struct Bridge {
   // The model's `rev` when `sync` last ended: what it had seen of the model by then.
   mut rev_seen : Int
   mut chat_seen : Array[comma_app_state::Message]
+  // The keys of the generated UI shown (live.pion `ui_widget`), and what the core kept for them as last told.
+  ui_keys : Array[String]
+  mut ui_saved_seen : Array[(String, String, String)]
+  // (the account and workspace they are of, and the core's and the keys' versions last read)
+  mut ui_scope_seen : String
+  mut ui_keys_ver : Int
+  mut ui_ver_seen : (Int, Int)
   mut title_seen : (String, String)
   mut account_seen : String
   // The desktop shell's part of the model's effects (login items, the tray, updates, notifications).
@@ -200,9 +207,11 @@ pub struct Bridge {
 }
 
 pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.0) -> Bridge {
-  // (nothing of the fixture's: the core fills the model; the surfaces it has no data for yet stay empty)
+  // (nothing of the fixture's: the core fills the model; the surfaces it has no data for yet stay empty. Its clock is
+  // the core's from the start, never the fixture's day: 0 until the host first steps the core, then from_core's)
   let m = comma_app_state::AppModel::new(
     route=comma_app_state::Route::Login,
+    clock=ports.core.now_ms(),
     w~,
     h~,
     platform=ports.platform,
@@ -262,6 +271,11 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     rev_seen: -1,
     again: false,
     chat_seen: [],
+    ui_keys: [],
+    ui_saved_seen: [],
+    ui_scope_seen: "",
+    ui_keys_ver: 0,
+    ui_ver_seen: (-1, -1),
     title_seen: ("", ""),
     account_seen: "",
     shell: fn(_e : comma_app_state::Effect) { () },
@@ -477,6 +491,8 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       Some(CardRef::AskRef(group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
       _ => ()
     }
+    comma_app_state::Effect::SaveUiState(key, kind, text) => send(comma_core::CoreCmd::SaveDynamicUiState(key, kind, text))
+    comma_app_state::Effect::OpenUiLink(url) => if comma_app_state::dynamic_ui_link_ok(url) { (self.ports.open_url)(url) }
     comma_app_state::Effect::RetryUi(id) =>
     match self.card_ref(id) {
       Some(CardRef::UiRetry(group, conv, message, index)) => send(comma_core::CoreCmd::LoadDynamicUi(group, conv, message, index))
@@ -682,6 +698,7 @@ fn Bridge::model_do(self : Bridge, a : comma_app_state::AppAction) -> Unit {
 fn Bridge::forget_session(self : Bridge) -> Unit {
   self.account_seen = ""
   self.sync_warning_seen = ""
+  self.model.chat_sync_paused_set([])
   self.auth_error = None
   self.google_current = false
   self.captcha = ""
@@ -755,9 +772,9 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   if now > 0L {
     let cur = signals::untracked(fn() { m.clock.get() })
     let diff = if now >= cur { now - cur } else { cur - now }
-    // Unfreeze immediately on startup from fixture_now_ms, then advance at minute granularity so relative labels stay
-    // fresh without rebuilding clock-dependent subtrees every second.
-    if cur == comma_app_state::fixture_now_ms || diff >= 60000L {
+    // Take the core's first time at once (a model made before the host stepped the core holds 0), then advance at
+    // minute granularity so relative labels stay fresh without rebuilding clock-dependent subtrees every second.
+    if cur <= 0L || diff >= 60000L {
       self.model_do(comma_app_state::AppAction::Clock(now))
     }
   }
@@ -1079,6 +1096,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.again = true
     }
   }
+  // (the generated UI's saves, none once signed out or in another workspace)
+  self.ui_saved_from_core()
   // The open task's conversation with its cards, as it streams in.
   if self.open_conv != "" {
     let _ = s.chats_version.get()

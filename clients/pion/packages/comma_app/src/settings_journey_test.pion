@@ -81,12 +81,12 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
       plan: "Pro",
       status: "active",
       subscribed: true,
-      credits: 12500L,
+      credits: 12_500_000L,
       non_llm: 200L,
       org: "Smoke Workspace",
     }),
     plans: [
-      comma_app_state::BillingPlanRow::{ key: "pro", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 10000L, period: "month", package_code: "pro", package_version: "1" },
+      comma_app_state::BillingPlanRow::{ key: "pro", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 10_000_000L, period: "month", package_code: "pro", package_version: "1" },
     ],
     briefing: Some(comma_app_state::BriefingView::{
       member: true,

@@ -148,7 +148,7 @@ defmodule CommaWeb.RecommendationRenderer do
   @investigate_instructions """
   Optional bounded multi-round read-only research (up to 3 total passes; emit
   `decision: "investigate"`, `message: null`, `queries`: 1 to 3
-  `{"source": "memory" | "pool" | "web_search" | "web_read" | "github_workflow_runs" | "github_run_jobs" | "github_file" | "slack_search", "query": "..."}`):
+  `{"source": "memory" | "pool" | "web_search" | "web_read" | "github_workflow_runs" | "github_run_jobs" | "github_file" | "github_issue" | "slack_search", "query": "..."}`):
   Use only when the item ties to the member (`link` not `subscribed`/`none`, or
   grounded by `matchedPortraitTerms`) and a specific missing fact (an active
   rule, draft, or plan in `memory`/`pool`, an official requirement, deadline, or
@@ -159,7 +159,8 @@ defmodule CommaWeb.RecommendationRenderer do
   Query formats for authorized member read-only sources:
   - `github_workflow_runs`: `owner/repo` or `owner/repo:workflow.yml` (recent runs across ALL statuses to check if a replacement build already ran or succeeded).
   - `github_run_jobs`: `owner/repo#run_id` or Actions run URL (bounded job and failed-step summary).
-  - `github_file`: `owner/repo@ref:path/to/file` or `owner/repo:path/to/file` (size-capped read of a workflow YAML or referenced release script at the run's commit SHA).
+  - `github_file`: `owner/repo@ref:path/to/file` or `owner/repo:path/to/file` (size-capped read of a repository file at a commit SHA or ref).
+  - `github_issue`: `owner/repo#number` or GitHub pull/issue URL (bounded metadata, body, PR `head_sha`/counts, and up to 5 newest conversation comments).
   - `slack_search`: Slack search query (`keywords` or `in:#channel keywords`) to check alert/ops channels or team discussion for live status, recovery, or follow-up context (especially on monitoring alerts or delayed notices).
   Never repeat a query already present in `research`. Skip if existing context already answers it.
   """
@@ -217,7 +218,11 @@ defmodule CommaWeb.RecommendationRenderer do
   conversation into a structured exclusion entry so proactive screening never
   truncates it. Consolidate repeated PRs or issues in the same product/repo into
   one durable duty instead of listing individual PRs, and drop expired one-off
-  dates or completed events unless renewed by fresh evidence.
+  dates or completed events unless renewed by fresh evidence. Capture durable
+  working style, decision principles, and recurring patterns alongside concrete
+  products, repositories, and channels; omit resolved one-off bugs, merged
+  individual PRs, transient incidents, raw message quotes, credentials, and
+  third-party private personal data.
   Infer duties from what the member actively built, fixed, reviewed, or drove,
   not merely from passive mail or alerts they received: a member who renewed a
   token after an expiry alert owns that renewal, whereas passively receiving
@@ -260,8 +265,8 @@ defmodule CommaWeb.RecommendationRenderer do
   categories with count >= 2 or repeated explicit dismissals) — never exclude a
   human colleague, direct work requests, or account/security alerts from
   isolated ignores. The member may have written or corrected these entries. Keep
-  every exclusion and preference, and keep up to 5 active interests unless
-  contradicted. At most 14 entries, most important first; merge overlapping
+  every exclusion and preference, and keep up to 10 active interests unless
+  contradicted. At most 55 entries, most important first; merge overlapping
   duties or places into one concise sentence instead of appending duplicates;
   each sentence under 160 characters.
   """
@@ -325,9 +330,14 @@ defmodule CommaWeb.RecommendationRenderer do
   end
 
   @portrait_kinds ~w(alias duty ongoing place preference interest exclusion)
+  @portrait_max_entries 55
+  @portrait_default_max_tokens 16_384
 
   @doc "Portrait entry kinds."
   def portrait_kinds, do: @portrait_kinds
+
+  @doc "Maximum structured portrait entries stored in `/memory/semantic/user.md`."
+  def portrait_max_entries, do: @portrait_max_entries
 
   @doc "The portrait answer: evidenced entries."
   def portrait_schema do
@@ -338,7 +348,7 @@ defmodule CommaWeb.RecommendationRenderer do
       "properties" => %{
         "entries" => %{
           "type" => "array",
-          "maxItems" => 14,
+          "maxItems" => @portrait_max_entries,
           "items" => %{
             "type" => "object",
             "additionalProperties" => false,
@@ -676,22 +686,68 @@ defmodule CommaWeb.RecommendationRenderer do
   end
 
   @doc """
-  One toolless, bounded Router call for the default-off personal Proactive V2
+  One toolless, bounded Router call for the always-on personal Proactive V2
   shadow engine (`CommaWeb.ProactiveAttentionV2`). Reuses `proactive_prd_options/4`
-  so metering uses `settlement: "record"` (no credit charge) and replaces any
-  smaller template `max_tokens` default.
+  with `platform_record_only: true` so metering uses `settlement: "record"`,
+  hosted-model plan policy stays enforced, legacy groups missing or mismatching
+  `billing_owner` are skipped, and `deduct` or tenant-funded routes are skipped
+  before dispatch.
   """
   def proactive_attention_v2(workspace, model, messages, max_tokens, timeout_ms, opts \\ []) do
     entrypoint = Keyword.get(opts, :entrypoint, "comma_proactive_v2_shadow")
 
     run_llm_job(workspace, model, timeout_ms, fn llm_opts, billing ->
-      judgment_request(
-        workspace,
-        messages,
-        proactive_prd_options(llm_opts, billing, max_tokens, entrypoint)
-      )
+      with :ok <- valid_shadow_billing_owner(billing, workspace) do
+        request_opts =
+          llm_opts
+          |> proactive_prd_options(billing, max_tokens, entrypoint)
+          |> Map.put("platform_record_only", true)
+
+        if SalixAgent.AccountPool.platform_record_route_allowed?(request_opts) do
+          judgment_request(workspace, messages, request_opts)
+        else
+          {:error, {:shadow_route_ineligible, :non_platform_route}}
+        end
+      end
     end)
   end
+
+  defp valid_shadow_billing_owner(billing, workspace)
+       when is_map(billing) and is_map(workspace) do
+    acct = Map.get(billing, "billing_account_id")
+    ws_acct = Map.get(workspace, "billing_account_id")
+
+    cond do
+      not (is_binary(acct) and String.trim(acct) != "") ->
+        {:error, {:shadow_route_ineligible, :billing_owner_missing}}
+
+      not (is_binary(ws_acct) and String.trim(ws_acct) != "" and acct == ws_acct) ->
+        {:error, {:shadow_route_ineligible, :billing_owner_mismatch}}
+
+      not Enum.all?(
+        [
+          {"surface", "comma"},
+          {"product_owner_type", "workspace"},
+          {"product_owner_id", Map.get(workspace, "id")},
+          {"salix_tenant_id", Map.get(workspace, "salix_tenant_id")},
+          {"salix_group_id", Map.get(workspace, "default_group_id")}
+        ],
+        fn {key, expected} ->
+          case Map.get(billing, key) do
+            nil -> true
+            value -> is_binary(expected) and expected != "" and value == expected
+          end
+        end
+      ) ->
+        {:error, {:shadow_route_ineligible, :billing_owner_mismatch}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp valid_shadow_billing_owner(_billing, _workspace),
+    do: {:error, {:shadow_route_ineligible, :billing_owner_missing}}
 
   def proactive_image_brief(workspace, model, input, max_tokens, timeout_ms, owner_id \\ nil) do
     msgs = [
@@ -773,7 +829,7 @@ defmodule CommaWeb.RecommendationRenderer do
     messages =
       portrait_messages(input, Comma.Accounts.locale(profile.user_id), SystemsClock.utc_now())
 
-    judgment(workspace, model, messages, 4_096, timeout_ms)
+    judgment(workspace, model, messages, @portrait_default_max_tokens, timeout_ms)
   end
 
   @doc """
@@ -930,20 +986,28 @@ defmodule CommaWeb.RecommendationRenderer do
     ]
   end
 
+  @doc false
+  def portrait_options(llm_opts, billing) when is_map(billing),
+    do: judgment_llm_opts(@portrait_default_max_tokens, llm_opts, billing)
+
   defp judgment_request(workspace, messages, max_tokens, llm_opts, billing) do
     # The schema travels in the prompt, as for member selection; the server
     # validates the answer against the offered candidates or evidence.
-    llm_opts =
-      llm_opts
-      |> Enum.map(fn {key, value} -> {to_string(key), value} end)
-      |> Map.new()
-      |> Map.put_new("max_tokens", max_tokens)
-      |> Map.put("billing_context", billing)
-      |> Map.put("entrypoint", "comma_proactive")
-      |> Map.put("actor_type", "system")
-      |> Map.delete("response_format")
+    judgment_request(workspace, messages, judgment_llm_opts(max_tokens, llm_opts, billing))
+  end
 
-    judgment_request(workspace, messages, llm_opts)
+  defp judgment_llm_opts(max_tokens, llm_opts, billing) do
+    llm_opts
+    |> Enum.map(fn {key, value} -> {to_string(key), value} end)
+    |> Map.new()
+    |> Map.update("max_tokens", max_tokens, fn
+      n when is_integer(n) and n > 0 -> n
+      _ -> max_tokens
+    end)
+    |> Map.put("billing_context", billing)
+    |> Map.put("entrypoint", "comma_proactive")
+    |> Map.put("actor_type", "system")
+    |> Map.delete("response_format")
   end
 
   defp judgment_request(workspace, messages, llm_opts) do
@@ -954,11 +1018,42 @@ defmodule CommaWeb.RecommendationRenderer do
         tenant_id: workspace["salix_tenant_id"]
       )
 
-    with {:ok, text, _meta} <- content(result),
+    with {:ok, text, meta} <- content(result),
+         :ok <- check_complete_result(result, meta),
          {:ok, decision} <- RecommendationDraft.decode(text) do
       {:ok, decision}
     end
   end
+
+  defp check_complete_result({:final, _text, provider, _meta}, meta),
+    do: check_complete_meta(provider, meta)
+
+  defp check_complete_result({:assistant, _text, [], provider}, meta),
+    do: check_complete_meta(provider, meta)
+
+  defp check_complete_result({:assistant, _text, [], provider, _meta}, meta),
+    do: check_complete_meta(provider, meta)
+
+  defp check_complete_result(_result, meta), do: check_complete_meta(nil, meta)
+
+  defp check_complete_meta(provider, meta) do
+    with :ok <- check_complete_map(provider),
+         :ok <- check_complete_map(meta),
+         do: :ok
+  end
+
+  defp check_complete_map(meta) when is_map(meta) do
+    finish = meta["finish_reason"] || meta[:finish_reason]
+    stop = meta["stop_reason"] || meta[:stop_reason]
+    status = meta["status"] || meta[:status]
+
+    if finish in ["length", "max_tokens"] or stop in ["length", "max_tokens"] or
+         status == "incomplete",
+       do: {:error, :model_response_truncated},
+       else: :ok
+  end
+
+  defp check_complete_map(_meta), do: :ok
 
   @doc "The member's Router judges its own work."
   def agent_id(workspace, _run), do: workspace["router_agent_id"]
@@ -976,9 +1071,7 @@ defmodule CommaWeb.RecommendationRenderer do
       if CommaWeb.ProactiveNotebook.private?(workspace, profile.user_id) do
         statements =
           CommaWeb.MemberPortrait.statements(workspace)
-          |> Enum.map(& &1["text"])
-          |> Enum.filter(&is_binary/1)
-          |> Enum.take(14)
+          |> CommaWeb.MemberPortrait.view()
 
         obligations =
           Comma.OpenThreads.list(profile.id)
@@ -1078,6 +1171,22 @@ defmodule CommaWeb.RecommendationRenderer do
       reason -> {:error, {:billing_unavailable, reason}}
     end
   end
+
+  def content(
+        {:error, %{"error_class" => "billing_unavailable", "reason" => "non_platform_route"}}
+      ),
+      do: {:error, {:shadow_route_ineligible, :non_platform_route}}
+
+  def content(
+        {:error, %{"error_class" => "billing_unavailable", "reason" => "platform_deduct_route"}}
+      ),
+      do: {:error, {:shadow_route_ineligible, :platform_deduct_route}}
+
+  def content(
+        {:error,
+         %{"error_class" => "billing_unavailable", "reason" => "platform_record_unavailable"}}
+      ),
+      do: {:error, {:shadow_route_ineligible, :platform_record_unavailable}}
 
   def content({:error, %{} = meta}) do
     case LLM.Error.account_provider_error(meta) do

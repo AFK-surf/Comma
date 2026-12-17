@@ -30,10 +30,12 @@ struct RsWay {
   mut dmoved : (Int64) -> Unit
   finishes : Array[Int]
   acks : Array[(Int, Int)]
+  // Asks of the station about its devices ("<device> <method> <path> <body>") and where each is told.
+  station_asks : Array[(String, (Result[json::Json, (String, String)]) -> Unit)]
 }
 
 fn rs_way() -> RsWay {
-  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [] }
+  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [], station_asks: [] }
 }
 
 fn RsWay::way(self : RsWay) -> ScreenWay {
@@ -60,6 +62,11 @@ fn RsWay::way(self : RsWay) -> ScreenWay {
     },
     finish: fn(id : Int) { self.finishes.push(id) },
     ack_read: fn(id : Int, n : Int) { self.acks.push((id, n)) },
+    ask: fn(device : String, method : String, path : String, body : String, done : (Result[json::Json, (String, String)]) -> Unit) {
+      self.station_asks.push((device + " " + method + " " + path + " " + body, done))
+      self.next += 1
+      self.next
+    },
   }
 }
 
@@ -401,6 +408,97 @@ test "remote screen: what is held down is let go of before it watches, as its ke
   t.draw()
   let last = rs_inputs(w.said(c))
   debug_assert(last.length() == 1 && rs_str(last[0], "type") == "up" && w.closes == [1], "up, then closed")
+  t.dispose()
+}
+
+test "remote screen: a double and a triple press carry their count in a row down and up; a held press's release carries its own" {
+  debug_assert(rs_num(screen_button(true, (0.5, 0.5), 0, clicks=0), "clicks") == 1.0 && rs_num(screen_button(false, (0.5, 0.5), 0, clicks=3), "clicks") == 3.0, "at least 1, else as given")
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  rs_wait(t, 1000.0)
+  let a = w.writes.length()
+  t.tap(200.0, 150.0)
+  t.tap(200.0, 150.0)
+  t.tap(200.0, 150.0)
+  let ins = rs_inputs(w.said(a))
+  let counts = fn(kind : String) -> String {
+    let out : Array[String] = []
+    for e in rs_of_type(ins, kind) {
+      out.push(rs_num(e, "clicks").to_int().to_string())
+    }
+    out.join(",")
+  }
+  debug_assert(counts("down") == "1,2,3" && counts("up") == "1,2,3", "single, double, triple: \{counts("down")} \{counts("up")}")
+  // (later, a press is one again; held, then Watch chosen: the release let go of says its press's count)
+  rs_wait(t, 1000.0)
+  t.tap(200.0, 150.0)
+  t.hold_drag(200.0, 150.0, 200.0, 150.0, steps=1)
+  let b = w.writes.length()
+  (port.choose)("dev_1", false)
+  let up = rs_of_type(rs_inputs(w.said(b)), "up")
+  debug_assert(up.length() == 1 && rs_num(up[0], "clicks") == 2.0, "the held press's release: \{up.length()}")
+  t.release(200.0, 150.0)
+  t.dispose()
+}
+
+test "remote screen: a press while it watches, another button's, or a let go breaks the run of presses; a release is sent once" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  rs_wait(t, 1000.0)
+  let downs = fn(from : Int) -> String {
+    let out : Array[String] = []
+    for e in rs_of_type(rs_inputs(w.said(from)), "down") {
+      out.push(rs_num(e, "button").to_int().to_string() + ":" + rs_num(e, "clicks").to_int().to_string())
+    }
+    out.join(",")
+  }
+  // (driving, then watching: a press there is no first of a run once it drives again)
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  t.tap(200.0, 150.0)
+  (port.choose)("dev_1", false)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"switches\":true}"))
+  t.tap(200.0, 150.0)
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  let a = w.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(downs(a) == "0:1", "the first while it drives: \{downs(a)}")
+  // (primary, secondary, primary: no double)
+  rs_wait(t, 1000.0)
+  let b = w.writes.length()
+  t.tap(200.0, 150.0)
+  t.right_click(200.0, 150.0)
+  t.tap(200.0, 150.0)
+  debug_assert(downs(b) == "0:1,1:1,0:1", "another button between: \{downs(b)}")
+  // (held, its keys' focus taken: one release, none again as the press ends, and the next press a first)
+  rs_wait(t, 1000.0)
+  t.tap(200.0, 150.0)
+  t.hold_drag(200.0, 150.0, 200.0, 150.0, steps=1)
+  let c = w.writes.length()
+  t.tap(200.0, 320.0)
+  t.release(200.0, 150.0)
+  let ups = rs_of_type(rs_inputs(w.said(c)), "up")
+  debug_assert(ups.length() == 1 && rs_num(ups[0], "clicks") == 2.0, "one release, its press's count: \{ups.length()}")
+  let d = w.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(downs(d) == "0:1", "after the let go, a first: \{downs(d)}")
+  // (held, Watch then Control again before it is let go: released once, as it watched, not again)
+  rs_wait(t, 1000.0)
+  t.hold_drag(200.0, 150.0, 200.0, 150.0, steps=1)
+  let e = w.writes.length()
+  (port.choose)("dev_1", false)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"switches\":true}"))
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  t.release(200.0, 150.0)
+  debug_assert(rs_of_type(rs_inputs(w.said(e)), "up").length() == 1, "one release")
   t.dispose()
 }
 
@@ -1245,4 +1343,60 @@ test "screen shutdown: the bound view asks once, delivers the station result onc
   close("one")
   debug_assert(results == [true, false] && jobs.length() == 2 && hooks.length() == 0, "no call, no shutdown; pump released")
   t.dispose()
+}
+
+test "remote screen: the station asked about its devices, its answers read as the app reads them, bad ones and refusals said, one given up told nothing" {
+  let w = rs_way()
+  let asks = match remote_screen_port(w.way(), codecs=fn() { ["h264"] }).asks { Some(a) => a; None => abort("asks") }
+  let lists : Array[String] = []
+  let _ = (asks.list)("dev_1", fn(r : Result[comma_app_state::ScreenListing, (String, String)]) { lists.push(match r { Ok(l) => "avds " + l.avds.join(","); Err((c, _)) => c }) })
+  debug_assert(w.station_asks.length() == 1 && w.station_asks[0].0 == "dev_1 GET /screens?devices=1 ", "its list with its devices: \{w.station_asks[0].0}")
+  (w.station_asks[0].1)(Ok(json::Json::obj([("screens", json::Json::Array([])), ("avds", json::Json::Array([json::Json::Str("Pixel_9")]))])))
+  (w.station_asks[0].1)(Ok(json::Json::obj([("screens", json::Json::Array([]))])))
+  debug_assert(lists == ["avds Pixel_9"], "read, and told once")
+  let started : Array[String] = []
+  let _ = (asks.start)("dev_1", comma_app_state::ScreenStartable::StartAvd("Pixel_9"), fn(r : Result[String, (String, String)]) { started.push(match r { Ok(id) => id; Err((c, _)) => c }) })
+  debug_assert(w.station_asks[1].0 == "dev_1 POST /screens/start {\"avd\":\"Pixel_9\"}", "start: \{w.station_asks[1].0}")
+  (w.station_asks[1].1)(Ok(json::Json::obj([])))
+  let _ = (asks.start)("dev_1", comma_app_state::ScreenStartable::StartSimulator("B", "iPad"), fn(r : Result[String, (String, String)]) { started.push(match r { Ok(id) => id; Err((c, _)) => c }) })
+  (w.station_asks[2].1)(Err(("http_409", "busy")))
+  debug_assert(started == ["bad_response", "http_409"], "no id: bad_response; a refusal its code")
+  let changed : Array[String] = []
+  let give_up = (asks.phones)("dev_1", comma_app_state::PhoneChange::PhoneConnect("10.0.0.2:5555"), fn(_r : Result[comma_app_state::ScreenPhones, (String, String)]) { changed.push("told") })
+  debug_assert(w.station_asks[3].0 == "dev_1 POST /screens/phones {\"connect\":\"10.0.0.2:5555\"}", "phones")
+  give_up()
+  debug_assert(w.closes == [4], "given up: closed")
+  (w.station_asks[3].1)(Ok(json::Json::obj([("usb", json::Json::Bool(true)), ("list", json::Json::Array([]))])))
+  debug_assert(changed.length() == 0, "told nothing after")
+}
+
+test "remote screen: the core's way asks the device's station once, hands on its answer's JSON as it ends, then its refusal" {
+  let (h, _sigs, _b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_1", "Lin", "standard")])), "workspaces")
+  let hooks : Array[() -> Unit] = []
+  let way = core_screen_way(h.core, fn(c : comma_core::CoreCmd) { h.cmd(c) }, each_frame=fn(f : () -> Unit) {
+    hooks.push(f)
+    7
+  }, stop_frames=fn(_i : Int) { hooks.clear() })
+  let told : Array[String] = []
+  let done = fn(r : Result[json::Json, (String, String)]) { told.push(match r { Ok(v) => v.get_str("id").unwrap_or("?"); Err((c, w)) => c + " " + w }) }
+  let _ = (way.ask)("dev_1", "POST", "/screens/start", "{\"avd\":\"Pixel_9\"}", done)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":\"mac-1\"}"), "the device's station")
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[],\"route_policy\":\"\"}"), "me")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "a credential")
+  let (a, req) = h.mesh_asks[h.mesh_asks.length() - 1]
+  debug_assert(req.method == "POST" && req.path == "/screens/start" && req.body == Some("{\"avd\":\"Pixel_9\"}"), "its ask")
+  h.mesh_done(a, comma_core::MeshResult::MeshAnswered(200, [], "{\"id\":\"android:emu-5554\"}".to_bytes()))
+  hooks[0]()
+  debug_assert(told == ["android:emu-5554"] && hooks.length() == 0 && h.core.station_duplex("screen-ask-1") is None, "its JSON handed on; closed in the core")
+  let _ = (way.ask)("dev_1", "GET", "/screens?devices=1", "", done)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":\"mac-1\"}"), "read again")
+  let (b, _) = h.mesh_asks[h.mesh_asks.length() - 1]
+  h.mesh_done(b, comma_core::MeshResult::MeshAnswered(503, [], "{\"error\":\"adb is not running\"}".to_bytes()))
+  hooks[0]()
+  debug_assert(told == ["android:emu-5554", "http_503 adb is not running"], "refused: its code and words \{told.join("|")}")
 }

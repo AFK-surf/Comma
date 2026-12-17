@@ -14,7 +14,9 @@ defmodule SalixAgent.Loops.TaskOwner do
   A Worker that settles an activation of only its Task's Loop run wakes
   with `end_turn(outcome: "done", no_reply: true)` reports it through
   `quiet/4`: the Task owner records the quiet run, so
-  `SalixIM.TaskWorkerWatch` does not remind the Worker of it.
+  `SalixIM.TaskWorkerWatch` does not remind the Worker of it. A Worker on
+  an external runtime (CMFT) reports the same with the `loop.quiet` tool
+  (`SalixAgent.Tools.Loops.quiet/2`).
 
   No caller holds a Loop row lock while it calls this port.
   """
@@ -82,6 +84,33 @@ defmodule SalixAgent.Loops.TaskOwner do
   end
 
   def quiet(_loop, _agent_id, _session_id, _source_ids), do: {:error, :not_quiet}
+
+  @doc """
+  The Task (`group_id`, `conversation_id`) when every origin in `origins`
+  is the Loop of that one Task, or nil.
+  """
+  def task_loop_from_origins([_ | _] = origins) do
+    case Enum.uniq_by(
+           origins,
+           &{&1["provider"], &1["conversation_kind"], &1["conversation_id"], &1["agent_group_id"]}
+         ) do
+      [
+        %{
+          "provider" => "loop",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => conversation_id,
+          "agent_group_id" => group_id
+        }
+      ]
+      when is_binary(conversation_id) and is_binary(group_id) ->
+        %{"group_id" => group_id, "conversation_id" => conversation_id}
+
+      _ ->
+        nil
+    end
+  end
+
+  def task_loop_from_origins(_origins), do: nil
 
   # Only the reason's tag: an error term may carry identifiers.
   defp failure({:error, {tag, _detail}}) when is_atom(tag), do: tag

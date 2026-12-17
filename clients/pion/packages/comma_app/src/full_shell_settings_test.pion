@@ -441,7 +441,7 @@ test "Inbox menus: a row's own at the pointer, and the rail's ··· on every ro
     comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - 60000L, report: "" }
   }
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [row("i1", "Review the deck"), row("i2", "Sign the contract"), row("i3", "Plan the offsite")], unread: ["i1", "i2"], has_more: false, loading_more: false, more_error: "" }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [row("i1", "Review the deck"), row("i2", "Sign the contract"), row("i3", "Plan the offsite")], unread: ["i1", "i2"], has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L }))
   let fx = fs_effects(m)
   let t = fs_page(m)
   ui::words_over_known([("", 4)])

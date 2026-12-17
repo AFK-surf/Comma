@@ -8706,6 +8706,102 @@
       "postconditions": [
         "billing_core.migration-ledger/20261217000001=deepseek-flash-2027-prices-seeded"
       ]
+    },
+    {
+      "id": "salix-20261217000000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261217000000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261217000000_add_channel_knowledge_authority_to_group_triage.exs",
+      "checksum": "sha256:786be5113c07c1c77dd241856ff96d8aeddc22d343cb051362e3ac62a4484fec",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/lark_suite_triage_sources.retired_at=present",
+        "postgres.column/lark_suite_triage_sources.last_resync_epoch=present",
+        "postgres.column/slack_group_triage_sources.retired_at=present",
+        "postgres.column/slack_group_triage_sources.last_resync_epoch=present",
+        "postgres.column/lark_suite_triage_chats.knowledge_project_id=present",
+        "postgres.column/lark_suite_triage_chats.authority_generation=present",
+        "postgres.column/lark_suite_triage_chats.min_evidence_at_ms=present",
+        "postgres.column/slack_group_triage_chats.knowledge_project_id=present",
+        "postgres.column/slack_group_triage_chats.authority_generation=present",
+        "postgres.column/slack_group_triage_chats.min_evidence_at_ms=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261217000100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261217000100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261217000100_index_triage_context_entries_channel_active.exs",
+      "checksum": "sha256:a4ed1bfca404564558b99cc0480e068ebcebcc34c60cfcf2115e9b43bd9634fd",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.index/triage_context_entries_channel_active_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261217010000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261217010000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261217010000_create_triage_channel_context_entries.exs",
+      "checksum": "sha256:4aa8229985ece3b8ec030b3a29a30878192ebde2a55f0c014d40b2566171e76d",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/triage_channel_context_entries=present",
+        "postgres.constraint/triage_channel_context_entries_shape=validated",
+        "postgres.constraint/triage_channel_context_entries_exact_uniq=validated",
+        "postgres.constraint/triage_channel_context_entries_gen_entry_uniq=validated",
+        "postgres.constraint/triage_channel_context_entries_superseded_fkey=validated",
+        "postgres.constraint/triage_channel_context_entries_lark_chat_fkey=validated",
+        "postgres.constraint/triage_channel_context_entries_slack_chat_fkey=validated",
+        "postgres.index/triage_channel_context_entries_active_subject_idx=valid",
+        "postgres.index/triage_channel_context_entries_lark_fk_idx=valid",
+        "postgres.index/triage_channel_context_entries_slack_fk_idx=valid",
+        "postgres.index/triage_channel_context_entries_revocation_idx=valid",
+        "postgres.index/triage_channel_context_entries_shadow_idx=valid",
+        "postgres.index/triage_channel_context_entries_recent_idx=valid",
+        "postgres.index/triage_channel_context_entries_search_idx=valid"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261217010100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261217010100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261217010100_forbid_channel_scope_in_triage_context_entries.exs",
+      "checksum": "sha256:86faccdd265b9f75d8868eec67f0dfb5378fcc4500724c8e3579faff5d111e7c",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 300
+      },
+      "postconditions": [
+        "postgres.constraint/triage_context_entries_no_channel_scope=validated"
+      ],
+      "repair": "rerun_step"
     }
   ],
   "orderingConstraints": [

@@ -1,0 +1,191 @@
+// A message's generated UI in the host's web view (DynamicUiWidget.tsx, test/DynamicUiWidget.test.tsx): its summary
+// where the host mounts none; in the web view as tall as its page says (clamped); its proposal with Add to chat; Reload
+// once a newer page took its place; the failure notice with Retry when its page failed or was not ready in 5 s.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+let du_widget : comma_app_state::UiWidget = comma_app_state::UiWidget::{
+  id: "ui:m-ui:0",
+  message_id: "m-ui",
+  thread: "t-q4",
+  title: "Sales",
+  summary: "Sales by month",
+  content_id: "0123456789abcdef0123456789abcdef",
+  state_key: "[\"comma-ui:1\",\"https://api.example.com\",\"u-lin\",\"ws-1\",\"0123456789abcdef0123456789abcdef\"]",
+  payload_json: "{\"kind\":\"chart\"}",
+  origin_task_id: "",
+}
+
+// (the Task's chat with the widget, and the mounts the host was asked for; `mounts` false: a host without web views)
+fn du_open(mounts : Bool, widget~ : comma_app_state::UiWidget = du_widget) -> (comma_app_state::AppModel, ui::Tester, Array[DynamicUiMount], Array[view::View]) {
+  let seen : Array[DynamicUiMount] = []
+  let slots : Array[view::View] = []
+  set_web_views(Some(fn(slot : view::View, what : WebSlot) -> Bool {
+    match what {
+      WebSlot::DynamicUiSlot(ui) if mounts => {
+        seen.push(ui)
+        slots.push(slot)
+        let _ = slot.says(view::Live::Is(Some(view::said(view::Role::Group, label="dynamic-ui-slot"))))
+        true
+      }
+      _ => false
+    }
+  }))
+  let msg_ = comma_app_state::Message::{ id: "m-ui", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(widget))] }
+  let (m, t) = b4_task([msg_])
+  (m, t, seen, slots)
+}
+
+fn du_height(t : ui::Tester) -> Double {
+  match t.query(view::Role::Group, label="dynamic-ui-slot") {
+    Some(n) => n.rect.3
+    None => -1.0
+  }
+}
+
+fn du_press(t : ui::Tester, label : String) -> Bool {
+  match t.query(view::Role::Button, label~) {
+    Some(b) => {
+      let (x, y, w, h) = b.rect
+      t.tap(x + w * 0.5, y + h * 0.5)
+      t.run_for(100.0)
+      true
+    }
+    None => false
+  }
+}
+
+test "generated UI: a host without web views shows its summary, nothing empty in its place" {
+  let (_, t, seen, _) = du_open(false)
+  debug_assert(seen.length() == 0, "nothing mounted")
+  debug_assert(ux_word_rect(t, "Sales by month") is Some(_), "its summary")
+  t.dispose()
+  set_web_views(None)
+}
+
+test "generated UI: in the web view as tall as its page says, clamped to [60, 12000]; its proposal goes to the composer" {
+  let (m, t, seen, _) = du_open(true)
+  debug_assert(seen.length() == 1 && seen[0].widget == du_widget, "mounted once with its widget")
+  debug_assert(ux_word_rect(t, "Sales by month") is None, "no summary over a running page")
+  debug_assert(du_height(t) == dynamic_ui_start_height, "160 until it says")
+  (seen[0].told)(DynamicUiTold::UiReady)
+  (seen[0].told)(DynamicUiTold::UiHeight(320.0))
+  t.run_for(100.0)
+  debug_assert(du_height(t) == 320.0, "as tall as it says: \{du_height(t)}")
+  (seen[0].told)(DynamicUiTold::UiHeight(20000.0))
+  t.run_for(100.0)
+  debug_assert(du_height(t) == dynamic_ui_max_height, "at most 12000")
+  (seen[0].told)(DynamicUiTold::UiHeight(1.0))
+  t.run_for(100.0)
+  debug_assert(du_height(t) == dynamic_ui_min_height, "at least 60")
+  (seen[0].told)(DynamicUiTold::UiRequest("Book the cheapest"))
+  t.run_for(100.0)
+  debug_assert(ux_word_rect(t, "Book the cheapest") is Some(_), "its proposal shown")
+  debug_assert(du_press(t, msg("chat_ui_add_to_chat")), "Add to chat")
+  debug_assert(m.draft_for("t-q4") == "Book the cheapest\n\n> Sales by month", "in the composer: \{m.draft_for("t-q4")}")
+  debug_assert(ux_word_rect(t, "Book the cheapest") is None && t.query(view::Role::Button, label=msg("chat_ui_add_to_chat")) is None, "the proposal cleared")
+  t.advance(6000.0)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is None, "ready in time: no failure")
+  t.dispose()
+  set_web_views(None)
+}
+
+test "generated UI: Reload once a newer page took its place; Retry after its page failed or was not ready in 5 s" {
+  let (_, t, seen, _) = du_open(true)
+  (seen[0].told)(DynamicUiTold::UiEvicted)
+  t.run_for(100.0)
+  debug_assert(ux_word_rect(t, "Sales by month") is Some(_), "its summary")
+  debug_assert(du_press(t, msg("chat_ui_reload")), "Reload")
+  debug_assert(seen.length() == 2, "mounted again")
+  (seen[1].told)(DynamicUiTold::UiError("boom"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is Some(_), "the failure notice")
+  debug_assert(ux_word_rect(t, "Sales by month") is Some(_), "over its summary")
+  debug_assert(du_press(t, msg("common_retry")), "Retry")
+  debug_assert(seen.length() == 3, "mounted again")
+  // (100 ms passed with Retry's press)
+  t.advance(4700.0)
+  t.run_for(50.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is None, "not yet")
+  t.advance(300.0)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is Some(_), "not ready in 5 s: failed")
+  t.dispose()
+  set_web_views(None)
+}
+
+test "generated UI: a save the core would refuse (a key over 1024 characters, another kind) fails it at once" {
+  let (_, t, seen, _) = du_open(true)
+  (seen[0].told)(DynamicUiTold::UiSaved("state", "{}"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is None, "a save it may keep")
+  (seen[0].told)(DynamicUiTold::UiSaved("other", "{}"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is Some(_), "another kind: failed")
+  t.dispose()
+  let b = StringBuilder()
+  for _ in 0..<1025 {
+    b.write_string("键")
+  }
+  let (_, t2, seen2, _) = du_open(true, widget=comma_app_state::UiWidget::{ ..du_widget, state_key: b.to_string() })
+  (seen2[0].told)(DynamicUiTold::UiSaved("state", "{}"))
+  t2.run_for(100.0)
+  debug_assert(t2.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is Some(_), "a key over 1024 characters: failed")
+  t2.dispose()
+  set_web_views(None)
+}
+
+test "generated UI: one that lost its place out of view waits, unfailed and without Reload, and runs again once scrolled into view" {
+  let mounts : Array[DynamicUiMount] = []
+  set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool {
+    match what {
+      WebSlot::DynamicUiSlot(ui) => {
+        mounts.push(ui)
+        true
+      }
+      _ => false
+    }
+  }))
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      for i in 1..<5 {
+        let _ = ui_widget_node(col, m, comma_app_state::UiWidget::{ ..du_widget, id: "ui:m-\{i}:0", content_id: "c-\{i}", state_key: "k-\{i}", summary: "Widget \{i}" })
+      }
+    })
+  }, w=800.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let of = fn(c : String) -> Array[DynamicUiMount] {
+    let out : Array[DynamicUiMount] = []
+    for x in mounts {
+      if x.widget.content_id == c {
+        out.push(x)
+      }
+    }
+    out
+  }
+  for x in mounts {
+    (x.told)(DynamicUiTold::UiReady)
+    (x.told)(DynamicUiTold::UiHeight(700.0))
+  }
+  t.run_for(300.0)
+  // (the third, 1400 below the top of a 600 high view: out of view, its place taken)
+  (of("c-3")[0].told)(DynamicUiTold::UiWaiting)
+  t.run_for(100.0)
+  t.advance(6000.0)
+  t.run_for(100.0)
+  debug_assert(t.all(view::Role::Button, label=msg("chat_ui_reload")).length() == 0, "no Reload while it waits")
+  debug_assert(t.all(view::Role::Alert, label=msg("chat_ui_display_failed")).length() == 0, "no startup failure while it waits")
+  debug_assert(of("c-3").length() == 1, "not run again out of view")
+  for _ in 0..<4 {
+    t.wheel(400.0, 300.0, 400.0)
+    t.run_for(100.0)
+  }
+  t.run_for(300.0)
+  debug_assert(of("c-3").length() == 2, "run again in view: \{of("c-3").length()}")
+  t.dispose()
+  set_web_views(None)
+}

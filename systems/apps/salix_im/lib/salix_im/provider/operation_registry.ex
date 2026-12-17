@@ -85,6 +85,7 @@ defmodule SalixIM.Provider.OperationRegistry do
   ]
 
   @compact_param SalixIM.Provider.LarkSuite.Message.compact_parameter()
+  @slack_compact_param SalixIM.Provider.Slack.MessageRead.compact_parameter()
 
   @message_search_schema %{
     "type" => "object",
@@ -486,6 +487,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "slack.get_thread_replies",
       "method" => "conversations.replies",
       "safety" => "read",
+      "loop_read" => true,
       "description" =>
         "conversations.replies: one page of one thread, oldest first. channel plus ts (the thread parent, or an unthreaded message — then only that message is returned). Continue by passing next_cursor back as cursor. oldest/latest/inclusive/limit match Slack; default limit 100, max 1000. before_ts is exclusive latest for the page before the current trigger (do not combine it with cursor, oldest, latest, or inclusive). Each human message's user field is an opaque Slack user ID, not a person's name. Before naming or attributing content to a person, call slack.get_user_info for every relevant ID. Never infer identity from message text, prior memory, or another user's profile. Files are metadata only; fetch bytes with slack.fetch_file. stale=true means this copy may lag a later edit. incomplete.reason=not_synced means older replies are not indexed yet, not that the thread is empty." <>
           " Returned messages still show what was said. Use their supported details without claiming that the history is complete." <>
@@ -494,6 +496,7 @@ defmodule SalixIM.Provider.OperationRegistry do
           " Each message includes its exact permalink when available (for thread replies, pointing to that reply) and compact reactions when present.",
       "required_params" => ["channel", "ts"],
       "parameters" => %{
+        "compact" => @slack_compact_param,
         "channel" =>
           "Required Slack channel ID. Use source channel_id for the current Slack thread.",
         "ts" =>
@@ -520,10 +523,12 @@ defmodule SalixIM.Provider.OperationRegistry do
       "name" => "slack.get_channel_history",
       "method" => "conversations.history",
       "safety" => "read",
+      "loop_read" => true,
       "description" =>
         "conversations.history: one page of top-level channel messages, newest first. Does not return thread replies; use slack.get_thread_replies. Continue by passing next_cursor back as cursor. oldest/latest/inclusive/limit match Slack; default limit 100, max 1000. One top-level permalink: oldest=latest=<ts>, inclusive=true, limit=1. Each human message's user field is an opaque Slack user ID, not a person's name. Before naming or attributing content to a person, call slack.get_user_info for every relevant ID. Never infer identity from message text, prior memory, or another user's profile. Files are metadata only; fetch bytes with slack.fetch_file. stale=true means this copy may lag a later edit. incomplete.reason=not_synced means older history is not indexed yet, not that the channel is empty. Each message includes its exact permalink when available (for thread replies, pointing to that reply) and compact reactions when present.",
       "required_params" => ["channel"],
       "parameters" => %{
+        "compact" => @slack_compact_param,
         "channel" =>
           "Required Slack channel ID. Use source channel_id for the current Slack channel or slack.list_channels to choose another visible channel.",
         "limit" => "Optional message count, default 100, max 1000.",

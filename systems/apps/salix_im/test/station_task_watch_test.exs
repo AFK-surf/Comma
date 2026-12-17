@@ -507,6 +507,87 @@ defmodule SalixIM.StationTaskWatchTest do
     assert watch_messages(ctx, conversation_id) == []
   end
 
+  defp refused(seq, sent \\ 1),
+    do:
+      {:ok,
+       %{
+         place: :sandbox,
+         connected?: false,
+         sent: sent,
+         vm_status: "stopped",
+         billing_refused_seq: seq
+       }}
+
+  test "a sandbox refused by billing for the delegation is checked again past threshold, never reported",
+       ctx do
+    {conversation_id, watch, _worker_pid} = start_task(ctx, "sandbox-billing-refused")
+    Stations.answer(refused(1))
+
+    log =
+      capture_log(fn ->
+        settle_after(1_000)
+        settle_after(1_000)
+        settle_after(1_000)
+      end)
+
+    assert Stations.asked() >= 3
+    refute log =~ "station Task delegation unanswered"
+    refute_received {:telemetry, @stalled, _, _}
+    assert watch_messages(ctx, conversation_id) == []
+    assert %{pending: %{epoch: 1, reported: []}} = :sys.get_state(watch, :infinity)
+  end
+
+  test "a sandbox that leaves the billing refusal past threshold and then stalls is reported",
+       ctx do
+    {conversation_id, _watch, _worker_pid} = start_task(ctx, "sandbox-billing-then-stall")
+    Stations.answer(refused(1))
+    settle_after(1_500)
+    assert Stations.asked() >= 1
+    refute_received {:telemetry, @stalled, _, _}
+
+    Stations.answer({:ok, %{place: :sandbox, connected?: false, sent: 1, vm_status: "starting"}})
+    log = capture_log(fn -> settle_after(1_000) end)
+    assert log =~ "stage=vm_not_ready place=sandbox vm_status=starting epoch=1"
+    assert_received {:telemetry, @stalled, _, %{phase: :vm_not_ready, kind: :sandbox}}
+    assert watch_messages(ctx, conversation_id) == []
+  end
+
+  test "a later delegation an older billing refusal does not cover is reported", ctx do
+    {conversation_id, watch, worker_pid} = start_task(ctx, "sandbox-billing-new-epoch")
+    Stations.answer(refused(1))
+    settle_after(1_500)
+    refute_received {:telemetry, @stalled, _, _}
+
+    # Its wake was lost: the sandbox still stands refused for the first one only.
+    assert {:ok, %{"seq" => seq}} = delegate(ctx, conversation_id, worker_pid, "try again")
+    settle_until(fn -> match?(%{pending: %{epoch: ^seq}}, :sys.get_state(watch, :infinity)) end)
+    Stations.answer(refused(1, seq))
+
+    log = capture_log(fn -> settle_after(1_000) end)
+    assert log =~ "stage=vm_not_ready place=sandbox vm_status=stopped epoch=#{seq}"
+    assert_received {:telemetry, @stalled, _, %{phase: :vm_not_ready, kind: :sandbox}}
+  end
+
+  test "a later delegation billing refused again is not reported", ctx do
+    {conversation_id, watch, worker_pid} = start_task(ctx, "sandbox-billing-refused-again")
+    Stations.answer(refused(1))
+    settle_after(1_500)
+
+    assert {:ok, %{"seq" => seq}} = delegate(ctx, conversation_id, worker_pid, "try again")
+    settle_until(fn -> match?(%{pending: %{epoch: ^seq}}, :sys.get_state(watch, :infinity)) end)
+    Stations.answer(refused(seq, seq))
+
+    log =
+      capture_log(fn ->
+        settle_after(1_000)
+        settle_after(1_000)
+      end)
+
+    refute log =~ "station Task delegation unanswered"
+    refute_received {:telemetry, @stalled, _, _}
+    assert %{pending: %{epoch: ^seq, reported: []}} = :sys.get_state(watch, :infinity)
+  end
+
   test "a Session that runs is waited for: no stall, no reminder, one note past running_ms",
        ctx do
     {conversation_id, watch, worker_pid} = start_task(ctx, "running-task")

@@ -1,0 +1,173 @@
+// A screenshot's thumbnail dragged out to the desktop as a file (ScreenShot.tsx's onDragStart/onDragEnd): its file
+// written as it shows, offered once written past the touch slop, gone once taken, staying its while again if not (its
+// file written again); the pointer's press asks only let go on it within the slop, the keys' always.
+
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (a host keeping files by thumbnail: what it was asked, in order, and whether it has written each yet)
+struct SdHost {
+  said : Array[String]
+  written : Map[Int, Bool]
+}
+
+fn SdHost::port(self : SdHost) -> ScreenShotFiles {
+  ScreenShotFiles::{
+    keep: fn(id, name, png) {
+      self.said.push("keep \{name} \{png.length()}")
+      self.written.set(id, true)
+    },
+    ready: fn(id) { if self.written.get(id).unwrap_or(false) { Some("/tmp/comma-screenshot-x/shot.png") } else { None } },
+    done: fn(id, taken) {
+      self.said.push("done \{taken}")
+      self.written.remove(id)
+    },
+  }
+}
+
+fn sd_host() -> SdHost {
+  SdHost::{ said: [], written: Map::new() }
+}
+
+// (a stage 400 × 300 with the thumbnail in its corner while it shows; what was asked and whether it went)
+// (the port and the locale as they were before each rig, put back as it ends)
+let sd_was : Array[(Option[ScreenShotFiles], comma_i18n::Locale)] = []
+
+fn sd_rig(host : Option[SdHost]) -> (ui::Tester, signals::Ref[Int], signals::Ref[Int]) {
+  sd_was.push((screen_shot_file_port.v, locale()))
+  set_locale(comma_i18n::Locale::En)
+  screen_shot_file_port.v = match host { Some(h) => Some(h.port()); None => None }
+  let asked = signals::ref_new(0)
+  let gone = signals::ref_new(0)
+  let shown = signals::signal(1)
+  let png = sp_quarters_png()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    root.switch_by(fn() { shown.get() }, fn(slot : view::View, n : Int) -> Unit {
+      if n == 0 {
+        return
+      }
+      screen_shot_thumb(slot, 400.0, 300.0, "Ask Comma: shot.png", png, 0.0, fn() { asked.v = asked.v + 1 }, fn() {
+        gone.v = gone.v + 1
+        comma_ui::cause(fn() { shown.set(0) })
+      }, file_name="shot.png")
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme)
+  t.run_for(1000.0)
+  (t, asked, gone)
+}
+
+fn sd_box(t : ui::Tester) -> (Double, Double, Double, Double) {
+  match t.drawn_by_name("Ask Comma: shot.png") {
+    Some(d) => (d.x, d.y, d.w, d.h)
+    None => {
+      sd_check(false, "the thumbnail is drawn")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+// (what failed, said once the port and the locale are back as they were: sd_end)
+let sd_bad : Array[String] = []
+
+fn sd_check(ok : Bool, said : String) -> Unit {
+  if !ok { sd_bad.push(said) }
+}
+
+fn sd_end(t : ui::Tester) -> Unit {
+  t.dispose()
+  match sd_was.pop() {
+    Some((port, was)) => {
+      screen_shot_file_port.v = port
+      set_locale(was)
+    }
+    None => ()
+  }
+  let bad = sd_bad.join("; ")
+  sd_bad.clear()
+  debug_assert(bad == "", bad)
+}
+
+test "screen shot drag: its file written as it shows; past the slop offered with its picture; taken, it is gone, kept for the drop, asking nothing" {
+  let host = sd_host()
+  let (t, asked, gone) = sd_rig(Some(host))
+  sd_check(host.said == ["keep shot.png \{sp_quarters_png().length()}"], "written as it shows: \{host.said.join("; ")}")
+  let (x, y, w, h) = sd_box(t)
+  t.drag(x + w / 2.0, y + h / 2.0, x - 60.0, y - 40.0, steps=6)
+  let drags = t.file_drags()
+  sd_check(drags.length() == 1 && drags[0].0 == ["/tmp/comma-screenshot-x/shot.png"], "one drag of the file: \{drags.length()}")
+  sd_check(drags.length() == 1 && (match drags[0].1 { Some(icon) => icon.length() == sp_quarters_png().length(); None => false }), "its picture under the pointer")
+  t.run_for(500.0)
+  sd_check(gone.v == 1 && asked.v == 0 && host.said.length() == 2 && host.said[1] == "done true", "gone, nothing asked, kept for the drop, not let go of again: \{host.said.join("; ")}")
+  sd_end(t)
+}
+
+test "screen shot drag: refused, it stays and its file is written again; the keys still ask; gone after its while, its file let go of" {
+  let host = sd_host()
+  let (t, asked, gone) = sd_rig(Some(host))
+  t.set_file_drag_result(false)
+  let (x, y, w, h) = sd_box(t)
+  t.drag(x + w / 2.0, y + h / 2.0, x - 60.0, y - 40.0, steps=6)
+  sd_check(t.file_drags().length() == 1 && gone.v == 0 && asked.v == 0, "offered, refused: stays, asks nothing")
+  sd_check(host.said.length() == 3 && host.said[1] == "done false" && host.said[2].starts_with("keep "), "let go of and written again: \{host.said.join("; ")}")
+  t.tab()
+  t.press("Enter")
+  sd_check(asked.v == 1, "the keys' press asks after a refused drag: \{asked.v}")
+  sd_end(t)
+  let host = sd_host()
+  let (t, asked, gone) = sd_rig(Some(host))
+  t.run_for(screen_shot_stays_ms + 1500.0)
+  sd_check(gone.v == 1 && asked.v == 0 && host.said.length() > 0 && host.said[host.said.length() - 1] == "done false", "gone after its while, its file let go of: \{host.said.join("; ")}")
+  sd_end(t)
+}
+
+test "screen shot drag: the pointer's press asks let go on it within the slop; off it, called off, or not yet written, nothing" {
+  let (t, asked, _) = sd_rig(Some(sd_host()))
+  let (x, y, w, h) = sd_box(t)
+  t.tap(x + w / 2.0, y + h / 2.0)
+  sd_check(asked.v == 1 && t.file_drags().length() == 0, "a press: asked: \{asked.v}")
+  sd_end(t)
+  // (put down a point inside its edge, let go a point past it: within the slop, off it, no press)
+  let (t, asked, _) = sd_rig(Some(sd_host()))
+  let (x, y, w, h) = sd_box(t)
+  t.drag(x + w - 1.0, y + h / 2.0, x + w + 1.0, y + h / 2.0, steps=2)
+  sd_check(asked.v == 0 && t.file_drags().length() == 0, "let go off it: nothing asked: \{asked.v}")
+  // (dragged out and back, its drag refused, let go where it was put down: no press)
+  t.set_file_drag_result(false)
+  t.touch(0, x + w / 2.0, y + h / 2.0)
+  t.touch(1, x - 60.0, y - 40.0)
+  t.draw()
+  t.touch(1, x + w / 2.0, y + h / 2.0)
+  t.touch(2, x + w / 2.0, y + h / 2.0)
+  t.draw()
+  sd_check(asked.v == 0 && t.file_drags().length() == 1, "dragged and back: nothing asked: \{asked.v}")
+  // (called off by the host: nothing asked, and the next press asks)
+  t.touch(0, x + w / 2.0, y + h / 2.0)
+  t.touch(3, x + w / 2.0, y + h / 2.0)
+  t.draw()
+  sd_check(asked.v == 0, "called off: nothing asked")
+  t.tap(x + w / 2.0, y + h / 2.0)
+  sd_check(asked.v == 1, "the next press asks: \{asked.v}")
+  sd_end(t)
+  // (its file not written yet: no drag, it stays; nothing asked as it is let go)
+  let host = sd_host()
+  let (t, asked, gone) = sd_rig(Some(host))
+  host.written.clear()
+  let (x, y, w, h) = sd_box(t)
+  t.drag(x + w / 2.0, y + h / 2.0, x - 60.0, y - 40.0, steps=6)
+  sd_check(t.file_drags().length() == 0 && gone.v == 0 && asked.v == 0 && host.said.length() == 1, "not written: nothing offered or asked")
+  sd_end(t)
+}
+
+test "screen shot drag: no host keeping files, no drag; a press still asks" {
+  let (t, asked, _) = sd_rig(None)
+  let (x, y, w, h) = sd_box(t)
+  t.drag(x + w / 2.0, y + h / 2.0, x - 60.0, y - 40.0, steps=6)
+  sd_check(t.file_drags().length() == 0, "no drag")
+  t.tap(x + w / 2.0, y + h / 2.0)
+  sd_check(asked.v == 1, "asked: \{asked.v}")
+  sd_end(t)
+}

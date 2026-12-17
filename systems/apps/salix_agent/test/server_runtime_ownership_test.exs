@@ -17,7 +17,7 @@ defmodule SalixAgent.ServerRuntimeOwnershipTest do
 
   use SalixAgent.TestSupport.Settle
   alias SalixStore.Agent
-  alias SalixAgent.{Fleet, OwnershipCell, Server, State}
+  alias SalixAgent.{Fleet, InternalSessionFleet, OwnershipCell, Server, State}
 
   defmodule FakeSessionActor do
     use GenServer
@@ -81,6 +81,61 @@ defmodule SalixAgent.ServerRuntimeOwnershipTest do
     {_, owned} = Server.info(a)
 
     assert OwnershipCell.fetch(a) == {:ok, owned.epoch}
+  end
+
+  test "a claim waits for a released owner to leave the registry", %{agent: a} do
+    SalixAgent.TestSupport.create_control_agent!(a)
+    {:ok, owner} = Fleet.ensure_started(a, create: false)
+    {_, owned} = Server.info(a)
+
+    # Run the real release but hold the Server just before its normal stop.
+    SystemsRuntime.Server.replace_state(owner, fn {_, data} ->
+      {:stop, :normal} = Server.passivating(:internal, :release, data)
+      {:passivating, data}
+    end)
+
+    assert OwnershipCell.fetch(a) == :absent
+    claim = SystemsRuntime.Task.async(fn -> InternalSessionFleet.claimed_owner_epoch(a) end)
+    settle()
+    :ok = SystemsRuntime.Server.stop(owner, :normal)
+
+    assert {:ok, epoch} = settled_await(claim)
+    assert epoch > owned.epoch
+    assert OwnershipCell.fetch(a) == {:ok, epoch}
+    assert [{replacement, _}] = SystemsRuntime.Registry.lookup(SalixAgent.Registry, a)
+    assert replacement != owner
+  end
+
+  test "a normal exit during the claim barrier permits a new owner", %{agent: a} do
+    SalixAgent.TestSupport.create_control_agent!(a)
+    parent = SystemsRuntime.Proc.self()
+
+    # Leave the state request unanswered as a Server stopping normally would.
+    owner =
+      SystemsRuntime.Proc.spawn_link(fn ->
+        {:ok, _} = SystemsRuntime.Registry.register(SalixAgent.Registry, a, nil)
+        SystemsRuntime.Proc.send(parent, :owner_ready)
+
+        receive do
+          {:system, _, :get_state} -> :ok
+        end
+      end)
+
+    settle_receive(:owner_ready)
+    assert {:ok, epoch} = InternalSessionFleet.claimed_owner_epoch(a)
+    refute SystemsRuntime.Proc.alive?(owner)
+    assert OwnershipCell.fetch(a) == {:ok, epoch}
+  end
+
+  test "a claim preserves a fence from a newer owner", %{agent: a} do
+    SalixAgent.TestSupport.create_control_agent!(a)
+    {:ok, owner} = Fleet.ensure_started(a, create: false)
+    {_, owned} = Server.info(a)
+    OwnershipCell.fence(a, owned.epoch + 1)
+
+    assert {:error, :fenced} = InternalSessionFleet.claimed_owner_epoch(a)
+    assert OwnershipCell.fetch(a) == :fenced
+    assert [{^owner, _}] = SystemsRuntime.Registry.lookup(SalixAgent.Registry, a)
   end
 
   test "a fenced Server aborts the agent's session actors, not just itself", %{agent: a} do

@@ -1,0 +1,17 @@
+// The system audio grant's native code and what it makes the recorder say: the system's answer stands where it gave
+// one, the silence's guess only where it could not be read (the Electron app's audio-capture.test.ts, #8067).
+
+test "system audio access: the native codes, and the system's answer standing for the silence's guess" {
+  debug_assert(system_audio_access_of(0) == SystemAudioAccess::Unknown, "0 unknown")
+  debug_assert(system_audio_access_of(1) == SystemAudioAccess::Granted, "1 granted")
+  debug_assert(system_audio_access_of(2) == SystemAudioAccess::Denied, "2 denied")
+  debug_assert(system_audio_access_of(3) == SystemAudioAccess::Undecided, "3 undecided")
+  debug_assert(system_audio_access_of(-1) == SystemAudioAccess::Unknown, "anything else unknown")
+  // unknown: the 4 s of silence decides
+  debug_assert(system_audio_says_denied(SystemAudioAccess::Unknown, true), "unknown + silence: suspected")
+  debug_assert(!system_audio_says_denied(SystemAudioAccess::Unknown, false), "unknown + sound: not suspected")
+  // the system's answer, whatever the silence says
+  debug_assert(system_audio_says_denied(SystemAudioAccess::Denied, false), "denied before any silence")
+  debug_assert(!system_audio_says_denied(SystemAudioAccess::Granted, true), "granted: a silent computer is no missing grant")
+  debug_assert(!system_audio_says_denied(SystemAudioAccess::Undecided, true), "undecided: the system's prompt asks, nothing said")
+}

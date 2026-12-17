@@ -240,6 +240,15 @@ pub let DYNAMIC_UI_RETRY_MS : Int64 = 2000L
 pub let DYNAMIC_UI_MAX_BYTES : Int = 262144
 pub let DYNAMIC_UI_MAX_KEPT : Int = 64
 
+// `dynamicUiLevel` (chat-contract dynamic-ui/level.ts): the widget runtime level this client carries. A widget of a
+// higher version shows as its summary, as an older client's would.
+pub let DYNAMIC_UI_LEVEL : Int64 = 3L
+
+// `showsDynamicUiVersion` (level.ts): whether this client's runtime shows a widget of that version.
+pub fn shows_dynamic_ui_version(version : Int64) -> Bool {
+  version >= 1L && version <= DYNAMIC_UI_LEVEL
+}
+
 // A failure time can fix (dynamic-ui.ts:29): no answer (network, timeout) or 408, 429, 502, 503, 504.
 pub fn dynamic_ui_transient(status : Option[Int], code : String) -> Bool {
   match status {
@@ -260,6 +269,8 @@ pub struct DynamicUiBlock {
   pub title : Option[String]
   pub summary : String
   pub version : Int64
+  // The Task it came from (`origin_task_id`; "" none).
+  pub origin_task_id : String
 }
 
 fn is_hex(s : String, n : Int) -> Bool {
@@ -343,6 +354,7 @@ pub fn decode_dynamic_ui(block : json::Json, message : SalixMessage, index : Int
     title,
     summary: summary_of(block, "UI unavailable"),
     version: block.get_i64("version").unwrap_or(0L),
+    origin_task_id: block.get_str("origin_task_id").unwrap_or(""),
   })
 }
 

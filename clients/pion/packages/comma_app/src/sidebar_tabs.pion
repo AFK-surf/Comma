@@ -132,6 +132,7 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
     let _ = page.box(fn(acts : view::View) -> Unit {
       let _ = acts.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_lg), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
       .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+      chat_sync_paused_node(acts, m, id, words=false)
       let _ = browser_tool_button(acts, fn() { ic("Expand45Icon") }, fn() { msg("chat_task_open") }, fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::ExpandTask(id))) })
       task_details_toggle(acts, f, id)
     })
@@ -233,6 +234,19 @@ pub struct ScreenPort {
   // id) in `slot` for computer_use_screen.pion's card: a view of its own beside the sidebar's (neither closes the
   // other), watching until the card asks for Control; let go with the slot. None where the host shows no screen.
   look : (view::View, String, String, Array[String]) -> Option[ScreenLook]
+  // How it asks a computer's station about its devices (screen_models.pion); None where the host does not.
+  asks : Option[ScreenAsks]
+}
+
+///|
+/// A host's asks of a computer's station about its devices (`listScreens`, `startScreenDevice`, `chooseScreenPhones`):
+/// `list(device, done)` its list, `start(device, what, done)` the id of the device it started, `phones(device, change,
+/// done)` its phones once changed; each told once, on the render thread (Err: the code and the words), and each gives
+/// what gives it up (then told nothing).
+pub struct ScreenAsks {
+  list : (String, (Result[comma_app_state::ScreenListing, (String, String)]) -> Unit) -> () -> Unit
+  start : (String, comma_app_state::ScreenStartable, (Result[String, (String, String)]) -> Unit) -> () -> Unit
+  phones : (String, comma_app_state::PhoneChange, (Result[comma_app_state::ScreenPhones, (String, String)]) -> Unit) -> () -> Unit
 }
 
 ///|
@@ -533,7 +547,7 @@ fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab, 
           }
           let (_, name, png) = shot.untracked()
           let (sw, sh) = stage.laid_size()
-          screen_shot_thumb(slot, sw, sh, msg("remote_screen_ask_comma") + ": " + name, png, signals::untracked(pad), fn() { hold_png(png) }, fn() { comma_ui::cause(fn() { shot.set((0, "", Bytes::new(0))) }) })
+          screen_shot_thumb(slot, sw, sh, msg("remote_screen_ask_comma") + ": " + name, png, signals::untracked(pad), fn() { hold_png(png) }, fn() { comma_ui::cause(fn() { shot.set((0, "", Bytes::new(0))) }) }, file_name=name)
         })
         // (a frame held, however: the corner's screenshot gone, not back as it is put away)
         col.reacts(fn() { held.key.get() != "" }, fn(on : Bool) { if on { shot.set((0, "", Bytes::new(0))) } }, at_start=false)

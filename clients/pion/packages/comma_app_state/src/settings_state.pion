@@ -1327,6 +1327,9 @@ pub enum SettingsAction {
   Refocused
   // Settings › Devices as the core read it (whole).
   DevicesLoaded(DevicesFeed)
+  // Add device's Guided setup with Comma: the Router's chat in this workspace given the prompt in its draft
+  // (useDeviceSettingsCategory.tsx `openRouter`).
+  AskRouter(String)
   // Add device's Bluetooth setup as the core says it (whole).
   DeviceSetupLoaded(DeviceSetupFeed)
   // Result of an offline local computer Connector setScope call: (device_id, access ("read"|"full"|""), error ("" ok)).
@@ -1606,7 +1609,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       }
       // AppSettingsRoute.tsx (#7466): return to General when Proactive suggestions becomes unavailable.
       if !f.proactivity_enabled && signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::Proactivity) {
-        self.settings.set(Some(SettingsTab::General))
+        self.set_settings_tab(Some(SettingsTab::General))
       }
       // (the system prompt's dialog closes once its save was taken; a refusal keeps it open with the text typed:
       // RouterInstructionsDialog.tsx `finish`)
@@ -1662,7 +1665,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         match signals::untracked(fn() { self.settings.get() }) {
           Some(cur) =>
             match team_unavailable_redirect(cur) {
-              Some(next) => self.settings.set(Some(next))
+              Some(next) => self.set_settings_tab(Some(next))
               None => ()
             }
           None => ()
@@ -1723,6 +1726,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       self.devices_loaded(fed)
       none
     }
+    SettingsAction::AskRouter(prompt) => self.devices_ask_router(prompt)
     SettingsAction::LocalDeviceAccessResult(id, access, err) => {
       self.devices_local_access_result(id, access, err)
       none
@@ -1954,15 +1958,15 @@ pub fn settings_keywords(t : SettingsTab) -> Array[String] {
 /// Whether a category whose label reads `label` answers the search `query` (case and spaces ignored; an empty search
 /// keeps every one).
 pub fn settings_matches(t : SettingsTab, label : String, query : String) -> Bool {
-  let q = lower(query).trim(" ").to_string()
+  let q = ascii_lower(query).trim(" ").to_string()
   if q == "" {
     return true
   }
-  if lower(label).contains(q) || t.id().contains(q) {
+  if ascii_lower(label).contains(q) || t.id().contains(q) {
     return true
   }
   for k in settings_keywords(t) {
-    if lower(k).contains(q) {
+    if ascii_lower(k).contains(q) {
       return true
     }
   }
@@ -2150,7 +2154,7 @@ pub struct SettingsItem {
 
 // (settingsRegistry.ts `normalizeSearchText`: lower case, runs of space one, trimmed)
 fn search_text(s : String) -> String {
-  let low = lower(s)
+  let low = ascii_lower(s)
   let b = StringBuilder::new()
   let mut space = false
   let mut i = 0

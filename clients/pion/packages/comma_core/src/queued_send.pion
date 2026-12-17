@@ -575,10 +575,6 @@ fn Core::quick_chat_send_after_uploads(
   self.release_held()
 }
 
-fn Core::has_home_held(self : Core) -> Bool {
-  self.home_queued_count() > 0
-}
-
 // Whether an earlier held message is waiting for `conv` (so a later send on `conv` must wait behind it in FIFO order).
 fn Core::has_held_for_conv(self : Core, conv : String) -> Bool {
   let home_conv = self.home_conversation()

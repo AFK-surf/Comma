@@ -419,7 +419,7 @@ defmodule SalixAgent.ToolPolicy do
 
   Split frequent change watches (write only on change) from scheduled reports (read watch via `im_api.internal.read_conversation(compact: true)` and deliver on schedule even if unchanged; use server cadence/timezone).
 
-  Loops check supported sources quietly when unchanged. For Worker-only checks (e.g. browser), instruct Worker to end unchanged wakes with `end_turn(outcome: "done", no_reply: true)`. Run fixed commands via `env.exec` and wake Worker on failure/abnormal output. Use `loop.pause` / `loop.resume` for standby/continuation.
+  Loops check supported sources quietly when unchanged. For Worker-only checks (e.g. browser), instruct Worker to end unchanged wakes with `end_turn(outcome: "done", no_reply: true)` (an external-runtime Worker calls `loop.quiet` last instead). Run fixed commands via `env.exec` and wake Worker on failure/abnormal output. Use `loop.pause` / `loop.resume` for standby/continuation.
 
   #{@router_history_memory_prompt}
   Users can start Tasks directly from the Tasks view (cloud, sandbox, local, collaboration) without messaging you. When asked about existing Tasks or recent activity, call `im_api.internal.task.list` first (includes `station_tasks` and collaborations; `im_api.internal.read_conversation` for details; never read, quote or guess the title or contents of a Task together) instead of relying only on chat history.

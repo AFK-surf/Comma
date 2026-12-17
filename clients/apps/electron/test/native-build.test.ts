@@ -1,6 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  symlinkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,6 +15,16 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  assertUnchanged,
+  helperInputs,
+  helperKey,
+  helperDigest,
+  stageHelpers,
+  installHelpers,
+  snapshotPolicy,
+} from "../scripts/helper-snapshot";
+import { computerUseAppName } from "../scripts/native-paths";
 import { buildNativeAddon } from "../scripts/native-addon-build";
 import { NativeInstallCache, snapshotPaths } from "../scripts/native-build-cache";
 import { fetchOpenDropKit } from "../scripts/opendropkit-release";
@@ -25,6 +39,180 @@ function fixture() {
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+
+it("only stages helpers for opted-in main pushes with the staging debug identity", () => {
+  const env = {
+    COMMA_HELPER_SNAPSHOT: "true",
+    COMMA_BUILD_FLAVOR: "staging",
+    GITHUB_EVENT_NAME: "push",
+    GITHUB_REF: "refs/heads/main",
+  };
+  expect(snapshotPolicy(env)).toBe("write");
+  expect(snapshotPolicy({ ...env, GITHUB_EVENT_NAME: "pull_request" })).toBe("read");
+  for (const change of [
+    { COMMA_HELPER_SNAPSHOT: "false" },
+    { NODE_ENV: "production" },
+    { COMMA_BUILD_FLAVOR: "dev" },
+    { COMMA_TARGET_ARCH: "x64" },
+    { COMMA_MACOS_DEV_SIGN_IDENTITY: "Developer ID" },
+  ]) {
+    expect(snapshotPolicy({ ...env, ...change })).toBeUndefined();
+  }
+});
+
+it("changes the helper key with source bytes and toolchain inputs", () => {
+  const repo = fixture();
+  const source = join(
+    repo,
+    "clients/apps/electron/native/macos/NotchKit/Package.swift"
+  );
+  for (const path of helperInputs) mkdirSync(join(repo, path), { recursive: true });
+  writeFileSync(source, "one");
+  const read = () => helperKey(repo, ["swift-a"]);
+  const swiftPM = join(
+    repo,
+    "clients/apps/electron/native/macos/MenuBarHost/Comma.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"
+  );
+  mkdirSync(swiftPM, { recursive: true });
+  const before = read();
+  const config = join(swiftPM, "configuration");
+  mkdirSync(config);
+  expect(read().key).toBe(before.key);
+  writeFileSync(join(config, "mirrors.json"), "{}");
+  expect(() => assertUnchanged(before, read())).toThrow(
+    join("configuration", "mirrors.json")
+  );
+  rmSync(config, { recursive: true });
+  expect(before.key).toMatch(/^[a-f0-9]{64}$/);
+  expect(helperKey(repo, ["swift-b"]).key).not.toBe(before.key);
+  vi.stubEnv("SWIFTFLAGS", "-DHELPER_TEST");
+  try {
+    expect(() => assertUnchanged(before, read())).toThrow("env:SWIFTFLAGS");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  writeFileSync(source, "two");
+  expect(() => assertUnchanged(before, read())).toThrow(
+    join("NotchKit", "Package.swift")
+  );
+  writeFileSync(source, "one");
+  const pkg = join(repo, "clients/apps/electron/native/macos/NotchKit");
+  mkdirSync(join(pkg, ".build"));
+  expect(read().key).toBe(before.key);
+  const nested = join(pkg, "Sources/.build");
+  mkdirSync(nested, { recursive: true });
+  const withNested = read();
+  writeFileSync(join(nested, "code.swift"), "source");
+  expect(() => assertUnchanged(withNested, read())).toThrow(
+    join("Sources", ".build", "code.swift")
+  );
+});
+
+it("refuses partial output, changed modes and links outside the snapshot", () => {
+  const root = fixture();
+  const native = join(root, "native");
+  const dest = join(root, "installed");
+  mkdirSync(native);
+  const file = join(native, "helper");
+  writeFileSync(file, "one", { mode: 0o755 });
+  const key = "abc";
+  writeFileSync(join(root, "digest"), helperDigest(native, key));
+  chmodSync(file, 0o644);
+  expect(() => installHelpers(root, dest, key)).toThrow();
+  rmSync(file);
+  expect(() => installHelpers(root, dest, key)).toThrow();
+  symlinkSync("../digest", file);
+  expect(() => helperDigest(native, key)).toThrow();
+  expect(existsSync(dest)).toBe(false);
+  expect(() => stageHelpers(native, join(root, "cold"), key)).toThrow();
+  expect(existsSync(join(root, "cold/digest"))).toBe(false);
+});
+
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "restores ad-hoc apps from tar and rejects a broken signature even with a fresh digest",
+  () => {
+    const root = fixture();
+    const cold = join(root, "cold");
+    mkdirSync(join(cold, "macos"), { recursive: true });
+    const binary = join(root, "binary");
+    execFileSync("xcrun", ["clang", "-x", "c", "-", "-o", binary], {
+      input: "int main(void){return 0;}",
+    });
+    for (const name of [
+      "NotchHost",
+      "MacAppsHost",
+      "MicCaptureHost",
+      "QuickChatHost",
+      "ProactiveFileCardHost",
+      "CommaSleepGuard",
+    ]) {
+      copyFileSync(binary, join(cold, "macos", name));
+    }
+    const menu = "macos/CommaMenuBarHost.app";
+    const computer = `darwin/arm64/native/macos/${computerUseAppName}.app`;
+    const resources = join(cold, computer, "Contents/Resources");
+    for (const bundle of [
+      "ComputerUseHost_CommaComputerUseDaemon",
+      "ComputerUseHost_CUShared",
+      "PermissionFlow_PermissionFlow",
+    ]) {
+      const dir = join(resources, bundle + ".bundle");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "data"), "resource");
+    }
+    writeFileSync(join(resources, "CommaComputerUse.icns"), "icon");
+    const duo = join(resources, "comma-duo-hid");
+    copyFileSync(binary, duo);
+    execFileSync("codesign", [
+      "-f",
+      "-s",
+      "-",
+      "--entitlements",
+      resolve(
+        import.meta.dirname,
+        "../../../../systems/station/computer-use/scripts/duo-hid.entitlements"
+      ),
+      duo,
+    ]);
+    for (const [app, name, id] of [
+      [menu, "CommaMenuBarHost", "side-chat"],
+      [computer, "CommaComputerUseDaemon", "computer-use"],
+    ] as const) {
+      const contents = join(cold, app, "Contents");
+      mkdirSync(join(contents, "MacOS"), { recursive: true });
+      copyFileSync(binary, join(contents, "MacOS", name));
+      writeFileSync(
+        join(contents, "Info.plist"),
+        `<plist version="1.0"><dict><key>CFBundleExecutable</key><string>${name}</string><key>CFBundleIdentifier</key><string>surf.comma.desktop.staging.${id}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`
+      );
+      execFileSync("codesign", ["--force", "--deep", "--sign", "-", join(cold, app)]);
+    }
+    const stage = join(root, "stage");
+    const restore = join(root, "restore");
+    const tar = join(root, "bundle.tar");
+    const dist = join(root, "dist");
+    const extra = join(cold, "macos/NewHost");
+    copyFileSync(binary, extra);
+    expect(() => stageHelpers(cold, stage, "key")).toThrow("NewHost");
+    rmSync(extra);
+    stageHelpers(cold, stage, "key");
+    execFileSync("tar", ["-cf", tar, "-C", stage, "native", "digest"]);
+    mkdirSync(restore);
+    execFileSync("tar", ["-xf", tar, "-C", restore]);
+    installHelpers(restore, dist, "key");
+    execFileSync(join(dist, menu, "Contents/MacOS/CommaMenuBarHost"));
+    const native = join(stage, "native");
+    rmSync(join(native, menu, "Contents/_CodeSignature"), { recursive: true });
+    writeFileSync(join(stage, "digest"), helperDigest(native, "key"));
+    const broken = join(root, "broken");
+    expect(() => installHelpers(stage, broken, "key")).toThrow();
+    expect(existsSync(broken)).toBe(false);
+    stageHelpers(cold, join(root, "rebuilt"), "key");
+    installHelpers(join(root, "rebuilt"), broken, "key");
+    execFileSync(join(broken, "macos", "NotchHost"));
+  },
+  30000
+);
 
 it("reinstalls bundles after a resource change, missing output, or failed installation", () => {
   const root = fixture();

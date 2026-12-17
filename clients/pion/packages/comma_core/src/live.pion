@@ -855,6 +855,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     self.request_action(group, conv, req, "location", comma_protocol::agent_location_body(latitude, longitude, accuracy))
     CoreCmd::AutoShareRequestLocation(request, position) => self.auto_share_location(request, position)
     CoreCmd::LoadDynamicUi(group, conv, message, index) => self.load_dynamic_ui(group, conv, message, index)
+    CoreCmd::SaveDynamicUiState(key, kind, text) => { let _ = self.save_dynamic_ui_state(key, kind, text) }
     CoreCmd::OpenDrive => {
       self.live.drive.open = true
       self.refresh_drive()
@@ -947,6 +948,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::PanelDismissMany(entries) => self.panel_dismissed(entries.to_array())
     CoreCmd::UpdateRuntime(key, ws, target, runtime, lang) => self.update_runtime(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, target, runtime, lang)
     CoreCmd::CloseScreenDevice(key, view, instance) => self.close_screen_device(key, view, instance)
+    CoreCmd::AskScreenStation(key, ws, device, method, path, body) => self.ask_screen_station(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, method, path, body)
     CoreCmd::OpenScreenView(key, ws, device, screen, headers) => self.open_screen_view(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, screen, headers.to_array())
     CoreCmd::OpenScreenDebug(key, ws, device, screen, action, query) => self.open_screen_debug(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, screen, action, query.to_array())
     CoreCmd::DuplexWrite(key, bytes) => self.duplex_write(key, bytes.to_bytes())

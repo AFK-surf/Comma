@@ -833,14 +833,32 @@ defmodule SalixAgent.LLM do
   # fee check in `deduct` billing, as that key spends the organization's
   # credits, and the hosted model allowance in `record` billing. The checks
   # run in the dispatch.
+  @doc false
+  def platform_record_only_admit_fun(context) when is_map(context) do
+    fn
+      "record" -> LLMMetering.platform_model_admit(context)
+      _other -> {:error, %{reason: "platform_deduct_route", retryable: false}}
+    end
+  end
+
   defp put_platform_admit(llm_opts, context) do
-    admit = LLMMetering.platform_admit_fun(context)
+    admit =
+      if opt(llm_opts, :platform_record_only) == true,
+        do: platform_record_only_admit_fun(context),
+        else: LLMMetering.platform_admit_fun(context)
 
     cond do
-      not SalixAgent.AccountPool.platform_route?(llm_opts) -> llm_opts
-      is_map(llm_opts) -> Map.put(llm_opts, :platform_admit, admit)
-      Keyword.keyword?(llm_opts) -> Keyword.put(llm_opts, :platform_admit, admit)
-      true -> llm_opts
+      not SalixAgent.AccountPool.platform_route?(llm_opts) ->
+        llm_opts
+
+      is_map(llm_opts) ->
+        llm_opts |> Map.delete("platform_admit") |> Map.put(:platform_admit, admit)
+
+      Keyword.keyword?(llm_opts) ->
+        Keyword.put(llm_opts, :platform_admit, admit)
+
+      true ->
+        llm_opts
     end
   end
 

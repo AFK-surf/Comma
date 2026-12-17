@@ -40,6 +40,19 @@ defmodule SalixAgent.ExternalToolCall do
   (`SalixAgent.AgentActor.commit_external_tool_events/4`), owned by the
   caller's direct poll as a Session tool call's is: the cloud loop is never
   woken for it.
+
+  Static agent/group base inputs (`round_group`, `group_flags`, `mcp_snapshot`,
+  and non-Worker `im_snapshot`) for `runtime_session_config/3` are cached
+  node-locally in `SalixAgent.ExternalToolConfigCache` with a bounded 15-second
+  TTL measured from build start. `plugin_projection` is not cached in
+  `ExternalToolConfigCache` and is always read live from
+  `Salix.Control.PluginCatalogCache` (immediate local invalidation,
+  restart-safe, and a 60-second fallback ceiling if a cross-node invalidation
+  multicall is missed). Local agent mutations invalidate immediately; non-plugin
+  cross-node Group, IM, or MCP changes converge within at most 15 seconds. Tool
+  Disclosure is always materialized live per request with real `session_id`,
+  `disabled_tools`, `inspector_policy`, `trusted_origins`, and Task-delegated
+  grants.
   """
 
   require Logger
@@ -163,19 +176,43 @@ defmodule SalixAgent.ExternalToolCall do
   @doc """
   The runtime session configuration (`SalixAgent.RoundConfig`) of `agent_id`
   for a Session context of `source_message_ids` and their `origins`: its Tool
-  Disclosure, plugin and skill projections. Built from the agent and its
-  Group alone; the Session is not read.
+  Disclosure and plugin projection. Built from the agent and its Group alone;
+  the Session is not read, prompt/skill artifacts are skipped, and static
+  agent/group base inputs are shared through `SalixAgent.ExternalToolConfigCache`.
   """
   @spec runtime_session_config(String.t(), String.t() | nil, map()) ::
           {:ok, map()} | {:error, term()}
   def runtime_session_config(agent_id, role, session_context)
       when is_binary(agent_id) and is_map(session_context) do
-    SalixAgent.RoundConfig.build_runtime_session_config(agent_id, role, %{
-      platform: session_context[:platform],
-      session_context: session_context,
-      runtime_kind: :internal
-    })
+    {provided_control, clean_context} = Map.pop(session_context, :control_record)
+
+    with {:ok, control_record} <- resolve_live_control(agent_id, provided_control),
+         {:ok, base_snapshot} <-
+           SalixAgent.ExternalToolConfigCache.get_or_build(
+             agent_id,
+             role,
+             control_record,
+             fn ->
+               SalixAgent.RoundConfig.build_external_base_snapshot(
+                 agent_id,
+                 role,
+                 control_record
+               )
+             end
+           ) do
+      SalixAgent.RoundConfig.build_runtime_session_config(agent_id, role, %{
+        platform: clean_context[:platform],
+        session_context: clean_context,
+        runtime_kind: :internal,
+        include_prompt_artifacts?: false,
+        control_record: control_record,
+        base_snapshot: base_snapshot
+      })
+    end
   end
+
+  defp resolve_live_control(_agent_id, %{} = control_record), do: {:ok, control_record}
+  defp resolve_live_control(agent_id, _), do: SalixAgent.AgentRuntimeConfig.resolve(agent_id)
 
   @doc """
   The trusted origins of `source_message_ids` in this Session, by id, in the

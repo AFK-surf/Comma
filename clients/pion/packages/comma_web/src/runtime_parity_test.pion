@@ -240,7 +240,7 @@ test "Hash router handles #/apps/:ws/:app/run in-app (no prod redirect), bounds 
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
-  debug_assert(apply_web_location(b, "/", "#/apps/ws_1/app_42/run"), "apply app run hash")
+  let _ = WebRouter::new(b, "/", "#/apps/ws_1/app_42/run")
   debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Apps), "navigated to Apps")
   debug_assert(b.model.app_running.get() == Some("app_42"), "started app in-app")
   debug_assert(opened_urls.length() == 0, "must never open external prod URL")
@@ -283,4 +283,23 @@ test "WebAnalyticsHost emits RFC 4122 v4 UUIDs and is no-op when unconfigured" {
     event: comma_app_state::AnalyticsEvent::{ name: "comma_client_opened", props: [] },
   })
   debug_assert(sent.length() == 1, "stopped generation drops events")
+}
+
+test "analytics build: the version and commit build-web.sh wrote, unknown where it wrote none, never a made-up web version" {
+  let sha = "0123456789abcdef0123456789abcdef01234567"
+  let full = web_build_of("staging", "1.4.2", sha)
+  debug_assert(full.channel == "staging" && full.app_version == "1.4.2" && full.build_sha == sha, "as written")
+  let none = web_build_of("staging", "", "")
+  debug_assert(none.app_version == "unknown" && none.build_sha == "unknown", "none written: \{none.app_version} \{none.build_sha}")
+  debug_assert(web_build_of("prod", "", "web").build_sha == "unknown" && web_build_of("prod", "", "0123456789ABCDEF0123456789ABCDEF01234567").build_sha == "unknown", "not a commit")
+}
+
+test "x-comma-client: the browser says the version build-web.sh wrote, and none where it wrote none (never a made-up one)" {
+  let header = fn(info : comma_core::HostInfo) { comma_protocol::header_value(comma_protocol::client_headers(Some(info.client)), "x-comma-client").unwrap_or("") }
+  let ch = comma_protocol::CommaChannel::Staging
+  let plat = client_platform_now()
+  debug_assert(header(host_info(ch, 7L, version="2.4.0")) == "web/" + plat + "/2.4.0", "with its version: " + header(host_info(ch, 7L, version="2.4.0")))
+  debug_assert(header(host_info(ch, 7L, version="")) == "web/" + plat, "no version, none said")
+  // (no page here: nothing written, so the default says none)
+  debug_assert(header(host_info(ch, 7L)) == "web/" + plat, "unwritten: " + header(host_info(ch, 7L)))
 }

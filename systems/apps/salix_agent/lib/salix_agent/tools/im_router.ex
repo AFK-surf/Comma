@@ -127,7 +127,7 @@ defmodule SalixAgent.Tools.ImRouter do
 
   # The providers whose manuals mark operations a background Loop may call
   # (`"loop_read" => true`). A provider joins when its manual marks one.
-  @loop_read_providers ~w(feishu lark)
+  @loop_read_providers ~w(feishu lark slack)
 
   @doc """
   The provider operations a background Loop may call: those whose builtin
@@ -1346,6 +1346,9 @@ defmodule SalixAgent.Tools.ImRouter do
       # `SalixAgent.Loops.Capabilities`): a Worker's own Task creation names
       # it as the new Task's parent.
       "task_conversation_id" => ctx[:task_conversation_id] || ctx["task_conversation_id"],
+      # Set only by `SalixAgent.Loops.Capabilities`: the call is a background
+      # Loop's, even when the Loop has no creator to act for.
+      "loop_id" => ctx[:loop_id],
       # A Task created now does not belong to the answered person who is still
       # the turn source (`SalixAgent.Tools.TaskCard.person_superseded?/1`).
       "person_source_superseded" => SalixAgent.Tools.TaskCard.person_superseded?(ctx) || nil,

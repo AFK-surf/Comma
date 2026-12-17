@@ -14,9 +14,9 @@ fn tray_test_model() -> comma_app_state::AppModel {
       plan: "Comma Pro",
       status: "active",
       subscribed: true,
-      credits: 7000L,
+      credits: 7_000_000L,
       plan_usage_used_percent: 42,
-      plan_usage_other_credits: 1200L,
+      plan_usage_other_credits: 1_200_000L,
       plan_usage_ends_ms: comma_app_state::fixture_now_ms + 4L * 86_400_000L,
       plan_usage_ends_kind: "resets",
       read_ms: comma_app_state::fixture_now_ms - 8L * 60_000L,
@@ -90,10 +90,8 @@ fn tray_test_extras() -> TrayMenuExtras {
 
 test "tray formatting: credits, durations, meter details, status capsules, and shortcuts" {
   set_locale(comma_i18n::Locale::En)
-  debug_assert(tray_compact_credits(950L) == "950", "sub-1K credits")
-  debug_assert(tray_compact_credits(1200L) == "1.2K", "compact K credits")
-  debug_assert(tray_compact_credits(2000L) == "2K", "exact K credits drop .0")
-  debug_assert(tray_compact_credits(1_500_000L) == "1.5M", "compact M credits")
+  debug_assert(format_display_credits(950L) == "<1", "under one display credit")
+  debug_assert(format_display_credits(1_200_000L) == "1,200", "display credits in full")
 
   debug_assert(tray_compact_duration(30_000L, false) == "<1m", "sub-minute duration")
   debug_assert(tray_compact_duration(12L * 60_000L, false) == "12m", "minute duration")
@@ -161,7 +159,7 @@ test "tray snapshot: 1:1 Electron sections, critical <10% meter, duplicate accou
         }
         if title == msg("electron_tray_usage_extra_credits") {
           saw_extra = true
-          debug_assert(frac < 0.0 && detail.contains("1.2K"), "extra credits row without bar")
+          debug_assert(frac < 0.0 && detail.contains("1,200 left"), "extra credits row without bar")
         }
         if title == msg("electron_tray_usage_week") {
           saw_critical_week = critical && frac > 0.93 && frac < 0.95
@@ -793,9 +791,9 @@ test "windows tray skin: light and dark tokens, system theme overrides in-app da
       plan: "Comma Pro",
       status: "active",
       subscribed: true,
-      credits: 7000L,
+      credits: 7_000_000L,
       plan_usage_used_percent: 42,
-      plan_usage_other_credits: 1200L,
+      plan_usage_other_credits: 1_200_000L,
       plan_usage_ends_ms: comma_app_state::fixture_now_ms + 4L * 86_400_000L,
       plan_usage_ends_kind: "resets",
       read_ms: comma_app_state::fixture_now_ms - 8L * 60_000L,

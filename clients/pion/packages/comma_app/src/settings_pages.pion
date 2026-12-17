@@ -689,6 +689,21 @@ fn credits_words(n : Int64) -> String {
   b.to_string()
 }
 
+///|
+/// Raw micro-credits as the display credits a person reads (`formatDisplayCredits` in `@comma/core/billing-display`):
+/// stored and API amounts stay raw (US$1 = 1,000,000), a person reads US$1 = 1,000. Nothing or less is "0", above
+/// nothing but under one display credit "<1", else the whole display credits rounded down, grouped in full ("80,000",
+/// never "80K"). Add raw amounts before converting a total.
+pub fn format_display_credits(raw : Int64) -> String {
+  if raw <= 0L {
+    "0"
+  } else if raw < 1000L {
+    "<1"
+  } else {
+    credits_words(raw / 1000L)
+  }
+}
+
 // Team credits are millionths of a US dollar ($1 = 1,000,000), formatted like React's `formatCredits` / `formatUsd`
 // (`Intl.NumberFormat` USD: cents shown unless the amount is whole dollars, at most 2 places rounded half away from
 // zero: 5,000 credits is "$0.01", 1,000,100 is "$1.00", 4,000 is "$0.00").
@@ -765,31 +780,10 @@ pub fn subscription_price(p : comma_app_state::BillingPlanRow) -> String {
 }
 
 ///|
-/// "$9.90 / month + tax · 80M credits ($80) every month" (BillingSettings.tsx `subscriptionPlanDetail`): a plan on
-/// sale is priced before tax (Stripe adds it at checkout), its credits said short with their worth in dollars.
+/// "$9.90 / month + tax · 80,000 credits ($80) every month" (BillingSettings.tsx `subscriptionPlanDetail`): a plan on
+/// sale is priced before tax (Stripe adds it at checkout), its credits as display credits with their worth in dollars.
 pub fn subscription_detail(p : comma_app_state::BillingPlanRow) -> String {
-  msg("settings_billing_plan_detail_tax", args=[("price", subscription_price(p)), ("credits", compact_credits(p.credits, is_zh())), ("worth", credits_worth(p.credits))])
-}
-
-///|
-/// Credits said short, as `Intl.NumberFormat(locale, { notation: "compact" })` writes them: "80M", "20K"; in Chinese
-/// by 万 and 亿 ("8000万", "2万"). Up to one decimal where it is not whole.
-pub fn compact_credits(n : Int64, zh : Bool) -> String {
-  let short = fn(unit : Int64, suffix : String) {
-    let tenths = (n * 10L + unit / 2L) / unit
-    if tenths % 10L == 0L { (tenths / 10L).to_string() + suffix } else { (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + suffix }
-  }
-  if zh {
-    if n >= 100000000L { short(100000000L, "亿") } else if n >= 10000L { short(10000L, "万") } else { credits_words(n) }
-  } else if n >= 1000000000L {
-    short(1000000000L, "B")
-  } else if n >= 1000000L {
-    short(1000000L, "M")
-  } else if n >= 1000L {
-    short(1000L, "K")
-  } else {
-    credits_words(n)
-  }
+  msg("settings_billing_plan_detail_tax", args=[("price", subscription_price(p)), ("credits", format_display_credits(p.credits)), ("worth", credits_worth(p.credits))])
 }
 
 ///|
@@ -1167,14 +1161,14 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
               parts.push(b.org)
             }
             match b.allowance {
-              Some((_, total)) => parts.push(msg("settings_billing_original_credits", args=[("credits", credits_words(total))]))
+              Some((_, total)) => parts.push(msg("settings_billing_original_credits", args=[("credits", format_display_credits(total))]))
               None => parts.push(msg("settings_billing_current_balance"))
             }
             if b.sub_expires_ms > 0L {
               let d = comma_app_state::medium_date(b.sub_expires_ms, is_zh())
               parts.push(msg("settings_billing_subscription_expires", args=[("date", d)]))
             }
-            row(card, credits_words(b.credits), parts.join(" · "), fn(x : view::View) {
+            row(card, format_display_credits(b.credits), parts.join(" · "), fn(x : view::View) {
               match b.allowance {
                 Some((percent, _)) => allowance_meter(x, percent)
                 None => ()
@@ -1188,7 +1182,7 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
               } else {
                 ""
               }
-              row(card, credits_words(b.non_llm), what + ends, fn(_x : view::View) { () }, last=b.pack_expiries.length() == 0)
+              row(card, format_display_credits(b.non_llm), what + ends, fn(_x : view::View) { () }, last=b.pack_expiries.length() == 0)
             }
             // (when the credits of packs bought before expire, whether or not packs are still sold)
             if b.pack_expiries.length() > 0 {
@@ -1278,7 +1272,7 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
           let end = comma_app_state::month_end_utc(signals::untracked(fn() { m.clock.get() }))
           for i, p in packs {
             let plan = p
-            let credits = credits_words(p.credits)
+            let credits = format_display_credits(p.credits)
             row(card, p.name, msg("settings_billing_pack_detail", args=[("credits", credits), ("month", end)]), fn(x : view::View) {
               row_button(x, fn() { if pending_plan(plan.key) { opening } else { price_words(plan.currency, plan.amount_minor, is_zh()) } }, fn() { act_do(m, comma_app_state::SettingsCmd::Checkout(plan.key)) }, busy=fn() { pending_plan(plan.key) })
             }, last=i == packs.length() - 1 && signals::untracked(fn() { plans_error(true) }) == "")
@@ -1682,13 +1676,6 @@ fn browser_category(c : view::View, f : Frame) -> Unit {
 }
 
 // --- Labels --------------------------------------------------------------------------------------------------------
-
-// (a label's swatch: `size-3 rounded-full` in its colour)
-fn swatch(parent : view::View, color : String) -> Unit {
-  let _ = parent.box(fn(s : view::View) -> Unit {
-    let _ = s.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_full)).shrink(view::Live::Is(0.0)).ground(view::Live::Is(label_dot_color(color)))
-  })
-}
 
 // (whether `s` is `#rrggbb`)
 fn is_hex_color(s : String) -> Bool {
@@ -2420,6 +2407,34 @@ pub fn category_body(c : view::View, f : Frame, t : comma_app_state::SettingsTab
 
 // --- Dialogs -------------------------------------------------------------------------------------------------------
 
+// (whether a Settings dialog is open, kept with the model's dialog being `which`: `on_open` as it opens; closed by the
+// scrim or Escape, `cancel` and the model's dialog closed too)
+fn model_dialog_open(
+  f : Frame,
+  which : (comma_app_state::SettingsDialog) -> Bool,
+  on_open : Option[() -> Unit],
+  cancel : () -> Unit,
+) -> signals::Signal[Bool] {
+  let m = f.model
+  let open = signals::signal(false)
+  let _ = f.layer.node().reacts(fn() { which(m.settings_dialog.get()) }, fn(on : Bool) -> Unit {
+    if on && !signals::untracked(fn() { open.get() }) {
+      match on_open {
+        Some(go) => go()
+        None => ()
+      }
+    }
+    open.set(on)
+  })
+  let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if !on && which(signals::untracked(fn() { m.settings_dialog.get() })) {
+      cancel()
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    }
+  }, at_start=false)
+  open
+}
+
 // (a dialog shown while the model's dialog is `which`; closed by the scrim or Escape, the model's too)
 fn settings_dialog(
   f : Frame,
@@ -2441,22 +2456,7 @@ fn settings_dialog(
   confirm_shown~ : () -> Bool = fn() { true },
 ) -> Unit {
   let m = f.model
-  let open = signals::signal(false)
-  let _ = f.layer.node().reacts(fn() { which(m.settings_dialog.get()) }, fn(on : Bool) -> Unit {
-    if on && !signals::untracked(fn() { open.get() }) {
-      match on_open {
-        Some(f) => f()
-        None => ()
-      }
-    }
-    open.set(on)
-  })
-  let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-    if !on && which(signals::untracked(fn() { m.settings_dialog.get() })) {
-      cancel()
-      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-    }
-  }, at_start=false)
+  let open = model_dialog_open(f, which, on_open, cancel)
   comma_ui::dialog_node(f.layer, open, title, description=description, body=body, actions=fn(a : view::View) {
     match first {
       Some((label, act, shown)) =>
@@ -3392,6 +3392,17 @@ pub fn settings_dialogs(f : Frame) -> Unit {
             add_device_more_options(b, m, add_dev_copied)
           },
           actions=fn(a : view::View) {
+            // (help from the Router where one can be asked, leading, opposite Close (DeviceSettings.tsx `onGuided`, the
+            // action's `leading: true`): no dead button where none can; held while the last ask waits)
+            a.show(fn() { m.can_ask_router() }, fn(g : view::View) -> Unit {
+              let _ = comma_ui::dialog_action_node(g, fn() { msg("settings_devices_router_help") }, fn() {
+                comma_ui::cause(fn() { add_dev_open.set(false) })
+                open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+                act_do(m, comma_app_state::SettingsCmd::ClearEnrollment)
+                m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AskRouter(msg("settings_devices_router_prompt"))))
+              }, hierarchy=comma_ui::Hierarchy::TertiaryGray, shortcut=None, disabled=fn() { m.router_ask_pending() })
+            })
+            let _ = a.box(fn(gap : view::View) -> Unit { let _ = gap.grow(view::Live::Is(1.0)) })
             let _ = comma_ui::dialog_action_node(a, fn() { msg("common_close") }, fn() {
               comma_ui::cause(fn() { add_dev_open.set(false) })
               open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
@@ -5374,7 +5385,7 @@ pub let seat_credits : Int64 = 80000000L
 ///|
 /// The price line every seat card and dialog says (teamSeats.ts `seatPriceLine`).
 pub fn seat_price_line() -> String {
-  msg("team_settings_seats_price", args=[("price", seat_monthly(1)), ("credits", compact_credits(seat_credits, is_zh())), ("amount", credits_worth(seat_credits))])
+  msg("team_settings_seats_price", args=[("price", seat_monthly(1)), ("credits", format_display_credits(seat_credits)), ("amount", credits_worth(seat_credits))])
 }
 
 ///|
@@ -6726,22 +6737,7 @@ fn flow_dialog(
   actions : (view::View) -> Unit,
   on_open? : () -> Unit,
 ) -> Unit {
-  let m = f.model
-  let open = signals::signal(false)
-  let _ = f.layer.node().reacts(fn() { which(m.settings_dialog.get()) }, fn(on : Bool) -> Unit {
-    if on && !signals::untracked(fn() { open.get() }) {
-      match on_open {
-        Some(f) => f()
-        None => ()
-      }
-    }
-    open.set(on)
-  })
-  let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-    if !on && which(signals::untracked(fn() { m.settings_dialog.get() })) {
-      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-    }
-  }, at_start=false)
+  let open = model_dialog_open(f, which, on_open, fn() { () })
   comma_ui::dialog_node(f.layer, open, title, description=description, body=body, actions=actions)
 }
 

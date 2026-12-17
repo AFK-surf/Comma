@@ -66,6 +66,11 @@ defmodule SalixWeb.ConnectorSocket do
   @sandbox_profile_retry_ms 1_000
   # Backoff before retrying a station_profiles push when ConnectorRequestTaskSupervisor is saturated.
   @profiles_retry_ms 1_000
+  # A push its read could not make (a store that did not answer, as while nodes
+  # restart) is made again after 2, 4, 8, 16, 32, 60, 60 and 60 s: at most this
+  # many times a connection for each push that failed, about 4 minutes in all.
+  @profiles_failed_retries 8
+  @profiles_failed_retry_max_ms 60_000
   # For a read and its push together: the push alone is given 20 seconds (StationPlace), a read nothing.
   @mesh_read_deadline_ms 30_000
 
@@ -134,6 +139,8 @@ defmodule SalixWeb.ConnectorSocket do
       profiles_push: nil,
       profiles_again: false,
       profiles_retry_timer: nil,
+      # Pushes in a row that their read could not make (`@profiles_failed_retries`).
+      profiles_failures: 0,
       # The station asked for the mesh's facts: the number of the last it was told, as they change.
       mesh_seq: nil,
       # The read and push under way, one at a time, and whether a change was heard since it began.
@@ -251,9 +258,14 @@ defmodule SalixWeb.ConnectorSocket do
   # profiles first.
   defp sandbox_connected(state) do
     connection = station_connection(state)
+    socket = self()
 
     case SystemsRuntime.TaskSupervisor.start_child(SalixWeb.StationTasks.Supervisor, fn ->
-           _ = push_sandbox_profiles(connection, 1)
+           SystemsRuntime.Proc.send(
+             socket,
+             {:station_profiles_pushed, push_sandbox_profiles(connection, 1)}
+           )
+
            SalixWeb.CodingSandboxes.connected(connection)
          end) do
       {:ok, pid} ->
@@ -269,7 +281,8 @@ defmodule SalixWeb.ConnectorSocket do
   # (`SalixWeb.CodingSandboxes.connected/1`): ones not taken (no answer, an
   # error) are sent again, a few times. Its Workload is marked ready even when
   # they never are, not left starting: its first turn may then fail on the old
-  # key, and Codex reopens it once on the profile as it then is.
+  # key, and Codex reopens it once on the profile as it then is. The socket
+  # keeps sending them after that (`@profiles_failed_retries`).
   defp push_sandbox_profiles(connection, attempt) do
     case SalixWeb.StationProfiles.push(connection) do
       :ok ->
@@ -398,6 +411,7 @@ defmodule SalixWeb.ConnectorSocket do
   # token refreshes). Each socket keeps at most one push in flight, coalescing
   # concurrent changes into a single follow-up read, and retries after
   # `@profiles_retry_ms` if `ConnectorRequestTaskSupervisor` hits `max_children`.
+  # A push whose read failed is made again with a backoff (`profiles_pushed/2`).
   defp push_station_profiles(%State{profiles_push: monitor} = state) when is_reference(monitor),
     do: %{state | profiles_again: true}
 
@@ -410,7 +424,10 @@ defmodule SalixWeb.ConnectorSocket do
     case SystemsRuntime.TaskSupervisor.start_child(SalixWeb.ConnectorRequestTaskSupervisor, fn ->
            stop_with_socket(socket)
 
-           case SalixWeb.StationProfiles.push(connection) do
+           result = SalixWeb.StationProfiles.push(connection)
+           SystemsRuntime.Proc.send(socket, {:station_profiles_pushed, result})
+
+           case result do
              :ok -> :ok
              error -> Logger.warning("station profiles not sent: run=#{run} #{inspect(error)}")
            end
@@ -425,6 +442,43 @@ defmodule SalixWeb.ConnectorSocket do
         %{state | profiles_push: nil, profiles_again: false, profiles_retry_timer: timer}
     end
   end
+
+  # What a push came to. One whose read failed, or that its station did not
+  # answer, is made again after a backoff, `@profiles_failed_retries` times at
+  # most; the station keeps what it has meanwhile. One the station refused (its
+  # own error text) is not: that is its answer. Nor is one for a connection
+  # that changed or ended: its next connection is sent its own.
+  defp profiles_pushed(:ok, state), do: %{state | profiles_failures: 0}
+
+  defp profiles_pushed({:error, reason}, state)
+       when not is_binary(reason) and reason not in [:station_connection_changed, :disconnected] do
+    failures = state.profiles_failures + 1
+
+    cond do
+      not profiles_eligible?(state) ->
+        %{state | profiles_failures: 0}
+
+      failures > @profiles_failed_retries ->
+        Logger.warning(
+          "station profiles not sent after #{@profiles_failed_retries} retries: run=#{state.connector_run_id}"
+        )
+
+        %{state | profiles_failures: 0}
+
+      true ->
+        state = cancel_profiles_retry(state)
+
+        timer =
+          SystemsClock.send_after(self(), :push_station_profiles, profiles_backoff(failures))
+
+        %{state | profiles_failures: failures, profiles_retry_timer: timer}
+    end
+  end
+
+  defp profiles_pushed(_refused, state), do: %{state | profiles_failures: 0}
+
+  defp profiles_backoff(failures),
+    do: min(@profiles_retry_ms * Integer.pow(2, failures), @profiles_failed_retry_max_ms)
 
   defp cancel_profiles_retry(%State{profiles_retry_timer: nil} = state), do: state
 
@@ -2263,6 +2317,9 @@ defmodule SalixWeb.ConnectorSocket do
       do: {:ok, push_station_profiles(state)},
       else: {:ok, cancel_profiles_retry(state)}
   end
+
+  def handle_info({:station_profiles_pushed, result}, state),
+    do: {:ok, profiles_pushed(result, state)}
 
   def handle_info({:comma_station_profiles, :changed}, state) do
     if profiles_eligible?(state),

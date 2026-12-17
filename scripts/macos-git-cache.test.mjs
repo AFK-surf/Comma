@@ -22,8 +22,23 @@ test("fresh guests reuse fetched Git objects without sharing repository credenti
   const root = mkdtempSync(join(tmpdir(), "git-peers-"));
   let snapshot;
   let writes = 0;
+  const calls = [];
+  let hideOnce = false;
+  let failUpload = false;
   const server = createServer(async (req, res) => {
-    if (req.method === "PUT") {
+    if (req.url.startsWith("/lock/")) {
+      calls.push(req.method === "PUT" ? "lock" : "unlock");
+      res.setHeader("ETag", '"fixture"');
+      res.end();
+      return;
+    }
+    calls.push(req.method);
+    if (req.method === "HEAD" && hideOnce) {
+      hideOnce = false;
+      res.writeHead(404).end();
+    } else if (req.method === "PUT" && failUpload) {
+      res.writeHead(500).end();
+    } else if (req.method === "PUT") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       snapshot = Buffer.concat(chunks);
@@ -47,6 +62,7 @@ test("fresh guests reuse fetched Git objects without sharing repository credenti
         "SYNCH_S3_SECRET_KEY=fixture",
         "SYNCH_S3_READ_BUCKET=peers",
         "SYNCH_S3_WRITE_BUCKET=local",
+        "SYNCH_S3_LOCK_BUCKET=lock",
       ].join("\n"),
     );
     const origin = join(root, "origin");
@@ -96,10 +112,23 @@ test("fresh guests reuse fetched Git objects without sharing repository credenti
       /no peer snapshot/,
     );
     assert.equal(existsSync(join(second, ".git")), false);
+    failUpload = true;
+    await assert.rejects(run("bash", [checkout, "publish"], { cwd: first, env }), {
+      code: 22,
+    });
+    failUpload = false;
+    calls.length = 0;
     assert.match(
       (await run("bash", [checkout, "publish"], { cwd: first, env })).stdout,
       /published/,
     );
+    assert.deepEqual(calls.splice(0), ["HEAD", "lock", "HEAD", "PUT", "unlock"]);
+    await run("bash", [checkout, "publish"], { cwd: first, env });
+    assert.deepEqual(calls.splice(0), ["HEAD"]);
+    // A peer finishes between the first miss and our lock acquisition.
+    hideOnce = true;
+    await run("bash", [checkout, "publish"], { cwd: first, env });
+    assert.deepEqual(calls.splice(0), ["HEAD", "lock", "HEAD", "unlock"]);
     assert.equal(snapshot.includes(Buffer.from("SECRET")), false);
     assert.match(
       (await run("bash", [checkout, "restore"], { cwd: second, env })).stdout,

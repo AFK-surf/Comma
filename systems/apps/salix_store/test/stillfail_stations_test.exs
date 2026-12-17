@@ -30,6 +30,44 @@ defmodule SalixStore.StillfailStationsTest do
     assert {:ok, false} = StillfailStations.stillfail_device?(@tenant, @other_group, "dev_a")
   end
 
+  test "stillfail_device_ids reads the Group's still.fail devices among the given ids in one query" do
+    {:ok, _} = StillfailStations.ensure(@tenant, @group, "dev_a")
+    {:ok, _} = StillfailStations.ensure(@tenant, @group, "dev_b")
+    {:ok, _} = StillfailStations.ensure(@tenant, @other_group, "dev_c")
+
+    {result, queries} =
+      count_station_queries(fn ->
+        StillfailStations.stillfail_device_ids(@group, ["dev_a", "dev_c", "dev_x", "dev_a", ""])
+      end)
+
+    # Hits only this Group's rows; a device of another Group or none is left out.
+    assert result == {:ok, MapSet.new(["dev_a"])}
+    assert queries == 1
+
+    assert {{:ok, empty}, 0} =
+             count_station_queries(fn -> StillfailStations.stillfail_device_ids(@group, [""]) end)
+
+    assert empty == MapSet.new()
+  end
+
+  test "a directory read failure is an error for stillfail_device_ids and false for stillfail_device?" do
+    {:ok, _} = StillfailStations.ensure(@tenant, @group, "dev_a")
+    assert StillfailStations.stillfail_device?(@group, "dev_a")
+
+    # Every query in an aborted transaction fails as an unavailable database would.
+    assert {:error, {results, _}} =
+             Repo.transaction(fn ->
+               {:error, _} = Repo.query("SELECT 1/0")
+
+               Repo.rollback(
+                 {{StillfailStations.stillfail_device_ids(@group, ["dev_a"]),
+                   StillfailStations.stillfail_device?(@group, "dev_a")}, :done}
+               )
+             end)
+
+    assert {{:error, {:stillfail_directory_unavailable, _}}, false} = results
+  end
+
   test "claim_workspace enforces atomic uniqueness per group while allowing reconnect and cross-group" do
     assert {:ok, %{newly_claimed: true}} =
              StillfailStations.claim_workspace(@tenant, @group, "dev_1", "ws_acme")
@@ -163,5 +201,33 @@ defmodule SalixStore.StillfailStationsTest do
     assert {:ok, false} = StillfailStations.stillfail_device?(@tenant, group_b, "dev_owned")
     assert {:ok, false} = StillfailStations.stillfail_device?(@tenant, group_d, "dev_owned")
     assert [] == StillfailStations.linked_groups(@tenant, group_a, "dev_owned")
+  end
+
+  @doc false
+  def count_directory_query(_event, _measurements, %{query: query}, {owner, counter}) do
+    if self() == owner and String.contains?(query, "salix_stillfail_stations"),
+      do: :counters.add(counter, 1, 1)
+  end
+
+  defp count_station_queries(fun) do
+    handler = {__MODULE__, make_ref()}
+    counter = :counters.new(1, [])
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix_store, :repo, :query],
+        &__MODULE__.count_directory_query/4,
+        {self(), counter}
+      )
+
+    result =
+      try do
+        fun.()
+      after
+        :telemetry.detach(handler)
+      end
+
+    {result, :counters.get(counter, 1)}
   end
 end

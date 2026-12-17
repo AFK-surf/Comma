@@ -10,7 +10,9 @@ defmodule SalixIM.Ports.SessionActivity do
   envelope containing process-local presentation candidates. It is not Session
   Activity. Only the exact Conversation Participant owner interprets that
   envelope, after validating its full Group/Conversation/Participant scope;
-  lifecycle consumers ignore it.
+  lifecycle consumers ignore it. It may also set top-level
+  `"recheck_liveness" => true` as an advisory scheduling hint to re-poll after
+  the external surface TTL (missing/false keeps legacy behavior).
   """
 
   @callback get(agent_id :: String.t(), session_id :: String.t()) ::

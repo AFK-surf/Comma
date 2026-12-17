@@ -7,7 +7,7 @@ defmodule SalixIM.Provider.Slack.ThreadHistory do
 
   @spec result(map(), keyword()) :: map()
   def result(response, opts \\ []) when is_map(response) do
-    summary_opts = Keyword.take(opts, [:channel_id, :base_url, :keep_channel])
+    summary_opts = Keyword.take(opts, [:channel_id, :base_url, :keep_channel, :compact])
 
     case Keyword.get(opts, :before_ts) |> presence() do
       nil ->
@@ -112,6 +112,32 @@ defmodule SalixIM.Provider.Slack.ThreadHistory do
   end
 
   defp message_summary(message, opts \\ []) do
+    if Keyword.get(opts, :compact) == true,
+      do: compact_summary(message),
+      else: full_summary(message, opts)
+  end
+
+  # Bounded metadata only: no text, blocks, file URLs, tables, permalink or
+  # reactions (`MessageRead` compact reads).
+  defp compact_summary(message) do
+    %{
+      "ts" => str(message["ts"]),
+      "has_files" => message["files"] |> List.wrap() |> Enum.any?(&is_map/1)
+    }
+    |> put_present("thread_ts", message["thread_ts"])
+    |> put_present("user", message["user"])
+    |> put_present("bot_id", message["bot_id"])
+    |> put_present("subtype", message["subtype"])
+    |> put_present("edited_ts", edited_ts(message["edited"]))
+    |> then(fn base ->
+      case message["reply_count"] do
+        count when is_integer(count) and count >= 0 -> Map.put(base, "reply_count", count)
+        _other -> base
+      end
+    end)
+  end
+
+  defp full_summary(message, opts) do
     base =
       Map.take(message, [
         "type",
@@ -220,6 +246,9 @@ defmodule SalixIM.Provider.Slack.ThreadHistory do
       "size" => file["size"]
     }
   end
+
+  defp edited_ts(%{"ts" => ts}) when is_binary(ts), do: ts
+  defp edited_ts(_edited), do: nil
 
   defp ts_before?(value, before_ts) do
     case {ts_sort_key(value), ts_sort_key(before_ts)} do

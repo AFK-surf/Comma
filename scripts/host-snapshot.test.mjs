@@ -57,6 +57,22 @@ test("the guests of a host share snapshots through its store", async () => {
       );
       return { stdout, outputs };
     };
+    const node = { FAMILY: "node", KEY: "node-24", PATHS: "tools/node" };
+    const binary = join(root, "runner", node.PATHS);
+    mkdirSync(join(binary, ".."), { recursive: true });
+    writeFileSync(binary, "host");
+    await job("runner", { ...node, MODE: "save" });
+    writeFileSync(binary, "peer");
+    const hit = await job("runner", { ...node, MODE: "restore", PEER_NODE_KEY: node.KEY });
+    assert.equal(hit.outputs["cache-hit"], "true");
+    assert.equal(readFileSync(binary, "utf8"), "peer");
+    await job("runner", { ...node, MODE: "restore", PEER_NODE_KEY: "node-23" });
+    assert.equal(readFileSync(binary, "utf8"), "host");
+    const freshNode = { ...node, KEY: "node-25" };
+    await job("runner", { ...freshNode, MODE: "save", PEER_NODE_KEY: freshNode.KEY });
+    const miss = await job("runner", { ...freshNode, MODE: "restore", PEER_NODE_KEY: "" });
+    assert.equal(miss.outputs["cache-hit"], "false");
+
     const macos = "clients/apps/electron/dist/native/macos";
     const files = [
       "CommaMenuBarHost.app/Contents/MacOS/CommaMenuBarHost",
@@ -82,6 +98,43 @@ test("the guests of a host share snapshots through its store", async () => {
       assert.equal(readFileSync(join(dir, file), "utf8"), file);
     }
     assert.ok(statSync(join(dir, files[0])).mode & 0o100);
+
+    const helperFamily = "electron-build-macos-helpers";
+    const stage = join(root, "staged files");
+    const guest = join(root, "new guest");
+    const helpers = {
+      FAMILY: helperFamily,
+      KEY: "a".repeat(64),
+      PATHS: "native\ndigest",
+      MODE: "save",
+      SNAPSHOT_ROOT: stage,
+    };
+    mkdirSync(join(stage, "native"), { recursive: true });
+    mkdirSync(guest);
+    writeFileSync(join(stage, "native", "helper"), "binary", { mode: 0o755 });
+    const restore = () => job("reader", {
+      ...helpers, MODE: "restore", SNAPSHOT_ROOT: guest,
+    });
+    await job("writer", helpers);
+    assert.equal((await restore()).outputs["cache-hit"], "false");
+    writeFileSync(join(stage, "digest"), "digest");
+    const writers = await Promise.all(["one", "two"].map(name => job(name, helpers)));
+    for (const writer of writers) assert.match(writer.stdout, /saved/);
+    assert.equal((await restore()).outputs["cache-hit"], "true");
+    assert.equal(readFileSync(join(guest, "native", "helper"), "utf8"), "binary");
+    assert.ok(statSync(join(guest, "native", "helper")).mode & 0o100);
+    const archive = join(store, `Darwin-${(await run("uname", ["-m"])).stdout.trim()}`, helperFamily, helpers.KEY + ".tar");
+    assert.equal(statSync(archive).mode & 0o777, 0o644);
+    for (const PATHS of ["native/../digest", "/digest"]) {
+      const invalid = await job("reader", {
+        ...helpers, MODE: "restore", SNAPSHOT_ROOT: guest, PATHS,
+      });
+      assert.equal(invalid.outputs["cache-hit"], "false");
+    }
+    writeFileSync(archive, "bad tar");
+    assert.equal((await restore()).outputs["cache-hit"], "false");
+    await job("repair", helpers);
+    assert.equal((await restore()).outputs["cache-hit"], "true");
 
     const sdk = join(root, "sdk");
     const save = async (key, content) => {

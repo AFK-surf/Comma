@@ -21,6 +21,8 @@ defmodule CommaWeb.ProactiveResearch do
     * `github_file` — size-capped UTF-8 repository file read (workflow YAML or
       referenced release script) at a commit SHA or ref (`owner/repo@ref:path`
       or `owner/repo:path`).
+    * `github_issue` — bounded metadata, body, and newest conversation comments
+      for one GitHub issue or pull request (`owner/repo#number` or URL).
     * `slack_search` — bounded read-only Slack `search.messages` query via the
       owner's managed Slack grant (`keywords` or `in:#channel keywords`),
       returning newest matches with attachment text and immediate neighbors.
@@ -50,7 +52,7 @@ defmodule CommaWeb.ProactiveResearch do
   alias SalixAgent.Tools.Web
   alias SalixStore.{Blob, ProactiveKernel}
 
-  @sources ~w(memory pool web_search web_read github_workflow_runs github_run_jobs github_file slack_search)
+  @sources ~w(memory pool web_search web_read github_workflow_runs github_run_jobs github_file github_issue slack_search)
   @max_rounds 3
   @max_queries 3
   @max_query_chars 200
@@ -64,6 +66,10 @@ defmodule CommaWeb.ProactiveResearch do
   @max_matches_per_query 3
   @max_snippet_bytes 650
   @max_github_file_snippet_bytes 3_200
+  @max_github_issue_body_bytes 1_200
+  @max_github_issue_comments 5
+  @max_github_comment_bytes 300
+  @github_comments_per_page 30
   @max_total_bytes 4_500
   @max_cumulative_bytes 9_000
   @local_context_bytes 2_000
@@ -192,6 +198,15 @@ defmodule CommaWeb.ProactiveResearch do
             case parse_github_file_query(query) do
               {:ok, canonical, _parsed} ->
                 [%{"source" => "github_file", "query" => canonical}]
+
+              :error ->
+                []
+            end
+
+          source == "github_issue" ->
+            case parse_github_issue_query(query) do
+              {:ok, canonical, _parsed} ->
+                [%{"source" => "github_issue", "query" => canonical}]
 
               :error ->
                 []
@@ -355,6 +370,9 @@ defmodule CommaWeb.ProactiveResearch do
       github_file: fn query ->
         runtime_github_file(workspace, profile.user_id, github_source, query)
       end,
+      github_issue: fn query ->
+        runtime_github_issue(workspace, profile.user_id, github_source, query)
+      end,
       slack_search: fn query ->
         runtime_slack_search(workspace, profile, slack_grant, query, exclude_url)
       end,
@@ -416,6 +434,7 @@ defmodule CommaWeb.ProactiveResearch do
     github_runs = List.wrap(kase["github_runs"])
     github_jobs = List.wrap(kase["github_jobs"])
     github_files = List.wrap(kase["github_files"])
+    github_issues = List.wrap(kase["github_issues"])
     slack_searches = List.wrap(kase["slack_search"])
 
     {slack_corpus_docs, slack_corpus_index} =
@@ -434,6 +453,7 @@ defmodule CommaWeb.ProactiveResearch do
       github_workflow_runs: &replay_github_workflow_runs(github_runs, &1),
       github_run_jobs: &replay_github_run_jobs(github_jobs, &1),
       github_file: &replay_github_file(github_files, &1),
+      github_issue: &replay_github_issue(github_issues, &1),
       slack_search:
         &replay_slack_search(
           slack_searches,
@@ -515,6 +535,7 @@ defmodule CommaWeb.ProactiveResearch do
       github_workflow_runs: Keyword.get(opts, :github_workflow_runs, fn _ -> [] end),
       github_run_jobs: Keyword.get(opts, :github_run_jobs, fn _ -> [] end),
       github_file: Keyword.get(opts, :github_file, fn _ -> [] end),
+      github_issue: Keyword.get(opts, :github_issue, fn _ -> [] end),
       slack_search: Keyword.get(opts, :slack_search, fn _ -> [] end),
       slack_search_telemetry: Keyword.get(opts, :slack_search_telemetry, false)
     }
@@ -1021,6 +1042,133 @@ defmodule CommaWeb.ProactiveResearch do
              ref
            ) do
       [format_github_file(file, ref)]
+    else
+      _ -> []
+    end
+  end
+
+  defp runtime_github_issue(_workspace, _user_id, nil, _query), do: []
+
+  defp runtime_github_issue(workspace, user_id, source, query) do
+    with {:ok, _canonical, {owner, repo, number}} <- parse_github_issue_query(query) do
+      deadline = RecommendationMemberRead.deadline(@timeout_ms - 1_000)
+      base = "https://api.github.com/repos/#{owner}/#{repo}"
+      issue_url = "#{base}/issues/#{number}"
+      comments_url = "#{issue_url}/comments?per_page=#{@github_comments_per_page}"
+
+      {issue_res, comments_res} =
+        RecommendationMemberRead.both(
+          fn ->
+            RecommendationOAuthSource.member_get(
+              workspace,
+              user_id,
+              source,
+              issue_url,
+              deadline,
+              retry: false
+            )
+          end,
+          fn ->
+            RecommendationOAuthSource.member_get(
+              workspace,
+              user_id,
+              source,
+              comments_url,
+              deadline,
+              kind: "github_comments",
+              retry: false
+            )
+          end
+        )
+
+      case issue_res do
+        {:ok, issue} when is_map(issue) ->
+          pr? = is_map(issue["pull_request"])
+          total_comments = issue["comments"]
+
+          need_last_page? =
+            is_integer(total_comments) and total_comments > @github_comments_per_page
+
+          {pull_res, tail_res} =
+            if pr? or need_last_page? do
+              RecommendationMemberRead.both(
+                fn ->
+                  if pr? do
+                    RecommendationOAuthSource.member_get(
+                      workspace,
+                      user_id,
+                      source,
+                      "#{base}/pulls/#{number}",
+                      deadline,
+                      retry: false
+                    )
+                  else
+                    :skip
+                  end
+                end,
+                fn ->
+                  if need_last_page? do
+                    last_page = div(total_comments - 1, @github_comments_per_page) + 1
+
+                    RecommendationOAuthSource.member_get(
+                      workspace,
+                      user_id,
+                      source,
+                      "#{comments_url}&page=#{last_page}",
+                      deadline,
+                      kind: "github_comments",
+                      retry: false
+                    )
+                  else
+                    :skip
+                  end
+                end
+              )
+            else
+              {:skip, :skip}
+            end
+
+          obj =
+            case pull_res do
+              {:ok, %{} = pull} -> pull
+              _ -> issue
+            end
+
+          fetched_page =
+            if need_last_page?,
+              do: div(total_comments - 1, @github_comments_per_page) + 1,
+              else: 1
+
+          final_comments = obj["comments"]
+
+          page_stale? =
+            is_integer(final_comments) and
+              final_comments > fetched_page * @github_comments_per_page
+
+          {comments, truncated?} =
+            cond do
+              page_stale? ->
+                {[], true}
+
+              need_last_page? ->
+                case tail_res do
+                  {:ok, %{"comments" => [_ | _] = list}} -> {list, true}
+                  _ -> {[], true}
+                end
+
+              match?({:ok, %{"comments" => list}} when is_list(list), comments_res) ->
+                {:ok, %{"comments" => list}} = comments_res
+                {list, false}
+
+              true ->
+                {[], true}
+            end
+
+          [format_github_issue(obj, comments, truncated?)]
+
+        _ ->
+          []
+      end
     else
       _ -> []
     end
@@ -1964,6 +2112,28 @@ defmodule CommaWeb.ProactiveResearch do
     end
   end
 
+  defp replay_github_issue(recorded, query) do
+    with {:ok, _canonical, {owner, repo, number}} <- parse_github_issue_query(query) do
+      repo_down = String.downcase("#{owner}/#{repo}")
+      num_str = to_string(number)
+
+      recorded
+      |> Enum.find_value([], fn entry ->
+        entry_repo = String.downcase(to_string(entry["repo"] || ""))
+        entry_num = to_string(entry["number"] || "")
+
+        if entry_repo == repo_down and entry_num == num_str do
+          obj = Map.get(entry, "issue") || Map.get(entry, "pull_request") || entry
+          comments = List.wrap(entry["recent_comments"] || entry["comments_list"])
+          truncated? = entry["comments_truncated"] == true
+          [format_github_issue(obj, comments, truncated?)]
+        end
+      end)
+    else
+      _ -> []
+    end
+  end
+
   defp format_github_workflow_runs(runs) do
     runs
     |> Enum.filter(&is_map/1)
@@ -2047,6 +2217,75 @@ defmodule CommaWeb.ProactiveResearch do
     |> Map.new()
   end
 
+  defp format_github_issue(obj, comments, comments_truncated?) do
+    pr? = Map.has_key?(obj, "merged") or is_map(obj["pull_request"])
+    merged_at = obj["merged_at"] || get_in(obj, ["pull_request", "merged_at"])
+    raw_body = obj["body"] |> to_string() |> String.trim()
+    body = slice_utf8(raw_body, @max_github_issue_body_bytes)
+    body_truncated? = byte_size(raw_body) > byte_size(body)
+
+    valid_comments = Enum.filter(comments, &is_map/1)
+
+    recent_comments =
+      valid_comments
+      |> Enum.take(-@max_github_issue_comments)
+      |> Enum.map(fn comment ->
+        %{
+          "author" => get_in(comment, ["user", "login"]) || comment["author"],
+          "bot" =>
+            if(get_in(comment, ["user", "type"]) == "Bot" or comment["bot"] == true, do: true),
+          "created_at" => comment["created_at"],
+          "body" =>
+            comment["body"]
+            |> to_string()
+            |> String.trim()
+            |> slice_utf8(@max_github_comment_bytes)
+        }
+        |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+        |> Map.new()
+      end)
+
+    total_comments =
+      cond do
+        is_integer(obj["comments"]) and obj["comments"] >= 0 -> obj["comments"]
+        is_integer(obj["comments_count"]) and obj["comments_count"] >= 0 -> obj["comments_count"]
+        true -> nil
+      end
+
+    truncated_comments? =
+      comments_truncated? or length(valid_comments) > @max_github_issue_comments or
+        (is_integer(total_comments) and total_comments > length(recent_comments))
+
+    %{
+      "kind" => if(pr?, do: "github_pull_request", else: "github_issue"),
+      "url" => obj["html_url"] || obj["url"],
+      "title" => slice_utf8(to_string(obj["title"] || ""), 200),
+      "state" => obj["state"],
+      "merged" => if(pr?, do: obj["merged"] == true or is_binary(merged_at)),
+      "draft" => if(Map.has_key?(obj, "draft"), do: obj["draft"] == true),
+      "author" => get_in(obj, ["user", "login"]) || obj["author"],
+      "head_sha" => get_in(obj, ["head", "sha"]) || obj["head_sha"],
+      "comments_count" => total_comments,
+      "review_comments" =>
+        if(is_integer(obj["review_comments"]) and obj["review_comments"] >= 0,
+          do: obj["review_comments"]
+        ),
+      "changed_files" =>
+        if(is_integer(obj["changed_files"]) and obj["changed_files"] >= 0,
+          do: obj["changed_files"]
+        ),
+      "merged_at" => merged_at,
+      "closed_at" => obj["closed_at"],
+      "updated_at" => obj["updated_at"],
+      "body" => body,
+      "body_truncated" => if(body_truncated?, do: true),
+      "recent_comments" => recent_comments,
+      "comments_truncated" => if(truncated_comments?, do: true)
+    }
+    |> Enum.reject(fn {_k, v} -> v in [nil, "", []] end)
+    |> Map.new()
+  end
+
   @doc false
   def parse_github_workflow_runs_query(query) when is_binary(query) do
     trimmed = String.trim(query)
@@ -2076,7 +2315,7 @@ defmodule CommaWeb.ProactiveResearch do
     cond do
       match =
           Regex.run(
-            ~r/^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})#(\d{1,20})$/,
+            ~r/^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})#([1-9]\d{0,19})$/,
             trimmed
           ) ->
         [_, owner, repo, run_id] = match
@@ -2142,6 +2381,40 @@ defmodule CommaWeb.ProactiveResearch do
   end
 
   def parse_github_file_query(_), do: :error
+
+  @doc false
+  def parse_github_issue_query(query) when is_binary(query) do
+    trimmed = String.trim(query)
+
+    cond do
+      match =
+          Regex.run(
+            ~r/^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})#([1-9]\d{0,19})$/,
+            trimmed
+          ) ->
+        [_, owner, repo, number] = match
+
+        if owner not in [".", ".."] and repo not in [".", ".."],
+          do: {:ok, "#{owner}/#{repo}##{number}", {owner, repo, number}},
+          else: :error
+
+      match =
+          Regex.run(
+            ~r/^https:\/\/github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})\/(?:pull|issues)\/([1-9]\d{0,19})(?:[\/?#].*)?$/,
+            trimmed
+          ) ->
+        [_, owner, repo, number] = match
+
+        if owner not in [".", ".."] and repo not in [".", ".."],
+          do: {:ok, "#{owner}/#{repo}##{number}", {owner, repo, number}},
+          else: :error
+
+      true ->
+        :error
+    end
+  end
+
+  def parse_github_issue_query(_), do: :error
 
   @doc false
   def parse_slack_search_query(query) when is_binary(query) do

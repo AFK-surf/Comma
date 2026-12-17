@@ -1,0 +1,330 @@
+// A chat message's generated UI (`comma_app::WebSlot::DynamicUiSlot`) in the system web view (`ui::NativeView::site`),
+// for the desktop and phone hosts, as the iOS app's PhoneDynamicUIView runs it. `/` serves a fixed shell
+// (`DYNAMIC_UI_SHELL_CSP`) with a nonce of the page's own and `/host.js`, native-host.ts's shared host (bundled by
+// `core/scripts/dynamic-ui-pion-bundle.mjs`): the runtime in an opaque-origin `<iframe sandbox="allow-scripts">`
+// reached by one MessagePort. Other paths 404, other methods 405; links never followed, no `media_ask` (every ask
+// refused). Only what is said with the nonce is heard, checked again (`dynamic_ui_told`); the page is started once it
+// says `boot`, with what it saved (`{}` none), and told each new scheme and save (`dynamic_ui_echo`). Three pages run
+// at once (`DynamicUiPages`); a page closes with its slot.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_net"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+let DYNAMIC_UI_HOST_JS : String = include_str("dynamic_ui_host.js")
+
+///|
+/// The shell's policy: its own script, and what the runtime's frame (a `blob:` document, which inherits it) needs:
+/// inline and `https:` scripts and styles, `blob:` workers, `https:` and `data:` images, `https:` fonts; no network.
+pub let DYNAMIC_UI_SHELL_CSP : String = "default-src 'none'; script-src 'self' 'unsafe-inline' https:; worker-src blob:; style-src 'unsafe-inline' https:; img-src https: data:; font-src https:; media-src 'none'; frame-src blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+///|
+/// The fixed shell served at `/`, with the page's own `nonce` given to its script.
+pub fn dynamic_ui_shell_html(nonce : String) -> String {
+  "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>html,body{margin:0;padding:0;background:transparent;overflow:hidden}</style></head><body><script>globalThis.commaUiNonce=\"" + nonce + "\"</script><script src=\"/host.js\"></script></body></html>"
+}
+
+///|
+/// The largest message, as UTF-8 JSON, a page may say (native-host.ts `DYNAMIC_UI_WIRE_MAX_BYTES`).
+pub let DYNAMIC_UI_WIRE_MAX_BYTES : Int = 40000
+
+///|
+/// The most pages that run at once (DynamicUiWidget.tsx `acquire`).
+pub let DYNAMIC_UI_PAGES_MAX : Int = 3
+
+///|
+/// How the site answers a request (`verb`, `path` before any query): its status, what it serves (`"shell"`,
+/// `"script"`, or `""` nothing) and whether a body goes with it.
+pub fn dynamic_ui_answer(verb : String, path : String) -> (Int, String, Bool) {
+  let get = verb == "GET" || verb == "get"
+  if !get && verb != "HEAD" && verb != "head" {
+    return (405, "", false)
+  }
+  let q = path.index_of("?")
+  let clean = if q >= 0 { path.slice(0, q).to_string() } else { path }
+  if clean == "/" || clean == "" {
+    (200, "shell", get)
+  } else if clean == "/host.js" {
+    (200, "script", get)
+  } else {
+    (404, "", false)
+  }
+}
+
+fn dynamic_ui_serve(nonce : String, req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
+  let (status, what, body) = dynamic_ui_answer(req.verb, req.path)
+  let heads : Array[(String, String)] = match what {
+    "shell" => [("content-type", "text/html; charset=utf-8"), ("content-security-policy", DYNAMIC_UI_SHELL_CSP)]
+    "script" => [("content-type", "text/javascript; charset=utf-8")]
+    _ => [if status == 405 { ("allow", "GET, HEAD") } else { ("content-type", "text/plain") }]
+  }
+  for h in [("cache-control", "no-store"), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer")] {
+    heads.push(h)
+  }
+  reply.head(status, heads)
+  if body {
+    reply.chunk((if what == "shell" { dynamic_ui_shell_html(nonce) } else { DYNAMIC_UI_HOST_JS }).to_bytes())
+  }
+  reply.end()
+}
+
+///|
+/// What the page with `nonce` said (`wire`: `{"nonce": …, "msg": …}`): its message, or None for one too long or not
+/// said with that nonce.
+pub fn dynamic_ui_open(wire : String, nonce : String) -> Option[json::Json] {
+  // (the message's own 40 000 bytes and its wrapping)
+  if nonce == "" || wire.to_bytes().length() > DYNAMIC_UI_WIRE_MAX_BYTES + 128 {
+    return None
+  }
+  match json::parse(wire) {
+    Ok(v) if v.get_str("nonce") == Some(nonce) => v.get("msg")
+    _ => None
+  }
+}
+
+///|
+/// What a page's message says, checked: None for one of another type or not as it must be.
+pub fn dynamic_ui_told(v : json::Json) -> Option[comma_app::DynamicUiTold] {
+  let text = fn(key : String) { v.get_str(key) }
+  match text("type").unwrap_or("") {
+    "ready" => Some(comma_app::DynamicUiTold::UiReady)
+    "height" =>
+      match v.get_f64("value") {
+        Some(d) if d == d => Some(comma_app::DynamicUiTold::UiHeight(d))
+        _ => None
+      }
+    "request" =>
+      match text("value") {
+        Some(words) if comma_app_state::dynamic_ui_units(words) <= comma_app_state::dynamic_ui_text_max => Some(comma_app::DynamicUiTold::UiRequest(words))
+        _ => None
+      }
+    "open-link" =>
+      match text("url") {
+        Some(url) if comma_app_state::dynamic_ui_link_ok(url) => Some(comma_app::DynamicUiTold::UiLink(url))
+        _ => None
+      }
+    "save" | "card-state" => {
+      let saved = match v.get("value") { Some(value) => comma_protocol::encode(value); None => "" }
+      if saved == "" || saved.to_bytes().length() > 32768 {
+        Some(comma_app::DynamicUiTold::UiError("UI state could not be saved"))
+      } else {
+        Some(comma_app::DynamicUiTold::UiSaved(if text("type") == Some("save") { "state" } else { "cards" }, saved))
+      }
+    }
+    "error" => Some(comma_app::DynamicUiTold::UiError(comma_app_state::dynamic_ui_clip(text("reason").unwrap_or("UI failed"), 200)))
+    _ => None
+  }
+}
+
+///|
+/// `json` as a script may hold it: U+2028 and U+2029, which end a line in older script engines, escaped.
+pub fn dynamic_ui_js(json : String) -> String {
+  json.replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+///|
+/// A page that runs: its number, how it closes, how its widget is told its place was taken, and whether its widget is
+/// in view.
+pub struct DynamicUiPage {
+  pub id : Int
+  pub close : () -> Unit
+  pub evicted : () -> Unit
+  pub in_view : () -> Bool
+}
+
+///|
+/// The pages that run, oldest first.
+pub struct DynamicUiPages {
+  pages : Array[DynamicUiPage]
+  mut next : Int
+}
+
+///|
+/// No page running.
+pub fn DynamicUiPages::new() -> DynamicUiPages {
+  DynamicUiPages::{ pages: [], next: 1 }
+}
+
+///|
+/// A page in (DynamicUiWidget.tsx `acquire`): with three running, the oldest whose widget is out of view closes and is
+/// told its place was taken; with all three in view, a newcomer out of view gets no place (None: it waits), one in view
+/// takes the oldest's. Its number.
+pub fn DynamicUiPages::admit(self : DynamicUiPages, close : () -> Unit, evicted : () -> Unit, in_view : () -> Bool) -> Option[Int] {
+  if self.pages.length() >= DYNAMIC_UI_PAGES_MAX {
+    let mut at = -1
+    for i, p in self.pages { if at < 0 && !(p.in_view)() { at = i } }
+    if at < 0 && !in_view() {
+      return None
+    }
+    let gone = self.pages.remove(if at < 0 { 0 } else { at })
+    (gone.close)()
+    (gone.evicted)()
+  }
+  let id = self.next
+  self.next = id + 1
+  self.pages.push(DynamicUiPage::{ id, close, evicted, in_view })
+  Some(id)
+}
+
+///|
+/// Page `id` closed and out (its slot let go); nothing if it is out already.
+pub fn DynamicUiPages::release(self : DynamicUiPages, id : Int) -> Unit {
+  for i, p in self.pages {
+    if p.id == id {
+      let _ = self.pages.remove(i)
+      (p.close)()
+      return
+    }
+  }
+}
+
+///|
+/// How many pages run.
+pub fn DynamicUiPages::running(self : DynamicUiPages) -> Int {
+  self.pages.length()
+}
+
+let dynamic_ui_pages : DynamicUiPages = DynamicUiPages::new()
+
+///|
+/// `slot`'s page into `pages` (closed by `close`), let go with the slot: false when it gets no place (told to wait). A
+/// page that loses its place in view shows Reload; out of view it waits, and runs again as it comes in.
+pub fn dynamic_ui_admit(pages : DynamicUiPages, slot : view::View, mount : comma_app::DynamicUiMount, close : () -> Unit) -> Bool {
+  let tell_later = fn(t : comma_app::DynamicUiTold) { let _ = ui::after(slot, 0.0, fn() { (mount.told)(t) }) }
+  // (a slot just made is not laid out yet: its widget waited till it was in view to come here)
+  let in_view = fn() { comma_app::slot_in_view_state(slot) != -1 }
+  match pages.admit(close, fn() { tell_later(if in_view() { comma_app::DynamicUiTold::UiEvicted } else { comma_app::DynamicUiTold::UiWaiting }) }, in_view) {
+    Some(id) => {
+      let _ = slot.owns(fn() { pages.release(id) })
+      true
+    }
+    None => {
+      tell_later(comma_app::DynamicUiTold::UiWaiting)
+      false
+    }
+  }
+}
+
+///|
+/// The JSON a page starts with (PhoneDynamicUIView's `init`, DynamicUiWidget.tsx `comma-ui:init`): the widget, what it
+/// saved (`{}` none), its scheme and locale; Err when what it saved is not JSON.
+pub fn dynamic_ui_init(mount : comma_app::DynamicUiMount, scheme : String) -> Result[String, String] {
+  let (state, cards) = signals::untracked(mount.saved)
+  let parsed = fn(t : String) -> Option[json::Json] {
+    if t == "" {
+      return Some(comma_protocol::jobj([]))
+    }
+    match json::parse(t) {
+      Ok(v) => Some(v)
+      Err(_) => None
+    }
+  }
+  match (parsed(state), parsed(cards)) {
+    (Some(s), Some(c)) =>
+      Ok(dynamic_ui_js(comma_protocol::encode(comma_protocol::jobj([
+        ("payload", parsed(mount.widget.payload_json).unwrap_or(json::Json::Null)),
+        ("state", s),
+        ("cardState", c),
+        ("seed", json::Json::Str(mount.widget.content_id)),
+        ("theme", comma_protocol::jobj([("scheme", json::Json::Str(scheme))])),
+        ("locale", json::Json::Str(mount.locale)),
+      ]))))
+    _ => Err("Saved UI state could not be read")
+  }
+}
+
+///|
+/// What of the saves the core keeps (`saved`: state, cards) a running page is told, each kind on its own (`seen`: the
+/// state it was last given, the cards' progress it has): each new state, its own saves too, since the runtime's `state`
+/// follows only what the host tells it (DynamicUiWidget.tsx `savedState`); cards' progress another view saved, never
+/// its own back (`ownCards`). `(type, JSON text)` each.
+pub fn dynamic_ui_echo(seen : Array[String], saved : (String, String)) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for i, kind in ["state", "card-state"] {
+    let text = if i == 0 { saved.0 } else { saved.1 }
+    if text != "" && text != seen[i] {
+      seen[i] = text
+      out.push((kind, text))
+    }
+  }
+  out
+}
+
+///|
+/// Mounts the generated UI `mount` in `slot`; false where this system has no web view (the slot shows its summary).
+pub fn mount_dynamic_ui(slot : view::View, mount : comma_app::DynamicUiMount) -> Bool {
+  let nonce = comma_protocol::bytes_hex(comma_net::os_random(16))
+  // (closed: told nothing more; started; the state last given it and the cards' progress it has)
+  let gone = [false, false]
+  let seen : Array[String] = ["", ""]
+  let start : Array[() -> Unit] = [fn() { () }]
+  let view = ui::NativeView::site("/", fn(req : ui::SiteRequest, reply : ui::SiteReply) { dynamic_ui_serve(nonce, req, reply) }, leave=fn(_u : String) { () }, said=fn(wire : String) {
+    if gone[0] {
+      return
+    }
+    match dynamic_ui_open(wire, nonce) {
+      Some(msg) =>
+        if msg.get_str("type") == Some("boot") {
+          // (its script is there: started once)
+          if !gone[1] {
+            gone[1] = true
+            (start[0])()
+          }
+        } else {
+          match dynamic_ui_told(msg) {
+            Some(told) => {
+              match told {
+                comma_app::DynamicUiTold::UiSaved(kind, text) => if kind == "cards" { seen[1] = text }
+                _ => ()
+              }
+              (mount.told)(told)
+            }
+            None => ()
+          }
+        }
+      None => ()
+    }
+  })
+  if !view.here() || nonce == "" {
+    view.close()
+    return false
+  }
+  let tell_later = fn(t : comma_app::DynamicUiTold) { let _ = ui::after(slot, 0.0, fn() { (mount.told)(t) }) }
+  if !dynamic_ui_admit(dynamic_ui_pages, slot, mount, fn() { gone[0] = true; view.close() }) {
+    view.close()
+    return true
+  }
+  let _ = ui::native(slot, view, kept=true).fill().fills_across(view::Live::Is(true))
+  let post = fn(message : json::Json) {
+    if !gone[0] {
+      view.script("globalThis.commaDynamicUiHost&&commaDynamicUiHost.post(" + dynamic_ui_js(comma_protocol::encode(message)) + ")")
+    }
+  }
+  let (state0, cards0) = signals::untracked(mount.saved)
+  seen[0] = state0
+  seen[1] = cards0
+  start[0] = fn() {
+    match dynamic_ui_init(mount, signals::untracked(mount.scheme)) {
+      Ok(init) => view.script("commaDynamicUiHost.start(" + init + ")")
+      Err(why) => tell_later(comma_app::DynamicUiTold::UiError(why))
+    }
+  }
+  slot.reacts(mount.scheme, fn(scheme : String) {
+    post(comma_protocol::jobj([("type", json::Json::Str("theme")), ("theme", comma_protocol::jobj([("scheme", json::Json::Str(scheme))]))]))
+  }, at_start=false)
+  // (what the core keeps, told as it changes (`dynamic_ui_echo`); only JSON)
+  slot.reacts(mount.saved, fn(saved : (String, String)) {
+    for e in dynamic_ui_echo(seen, saved) {
+      match json::parse(e.1) {
+        Ok(v) => post(comma_protocol::jobj([("type", json::Json::Str(e.0)), ("value", v)]))
+        Err(_) => tell_later(comma_app::DynamicUiTold::UiError("Saved UI state could not be read"))
+      }
+    }
+  }, at_start=false)
+  true
+}

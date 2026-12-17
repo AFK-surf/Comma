@@ -447,6 +447,30 @@ defmodule AlertRouter.Catalog do
       ],
       runbook: @github_runbook
     },
+    ["gcp_monitoring", "comma_alerting", "proactive_v2_shadow_failed"] => %{
+      source: "gcp_monitoring",
+      source_accounts: [:staging, :production],
+      environments: ~w(staging production),
+      priority: "P2",
+      team: "comma",
+      service: "proactivity",
+      family: "availability",
+      summary: "Proactive V2 影子任务反复失败或无非失败终态",
+      impact:
+        "仅影响后台纯影子试跑（不向用户发任何消息，不改 Home、MailInteraction 或 proactive_tr）。持续失败会浪费上游模型调用并导致影子观测中断。",
+      firing_latest: "近 1 小时内 Proactive V2 影子失败达到 3 次，或启动至少 3 次且无任何非失败终态，已持续 5 分钟（环境级全局聚合）。",
+      evidence_values: %{
+        "threshold" => "失败 >= 3，或启动 >= 3 且非失败终态为 0（1h，全局）",
+        "duration" => "5 分钟",
+        "sample_count" => "空提案/全拒/跳过/丢弃/门控不触发；2 失败+1 挂起仍触发；idle 可遮住同期无失败 dream 卡死"
+      },
+      first_checks: [
+        "先核对 PodMonitoring 抓取新鲜度，再在 Metrics Explorer 按 outcome 和 revision 查看 comma_product_proactive_v2_outcomes_total",
+        "在 Logs 里搜 `proactive_v2_shadow`，查看 kind=wake_failed / dream_failed 的 reason 或异常终止记录",
+        "确认仅限影子链路；若伴随大量 enqueue_failed 或无非失败终态启动，检查 Oban comma_recommendations 队列与 Pod 重启"
+      ],
+      runbook: @github_runbook
+    },
     ["gcp_monitoring", "comma_alerting", "recording_asr_failed"] => %{
       source: "gcp_monitoring",
       source_accounts: [:staging, :production],

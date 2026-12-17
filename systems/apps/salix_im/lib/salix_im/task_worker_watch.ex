@@ -55,10 +55,10 @@ defmodule SalixIM.TaskWorkerWatch do
       the same decision from the Messages and the Task's
       `metadata.task_loop_quiet` (below). No state is kept outside the
       Conversation.
-    * The reminder records the activity `version` of the stop it answered.
-      Escalation to the Router requires a stop with a different version:
-      the Worker stopped again after the reminder. A restarted actor that
-      finds the same stop it already reminded for does nothing more.
+    * The reminder records the stop `version`; escalation normally requires a
+      new version. For standard Router Tasks on a CMFT empty-shell Worker
+      (`revision == 1`, `last_seq == 0`, no inputs), a persisted reminder ACK
+      advances `source_seq` and sends `external_worker_unconfirmed_after_reminder`.
     * A stage completes only when its Message is durably appended. A failed
       append leaves the stage open and retries on a short timer, at most
       `@max_attempts` times per stop, after which the stop is given up and
@@ -107,17 +107,19 @@ defmodule SalixIM.TaskWorkerWatch do
       woken a second time. A Router that stops with `error` is not notified.
       The Router session is subscribed only while such a result is pending,
       and is released once the notification is sent or given up.
-    * Timer fences: a stop is identified by the writer-owned activity
-      `version`; a stale timer for an earlier version is ignored, and the
-      decision re-reads Conversation and activity at firing time.
+    * Timer fences: stops are fenced by `version` (and `source_seq` for
+      standard Router Tasks); `"recheck_liveness" => true` arms a recheck timer.
+      Bounded timers: ≤ 1 `reconcile_retry`/Task + per Worker (≤ 6/Task) ≤ 1
+      stop/evidence-retry, ≤ 1 `liveness_recheck`, ≤ 1 `observe_retry`.
   """
 
   alias SystemsRuntime.Proc
 
   use SystemsRuntime.Server
 
-  alias SalixIM.Ports.SessionActivity
+  alias SalixIM.Ports.{AgentDelivery, SessionActivity}
   alias SalixIM.{ConversationActor, ConversationMessage, Conversations, TaskRequestTask}
+  alias SalixIM.{ConversationSource, ConversationSourceIdentity}
 
   require Logger
 
@@ -141,6 +143,10 @@ defmodule SalixIM.TaskWorkerWatch do
   @notify_type "task_worker_stopped"
   @status_type "task_status_pending"
   @quiet_key "task_loop_quiet"
+  @external_unconfirmed_reason "external_worker_unconfirmed_after_reminder"
+  @external_recheck_ms 10 * 60_000 + 5_000
+  @retry_backoff_ms [5_000, 15_000, 30_000, 60_000]
+  @perm_obs_errs ~w(not_found session_activity_not_configured agent_not_found invalid_session_id)a
   @max_attempts 5
   @retry_base_ms 2_000
 
@@ -166,7 +172,9 @@ defmodule SalixIM.TaskWorkerWatch do
             router_participant_id: nil,
             # %{result_seq, result_at, epoch, phase, attempts, worker_ref} for the Worker
             # result whose Task status the Router has not decided yet.
-            review: nil
+            review: nil,
+            # {timer_ref, token, attempts} when do_reconcile hits a transient owner read error.
+            reconcile_retry: nil
 
   def start_link(opts), do: SystemsRuntime.Server.start_link(__MODULE__, opts)
 
@@ -205,6 +213,28 @@ defmodule SalixIM.TaskWorkerWatch do
       _ -> @grace_ms
     end
   end
+
+  @doc false
+  def external_recheck_ms do
+    ms = SystemsRuntime.get_env(:salix_im, :task_worker_watch_external_recheck_ms)
+    if is_integer(ms) and ms > 0, do: ms, else: @external_recheck_ms
+  end
+
+  defp standard_router_task?(s),
+    do:
+      not (s.report_to_parent? or s.quick_cua? or s.task_request?) and
+        text(s.delegator_agent_id) != ""
+
+  defp standard_router_conv?(c),
+    do:
+      c["kind"] == "agent_task" and c["status"] == "active" and
+        not (self_reviewing?(c) or match?(%{"collaboration" => %{}}, c["metadata"]) or
+               Conversations.privacy_task?(c) or Conversations.quick_cua_task?(c) or
+               Conversations.task_request_task?(c)) and text(c["created_by_agent_id"]) != ""
+
+  defp retry_backoff_ms(n), do: Enum.at(@retry_backoff_ms, max(n - 1, 0), 60_000)
+  defp perm_err?({:bad_request, _}), do: true
+  defp perm_err?(r), do: r in @perm_obs_errs
 
   @impl true
   def init(opts) do
@@ -254,13 +284,29 @@ defmodule SalixIM.TaskWorkerWatch do
   def handle_info({:task_worker_stopped_timeout, session_ref, version, token}, state) do
     case Map.get(state.workers, session_ref) do
       %{stop: {phase, ^version, _kind, _issue, _timer, ^token}}
-      when phase in [:scheduled, :retry] ->
+      when phase in [:scheduled, :retry] or
+             (is_tuple(phase) and elem(phase, 0) == :evidence_retry) ->
         {:noreply, handle_timeout(state, session_ref, version)}
 
       _ ->
         {:noreply, state}
     end
   end
+
+  def handle_info({:task_worker_liveness_recheck, ref, tok}, s) do
+    if match?(%{liveness_recheck: {_, ^tok}}, s.workers[ref]),
+      do: {:noreply, refresh_worker_activity(reset_timer(s, ref, :liveness_recheck, nil), ref)},
+      else: {:noreply, s}
+  end
+
+  def handle_info({:task_worker_observe_retry, ref, tok}, s) do
+    if match?(%{observe_retry: {_, ^tok, _}}, s.workers[ref]),
+      do: {:noreply, refresh_worker_activity(s, ref)},
+      else: {:noreply, s}
+  end
+
+  def handle_info({:task_worker_reconcile_retry, tok}, %{reconcile_retry: {_, tok, _}} = s),
+    do: {:noreply, do_reconcile(s)}
 
   def handle_info(_message, state), do: {:noreply, state}
 
@@ -278,15 +324,17 @@ defmodule SalixIM.TaskWorkerWatch do
         unwatch(state)
 
       {:error, _reason} ->
-        state
+        if standard_router_task?(state) or not is_nil(state.reconcile_retry),
+          do: retry_reconcile(state),
+          else: state
     end
   end
 
   defp watch(state, conversation) do
     with worker_agent_id when is_binary(worker_agent_id) and worker_agent_id != "" <-
            conversation["task_worker_agent_id"],
-         {:ok, %{"workers" => roster_workers}} <-
-           ConversationActor.task_worker_identities(state.owner) do
+         {:roster, {:ok, %{"workers" => roster_workers}}} <-
+           {:roster, ConversationActor.task_worker_identities(state.owner)} do
       salix_workers =
         roster_workers
         |> Enum.filter(fn w ->
@@ -313,11 +361,13 @@ defmodule SalixIM.TaskWorkerWatch do
           end)
 
         report_to_parent? = self_reviewing?(conversation)
+        cancel_t(state.reconcile_retry)
 
         state =
           %{
             state
             | worker_agent_id: worker_agent_id,
+              reconcile_retry: nil,
               report_to_parent?: report_to_parent?,
               task_request?: Conversations.task_request_task?(conversation),
               quick_cua?: Conversations.quick_cua_task?(conversation),
@@ -343,7 +393,13 @@ defmodule SalixIM.TaskWorkerWatch do
         )
       end
     else
-      _ -> unwatch(state)
+      {:roster, {:error, r}} when r != :not_found ->
+        if standard_router_task?(state) or standard_router_conv?(conversation),
+          do: retry_reconcile(state),
+          else: unwatch(state)
+
+      _ ->
+        unwatch(state)
     end
   end
 
@@ -353,7 +409,7 @@ defmodule SalixIM.TaskWorkerWatch do
     state =
       Enum.reduce(removed, state, fn {agent_id, session_id} = ref, acc ->
         worker = Map.fetch!(acc.workers, ref)
-        cancel_worker_stop(worker)
+        cancel_worker_timers(worker)
         _ = SessionActivity.unsubscribe(agent_id, session_id)
         %{acc | workers: Map.delete(acc.workers, ref)}
       end)
@@ -420,13 +476,16 @@ defmodule SalixIM.TaskWorkerWatch do
 
   defp unwatch(%{workers: workers} = state) do
     Enum.each(workers, fn {{agent_id, session_id}, worker} ->
-      cancel_worker_stop(worker)
+      cancel_worker_timers(worker)
       _ = SessionActivity.unsubscribe(agent_id, session_id)
     end)
+
+    cancel_t(state.reconcile_retry)
 
     %{
       end_review(state)
       | workers: %{},
+        reconcile_retry: nil,
         run_started_at: nil,
         task_request?: false,
         quick_cua?: false
@@ -439,7 +498,16 @@ defmodule SalixIM.TaskWorkerWatch do
     if Map.has_key?(state.workers, ref) do
       case SessionActivity.get(agent_id, session_id) do
         {:ok, activity} when is_map(activity) ->
-          observe(state, ref, activity, conversation)
+          state |> reset_timer(ref, :observe_retry, nil) |> observe(ref, activity, conversation)
+
+        {:error, reason} ->
+          if standard_router_task?(state) and not perm_err?(reason) do
+            w = state.workers[ref]
+            val = arm_backoff(w[:observe_retry], &{:task_worker_observe_retry, ref, &1})
+            put_worker(state, ref, Map.put(w, :observe_retry, val))
+          else
+            reset_timer(state, ref, :observe_retry, nil)
+          end
 
         _ ->
           state
@@ -450,19 +518,28 @@ defmodule SalixIM.TaskWorkerWatch do
   end
 
   defp observe(state, ref, activity, conversation) do
-    state = notify_qq_activity(state, ref, activity)
+    recheck =
+      if standard_router_task?(state) and activity["recheck_liveness"] == true do
+        tok = Proc.make_ref()
+        {arm_after({:task_worker_liveness_recheck, ref, tok}, external_recheck_ms()), tok}
+      end
+
+    state =
+      state |> notify_qq_activity(ref, activity) |> reset_timer(ref, :liveness_recheck, recheck)
+
     worker = Map.fetch!(state.workers, ref)
+    source_seq = worker_source_seq(state, activity, worker)
 
     case monitored(activity) do
       {:ok, kind, version, issue} ->
-        case worker.stop do
-          {_phase, ^version, _kind, _issue, _timer, _token} ->
+        case {worker.stop, Map.get(worker, :stop_source_seq)} do
+          {{_phase, ^version, _kind, _issue, _timer, _token}, ^source_seq} ->
             state
 
           _ ->
             case resolve_observed_epoch(state, conversation) do
               {:ok, observed_epoch} ->
-                schedule(state, ref, kind, version, issue, activity, observed_epoch)
+                schedule(state, ref, kind, version, source_seq, issue, activity, observed_epoch)
 
               :unwatch ->
                 unwatch(state)
@@ -475,7 +552,10 @@ defmodule SalixIM.TaskWorkerWatch do
       :not_monitored ->
         # A Worker runs again: cancel its stop timer and any pending review.
         cancel_worker_stop(worker)
-        worker = %{worker | stop: nil, stop_epoch: nil, attempts: 0}
+
+        worker =
+          %{worker | stop: nil, stop_epoch: nil, attempts: 0} |> Map.put(:stop_source_seq, nil)
+
         %{end_review(state) | workers: Map.put(state.workers, ref, worker)}
     end
   end
@@ -551,11 +631,12 @@ defmodule SalixIM.TaskWorkerWatch do
 
   defp monitored(_activity), do: :not_monitored
 
-  defp schedule(state, ref, kind, version, issue, activity, observed_epoch) do
+  defp schedule(state, ref, kind, version, source_seq, issue, activity, observed_epoch) do
     worker = Map.fetch!(state.workers, ref)
     cancel_worker_stop(worker)
     token = Proc.make_ref()
-    delay = if state.quick_cua?, do: 0, else: remaining_grace(activity, state.run_started_at)
+
+    delay = stop_grace(state, worker, source_seq, activity)
 
     timer =
       SystemsClock.send_after(
@@ -571,7 +652,50 @@ defmodule SalixIM.TaskWorkerWatch do
         attempts: 0
     }
 
-    %{state | workers: Map.put(state.workers, ref, worker)}
+    put_worker(state, ref, Map.put(worker, :stop_source_seq, source_seq))
+  end
+
+  defp stop_grace(%{quick_cua?: true}, _w, _seq, _act), do: 0
+
+  defp stop_grace(s, w, seq, act) do
+    if standard_router_task?(s) and is_integer(seq) and w[:last_source_seq] not in [nil, seq],
+      do: grace_ms(),
+      else: remaining_grace(act, s.run_started_at)
+  end
+
+  defp put_worker(state, ref, w), do: %{state | workers: Map.put(state.workers, ref, w)}
+  defp arm_after(msg, ms), do: SystemsClock.send_after(Proc.self(), msg, ms)
+
+  defp worker_source_seq(%{conversation_id: cid} = s, act, w) do
+    case standard_router_task?(s) && get_in(act, ["_conversation_sources", w.participant_id]) do
+      %{"conversation_id" => ^cid, "seq" => n} when is_integer(n) -> n
+      _ -> nil
+    end
+  end
+
+  defp retry_reconcile(s) do
+    %{s | reconcile_retry: arm_backoff(s.reconcile_retry, &{:task_worker_reconcile_retry, &1})}
+  end
+
+  defp arm_backoff(prev, msg_fn) do
+    cancel_t(prev)
+    {n, tok} = {if(match?({_, _, _}, prev), do: elem(prev, 2) + 1, else: 1), Proc.make_ref()}
+    {arm_after(msg_fn.(tok), retry_backoff_ms(n)), tok, n}
+  end
+
+  defp reset_timer(state, ref, key, val) do
+    w = state.workers[ref]
+    cancel_t(w[key])
+    put_worker(state, ref, Map.put(w, key, val))
+  end
+
+  defp cancel_t(t) when is_tuple(t), do: SystemsClock.cancel_timer(elem(t, 0))
+  defp cancel_t(_), do: :ok
+
+  defp cancel_worker_timers(w) do
+    cancel_worker_stop(w)
+    cancel_t(w[:liveness_recheck])
+    cancel_t(w[:observe_retry])
   end
 
   # The grace runs from the stop the runtime reported, so a stop found late
@@ -604,17 +728,21 @@ defmodule SalixIM.TaskWorkerWatch do
 
   defp handle_timeout(state, ref, version) do
     worker = Map.fetch!(state.workers, ref)
-    {_phase, ^version, kind, issue, _timer, _token} = worker.stop
+    {phase, ^version, kind, issue, _timer, _token} = worker.stop
+    evidence_attempts = if match?({:evidence_retry, _}, phase), do: elem(phase, 1), else: 0
+    spec = {version, kind, issue}
+    source_seq = worker[:stop_source_seq]
     observed_epoch = Map.get(worker, :stop_epoch)
+    {agent_id, session_id} = ref
 
-    with {:ok, %{"kind" => "agent_task", "status" => "active"} = conversation} <-
-           ConversationActor.get_conversation(state.owner),
+    with {:conv, {:ok, %{"kind" => "agent_task", "status" => "active"} = conversation}} <-
+           {:conv, ConversationActor.get_conversation(state.owner)},
          true <- conversation["task_worker_agent_id"] == state.worker_agent_id,
-         {agent_id, session_id} = ref,
-         {:ok, activity} <- SessionActivity.get(agent_id, session_id),
+         {:activity, {:ok, activity}} <- {:activity, SessionActivity.get(agent_id, session_id)},
          {:ok, ^kind, ^version, ^issue} <- monitored(activity),
-         {:ok, messages} <-
-           read_timeout_messages(state, conversation["run_ended_seq"]) do
+         ^source_seq <- worker_source_seq(state, activity, worker),
+         {:messages, {:ok, messages}} <-
+           {:messages, read_timeout_messages(state, conversation["run_ended_seq"])} do
       loop_result = SalixIM.TaskLoop.get(state.group_id, state.conversation_id)
       loop_runs? = loop_running_active?(loop_result)
 
@@ -665,6 +793,15 @@ defmodule SalixIM.TaskWorkerWatch do
              ) do
           :retry ->
             retry_later(state, ref, version, kind, issue)
+
+          :evidence_retry ->
+            arm_stop(state, ref, spec, {:evidence_retry, evidence_attempts + 1})
+
+          {:wait_grace, wait_ms} ->
+            arm_stop(state, ref, spec, {:scheduled, wait_ms})
+
+          :stale ->
+            clear_stop_and_reconcile(state, ref)
 
           {{:review, epoch, result_seq, result_at}, fence_tail} ->
             if router_decides_status?(conversation) and not loop_runs? do
@@ -741,11 +878,18 @@ defmodule SalixIM.TaskWorkerWatch do
                    activity,
                    loop_result
                  ) do
+              :stale ->
+                clear_stop_and_reconcile(state, ref)
+
+              :evidence_retry ->
+                arm_stop(state, ref, spec, {:evidence_retry, evidence_attempts + 1})
+
               :error ->
                 retry_later(state, ref, version, kind, issue)
 
               done ->
                 if done == :ok, do: count_interruption(decision, messages, worker)
+                worker = Map.put(worker, :last_source_seq, source_seq)
 
                 # If a secondary worker just finished and all workers are now idle,
                 # check whether the primary worker had a deferred reviewable result.
@@ -796,11 +940,33 @@ defmodule SalixIM.TaskWorkerWatch do
         end
       end
     else
+      {:conv, r} when r == {:error, :not_found} or elem(r, 0) == :ok ->
+        unwatch(state)
+
+      {t, {:error, r}} when t in [:conv, :messages, :activity] ->
+        if standard_router_task?(state) and (t != :activity or not perm_err?(r)),
+          do: arm_stop(state, ref, spec, {:evidence_retry, evidence_attempts + 1}),
+          else: clear_stop_and_reconcile(state, ref)
+
       _changed ->
-        # The Task, the Worker or its activity moved on; re-observe from scratch.
-        worker = %{worker | stop: nil, stop_epoch: nil, attempts: 0}
-        %{state | workers: Map.put(state.workers, ref, worker)} |> do_reconcile()
+        clear_stop_and_reconcile(state, ref)
     end
+  end
+
+  defp arm_stop(s, ref, {ver, kind, issue}, mode) do
+    {w, tok, arg, cid} = {s.workers[ref], Proc.make_ref(), elem(mode, 1), s.conversation_id}
+    cancel_worker_stop(w)
+    {p, ms} = if elem(mode, 0) == :scheduled, do: mode, else: {mode, retry_backoff_ms(arg)}
+    if mode == {:evidence_retry, @max_attempts}, do: Logger.warning("watch #{cid}: retries")
+    t = arm_after({:task_worker_stopped_timeout, ref, ver, tok}, ms)
+    put_worker(s, ref, %{w | stop: {p, ver, kind, issue, t, tok}, attempts: 0})
+  end
+
+  defp clear_stop_and_reconcile(state, ref) do
+    w = state.workers[ref]
+    cancel_worker_stop(w)
+    w = %{w | stop: nil, stop_epoch: nil, attempts: 0}
+    put_worker(state, ref, Map.put(w, :stop_source_seq, nil)) |> do_reconcile()
   end
 
   defp decide_for_timeout(
@@ -871,8 +1037,81 @@ defmodule SalixIM.TaskWorkerWatch do
         end
 
       true ->
-        {decide(messages, ids, effective_kind, effective_issue, version), msg_tail}
+        case decide_stop(messages, ids, effective_kind, effective_issue, version) do
+          {:same_version_nudge, epoch, nudge} ->
+            ctx = {effective_kind, effective_issue, version, epoch, nudge, msg_tail}
+            resolve_same_version_nudge(state, conversation, worker, ids, ctx)
+
+          decision ->
+            {decision, msg_tail}
+        end
     end
+  end
+
+  defp resolve_same_version_nudge(state, conv, w, ids, {kind, issue, ver, epoch, nudge, tail}) do
+    {sseq, pid, aid, sid} = {w[:stop_source_seq], w.participant_id, w.agent_id, w.session_id}
+    {cid, owner, quiet, nseq} = {state.conversation_id, state.owner, ids.quiet_seq, nudge["seq"]}
+
+    with {:seq, true} <-
+           {:seq,
+            standard_router_task?(state) and is_integer(sseq) and is_integer(nseq) and
+              sseq >= nseq},
+         :ready <- nudge_grace_status(nudge),
+         {:ok, src_id} <- ConversationSourceIdentity.encode(cid, nudge["message_id"], pid, nil),
+         {:pg, {:ok, true}} <-
+           {:pg, AgentDelivery.external_shell_input_committed?(aid, sid, src_id)},
+         {:ok, fresh} <- ConversationActor.get_conversation(owner),
+         true <-
+           standard_router_conv?(fresh) and
+             fresh["task_worker_agent_id"] == state.worker_agent_id and
+             fresh["run_ended_seq"] == conv["run_ended_seq"] and
+             get_in(fresh, ["metadata", @quiet_key, pid]) == quiet and
+             fresh["created_by_agent_id"] == state.delegator_agent_id,
+         {:ok, %{"workers" => roster}} <- ConversationActor.task_worker_identities(owner),
+         %{"agent_id" => ^aid, "payload" => %{"session_id" => ^sid}} = m <-
+           Enum.find(roster, &(&1["participant_id"] == pid)),
+         true <- ConversationSource.receives_messages?(m),
+         {:act, {:ok, act}} <- {:act, SessionActivity.get(aid, sid)},
+         {:ok, ^kind, ^ver, ^issue} <- monitored(act),
+         ^sseq <- worker_source_seq(state, act, w),
+         {:ok, msgs} <- read_timeout_messages(state, fresh["run_ended_seq"]),
+         {:same_version_nudge, ^epoch, ^nudge} <- decide_stop(msgs, ids, kind, issue, ver) do
+      guard = %{
+        "expected_worker_agent_id" => state.worker_agent_id,
+        "expected_target_worker_agent_id" => aid,
+        "expected_worker_session_id" => sid,
+        "expected_run_ended_seq" => fresh["run_ended_seq"],
+        "expected_tail_seq" => fresh["message_tail_seq"],
+        "expected_membership_revision" => fresh["membership_revision"] || 0,
+        "target_participant_id" => pid,
+        "expected_quiet_seq" => quiet
+      }
+
+      {{:notify, epoch, {:guarded, @external_unconfirmed_reason, guard}}, tail_of(msgs)}
+    else
+      err -> nudge_err(err, tail)
+    end
+  end
+
+  defp nudge_err({:wait_grace, _} = wait, _tail), do: wait
+  defp nudge_err({:pg, {:ok, false}}, tail), do: {:none, tail}
+  defp nudge_err({:pg, {:error, :agent_delivery_not_configured}}, tail), do: {:none, tail}
+  defp nudge_err(r, tail) when r in [{:seq, false}, {:error, :invalid_id}], do: {:none, tail}
+  defp nudge_err({:error, :not_found}, _tail), do: :stale
+  defp nudge_err({:pg, {:error, _}}, _tail), do: :evidence_retry
+  defp nudge_err({:error, _}, _tail), do: :evidence_retry
+  defp nudge_err({:act, {:error, r}}, _), do: if(perm_err?(r), do: :stale, else: :evidence_retry)
+  defp nudge_err(_, _tail), do: :stale
+
+  defp nudge_grace_status(nudge) do
+    raw = nudge["created_at"]
+    ms = if is_binary(raw), do: iso_ms(raw), else: timestamp_ms(raw)
+    d = if is_integer(ms), do: grace_ms() - (now() - ms), else: 0
+    if d > 0 and d <= grace_ms(), do: {:wait_grace, d}, else: :ready
+  end
+
+  defp iso_ms(v) do
+    with {:ok, dt, _} <- DateTime.from_iso8601(v), do: DateTime.to_unix(dt, :millisecond)
   end
 
   defp decide_tracked_external_stop(
@@ -1113,7 +1352,11 @@ defmodule SalixIM.TaskWorkerWatch do
   # `:none`, `{:nudge, epoch, delegation_message_id}`, `{:notify, epoch, reason}` or
   # `{:review, epoch, result_seq, result_at_ms}` for the Task's recent
   # Messages, given the Worker's current stop (kind, issue, version).
-  def decide(messages, %{} = ids, kind, issue, version) when is_list(messages) do
+  def decide(m, %{} = ids, k, i, v) when is_list(m), do: mask_nudge(decide_stop(m, ids, k, i, v))
+  defp mask_nudge({:same_version_nudge, _, _}), do: :none
+  defp mask_nudge(decision), do: decision
+
+  defp decide_stop(messages, %{} = ids, kind, issue, version) when is_list(messages) do
     worker_pid = ids.worker_participant_id
     worker_agent = ids.worker_agent_id
     primary? = Map.get(ids, :primary?, true)
@@ -1235,6 +1478,13 @@ defmodule SalixIM.TaskWorkerWatch do
         |> Enum.all?(&quiet_wake?/1)
     end
 
+    same_version_nudge =
+      Enum.find(
+        Enum.reverse(messages),
+        &(seq.(&1) > epoch and nudge?.(&1) and for_this_worker?.(&1) and
+            nudged_version.(&1) == version)
+      )
+
     cond do
       # Nothing given, nothing published: the Worker owes no result.
       delegations == [] and not Enum.any?(messages, by_worker?) ->
@@ -1265,8 +1515,8 @@ defmodule SalixIM.TaskWorkerWatch do
 
       # The reminder answered this very stop: nothing new has happened, even
       # if a restarted actor is seeing the stop for the first time.
-      since.(&(nudge?.(&1) and for_this_worker?.(&1) and nudged_version.(&1) == version)) ->
-        :none
+      same_version_nudge != nil ->
+        {:same_version_nudge, epoch, same_version_nudge}
 
       since.(&(nudge?.(&1) and for_this_worker?.(&1))) ->
         {:notify, epoch, "stopped_after_reminder"}
@@ -1764,6 +2014,8 @@ defmodule SalixIM.TaskWorkerWatch do
   end
 
   defp act(state, ref, worker, {:notify, epoch, reason}, version, issue, activity, loop_result) do
+    {reason, guard} = unwrap_reason(reason)
+
     with delegator when is_binary(delegator) and delegator != "" <- state.delegator_agent_id,
          {:ok, participant} <- ConversationActor.get_agent_participant(state.owner, delegator) do
       key =
@@ -1784,7 +2036,8 @@ defmodule SalixIM.TaskWorkerWatch do
             "issue" => issue,
             "reason" => reason,
             "target_participant_id" => worker.participant_id
-          }
+          },
+          watch_guard: guard
         )
 
       if result == :ok and state.qq_card? do
@@ -1801,6 +2054,9 @@ defmodule SalixIM.TaskWorkerWatch do
         :error
     end
   end
+
+  defp unwrap_reason({:guarded, reason, guard}), do: {reason, guard}
+  defp unwrap_reason(reason), do: {reason, nil}
 
   @doc false
   # A watch Message into the Task of `ids` (`owner`, `group_id`,
@@ -1824,6 +2080,8 @@ defmodule SalixIM.TaskWorkerWatch do
       }
       |> maybe_put_reply_to(opts[:reply_to_message_id])
 
+    attrs = if g = opts[:watch_guard], do: Map.put(attrs, "watch_guard", g), else: attrs
+
     case append_system_message(state, participant_id, attrs) do
       {:ok, _message} ->
         CommaLog.log("task_worker_watch_message", %{
@@ -1835,6 +2093,13 @@ defmodule SalixIM.TaskWorkerWatch do
         })
 
         :ok
+
+      {:error, :stale_watch_state} ->
+        :stale
+
+      {:error, {:watch_guard_read_failed, r}} ->
+        Logger.warning("task worker watch #{state.conversation_id}: guard read: #{inspect(r)}")
+        :evidence_retry
 
       {:error, reason} ->
         Logger.warning(
@@ -1993,8 +2258,43 @@ defmodule SalixIM.TaskWorkerWatch do
       blocked_notify_tail(loop_state, :fail_only)
   end
 
+  def notify_content(@external_unconfirmed_reason, _activity, opts) do
+    loop_state = Keyword.get(opts, :loop_state)
+
+    "#{notify_subject(loop_state)} acknowledged the reminder on its external runtime, but no " <>
+      "progress or result is confirmed (#{@external_unconfirmed_reason}); do not assume a crash. " <>
+      "You are the Task creator and must decide: read the Task with " <>
+      "im_api.internal.read_conversation, then send it follow-up instructions with " <>
+      "im_api.internal.send_message, or report to the requester or reassign the work" <>
+      external_unconfirmed_tail(loop_state) <> " Do not wait_for it again."
+  end
+
   def notify_content(reason, activity, opts) do
     stopped_content(reason, Keyword.get(opts, :loop_state)) <> model_failure_note(activity)
+  end
+
+  defp external_unconfirmed_tail(loop_state) do
+    case loop_state do
+      :active ->
+        " for this run; keep the Task active so its Background Loop stays scheduled. Mark it " <>
+          "failed or cancelled with im_api.internal.update_conversation only to end the Loop for good."
+
+      :paused ->
+        ". Its Background Loop is paused, not ended; keep the Task active so it can resume. Mark " <>
+          "it failed or cancelled with im_api.internal.update_conversation only to end the Loop for good."
+
+      :failed ->
+        ". Its Background Loop failed and will not run on its own; send instructions to repair " <>
+          "it, or mark the Task failed or cancelled with im_api.internal.update_conversation to end it."
+
+      :pending ->
+        ". Its requested Background Loop is still pending (never created); send instructions to " <>
+          "finish setup, or mark the Task failed with im_api.internal.update_conversation to end it."
+
+      nil ->
+        ". If the Task shows progress, do not assign the work again. Mark it failed with " <>
+          "im_api.internal.update_conversation only if it cannot continue, or cancelled if asked to stop."
+    end
   end
 
   # A Worker reminded after its model requests failed and failing again is

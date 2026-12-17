@@ -27,11 +27,6 @@ pub struct LegacyLaunchPaths {
   dir : String
 }
 
-///| The Electron app's userData of `channel` on `os` (`electron_user_data_dir`).
-pub fn legacy_launch_paths(os : DesktopOs, env : (String) -> Option[String], channel : comma_protocol::CommaChannel) -> LegacyLaunchPaths {
-  LegacyLaunchPaths::{ dir: electron_user_data_dir(os, env, channel) }
-}
-
 ///| The Electron app's userData at `dir` (tests, or a directory already known).
 pub fn legacy_launch_paths_at(dir : String) -> LegacyLaunchPaths {
   LegacyLaunchPaths::{ dir: dir }

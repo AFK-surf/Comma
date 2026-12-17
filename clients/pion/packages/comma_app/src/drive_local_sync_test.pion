@@ -399,3 +399,32 @@ test "the station alone held (its connection files in the way) leaves Drive's no
   debug_assert(dn_count(t, msg("drive_node_retry")) == 1, "one Try again: " + dn_count(t, msg("drive_node_retry")).to_string())
   debug_assert(dg_drawn(t, msg("drive_node_reason_timeout")) is Some(_), "why")
 }
+
+test "drive sync folders dialog says the free space the host read on this device, and none where none was read" {
+  let (m, _, t) = drive_local_setup(sync_on=false)
+  let said = fn(free : Int64) {
+    let loc = comma_app_state::DriveLocalState::{ ..m.ui.drive_local.get(), local_free_bytes: free }
+    let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+    t.run_for(200.0)
+  }
+  said(5368709120L)
+  t.click(view::Role::Button, label=msg("drive_sync_off"))
+  t.run_for(400.0)
+  t.click(view::Role::Switch, label=msg("drive_sync_panel_title"))
+  t.run_for(400.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_pick_title")) is Some(_), "the picker is open")
+  let est = space_total_bytes(m.files.get(), "s-smoke") + space_total_bytes(m.files.get(), "s-docs")
+  let size = comma_app_state::drive_size_label(est)
+  let with_free = msg("drive_sync_pick_estimate", args=[("size", size), ("free", "5 GB")])
+  debug_assert(dg_drawn(t, with_free) is Some(_), "the host's reading: " + with_free)
+  // (a full disk: 0 B said, not taken for none)
+  said(0L)
+  let full = msg("drive_sync_pick_estimate", args=[("size", size), ("free", comma_app_state::drive_size_label(0L))])
+  debug_assert(dg_drawn(t, full) is Some(_), "a full disk: " + full)
+  said(-1L)
+  let only = msg("drive_sync_pick_estimate_only", args=[("size", size)])
+  debug_assert(dg_drawn(t, only) is Some(_), "none read: only the estimate: " + only)
+  for d in t.drawn() {
+    debug_assert(!d.words.contains(msg("drive_sync_pick_estimate", args=[("size", size), ("free", "")])), "no free space said: " + d.words)
+  }
+}

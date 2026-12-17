@@ -203,4 +203,9 @@ test "release: an inheriting program's report says the data folder it is packed 
   let settings = "MBUI_APP_ID=surf.comma.desktop.staging\r\nMBUI_DATA_DIR=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\r\n"
   debug_assert(packed_identity_report(settings) == "app_id=surf.comma.desktop.staging\ndata_dir=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\n", "the report says the data folder")
   debug_assert(packed_setting_of(settings, "MBUI_DATA_DIR") == "%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host", "one setting read")
+  // (Invar's strict mode, by its name or its old one; none said where it is not packed)
+  let dir = "data_dir=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\n"
+  debug_assert(packed_identity_report(settings + "INVAR_DATA_DIR_ONLY=1\r\n") == "app_id=surf.comma.desktop.staging\n" + dir + "data_dir_only=1\n", "INVAR_DATA_DIR_ONLY")
+  debug_assert(packed_identity_report(settings + "MBUI_DATA_DIR_ONLY=1\r\n").ends_with(dir + "data_dir_only=1\n"), "MBUI_DATA_DIR_ONLY")
+  debug_assert(!packed_identity_report(settings).contains("data_dir_only"), "not packed: none")
 }

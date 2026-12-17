@@ -46,11 +46,6 @@ import "updater"
 import "view"
 
 ///|
-/// The global shortcut that brings Comma's window to the front: the Electron app's default, Alt and the comma key (⌥, on
-/// the Mac; native-bridge `defaultOpenCommaShortcut`, open-comma-shortcut.ts `shortcutAccelerator`).
-pub let open_comma_hotkey : String = "Alt+,"
-
-///|
 /// Automatic update check cadence (`app-updates.ts`): immediate check on startup, then every 1 hour;
 /// failed checks retry after 5s and 30s before returning to the 1-hour interval.
 pub let update_every_ms : Int64 = 60L * 60L * 1000L
@@ -415,7 +410,8 @@ fn tray_head(mac : Bool, product : String, right : String, tooltip : String) -> 
 /// Comma's global shortcut, shown on its row while the system holds it for Comma (status-tray.ts `shortcut(openCommaAccelerator)`;
 /// "" none). `shortcuts`: the app's shortcuts with this device's changes (`AppModel::shortcut_table`), shown on the
 /// menu bar's commands as application-menu.ts shows them (a chord as the item's keys, a sequence after its title).
-pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, quick_cua~ : Option[String] = None, open_keys~ : String = "", shortcuts~ : Array[(comma_app_state::Shortcut, comma_app_state::Binding)] = [], windows~ : Bool = false, product~ : String = "Comma", enabled~ : Array[String] = []) -> String {
+/// `checked`: the sidebars' commands ticked (application-menu.ts's checkboxes, `app_menu_checked`), the rest unticked.
+pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, quick_cua~ : Option[String] = None, open_keys~ : String = "", shortcuts~ : Array[(comma_app_state::Shortcut, comma_app_state::Binding)] = [], windows~ : Bool = false, product~ : String = "Comma", enabled~ : Array[String] = [], checked~ : Array[String] = []) -> String {
   let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
   // (an application menu command (`app_menu_action`): greyed while it cannot be done now, as `enabled` says)
   let command = fn(title : String, id : String) {
@@ -427,11 +423,12 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
   let shortcut = fn(label : String, s : comma_app_state::Shortcut) {
     let b = comma_app_state::binding_in(shortcuts, s)
     let title = match b {
-      comma_app_state::Binding::Sequence(_, _) => app_menu_words(label) + "    " + comma_app_state::binding_caps(b, comma_app_state::Platform::MacOS).join(" → ")
+      comma_app_state::Binding::Sequence(_, _, _) => app_menu_words(label) + "    " + comma_app_state::binding_caps(b, comma_app_state::Platform::MacOS).join(" → ")
       _ => app_menu_words(label)
     }
     let keys = menu_keys(b)
-    "{\"title\":" + quoted(title) + ",\"action\":" + quoted(app_menu_action(s.slug())) + (if keys == "" { "" } else { ",\"keys\":" + quoted(keys) }) + (if enabled.contains(s.slug()) { "" } else { ",\"enabled\":false" }) + "}"
+    let tick = if s == comma_app_state::Shortcut::ToggleLeftSidebar || s == comma_app_state::Shortcut::ToggleRightSidebar { ",\"checked\":" + checked.contains(s.slug()).to_string() } else { "" }
+    "{\"title\":" + quoted(title) + ",\"action\":" + quoted(app_menu_action(s.slug())) + (if keys == "" { "" } else { ",\"keys\":" + quoted(keys) }) + (if enabled.contains(s.slug()) { "" } else { ",\"enabled\":false" }) + tick + "}"
   }
   let role = fn(title : String, r : String) { "{\"title\":" + quoted(title) + ",\"role\":" + quoted(r) + "}" }
   let sep = "{\"separator\":true}"
@@ -625,6 +622,20 @@ pub fn accel_menu_keys(accel : String, mac : Bool) -> String {
     )
   }
   out.join("+")
+}
+
+///|
+/// The menu bar's commands ticked now (useAppShortcutListener's `checked`): Show Left Sidebar while the left sidebar
+/// is open, Show Right Sidebar while the Chat Sidebar is.
+pub fn app_menu_checked(m : comma_app_state::AppModel) -> Array[String] {
+  let out : Array[String] = []
+  if m.left_rail_open.get() {
+    out.push(comma_app_state::Shortcut::ToggleLeftSidebar.slug())
+  }
+  if m.right_sidebar_open.get() {
+    out.push(comma_app_state::Shortcut::ToggleRightSidebar.slug())
+  }
+  out
 }
 
 ///|
@@ -1154,22 +1165,6 @@ fn Shell::document_window_tree(self : Shell, root : view::View, what : String) -
 }
 
 ///|
-/// TEMPORARY, to come off with the Invar upgrade that takes the notification's words out of its log: whether the
-/// Router's messages are shown as system notifications on `os`. Not on Linux yet: Invar at the pinned rev (03889414)
-/// writes each notification's title and body to standard output (`linux_life.h`: `NOTICE <tag>\t<title>\t<body>`),
-/// which a desktop session launching the app from its `.desktop` entry keeps in the user's journal, so every reply's
-/// words would be kept on disk. Invar takes the words out of that line (its contents only in a scripted run); the PR
-/// that pins the Invar rev with that change removes this, and the Linux case of its test with it. Windows (a GUI
-/// program has no standard output unless started from a console or redirected) and macOS (launchd points it at
-/// /dev/null for an app started from Finder or the Dock) show them now.
-pub fn router_notices_on(os : DesktopOs) -> Bool {
-  match os {
-    DesktopOs::Linux => false
-    DesktopOs::MacOS | DesktopOs::Windows => true
-  }
-}
-
-///|
 /// A task request's notification (message-notifications.ts `showTaskRequests`, `formatTaskRequestNotice`): tagged by
 /// the request (`comma:task-request:<id>`), titled "<name> sent you a request" (an unknown person where no name or
 /// email came), its words, opening the request in the Inbox.
@@ -1185,13 +1180,13 @@ pub fn request_notice_of(a : comma_app_state::RequestArrival) -> comma_app_state
 
 ///|
 /// What the host does with requests that arrived: a banner each, in order, unless Comma is in front, the System
-/// notifications switch (asked now: it may have changed since they arrived) or the system holds them back (refused,
-/// `router_notices_on`); and whether Comma sounds `request` once, which it does where Request sound is on, with the
+/// notifications switch (asked now: it may have changed since they arrived) or the system holds them back (refused);
+/// and whether Comma sounds `request` once, which it does where Request sound is on, with the
 /// banners or by itself (TaskRequestInbox.tsx `handledByDesktopNotification`: the in-app sound gives way to the
-/// banner's). Each banner still sounds as the system has it: Invar gives no per-banner sound or silence yet.
-pub fn request_banner_plan(arrivals : Array[comma_app_state::RequestArrival], allowed~ : Bool, front~ : Bool, refused~ : Bool, sound~ : Bool, os~ : DesktopOs) -> (Array[comma_app_state::RouterNotice], Bool) {
+/// banner's). Each banner is asked silent of the system (`hostapi::notice_show`'s `silent`): the sound is Comma's own.
+pub fn request_banner_plan(arrivals : Array[comma_app_state::RequestArrival], allowed~ : Bool, front~ : Bool, refused~ : Bool, sound~ : Bool) -> (Array[comma_app_state::RouterNotice], Bool) {
   let out : Array[comma_app_state::RouterNotice] = []
-  if allowed && !front && !refused && router_notices_on(os) {
+  if allowed && !front && !refused {
     for a in arrivals {
       out.push(request_notice_of(a))
     }
@@ -1202,17 +1197,17 @@ pub fn request_banner_plan(arrivals : Array[comma_app_state::RequestArrival], al
 ///|
 /// `request_banner_plan` with the System notifications switch and Request sound as `m` has them when the host carries
 /// the arrivals out, not as they were when they arrived.
-pub fn request_delivery(arrivals : Array[comma_app_state::RequestArrival], m : comma_app_state::AppModel, front~ : Bool, refused~ : Bool, os~ : DesktopOs) -> (Array[comma_app_state::RouterNotice], Bool) {
+pub fn request_delivery(arrivals : Array[comma_app_state::RequestArrival], m : comma_app_state::AppModel, front~ : Bool, refused~ : Bool) -> (Array[comma_app_state::RouterNotice], Bool) {
   let sound = signals::untracked(fn() { m.pref_on("requestSound", true) })
-  request_banner_plan(arrivals, allowed=m.notices_allowed(false), front~, refused~, sound~, os~)
+  request_banner_plan(arrivals, allowed=m.notices_allowed(false), front~, refused~, sound~)
 }
 
 ///|
 /// The banners the host shows for one read's Router messages (message-notifications.ts `show`): none while Comma is
-/// in front or the Notifications settings or the system hold them back (`router_notices_on`); else each in order,
+/// in front or the Notifications settings hold them back; else each in order,
 /// the first sounding where Notification sound is on.
-pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : Bool, front~ : Bool, sound~ : Bool, os~ : DesktopOs) -> Array[(comma_app_state::RouterNotice, Bool)] {
-  if !allowed || front || !router_notices_on(os) {
+pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : Bool, front~ : Bool, sound~ : Bool) -> Array[(comma_app_state::RouterNotice, Bool)] {
+  if !allowed || front {
     return []
   }
   comma_app_state::router_banners(ns, sound)
@@ -1268,8 +1263,9 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   }
   // (the menu's Tasks and the desk's items as they change; what keeps the computer awake)
   root.reacts(fn() { tray_tasks(m.tasks.get()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
-  // (File's and Help's commands greyed or not as their owners say: the recorder, Drive, the Chat Sidebar)
-  root.reacts(fn() { app_menu_enabled(m) }, fn(_e : Array[String]) { self.say_menus() }, at_start=false)
+  // (File's and Help's commands greyed or not as their owners say: the recorder, Drive, the Chat Sidebar; the sidebars'
+  // ticked as they open and close)
+  root.reacts(fn() { (app_menu_enabled(m), app_menu_checked(m)) }, fn(_e : (Array[String], Array[String])) { self.say_menus() }, at_start=false)
   match self.desk {
     Some(d) => {
       // (the icon as this device keeps it: read by the desk, or back to its default by a reset)
@@ -1301,6 +1297,9 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
         d.set_show_in_notch(x.3)
         d.set_show_computer_use_in_notch(x.4)
       }, at_start=false)
+      // (the Notch's width kept where no Notch helper runs too (the Notch's own follower keeps it only beside its host):
+      // on its own, so a width changed asks nothing again of the keep-awake guard, the Notch or AirDrop)
+      root.reacts(fn() { comma_app_state::notch_side_width_of(m.pref("notchSideWidth", "")) }, fn(w : Int) { d.set_notch_side_width(w) }, at_start=false)
       root.reacts(fn() { m.pref("openLoginItemsSettings", "") }, fn(v : String) {
         if v != "" {
           let _ = d.open_login_items_settings()
@@ -1348,7 +1347,7 @@ fn Shell::say_menus(self : Shell) -> Unit {
   let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.tasks.get() })) } else { [] }
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
   let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
-  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, quick_cua=self.cua_row(), open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }))
+  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, quick_cua=self.cua_row(), open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }), checked=signals::untracked(fn() { app_menu_checked(m) }))
   if json != self.menus_said {
     self.menus_said = json
     hostapi::menu_setup(json)
@@ -1575,24 +1574,25 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
       _ => ()
     }
     // (the Router's messages one read brought, each its own banner while the person is away; Comma's own sound with the
-    // first while Notification sound is on: message-notifications.ts `show`, `playSound`)
+    // first while Notification sound is on: message-notifications.ts `show`, `playSound`. The banners themselves silent
+    // (`silent: !playSound`, its sound Comma's own `notification.wav`, played here), so the system's never plays)
     comma_app_state::Effect::NotifyRouter(ns) => {
       let sound = signals::untracked(fn() { m.pref_on("notificationSound", true) })
-      for b in router_banner_plan(ns, allowed=m.notices_allowed(true), front=ui::app_focused(), sound~, os=desktop_os()) {
+      for b in router_banner_plan(ns, allowed=m.notices_allowed(true), front=ui::app_focused(), sound~) {
         let n = b.0
-        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens)
+        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens, silent=true)
         self.delivered.delivered(n.tag, true)
         if b.1 {
           self.play("notification")
         }
       }
     }
-    // (task requests that arrived: a banner each while Comma is away and the settings and the system let it, the request
-    // sound once; message-notifications.ts `showTaskRequests`)
+    // (task requests that arrived: a banner each while Comma is away and the settings and the system let it, silent, the
+    // request sound once, Comma's own; message-notifications.ts `showTaskRequests`)
     comma_app_state::Effect::RequestsArrived(arrivals) => {
-      let (banners, sounds) = request_delivery(arrivals, m, front=ui::app_focused(), refused=hostapi::notice_permission() == "denied", os=desktop_os())
+      let (banners, sounds) = request_delivery(arrivals, m, front=ui::app_focused(), refused=hostapi::notice_permission() == "denied")
       for n in banners {
-        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens)
+        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens, silent=true)
         self.delivered.delivered(n.tag, false)
       }
       if sounds {
@@ -1881,6 +1881,7 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
       true
     }
     comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => comma_host::mount_html_preview(slot, id, bytes)
+    comma_app::WebSlot::DynamicUiSlot(ui) => comma_host::mount_dynamic_ui(slot, ui)
     comma_app::WebSlot::MiniAppSlot(id) => self.mini.mount(slot, id)
   }
 }

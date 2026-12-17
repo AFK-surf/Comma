@@ -430,21 +430,6 @@ fn sessions_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
   }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=title)
 }
 
-///|
-/// A page of the bar's menu, or People, in `parent`: its title, and `items` (glyph, name, value) as one grouped list.
-pub fn list_page(parent : view::View, title : () -> String, items : () -> Array[(comma_icons::Icon, String, String)]) -> Unit {
-  let _ = page_shell(parent, title, fn(body : view::View) {
-    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
-    let all = signals::untracked(items)
-    let _ = section(body, "", fn(g : view::View) {
-      for e in all {
-        let (icon, name, value) = e
-        let _ = row(g, icon, name, value=fn() { value }, trail=Trail::Nothing)
-      }
-    })
-  }, label=title())
-}
-
 fn mobile_team_role(role : String) -> String {
   match role {
     "owner" => comma_app::msg("team_settings_role_owner")

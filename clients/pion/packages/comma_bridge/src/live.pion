@@ -37,8 +37,9 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
   if self.workspace_seen == "" {
     return
   }
-  // (the floating Router opened on another page first: its chat opened then, as Home would)
-  if place != "home" && !self.home_opened && self.model.router_chat_shown() {
+  // (the floating Router opened on another page first, or Add device asked the Router for help: its chat opened then,
+  // as Home would)
+  if place != "home" && !self.home_opened && (self.model.router_chat_shown() || self.model.router_ask_pending()) {
     self.home_opened = true
     send(comma_core::CoreCmd::OpenHomeChat)
   }
@@ -129,12 +130,14 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   // composer as it fails: the core sends none of them)
   if v.status != self.home_status_seen {
     self.home_status_seen = v.status
+    // (the words the core kept for it reach the model before it hears the chat is ready: what waited for it (Add
+    // device's ask for the Router) adds to them, never over them)
+    if v.status == "ready" && signals::untracked(fn() { self.model.draft_for("home") }) == "" {
+      self.fed(comma_app_state::MoreFeed::Drafts(self.drafts_from_core()))
+    }
     self.model_do(comma_app_state::AppAction::HomeChatSaid(home_resolution_said(v.status, v.error)))
     if v.status == "ready" {
       self.home_waiting.clear()
-      if signals::untracked(fn() { self.model.draft_for("home") }) == "" {
-        self.fed(comma_app_state::MoreFeed::Drafts(self.drafts_from_core()))
-      }
     } else if v.status == "failed" && self.home_waiting.length() > 0 {
       let words = self.home_waiting.join("\n\n")
       self.home_waiting.clear()
@@ -211,7 +214,7 @@ fn Bridge::inbox_from_core(self : Bridge) -> Unit {
       None => ()
     }
   }
-  let feed = comma_app_state::InboxFeed::{ rows, unread, has_more: v.has_more, loading_more: v.loading_more, more_error: v.more_error.unwrap_or("") }
+  let feed = comma_app_state::InboxFeed::{ rows, unread, has_more: v.has_more, loading_more: v.loading_more, more_error: v.more_error.unwrap_or(""), source: v.source, synced_at: v.read_at }
   let same = match self.inbox_seen {
     Some(f) => f == feed
     None => false
@@ -395,7 +398,15 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
           refs.set(id, CardRef::UiRef)
           [comma_app_state::Part::Card(card)]
         }
-        None => [comma_app_state::Part::Markdown(ui_summary(d))]
+        // (any other the page runs, in the host's web view, if this client's runtime shows its version (level.ts)
+        // and an account is signed in to keep its state (DynamicUiWidget.tsx: no user, its summary))
+        None =>
+          if comma_protocol::shows_dynamic_ui_version(d.version) && core.user_id() != "" {
+            refs.set(id, CardRef::UiRef)
+            [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(self.ui_widget(id, d, v, if physical_equal(refs, self.home_refs) { "home" } else { conv })))]
+          } else {
+            [comma_app_state::Part::Markdown(ui_summary(d))]
+          }
       }
       // (failed: its summary, and the notice with Retry under it (DynamicUiWidget.tsx `WidgetFailureNotice`), never
       // the summary alone as if it were still coming; both in one message, its own or one made for them)
@@ -408,7 +419,81 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
     attach_all(msgs, d.message_id, parts)
   }
   self.attach_requests(msgs, group, conv, cards, refs)
+  self.ui_saved_from_core()
   msgs
+}
+
+// A generated UI the host runs (DynamicUiWidget.tsx): its state kept under `["comma-ui:1", apiBaseUrl, userId,
+// workspaceId, contentId]`, a key remembered so what it saves reaches the model (`ui_saved_from_core`).
+fn Bridge::ui_widget(self : Bridge, id : String, d : comma_protocol::DynamicUiBlock, v : json::Json, thread : String) -> comma_app_state::UiWidget {
+  let core = self.ports.core
+  let parts : Array[json::Json] = []
+  for p in ["comma-ui:1", core.config().api_base_url, core.user_id(), core.current_workspace().unwrap_or(""), d.content_id] {
+    parts.push(json::Json::Str(p))
+  }
+  let key = comma_protocol::encode(json::Json::Array(parts))
+  self.ui_scope()
+  // (the keys shown last go last: one still shown is never let go for the 257th)
+  let mut at = -1
+  for i, k in self.ui_keys {
+    if k == key {
+      at = i
+    }
+  }
+  if at >= 0 {
+    let _ = self.ui_keys.remove(at)
+  } else {
+    self.ui_keys_ver = self.ui_keys_ver + 1
+  }
+  self.ui_keys.push(key)
+  if self.ui_keys.length() > UI_KEYS_MAX {
+    let _ = self.ui_keys.remove(0)
+  }
+  comma_app_state::UiWidget::{
+    id,
+    message_id: d.message_id,
+    thread,
+    title: d.title.unwrap_or(""),
+    summary: d.summary,
+    content_id: d.content_id,
+    state_key: key,
+    payload_json: comma_protocol::encode(v),
+    origin_task_id: d.origin_task_id,
+  }
+}
+
+// (the generated UI shown keep at most this many keys' saves in the model)
+let UI_KEYS_MAX : Int = 256
+
+// Another account or workspace: the keys and saves of the one before let go.
+fn Bridge::ui_scope(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let now = core.user_id() + "\n" + core.current_workspace().unwrap_or("")
+  if now != self.ui_scope_seen {
+    self.ui_scope_seen = now
+    self.ui_keys.clear()
+    self.ui_keys_ver = self.ui_keys_ver + 1
+  }
+}
+
+// What the core keeps for the generated UI shown, to the model as it changes (none once signed out or moved on).
+fn Bridge::ui_saved_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  self.ui_scope()
+  let ver = (core.dynamic_ui_state_ver(), self.ui_keys_ver)
+  if ver == self.ui_ver_seen {
+    return
+  }
+  self.ui_ver_seen = ver
+  let saved : Array[(String, String, String)] = []
+  for k in self.ui_keys {
+    let (state, cards) = core.dynamic_ui_state(k)
+    saved.push((k, state.unwrap_or(""), cards.unwrap_or("")))
+  }
+  if saved != self.ui_saved_seen {
+    self.ui_saved_seen = saved
+    self.model_do(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSavedLoaded(saved)))
+  }
 }
 
 fn ui_summary(d : comma_protocol::DynamicUiBlock) -> String {

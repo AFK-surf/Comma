@@ -107,8 +107,11 @@ test("Station exchanges the shared v1 envelopes with the daemon", unix, async (t
     socket.write(line(reply));
     assert.deepEqual(await pending, reply);
   }
-  assert.deepEqual(await f.call("close", rpc.close), rpc.ack);
-  assert.deepEqual((await f.next()).message, wire.stop);
+  const closing = f.call("close", rpc.close);
+  const stopReq = await f.next();
+  assert.deepEqual(stopReq.message, wire.stop);
+  stopReq.socket.write(line(wire.stop_ack));
+  assert.deepEqual(await closing, rpc.ack);
 });
 
 test("a daemon startup defect releases the socket for another open", unix, async (t) => {
@@ -154,7 +157,11 @@ test("live control keeps one socket and matches split, joined and out-of-order r
   socket.write(line(posted));
   assert.deepEqual(await action, posted);
   const closed = once(socket, "close");
-  assert.deepEqual(await f.call("close"), ack);
+  const closing = f.call("close");
+  const stopReq = await f.next();
+  assert.equal(stopReq.message.op, "stop");
+  stopReq.socket.write(line({ ...ack, id: stopReq.message.id }));
+  assert.deepEqual(await closing, ack);
   await closed;
   assert.equal(f.seen.at(-1)?.op, "stop");
   assert.deepEqual(f.agents, ["s1", "end:s1"]);
@@ -273,6 +280,9 @@ test("live control rejects invalid requests and unsupported hosts before daemon 
   const live = makeLiveControl(deps);
   for (const fields of [
     { op: "invalid" }, { session_id: " " }, { max_width: "1200" }, { crop: "window" }, { watchdog_ms: 0 },
+    { ax_mode: "" }, { ax_mode: "full" }, { ax_mode: 1 }, { ax_mode: null },
+    { op: "frame_req", ax_base_seq: -1 }, { op: "frame_req", ax_base_seq: 1.5 }, { op: "frame_req", ax_base_seq: "1" },
+    { op: "act", action_id: "a1", action: click.action, ax_base_seq: -1 }, { op: "act", action_id: "a1", action: click.action, ax_base_seq: null },
     { op: "act", action: click.action }, { op: "act", action_id: "a1", action: { type: " " } },
   ]) {
     const reply = await Effect.runPromise(live.call({ session_id: "s1", op: "open", ...fields }));
@@ -280,6 +290,43 @@ test("live control rejects invalid requests and unsupported hosts before daemon 
   }
   const unsupported = makeLiveControl({ ...deps, macOS: false });
   assert.equal((await Effect.runPromise(unsupported.call({ op: "open", session_id: "s1" }))).code, "unsupported_platform");
+});
+
+test("live control validates and forwards ax_mode on open and ax_base_seq on frame_req and act", unix, async (t) => {
+  for (const ax_mode of ["off", "snapshot", "delta"] as const) {
+    const f = await fixture(t);
+    const opening = f.call("open", { ax_mode });
+    const { socket, message } = await f.next();
+    assert.deepEqual(message.options, { max_width: 1280, crop: "active_window", watchdog_ms: 5000, ax_mode });
+    const openAck = {
+      ok: true, type: "ack", session_id: "s1", watchdog_ms: 5000, ax_mode,
+      device_context: { frontmost_app: "Example", running_apps: ["Example", "Notes"], display_count: 1 },
+    };
+    socket.write(line(openAck));
+    assert.deepEqual(await opening, openAck);
+
+    for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "2", null, true]) {
+      assert.equal((await f.call("frame_req", { ax_base_seq: bad })).code, "invalid_params");
+      assert.equal((await f.call("act", { ...click, ax_base_seq: bad })).code, "invalid_params");
+    }
+
+    const frame = f.call("frame_req", { ax_base_seq: 0 });
+    const { message: fReq } = await f.next();
+    assert.deepEqual(fReq, { id: fReq.id, op: "frame_req", ax_base_seq: 0 });
+    const axFull = { v: 1, mode: "full", base_seq: null, upsert: [{ id: 1, role: "button", rect_pt: { x: 10, y: 20, width: 80, height: 24 }, enabled: true, focused: false, label: "Save" }], remove: [], truncated: false };
+    const fReply = { id: fReq.id, ok: true, type: "frame", frame_seq: 1, jpeg_base64: "YWJj", ax: axFull };
+    socket.write(line(fReply));
+    assert.deepEqual(await frame, fReply);
+
+    const action = f.call("act", { ...click, return_frame_after_ms: 80, ax_base_seq: 1 });
+    const { message: aReq } = await f.next();
+    assert.deepEqual(aReq, { id: aReq.id, op: "act", ...click, return_frame_after_ms: 80, ax_base_seq: 1 });
+    const axDelta = { v: 1, mode: "delta", base_seq: 1, upsert: [], remove: [1], truncated: false };
+    const aReply = { ...unknown, id: aReq.id, outcome: "posted", reason: null, next_frame: { frame_seq: 2, jpeg_base64: "YWJj", ax: axDelta } };
+    socket.write(line(aReply));
+    assert.deepEqual(await action, aReply);
+    f.live.closeAll();
+  }
 });
 
 test("the connector shares daemon authentication and drops live control on replacement and scope downgrade", { skip: process.platform !== "darwin" }, async (t) => {
@@ -304,4 +351,128 @@ test("the connector shares daemon authentication and drops live control on repla
   }
   assert.equal(c.metadata().capabilities?.live_control_tool, false);
   session.close();
+});
+
+test("close fails closed on missing stop ack after 500 ms and releases the socket for a new open", unix, async (t) => {
+  const f = await fixture(t);
+  const { socket } = await f.open();
+  const closed = once(socket, "close");
+  const closing = f.call("close");
+  const stopReq = await f.next();
+  assert.equal(stopReq.message.op, "stop");
+  await f.advance(500);
+  const reply = await closing;
+  assert.equal(reply.type, "error");
+  assert.equal(reply.code, "transport_error");
+  await closed;
+  await f.open();
+});
+
+test("close fails closed when unopened and is idempotent only after confirmed close", unix, async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.call("close")).code, "transport_error");
+  assert.equal(f.seen.length, 0);
+  const { socket } = await f.open();
+  const closing = f.call("close");
+  const stopReq = await f.next();
+  stopReq.socket.write(line({ ...ack, id: stopReq.message.id }));
+  assert.deepEqual(await closing, ack);
+  socket.destroy();
+  assert.deepEqual(await f.call("close"), ack);
+});
+
+test("close refuses fake ack on pending handshake, prior EOF/takeover, and repeated close after timeout", unix, async (t) => {
+  // (a) Handshake still pending -> close fails closed and releases socket/occupied.
+  const f1 = await fixture(t);
+  const opening = f1.call("open");
+  const { socket: s1 } = await f1.next();
+  const closed1 = once(s1, "close");
+  const preAckClose = await f1.call("close");
+  assert.equal(preAckClose.type, "error");
+  assert.equal(preAckClose.code, "transport_error");
+  await closed1;
+  assert.equal((await opening).type, "error");
+  await f1.open();
+
+  // (b1) Prior EOF before close -> close(same session_id) returns transport_error.
+  const f2 = await fixture(t);
+  const { socket: s2 } = await f2.open();
+  const closed2 = once(s2, "close");
+  s2.destroy();
+  await closed2;
+  const afterEof = await f2.call("close");
+  assert.equal(afterEof.type, "error");
+  assert.equal(afterEof.code, "transport_error");
+
+  // (b2) Prior watchHold before close -> close(same session_id) returns transport_error.
+  const f3 = await fixture(t);
+  const { socket: s3 } = await f3.open();
+  const closed3 = once(s3, "close");
+  f3.hold();
+  await closed3;
+  const afterHold = await f3.call("close");
+  assert.equal(afterHold.type, "error");
+  assert.equal(afterHold.code, "transport_error");
+
+  // (c) Repeat close after 500 ms stop timeout still returns transport_error.
+  const f4 = await fixture(t);
+  const { socket: s4 } = await f4.open();
+  const closed4 = once(s4, "close");
+  const c4 = f4.call("close");
+  await f4.next();
+  await f4.advance(500);
+  assert.equal((await c4).code, "transport_error");
+  await closed4;
+  assert.equal((await f4.call("close")).code, "transport_error");
+});
+
+test("in-flight close fences concurrent open, duplicate close, wrong-id replies, and waits full 500 ms", unix, async (t) => {
+  const f = await fixture(t);
+  const { socket } = await f.open();
+  let settled = false;
+  const closing = f.call("close").then((r) => { settled = true; return r; });
+  const stopReq = await f.next();
+  assert.equal(stopReq.message.op, "stop");
+
+  // Wrong-id ack must not unlock close.
+  socket.write(line({ ...ack, id: "wrong-id" }));
+  await f.advance(499);
+  assert.equal(settled, false);
+
+  // Concurrent open (same session_id) is rejected with lease_lost; concurrent close returns transport_error without a second stop.
+  assert.equal((await f.call("open")).code, "lease_lost");
+  assert.equal((await f.call("close")).code, "transport_error");
+  assert.equal(f.seen.filter((m) => m.op === "stop").length, 1);
+
+  // Real stop ack completes close and allows idempotent follow-up close.
+  socket.write(line({ ...ack, id: stopReq.message.id }));
+  assert.deepEqual(await closing, ack);
+  assert.deepEqual(await f.call("close"), ack);
+});
+
+test("close stays fail-closed across cache eviction and connector recreation", unix, async (t) => {
+  const f = await fixture(t);
+  const { socket } = await f.open({ session_id: "A" });
+  const closed = once(socket, "close");
+  const cA = f.call("close", { session_id: "A" });
+  await f.next();
+  await f.advance(500);
+  assert.equal((await cA).code, "transport_error");
+  await closed;
+
+  // 65 subsequent rejected opens for other session IDs never evict A into a fake ack.
+  for (let i = 0; i < 65; i++) {
+    const id = `other-${i}`;
+    const opening = f.call("open", { session_id: id });
+    const req = await f.next();
+    req.socket.write(line({ ok: false, type: "error", code: "lease_lost", message: "busy" }));
+    assert.equal((await opening).code, "lease_lost");
+  }
+  assert.equal((await f.call("close", { session_id: "A" })).code, "transport_error");
+
+  // A recreated connector instance on the same socket also fails closed on close(A).
+  const fresh = makeLiveControl(f.deps);
+  t.after(fresh.closeAll);
+  const reply = await Effect.runPromise(fresh.call({ op: "close", session_id: "A" }));
+  assert.equal(reply.code, "transport_error");
 });

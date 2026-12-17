@@ -11,10 +11,16 @@ import {
 } from "@comma/ui/components/icons";
 import { SegmentedIndicator, useSegmentedIndicator } from "@comma/ui/components/Button";
 import { cx } from "@comma/ui/components/utils";
-import { registerToastObstructionTarget } from "@comma/ui/components/toast";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { uiClock } from "@comma/ui/clock";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { ShellIconButtonControl } from "../ShellIconButton";
 import { panelTabButton } from "../panelTabButton";
 import { DriveFileName } from "./DriveFileName";
@@ -23,12 +29,9 @@ import { driveFileTypeLabel, type DriveTransfer } from "./driveStore";
 type DriveTransferDirection = DriveTransfer["direction"];
 
 /**
- * The panel shares the bottom-right corner with the toast stack and moves in
- * the same direction, but on a quicker clock: it is a toggled surface, opened
- * many times a session, so it runs shorter than a toast's one-off arrival. A
- * strong ease-out both ways, with an exit that finishes sooner than the entry
- * did. The exit stays ease-out because the close click is the moment the user
- * watches most closely; an ease-in would hold the box still through that beat.
+ * Anchored below the toolbar's Transfer button: drops in from slightly above on
+ * open and lifts back toward the button on close. A strong ease-out both ways,
+ * with an exit that finishes sooner than the entry did.
  */
 const panelMotion = [
   "translate-y-0 opacity-100 transition-[opacity,translate,visibility]",
@@ -36,7 +39,7 @@ const panelMotion = [
   // Closed keeps the box mounted through its exit, then `visibility` flips at
   // the end of the transition so the panel really leaves the a11y tree.
   "data-[open=false]:pointer-events-none data-[open=false]:invisible",
-  "data-[open=false]:translate-y-2 data-[open=false]:opacity-0",
+  "data-[open=false]:-translate-y-2 data-[open=false]:opacity-0",
   "data-[open=false]:duration-[var(--motion-duration-panel-exit)]",
   "motion-reduce:transition-none",
 ].join(" ");
@@ -98,6 +101,45 @@ const panelMaxHeightPx = 500;
 /** p-xl top and bottom (32) + the 28px tabs row + the gap-xl below it. */
 const panelChromePx = 76;
 const listMaxHeightPx = panelMaxHeightPx - panelChromePx;
+/** Gap between the Transfer button and the anchored panel (`spacing.xs`). */
+const transferAnchorOffsetPx = 4;
+/** Minimum inset from the viewport edges when clamping on narrow/short windows. */
+const transferViewportMarginPx = 8;
+
+type AnchorPosition = {
+  left?: number;
+  maxHeight: number;
+  right?: number;
+  top: number;
+};
+
+function computeAnchorPosition(
+  anchor: HTMLElement,
+  panel: HTMLElement | null
+): AnchorPosition | undefined {
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return undefined;
+  const viewportWidth = window.innerWidth;
+  const viewportHeight = window.innerHeight;
+  const top = Math.max(transferViewportMarginPx, rect.bottom + transferAnchorOffsetPx);
+  const availableHeight =
+    viewportHeight > 0
+      ? Math.max(160, viewportHeight - top - transferViewportMarginPx)
+      : panelMaxHeightPx;
+  const maxHeight = Math.min(panelMaxHeightPx, availableHeight);
+  const panelWidth = panel?.getBoundingClientRect().width ?? 0;
+  if (panelWidth > 0 && viewportWidth > 0) {
+    const desiredLeft = rect.right - panelWidth;
+    const maxLeft = Math.max(
+      transferViewportMarginPx,
+      viewportWidth - transferViewportMarginPx - panelWidth
+    );
+    const left = Math.max(transferViewportMarginPx, Math.min(desiredLeft, maxLeft));
+    return { left, maxHeight, top };
+  }
+  const right = Math.max(transferViewportMarginPx, viewportWidth - rect.right);
+  return { maxHeight, right, top };
+}
 
 const doneCount = (transfers: readonly DriveTransfer[]) =>
   transfers.filter((transfer) => transfer.status === "success").length;
@@ -242,6 +284,7 @@ function DriveTransferPane({
 }
 
 export function DriveTransferPanel({
+  anchorRef,
   onClose,
   onRetry,
   onReveal,
@@ -249,6 +292,7 @@ export function DriveTransferPanel({
   revealActionLabel,
   transfers,
 }: {
+  anchorRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onRetry: (transfer: DriveTransfer) => void;
   /** Absent where the runtime cannot reveal saved downloads (web). */
@@ -291,31 +335,70 @@ export function DriveTransferPanel({
     const cancelFrame = uiClock.frame(() => setSettled(true));
     return () => cancelFrame();
   }, [open]);
-  // Reads the live obstruction through `--comma-toast-obstruction-right` set on
-  // this element (see `toastObstruction`).
   const panelRef = useRef<HTMLElement | null>(null);
+  const [anchorPosition, setAnchorPosition] = useState<AnchorPosition | undefined>();
+
   useLayoutEffect(() => {
-    const panel = panelRef.current;
-    if (!panel) return undefined;
-    return registerToastObstructionTarget(panel);
-  }, []);
+    if (!open) return undefined;
+    const anchor = anchorRef?.current;
+    if (!anchor) return undefined;
+    const update = () => {
+      const next = computeAnchorPosition(anchor, panelRef.current);
+      setAnchorPosition((previous) => {
+        if (
+          previous?.top === next?.top &&
+          previous?.left === next?.left &&
+          previous?.right === next?.right &&
+          previous?.maxHeight === next?.maxHeight
+        ) {
+          return previous;
+        }
+        return next;
+      });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    const observer = new ResizeObserver(update);
+    const observed = new Set<Element>([anchor, document.documentElement]);
+    if (anchor.parentElement) observed.add(anchor.parentElement);
+    const header = anchor.closest("header");
+    if (header) observed.add(header);
+    const route = anchor.closest('[data-testid="drive-route"]');
+    if (route) observed.add(route);
+    if (panelRef.current) observed.add(panelRef.current);
+    for (const element of observed) observer.observe(element);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      observer.disconnect();
+    };
+  }, [anchorRef, open]);
+
+  const effectiveMaxHeight = anchorPosition?.maxHeight ?? panelMaxHeightPx;
+  const effectiveListMaxHeight = Math.max(80, effectiveMaxHeight - panelChromePx);
+  const clampedBodyHeight =
+    bodyHeight !== undefined ? Math.min(bodyHeight, effectiveListMaxHeight) : undefined;
 
   return (
     <section
       aria-hidden={!open}
       aria-label={messages.drive_transfers_title()}
       className={cx(
-        // Shares the toast stack's corner, so it also steps left of whatever
-        // claims the window's right edge (the open right sidebar, a native
-        // browser view) via the same `--comma-toast-obstruction-right` channel.
-        "fixed right-[calc(var(--spacing-3xl)+var(--comma-toast-obstruction-right,0px))] bottom-3xl z-[9] flex w-toast-single max-w-[calc(100vw-var(--comma-toast-obstruction-right,0px)-var(--spacing-3xl)*2)] flex-col gap-xl rounded-xl border-[length:var(--border-width-0-5)] border-solid border-primary bg-popup-secondary p-xl shadow-md",
+        "fixed z-[9] flex w-toast-single max-w-[calc(100vw-var(--spacing-xl)*2)] flex-col gap-xl rounded-xl border-[length:var(--border-width-0-5)] border-solid border-primary bg-popup-secondary p-xl shadow-md",
+        !anchorPosition && "top-3xl right-3xl",
         panelMotion
       )}
       data-open={open ? "true" : "false"}
       data-testid="drive-transfer-panel"
       inert={open ? undefined : true}
       ref={panelRef}
-      style={{ maxHeight: panelMaxHeightPx }}
+      style={{
+        maxHeight: effectiveMaxHeight,
+        ...(anchorPosition?.top !== undefined ? { top: anchorPosition.top } : {}),
+        ...(anchorPosition?.left !== undefined ? { left: anchorPosition.left } : {}),
+        ...(anchorPosition?.right !== undefined ? { right: anchorPosition.right } : {}),
+      }}
     >
       <div className="flex w-full items-center justify-between gap-md">
         <DriveTransferTabs
@@ -374,7 +457,7 @@ export function DriveTransferPanel({
       <div
         className={cx("overflow-hidden", settled && panelBodyMotion)}
         data-testid="drive-transfer-body"
-        style={{ height: bodyHeight }}
+        style={{ height: clampedBodyHeight }}
       >
         {/* The scroller has to be the thing with the definite height: a
             `max-height` alone leaves the viewport as tall as its content, so

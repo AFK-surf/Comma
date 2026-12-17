@@ -572,7 +572,7 @@ fn qc_clip_rig() -> (comma_bridge::DemoApp, comma_bridge::Bridge, QuickChatDicta
   (app, b, dict)
 }
 
-test "quick cua: live dictation ticket URL omits fast=1 for accurate second-pass transcription" {
+test "quick cua: live dictation ticket URL enables fast=1 & utterances=1 while Quick Chat keeps fast=false" {
   let (app, b, dict) = qc_clip_rig()
   let sid = quick_cua_sid_base + 1
   dict.start(sid)
@@ -582,14 +582,33 @@ test "quick cua: live dictation ticket URL omits fast=1 for accurate second-pass
   )
   let _ = app.signals.apply(app.host.core)
   b.sync()
-  let urls : Array[String] = []
+  let cua_urls : Array[String] = []
   let _ = dict.active_ticket_q.unwrap_or(ui::EventQueue::new()).drain_raw(fn(sig) {
     match sig {
-      QcTicketSignal::LiveUrl(u) => urls.push(u)
+      QcTicketSignal::LiveUrl(u) => cua_urls.push(u)
       _ => ()
     }
   })
-  debug_assert(urls.length() == 1 && urls[0].ends_with("&utterances=1") && !urls[0].contains("fast=1"), "QCC live URL omits fast=1: " + urls.join(" | "))
+  debug_assert(cua_urls.length() == 1 && cua_urls[0].ends_with("&utterances=1&fast=1"), "QCC live URL sets utterances=1&fast=1: " + cua_urls.join(" | "))
+  dict.stop()
+  // Plain Quick Chat dictation must still omit both utterances=1 and fast=1.
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let qc_sid = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  dict.start(qc_sid)
+  debug_assert(
+    app.host.respond("POST", "/v1/comma/me/dictation/tickets", 200, "{\"url\":\"wss://api.example.com/dictation\",\"ticket\":\"tk-qc\",\"expires_at\":1900000000}"),
+    "quick chat ticket answered",
+  )
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let qc_urls : Array[String] = []
+  let _ = dict.active_ticket_q.unwrap_or(ui::EventQueue::new()).drain_raw(fn(sig) {
+    match sig {
+      QcTicketSignal::LiveUrl(u) => qc_urls.push(u)
+      _ => ()
+    }
+  })
+  debug_assert(qc_urls.length() == 1 && !qc_urls[0].contains("fast=1") && !qc_urls[0].contains("utterances=1"), "Quick Chat live URL omits fast=1 and utterances=1: " + qc_urls.join(" | "))
   dict.shutdown()
 }
 
@@ -3309,7 +3328,7 @@ test "Quick CUA carries two cuts through admission, drops only unsettled audio t
     }
     debug_assert(pauses == 2 && m.closes == 1, "two pauses and one close")
     if scenario == "live" || scenario == "waiting" {
-      debug_assert(cuts == [(0, 68 * 640), (1, 128 * 640)] && clips.is_empty(), "tails before each cut")
+      debug_assert(cuts == [(0, (30 + 19) * 640), (1, (90 + 19) * 640)] && clips.is_empty(), "tails before each cut")
     } else if scenario == "clips" {
       debug_assert(cuts.is_empty() && clips == [(0, false), (1, false)], "offline")
     } else if scenario == "done" || scenario == "retired" {
@@ -3526,4 +3545,47 @@ test "Quick CUA: a route change mid-speech keeps the socket and the pause state"
   debug_assert(reads == 105 && reads0 == 105, "the same 105 buffers of sound either way")
   debug_assert(speech == speech0 && ws == ws0 && bytes == bytes0, "the same cut at the same byte and \{bytes} bytes sent either way (without the change \{bytes0})")
   debug_assert(bytes <= 105 * 640 && bytes > 0, "only the sound read was sent")
+}
+
+test "Quick CUA 200ms prewarm emits QcDictEv::Prewarm without seal/cut and routes via on_prewarm" {
+  let g = qc_gate(true, true)
+  let d = g.dict
+  let sid = quick_cua_sid_base + 1
+  d.start(sid)
+  let ctl = d.active_ctl.unwrap_or(AtomicInt::new(0))
+  d.active_ws_connected.unwrap_or(AtomicInt::new(0)).store(1)
+  let run = qc_worker_of(d)
+  let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
+  let mut i = 0
+  // 20ms buffers: 10 hum -> 20 speech -> 18 mid-sentence quiet (360ms) -> 15 speech -> 32 quiet (640ms)
+  let events = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
+    if i >= 95 { ctl.store(3); return 0 }
+    let v = if (i >= 10 && i < 30) || (i >= 48 && i < 63) { 32 } else { 1 }
+    i += 1
+    for j in 0..<320 {
+      ptr_write_u8(buf, (j * 2).to_int64(), 0)
+      ptr_write_u8(buf, (j * 2 + 1).to_int64(), v)
+    }
+    320
+  } })
+  let cuts : Array[Int] = []
+  let _ = d.active_ws_out_q.unwrap_or(ui::EventQueue::new()).drain_raw(fn(x) {
+    if x is QcWsOut::Cut(u) { cuts.push(u) }
+  })
+  let timeline : Array[String] = []
+  for e in events {
+    match e {
+      QcDictEv::Speech(_, _, began, u) => timeline.push((if began { "began " } else { "paused " }) + u.to_string())
+      QcDictEv::Prewarm(_, _, u) => timeline.push("prewarm " + u.to_string())
+      _ => ()
+    }
+  }
+  debug_assert(cuts == [0], "one cut at the 380ms pause after two prewarm edges")
+  debug_assert(timeline == ["began 0", "prewarm 0", "prewarm 0", "paused 0"], "exact edge timeline")
+  let prewarmed : Array[(Int, Int)] = []
+  d.set_on_prewarm(fn(s, u) { prewarmed.push((s, u)) })
+  d.handle_ev(QcDictEv::Prewarm(sid, d.active_gen, 0))
+  d.handle_ev(QcDictEv::Prewarm(sid, d.active_gen - 1, 0))
+  debug_assert(prewarmed == [(sid, 0)], "handle_ev dispatches active Prewarm and drops stale gen")
+  d.shutdown()
 }

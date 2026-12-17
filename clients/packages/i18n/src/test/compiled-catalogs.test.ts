@@ -40,7 +40,7 @@ function checkout() {
     messagesDirectory,
     output,
     compilations,
-    ensure: (given: { isServer?: string; cache?: string } = {}) =>
+    ensure: (given: { isServer?: string; cache?: string; backfill?: string } = {}) =>
       ensureCompiled({ directory, compile, ...given }),
   };
 }
@@ -61,6 +61,26 @@ describe("compiled message catalogs", () => {
     rmSync(join(cache, readdirSync(cache)[0]!, "runtime.js"));
     expect(await probe()).toBe("missing");
     expect(existsSync(output)).toBe(false);
+  });
+
+  it("fills a cold host from a checked Actions copy or a new compilation", async () => {
+    const first = checkout();
+    const cache = join(first.root, "actions");
+    await first.ensure({ cache });
+    const second = checkout();
+    const host = join(second.root, "host");
+    expect(await second.ensure({ cache, backfill: host })).toBe("restored");
+    expect(await checkout().ensure({ cache: host })).toBe("restored");
+
+    // A damaged Actions entry must never become the next guest's input.
+    const otherHost = join(second.root, "other-host");
+    writeFileSync(join(cache, readdirSync(cache)[0]!, "runtime.js"), "damaged");
+    expect(await checkout().ensure({ cache, backfill: otherHost })).toBe("compiled");
+    const next = checkout();
+    expect(await next.ensure({ cache: otherHost })).toBe("restored");
+    expect(readFileSync(join(next.output, "runtime.js"), "utf8")).toBe(
+      "isServer = undefined"
+    );
   });
 
   it("compiles once for the same catalogs and again when one changes", async () => {

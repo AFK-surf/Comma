@@ -14,7 +14,7 @@ For a final text answer in Comma, the Worker sends the full answer in a separate
 
 ### Multi-session Tasks
 
-`sessions` 1..6 with `initial_wake` `primary | all`, or `im_api.internal.task.add_session` (Router-only). Loop, Collaborative, Triage, Scheduled, and Task Graph Tasks return `:bad_request`. Secondary `target_key` matches `^[a-z0-9][a-z0-9_-]{0,31}$` excluding `all`, `router`, `delegator`, `lead`. Explicit `mentions` or a leading `@slot` wake only the addressed slots; otherwise (or `@all`) every other participant wakes. `TaskExecution` grants apply only to the primary.
+`sessions` 1..6 with `initial_wake` `primary | all`, or `im_api.internal.task.add_session` (Router-only). Loop, Collaborative, Triage, Scheduled, and Task Graph Tasks return `:bad_request`. Secondary `target_key` matches `^[a-z0-9][a-z0-9_-]{0,31}$` excluding `all`, `router`, `delegator`, `lead`. Explicit `mentions` or a leading `@slot` wake only the addressed slots; otherwise (or `@all`) every other participant wakes. A station's notice about its own Session's turn (`task_turn_failed`, `task_run_blocked`, `task_turn_stopped`, or `station_notice`) wakes no Worker Session: it wakes only the other participants, such as the Router. `TaskExecution` grants apply only to the primary.
 
 ## Station Tasks
 
@@ -30,7 +30,7 @@ A Task with `runs_on` runs its Worker Session on that station ([sandbox](../comp
 | `cannot_start` | Turn cannot start (`last_failure`) | 10 min, immediate for sign-in, quota, billing |
 | `given_no_reply` | Delivered, status unknown | 30 min |
 
-Logs `station_task_stalled` and `salix.station_tasks.stalled.total{phase, kind}`; `comma_alerting:station_task_stalled` (P2) fires for `cloud_vm` and `sandbox` except `running` and `given_no_reply`.
+Logs `station_task_stalled` and `salix.station_tasks.stalled.total{phase, kind}`; `comma_alerting:station_task_stalled` (P2) fires for `cloud_vm` and `sandbox` except `running` and `given_no_reply`. A Task's own sandbox (not a member's shared one) whose start billing refused in its current generation, after the Task was told, is checked again and not logged as stalled while the refused work covers the delegation (`billing_refused_seq >= epoch`).
 
 ## Continuation and containment
 
@@ -40,11 +40,12 @@ Follow-ups target the intended Task, not the latest active one. An overdue sched
 
 A Loop is Agent-owned C run by spinfoam on its lease holder ([SalixAgent.Loops](../../systems/apps/salix_agent/lib/salix_agent/loops.ex)); [Loop Tasks](../architecture/DOMAIN_CONCEPTS.md#loop-tasks). `loop.create` pins path and SHA-256; a changed or deleted file fails the load. Faults reload at most 3 times per hour, then `failed`.
 - Trigger `every_minutes` or `cron` + IANA `timezone`; limits `max_runs`, `ends_at`, `stop_condition`.
-- Closed capability allowlist: `agent.notify`, `loop.state.*`, `loop.ack`, `loop.log`, `loop.next_run`, `safety: read` tools, `env.*`, `device.*`, `ssh.*` (`ssh.download` only to `/drive`), `im_api.internal.read_conversation`, Feishu/Lark `loop_read` reads, `composio.execute`, `web.http_request`, `decide`, and `im_api.internal.task.create` once the Cloud VM retires. No other writes. Calls carry the principal `schedule|loop:<id>|<creator>`.
-- Budgets: `agent.notify` 6 wakes per 10 min, `im_api.*` reads 300 per 15 min; a full hour exhausted pauses (`budget`). Tool replies ≤ 16 KiB (`truncated: true`).
+- Closed capability allowlist: `agent.notify`, `loop.state.*`, `loop.ack`, `loop.log`, `loop.next_run`, `safety: read` tools, `env.*`, `device.*`, `ssh.*` (`ssh.download` only to `/drive`), `im_api.internal.read_conversation`, Feishu/Lark `loop_read` reads, Slack `get_channel_history` and `get_thread_replies` (`loop_read`; before each page, `conversations.info` must show a non-archived channel the bot is in, not a DM or group DM, else fail closed), `composio.execute`, `web.http_request`, `decide`, and `im_api.internal.task.create` once the Cloud VM retires. No other writes. Calls carry the principal `schedule|loop:<id>|<creator>`.
+- Budgets: `agent.notify` 6 wakes per 10 min, `im_api.*` reads (Feishu, Lark and Slack together) 300 per 15 min; a full hour exhausted pauses (`budget`). Tool replies ≤ 16 KiB (`truncated: true`).
 
 Events: `POST /v1/agent-groups/:group_id/loops/:loop_id/events` (group key) or `POST /v1/loop-webhooks/:secret` (`loop.webhook` enable/rotate/revoke; JSON ≤ 2 MiB, Composio ≤ 512 KiB, no Authorization header; unknown secret `404`). `202` means stored, not run. Payloads are data and never widen authority; `_webhook` is server-reserved; larger payloads compact to ≤ 12 KiB. Event ID: `Idempotency-Key`, else `X-GitHub-Delivery` / `X-Delivery-Id` (≤ 128 B; invalid `422`).
 At most 32 pending events per Loop and 50 MiB per Group; 60 requests/min per Loop and 6,000 globally (`429` with `Retry-After`, outages `503`). Without `loop.ack` for 15 minutes the Loop fails and keeps pending events. External effects are not exactly-once; use stable dedup keys. `loop.subscribe` supports `meeting.completed`. [Composio triggers](../identity-security.md#composio-trigger-authorization).
+A Worker settles an unchanged run wake of its Task's Loop with `end_turn(outcome: "done", no_reply: true)`; an external-runtime (CMFT) Worker calls `loop.quiet` last instead. Call `loop.quiet` only after you verify that the turn holds only unchanged run wakes. The server checks only the inputs that the call reports, and records only the wakes that its dispatch token signs. Check all earlier run wakes first; recording a later wake can suppress reminders for earlier run wakes.
 
 ## Decision capability design
 

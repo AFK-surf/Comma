@@ -1818,9 +1818,23 @@ defmodule SalixWeb.StationTasks do
   `{:ok, boolean}`, or an error when the Messages cannot be read.
   """
   def worker_owes_answer?(group, conversation, agent_id, opts \\ []) do
+    with {:ok, owed} <- unanswered_work(group, conversation, agent_id, opts),
+         do: {:ok, owed != :answered}
+  end
+
+  @doc """
+  As `worker_owes_answer?/4`: `{:ok, {:work, seq}}` with the `seq` of the
+  Message the Worker owes an answer to (nil when it has none), or
+  `{:ok, :answered}`.
+  """
+  def unanswered_work(group, conversation, agent_id, opts \\ []) do
     with {:ok, messages} <- conversations().recent(group, conversation, @recent_messages) do
-      latest = latest_unpassed(messages, agent_id, opts)
-      {:ok, not is_nil(latest) and latest["agent_id"] != agent_id}
+      case latest_unpassed(messages, agent_id, opts) do
+        %{"agent_id" => ^agent_id} -> {:ok, :answered}
+        nil -> {:ok, :answered}
+        %{"seq" => seq} when is_integer(seq) -> {:ok, {:work, seq}}
+        _latest -> {:ok, {:work, nil}}
+      end
     end
   end
 
@@ -2090,14 +2104,14 @@ defmodule SalixWeb.StationTasks do
       %{tenant_id: tenant, device_id: device, sent: sent} = Enum.min_by(rows, & &1.sent)
       place = place_of(group, device)
 
-      with {:ok, vm_status} <- place_status(place, tenant, group, device) do
+      with {:ok, vm_status, facts} <- place_status(place, tenant, group, device) do
         {:ok,
-         %{
+         Map.merge(facts, %{
            place: place,
            connected?: online_run(tenant, group, device) != nil,
            sent: sent,
            vm_status: vm_status
-         }}
+         })}
       end
     else
       {:ok, []} -> :not_station
@@ -2362,17 +2376,44 @@ defmodule SalixWeb.StationTasks do
 
   defp last_failure(_text), do: nil
 
-  defp place_status(:cloud_vm, _tenant, group, _device), do: vm_status(group)
+  defp place_status(:cloud_vm, _tenant, group, _device) do
+    with {:ok, status} <- vm_status(group), do: {:ok, status, %{}}
+  end
 
-  # A coding Task's sandbox state (`starting`, `ready`, `stopped`…).
+  # A coding Task's sandbox state (`starting`, `ready`, `stopped`…), with
+  # `billing_refused_seq` when billing refused its start (`billing_refused_seq/1`).
   defp place_status(:sandbox, tenant, _group, device) do
     case SalixStore.CodingSandboxes.get_by_device(tenant, device) do
-      {:ok, workload} -> {:ok, workload.spec["state"]}
-      {:error, :not_found} -> {:ok, nil}
+      {:ok, workload} ->
+        facts =
+          case billing_refused_seq(workload) do
+            nil -> %{}
+            seq -> %{billing_refused_seq: seq}
+          end
+
+        {:ok, workload.spec["state"], facts}
+
+      {:error, :not_found} ->
+        {:ok, nil, %{}}
     end
   end
 
-  defp place_status(:device, _tenant, _group, _device), do: {:ok, nil}
+  defp place_status(:device, _tenant, _group, _device), do: {:ok, nil, %{}}
+
+  # The highest `seq` of work billing refused a Task's own sandbox in its
+  # current generation, the Task told, with no stop left unconfirmed; nil
+  # otherwise (`SalixWeb.CodingSandboxes`). A member's shared sandbox has none.
+  defp billing_refused_seq(%{spec: spec} = workload) do
+    seq = spec["billing_refused_seq"]
+
+    if not Map.has_key?(spec, "member_user_id") and
+         spec["state"] in ~w(stopped failed ended lost) and
+         spec["billing_refused_generation"] == workload.generation and
+         is_integer(seq) and seq > 0 and
+         List.wrap(spec["leftover"]) == [] do
+      seq
+    end
+  end
 
   # The Group's Cloud VM Workload status (`ready`, `waking`, `archived`…); nil
   # when the Group has no Cloud VM Workload at all. A Workload that cannot be

@@ -56,7 +56,7 @@ pub enum Platform {
 }
 
 ///|
-/// Where a pending sequence is: its first key and when it came (None: nothing pending).
+/// Where a pending sequence is: its keys so far (space-separated) and when the last came (None: nothing pending).
 #derive(Eq)
 pub struct KeyState {
   pending : Option[(String, Double)]
@@ -132,11 +132,11 @@ pub fn keycaps(s : Shortcut, platform : Platform) -> Array[String] {
 
 ///|
 /// A shortcut's keys (appKeybinding.ts AppKeybinding): a chord (a key with the modifiers held, at least one of ⌘, ⌃
-/// or ⌥), a sequence of two plain keys, or none.
+/// or ⌥), a sequence of two or three plain keys (the third "" for two), or none.
 #derive(Eq)
 pub enum Binding {
   Chord(KeyPress)
-  Sequence(String, String)
+  Sequence(String, String, String)
   Unbound
 }
 
@@ -169,7 +169,7 @@ pub fn default_binding(s : Shortcut, platform : Platform) -> Binding {
     Some((code, alt)) => Binding::Chord(KeyPress::{ code, meta: mac, control: !mac, alt, shift: false })
     None =>
       match sequence_of(s) {
-        Some(second) => Binding::Sequence("KeyG", second)
+        Some(second) => Binding::Sequence("KeyG", second, "")
         None => Binding::Unbound
       }
   }
@@ -183,7 +183,7 @@ pub let shortcuts_pref : String = "appShortcuts"
 fn binding_text(b : Binding) -> String {
   match b {
     Binding::Unbound => "-"
-    Binding::Sequence(a, z) => "seq:" + a + " " + z
+    Binding::Sequence(a, z, c) => "seq:" + a + " " + z + (if c != "" { " " + c } else { "" })
     Binding::Chord(k) => {
       let mods : Array[String] = []
       if k.meta { mods.push("cmd") }
@@ -209,7 +209,10 @@ fn binding_of_text(t : String) -> Option[Binding] {
   }
   if t.starts_with("seq:") {
     let parts = pieces(t.slice(4, t.length()).to_string(), " ")
-    return if parts.length() == 2 && parts[0] != "" && parts[1] != "" { Some(Binding::Sequence(parts[0], parts[1])) } else { None }
+    for x in parts {
+      if x == "" { return None }
+    }
+    return if parts.length() == 2 { Some(Binding::Sequence(parts[0], parts[1], "")) } else if parts.length() == 3 { Some(Binding::Sequence(parts[0], parts[1], parts[2])) } else { None }
   }
   if t.starts_with("chord:") {
     let rest = t.slice(6, t.length()).to_string()
@@ -229,7 +232,7 @@ fn binding_of_text(t : String) -> Option[Binding] {
 pub fn bindings_conflict(a : Binding, b : Binding) -> Bool {
   match (a, b) {
     (Binding::Chord(x), Binding::Chord(y)) => x == y
-    (Binding::Sequence(a1, a2), Binding::Sequence(b1, b2)) => a1 == b1 && a2 == b2
+    (Binding::Sequence(a1, a2, a3), Binding::Sequence(b1, b2, b3)) => a1 == b1 && a2 == b2 && (a3 == "" || b3 == "" || a3 == b3)
     _ => false
   }
 }
@@ -354,7 +357,7 @@ pub fn code_cap(code : String) -> String {
 pub fn binding_caps(b : Binding, platform : Platform) -> Array[String] {
   match b {
     Binding::Unbound => []
-    Binding::Sequence(a, z) => [code_cap(a), code_cap(z)]
+    Binding::Sequence(a, z, c) => if c != "" { [code_cap(a), code_cap(z), code_cap(c)] } else { [code_cap(a), code_cap(z)] }
     Binding::Chord(k) => {
       let caps : Array[String] = []
       let mac = platform == Platform::MacOS
@@ -427,21 +430,31 @@ pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : 
   if typing || modal || press.shift {
     return (None, keys_idle)
   }
+  // (each key of a sequence within its time of the one before (useAppShortcutListener `armSequenceTimeout`): one it
+  // completes runs, one it goes on waits for the next)
   match state.pending {
-    Some((first, at)) =>
+    Some((keys, at)) =>
       if now_ms - at <= sequence_timeout_ms {
+        let so_far = keys + " " + press.code
+        let mut longer = false
         for e in table {
-          if e.1 == Binding::Sequence(first, press.code) {
-            return (Some(e.0), keys_idle)
+          match e.1 {
+            Binding::Sequence(a, z, c) => {
+              let all = a + " " + z + (if c != "" { " " + c } else { "" })
+              if all == so_far { return (Some(e.0), keys_idle) }
+              if c != "" && a + " " + z == so_far { longer = true }
+            }
+            _ => ()
           }
         }
+        if longer { return (None, KeyState::{ pending: Some((so_far, now_ms)) }) }
       }
     None => ()
   }
   let mut starts = false
   for e in table {
     match e.1 {
-      Binding::Sequence(a, _) => if a == press.code { starts = true }
+      Binding::Sequence(a, _, _) => if a == press.code { starts = true }
       _ => ()
     }
   }

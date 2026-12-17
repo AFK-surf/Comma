@@ -18,6 +18,11 @@ defmodule SalixAgent.Tools.LoopsTest do
     def loop_ended(_, _), do: :ok
     @impl true
     def loop_wake(_, _, _), do: {:ok, :created}
+    @impl true
+    def loop_quiet(loop, agent_id, session_id, source_ids) do
+      send(self(), {:loop_quiet, loop, agent_id, session_id, source_ids})
+      Process.get(:loop_quiet_reply, {:ok, 7})
+    end
   end
 
   setup do
@@ -209,5 +214,109 @@ defmodule SalixAgent.Tools.LoopsTest do
     end
 
     assert [_] = Jason.decode!(LoopTools.list(%{}, ctx))
+  end
+
+  describe "loop.quiet" do
+    @wake_a "loop:lop1_t:run-a"
+    @wake_b "loop:lop1_t:run-b"
+    @human "msg_human_1"
+    @lifecycle "loop:lop1_t:lifecycle:paused"
+
+    test "only a Worker sees it, and a Loop program cannot call it" do
+      names = fn role ->
+        SalixAgent.ToolDisclosure.materialize_static(role, :internal, %{})
+        |> Map.fetch!("tools")
+        |> Enum.map(& &1["name"])
+      end
+
+      assert "loop.quiet" in names.("worker")
+      refute "loop.quiet" in names.("router")
+      refute "loop.quiet" in SalixAgent.Loops.Capabilities.allowed_names()
+    end
+
+    test "records only the wakes the token signs for one Task's Loop", %{ctx: ctx} do
+      # An old token signs A while the batch also holds a newer wake B: only A
+      # is recorded, so B still owes a result.
+      quiet_ctx = cmft(ctx, [@wake_a, @wake_b], [@wake_a])
+
+      assert %{"status" => "quiet", "conversation_id" => "cnv_task", "seq" => 7} =
+               Jason.decode!(LoopTools.quiet(%{}, quiet_ctx))
+
+      agent_id = ctx.agent_id
+      session_id = ctx.session_id
+
+      assert_received {:loop_quiet, %{"group_id" => "grp_t", "conversation_id" => "cnv_task"},
+                       ^agent_id, ^session_id, [@wake_a]}
+
+      # A retry after a lost response records again.
+      assert %{"seq" => 7} = Jason.decode!(LoopTools.quiet(%{}, quiet_ctx))
+      assert_received {:loop_quiet, _loop, _agent, _session, [@wake_a]}
+    end
+
+    test "refuses every call that is not only signed run wakes of one Task", %{ctx: ctx} do
+      signed = cmft(ctx, [@wake_a], [@wake_a])
+
+      refused = [
+        # A cloud round: no signed requester.
+        Map.delete(signed, :requester_source_message_ids),
+        Map.put(signed, :requester_source_message_ids, []),
+        Map.put(signed, :role, "router"),
+        Map.put(signed, :source_message_ids_truncated, true),
+        cmft(ctx, [@human, @wake_b], [@wake_b]),
+        cmft(ctx, [@wake_a, @human], [@wake_a]),
+        cmft(ctx, [@wake_a, @lifecycle], [@wake_a]),
+        cmft(ctx, [@lifecycle], [@lifecycle]),
+        # A reminder's token with an old wake in `_meta`.
+        cmft(ctx, [@wake_a], ["msg_nudge"]),
+        # An id without an origin, or not admitted to the Session.
+        Map.update!(
+          cmft(ctx, [@wake_a, @wake_b], [@wake_a]),
+          :trusted_origins,
+          &Enum.take(&1, 1)
+        ),
+        Map.put(cmft(ctx, [@wake_a, @wake_b], [@wake_a]), :admitted_source_message_ids, [@wake_a])
+      ]
+
+      for quiet_ctx <- refused do
+        assert_raise RuntimeError, ~r/cannot end quietly/, fn ->
+          LoopTools.quiet(%{}, quiet_ctx)
+        end
+      end
+
+      refute_received {:loop_quiet, _, _, _, _}
+
+      Process.put(:loop_quiet_reply, {:error, :not_quiet})
+      assert_raise RuntimeError, ~r/cannot end quietly/, fn -> LoopTools.quiet(%{}, signed) end
+
+      Process.put(:loop_quiet_reply, {:error, :timeout})
+      assert_raise RuntimeError, ~r/retry loop.quiet/, fn -> LoopTools.quiet(%{}, signed) end
+    end
+
+    defp cmft(ctx, source_ids, signed) do
+      origin = fn
+        "loop:" <> _ ->
+          %{
+            "provider" => "loop",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => "cnv_task",
+            "agent_group_id" => "grp_t"
+          }
+
+        _person ->
+          %{
+            "provider" => "internal",
+            "conversation_kind" => "agent_task",
+            "conversation_id" => "cnv_task",
+            "agent_group_id" => "grp_t"
+          }
+      end
+
+      Map.merge(ctx, %{
+        source_message_ids: source_ids,
+        trusted_origins: Enum.map(source_ids, origin),
+        admitted_source_message_ids: source_ids,
+        requester_source_message_ids: signed
+      })
+    end
   end
 end

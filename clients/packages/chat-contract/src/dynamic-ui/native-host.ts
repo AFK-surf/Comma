@@ -50,6 +50,8 @@ export function installDynamicUiHost(native: (wire: string) => void) {
   frame.src = url;
   let port: MessagePort | undefined;
   let stopped = false;
+  /** What the app posted before the runtime's port was there: the last of each type, sent once it is. */
+  const pending = new Map<unknown, Record<string, unknown>>();
   let resolveReady: () => void;
   let rejectReady: (error: Error) => void;
   const ready = new Promise<void>((resolve, reject) => {
@@ -101,6 +103,11 @@ export function installDynamicUiHost(native: (wire: string) => void) {
           });
         const wire = nativeWire(message);
         if (wire !== undefined) native(wire);
+        // A save too big to reach the app fails the widget instead of being lost unsaid.
+        else if (message.type === "save" || message.type === "card-state")
+          native(
+            JSON.stringify({ type: "error", reason: "UI state could not be saved" })
+          );
       });
       port.start();
       // The app has no icon registry either: the templates and <comma-icon>
@@ -111,6 +118,21 @@ export function installDynamicUiHost(native: (wire: string) => void) {
         "*",
         [channel.port2]
       );
+      for (const message of pending.values()) port.postMessage(message);
+      pending.clear();
+    },
+    /**
+     * A message from the app to the runtime (`theme`, `state`, `card-state`). Before the runtime's port is there, the
+     * last of each type waits and is sent right after the runtime starts.
+     */
+    post(message: Record<string, unknown>) {
+      if (stopped) return;
+      if (port) {
+        port.postMessage(message);
+        return;
+      }
+      pending.delete(message.type);
+      pending.set(message.type, message);
     },
     /** A map base the app drew for a card's `map-snapshot` request. */
     mapSnapshot(id: string, src: string) {
@@ -118,6 +140,7 @@ export function installDynamicUiHost(native: (wire: string) => void) {
     },
     stop() {
       stopped = true;
+      pending.clear();
       clearTimeout(timer);
       window.removeEventListener("message", listener);
       port?.postMessage({ type: "stop" });

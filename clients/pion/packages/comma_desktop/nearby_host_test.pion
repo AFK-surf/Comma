@@ -24,6 +24,8 @@ struct Rig {
   revealed : Array[String]
   receiver : Array[(String, Bool)]
   presented : signals::Ref[Int]
+  // (the Send lane's worker gone: it takes nothing)
+  down : signals::Ref[Bool]
 }
 
 fn rig(odk~ : String = "/App/opendropkit", mdns~ : String = "/usr/bin/dns-sd") -> Rig {
@@ -38,8 +40,12 @@ fn rig(odk~ : String = "/App/opendropkit", mdns~ : String = "/usr/bin/dns-sd") -
   let revealed : Array[String] = []
   let presented = signals::ref_new(0)
   let n = signals::ref_new(0)
+  let down = signals::ref_new(false)
   let ports = NearbyPorts::{
-    run: fn(lane : NearbyLane, cmd : NearbyCmd) { asked.push((lane, cmd)) },
+    run: fn(lane : NearbyLane, cmd : NearbyCmd) -> Bool {
+      asked.push((lane, cmd))
+      !(down.v && lane == NearbyLane::Send)
+    },
     after: fn(ms : Double, f : () -> Unit) -> (() -> Unit) {
       let live = signals::ref_new(true)
       timers.push((clock.v + ms, f, live))
@@ -67,7 +73,7 @@ fn rig(odk~ : String = "/App/opendropkit", mdns~ : String = "/usr/bin/dns-sd") -
   let receiver : Array[(String, Bool)] = []
   host.on_receiver = fn(k : String, ok : Bool) { receiver.push((k, ok)) }
   host.helpers(odk~, mdns~, curl="/usr/bin/curl")
-  Rig::{ host, model: m, asked, timers, clock, attached, refuse, chat, revealed, receiver, presented }
+  Rig::{ host, model: m, asked, timers, clock, attached, refuse, chat, revealed, receiver, presented, down }
 }
 
 // (the clock wound on: each timer due by then fires, in order)

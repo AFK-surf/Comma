@@ -5,6 +5,9 @@ import CUShared
 import Darwin
 import Foundation
 
+// AppKit reads the window number from field 51. Wheel events ignore mouse fields 91 and 92 on macOS 27.
+private let windowNumberField = CGEventField(rawValue: 51)!
+
 extension MouseButton {
     var cgButtonNumber: Int64 {
         switch self {
@@ -234,6 +237,10 @@ struct BackgroundMouseDispatcher {
 
     func makeScrollEvent(at windowLocalPoint: CGPoint, direction: String, step: Int32 = 360) throws -> CGEvent {
         let (dx, dy) = try Self.scrollDelta(direction: direction, step: step)
+        return try makeScrollEvent(at: windowLocalPoint, dx: dx, dy: dy)
+    }
+
+    func makeScrollEvent(at windowLocalPoint: CGPoint, dx: Int32, dy: Int32) throws -> CGEvent {
         guard let event = CGEvent(
             scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0
         ) else {
@@ -246,6 +253,15 @@ struct BackgroundMouseDispatcher {
             flags: modifierFlags
         )
         return event
+    }
+
+    func scroll(at windowLocalPoint: CGPoint, dx: Int32, dy: Int32) throws {
+        // Let the app hit-test the scroll container before the wheel arrives.
+        try hover(at: windowLocalPoint)
+        try checkInterruption()
+        let event = try makeScrollEvent(at: windowLocalPoint, dx: dx, dy: dy)
+        postMouseEvent(event)
+        onPost?()
     }
 
     func scroll(at windowLocalPoint: CGPoint, direction: String, pages: Int = 1) throws {
@@ -524,6 +540,7 @@ struct BackgroundMouseDispatcher {
         event.timestamp = CGEventTimestamp(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         event.flags = flags
         if windowNumber != 0 {
+            event.setIntegerValueField(windowNumberField, value: Int64(windowNumber))
             event.setIntegerValueField(mouseWindowUnderPointerField, value: Int64(windowNumber))
             event.setIntegerValueField(mouseWindowUnderPointerThatCanHandleField, value: Int64(windowNumber))
         }

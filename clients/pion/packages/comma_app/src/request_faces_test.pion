@@ -113,7 +113,7 @@ test "request faces: an invitation's host by People's picture; Decline and Join 
 test "request faces: the Inbox's filter offers only the React app's sections, never Unread only" {
   let rows = [comma_app_state::TaskItem::{ id: "a", title: "Ship", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" }]
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread: [], has_more: false, loading_more: false, more_error: "" }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread: [], has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L }))
   let t = page(m)
   t.set_a11y(true)
   t.run_for(300.0)

@@ -1051,23 +1051,6 @@ pub fn session_idle_markers(axis : SessionTimelineAxis, width : Double) -> Array
 }
 
 ///|
-/// Compute a zoomed/panned window in folded-axis `[0, 1]` coordinates (`sessionWheelWindow`).
-pub fn session_wheel_window(from : Double, to : Double, pointer : Double, delta : Double, pan : Bool) -> (Double, Double) {
-  let size = to - from
-  let next_size = if pan {
-    size
-  } else {
-    let factor = if delta > 0.0 { 1.25 } else if delta < 0.0 { 0.8 } else { 1.0 }
-    let s = size * factor
-    if s > 1.0 { 1.0 } else if s < 0.001 { 0.001 } else { s }
-  }
-  let left = if pan { from + delta * size } else { from + pointer * (size - next_size) }
-  let max_start = 1.0 - next_size
-  let start = if left < 0.0 { 0.0 } else if left > max_start { max_start } else { left }
-  (start, start + next_size)
-}
-
-///|
 /// Structured JSON tree node for on-demand collapsible inspection in Session History (P2-221).
 pub enum JsonTreeNode {
   JNull

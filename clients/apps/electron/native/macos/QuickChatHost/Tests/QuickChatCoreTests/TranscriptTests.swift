@@ -101,6 +101,64 @@ struct SpeechPauseTests {
         // A fan that starts sounds like speech until the floor has risen to it.
         #expect(pauses([(-60, 1), (-42, 5)]) == [4.6])
     }
+
+    /// Plays 20 ms buffers and returns `(edge, time)` pairs from `hearEdge`.
+    private func edges(
+        _ runs: [(Double, Double)], length: Double = SpeechPause.length, prewarmLength: Double? = nil, shortLength: Double? = nil
+    ) -> [(SpeechPauseEdge, Double)] {
+        var pause = SpeechPause(length: length, prewarmLength: prewarmLength, shortLength: shortLength)
+        var time = 0.0
+        var found: [(SpeechPauseEdge, Double)] = []
+        for (decibels, seconds) in runs {
+            for _ in 0..<Int((seconds / 0.02).rounded()) {
+                time += 0.02
+                if let edge = pause.hearEdge(decibels: decibels, seconds: 0.02) {
+                    found.append((edge, (time * 100).rounded() / 100))
+                }
+            }
+        }
+        return found
+    }
+
+    @Test func fixedPauseRearmsPrewarmWhenSpeechResumes() {
+        // 1.0s noise -> 0.5s speech -> 0.30s mid-sentence gap -> 0.4s speech -> 1.0s sentence-end quiet.
+        let got = edges(
+            [(-60, 1.0), (-30, 0.5), (-60, 0.30), (-30, 0.4), (-60, 1.0)],
+            length: 0.55, prewarmLength: 0.25
+        )
+        #expect(got.map(\.0) == [.began, .prewarm, .prewarm, .paused])
+        #expect(got.map(\.1) == [1.02, 1.76, 2.46, 2.76])
+    }
+
+    @Test func exactly55VoicedBuffersUseTheShortPause() {
+        let got = edges([(-60, 1.0), (-30, 1.1), (-60, 0.6)], length: 0.55, prewarmLength: 0.20, shortLength: 0.38)
+        #expect(got.map(\.0) == [.began, .prewarm, .paused])
+        #expect(got.map(\.1) == [1.02, 2.30, 2.48])
+    }
+
+    @Test func invalidShortThresholdsKeepTheNormalPause() {
+        for (short, limit) in [(0.0, 1.1), (-0.1, 1.1), (0.38, -0.1), (0.8, 1.1)] {
+            var pause = SpeechPause(length: 0.55, shortLength: short, shortSpeechLimit: limit)
+            #expect(pause.hearEdge(decibels: -60, seconds: 1) == nil)
+            #expect(pause.hearEdge(decibels: -30, seconds: 0.4) == .began)
+            #expect(pause.hearEdge(decibels: -60, seconds: 0.38) == nil)
+            #expect(pause.hearEdge(decibels: -60, seconds: 0.17) == .paused)
+        }
+    }
+
+    @Test func quickChatDefaultWaitsFor600msOfQuietAfterShortSpeech() {
+        var pause = SpeechPause()
+        #expect(pause.hearEdge(decibels: -60, seconds: 1) == nil)
+        #expect(pause.hearEdge(decibels: -30, seconds: 0.5) == .began)
+        #expect(pause.hearEdge(decibels: -60, seconds: 0.38) == nil)
+        #expect(pause.hearEdge(decibels: -60, seconds: 0.22) == .paused)
+    }
+
+    @Test func defaultPrewarmLengthNilNeverEmitsPrewarm() {
+        let got = edges([(-60, 1.0), (-30, 0.5), (-60, 1.0)])
+        #expect(got.map(\.0) == [.began, .paused])
+        #expect(got.map(\.1) == [1.02, 2.10])
+    }
 }
 
 struct TranscriptFitTests {

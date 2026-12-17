@@ -376,6 +376,59 @@ fn pk_nest(w : World, port : Int, intr : comma_tls::Interrupt) -> (comma_tls::Ne
   }
 }
 
+// (the way from the tunnel to the test proxy at `to`, as a full-duplex proxy's is: what the proxy writes toward the
+// tunnel is taken at once and held until the tunnel reads it, so the proxy never waits on the tunnel's reading before
+// it reads again; the port to connect to. A proxy made of the tunnel's own pump alone (`test_tls_carry`) is not one:
+// std/tls writes block until written, so two such pumps face to face, each writing what the other does not read while
+// it writes, wait on each other once more is in flight than the kernel's buffers between them hold, until a write's
+// 10 s timeout cuts the tunnel; how much those buffers hold is the kernel's choice, so that came and went by load)
+fn px_elastic(w : World, s : Scope, to : Int) -> Int {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  spawn(s, fn() -> Unit {
+    let near = tcp_accept(w, l)
+    tcp_close(w, l)
+    let far = tcp_connect(w, "127.0.0.1", to)
+    let held : Channel[String] = Channel::new(65536)
+    scope(w, fn(ss : Scope) -> Unit {
+      // (toward the proxy, as it reads; the tunnel's end ends it)
+      spawn(ss, fn() -> Unit {
+        while true {
+          let got = tcp_read(w, near, 65536)
+          if got.length() == 0 || tcp_write(w, far, got) < 0 {
+            break
+          }
+        }
+        let _ = tcp_shutdown_write(w, far)
+      })
+      // (from the proxy: always read, held while the tunnel does not read)
+      spawn(ss, fn() -> Unit {
+        while true {
+          let got = tcp_read(w, far, 65536)
+          held.send(got) |> ignore
+          if got.length() == 0 {
+            break
+          }
+        }
+      })
+      let mut open = true
+      while true {
+        let got = match held.recv() {
+          Some(g) if g.length() > 0 => g
+          _ => break
+        }
+        if open && tcp_write(w, near, got) < 0 {
+          open = false
+        }
+      }
+      let _ = tcp_shutdown_write(w, near)
+    })
+    tcp_close(w, near)
+    tcp_close(w, far)
+  })
+  port
+}
+
 // (a loopback pair of plain sockets: a gate one thread waits on and another opens)
 fn pk_gate(w : World) -> (Int, Int) {
   let l = tcp_listen(w, "127.0.0.1", 0)
@@ -453,7 +506,7 @@ test "passkey tunnels through an HTTPS proxy: both ways at once, a side that wri
       })
       tcp_close(w, fd)
     })
-    let (nest, near) = pk_nest(w, px.port, intr)
+    let (nest, near) = pk_nest(w, px_elastic(w, s, px.port), intr)
     spawn(s, fn() -> Unit { nest.pump(w) })
     // (a stuck tunnel cut after 30 s, so a deadlock fails here rather than hangs)
     spawn(s, fn() -> Unit {

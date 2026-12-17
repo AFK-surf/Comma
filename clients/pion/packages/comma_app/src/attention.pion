@@ -8,11 +8,6 @@ import "comma_app_state"
 import "comma_i18n"
 
 ///|
-/// What kind of card waits (`ChatAttentionCardKind`): question | secret | login | oauth | location | phone | plugin |
-/// task_create | personal_im_send | labels.
-pub let attention_kinds : Array[String] = ["question", "secret", "login", "oauth", "location", "phone", "plugin", "task_create", "personal_im_send", "labels"]
-
-///|
 /// A card in a conversation waiting for the person (useChatAttentionCards.ts ChatAttentionCard), as the dock over its
 /// composer names it: its id (`question:<card>`, `request:<card>`, `labels:<message or tail>`), the message holding it
 /// (brought into view as it is pressed), its title, its kind, when it expires (Unix ms) and its rank (lower first).

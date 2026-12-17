@@ -633,35 +633,10 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	ctx := context.Background()
 	base := ExecRunner{Name: "kubectl"}
 	applyNamespaceFixtures(t, ctx, base, namespace)
-	bundle, _ := json.Marshal(CandidateBundle{SchemaVersion: 1, Replacements: map[string]string{
-		"COMMA_SECRETS_NAME": "comma-e2e", "INSTANCE_CONNECTION_NAME": "project:region:instance", "SALIX_CONFIG_SECRET_NAME": "salix-e2e",
-	}})
 
-	reset := func(t *testing.T) {
-		t.Helper()
-		_, _ = base.Run(ctx, nil, "-n", namespace, "delete", "configmap/comma-release-state", "--ignore-not-found=true")
-		_, _ = base.Run(ctx, nil, "-n", namespace, "delete", "job", "-l", "app.kubernetes.io/name=comma-release", "--ignore-not-found=true", "--wait=true")
-		for _, resource := range []string{"statefulset/comma"} {
-			if _, err := base.Run(ctx, nil, "-n", namespace, "scale", resource, "--replicas=1"); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	replicas := func(t *testing.T, resource string) string {
-		t.Helper()
-		body, err := base.Run(ctx, nil, "-n", namespace, "get", resource, "-o", "jsonpath={.spec.replicas}")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(body)
-	}
-	newEngine := func(t *testing.T, plan Plan, runner *namespaceFaultRunner) (Engine, *namespacePlatform) {
-		t.Helper()
-		platform := &namespacePlatform{KubectlPlatform: KubectlPlatform{Kubectl: runner, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}, plan: plan}
-		return Engine{Store: KubectlStore{Runner: runner, Namespace: namespace}, Platform: platform, Now: e2eNow}, platform
-	}
-
-	t.Run("public ingress ownership rejects a rogue Gateway route", func(t *testing.T) {
+	// The HTTPRoute CRD and the k3s restart both affect the whole cluster.
+	// Run returns only after its parallel children and their cleanups finish.
+	if !t.Run("public ingress ownership rejects a rogue Gateway route", func(t *testing.T) {
 		const (
 			httpRouteCRD = "httproutes.gateway.networking.k8s.io"
 			publicHost   = "salix.e2e.invalid"
@@ -690,7 +665,9 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_, _ = base.Run(context.Background(), nil, "delete", "crd/"+httpRouteCRD, "--ignore-not-found=true", "--wait=true")
+			if _, err := base.Run(context.Background(), nil, "delete", "crd/"+httpRouteCRD, "--ignore-not-found=true", "--wait=true"); err != nil {
+				t.Fatal(err)
+			}
 		})
 		// A new CRD's status.conditions is null until the naming controller's
 		// first status update, and `kubectl wait --for=condition` fails on null
@@ -818,10 +795,128 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if err = platform.verifyAlertRouterServingPath(ctx, publicHost); err != nil {
 			t.Fatalf("valid restored three-path Alert Router route was rejected: %v", err)
 		}
-	})
+	}) {
+		return
+	}
 
+	if !t.Run("isolated namespace recovery", func(t *testing.T) {
+		lanes := [][]func(recoveryNamespace, *testing.T){
+			{recoveryNamespace.providerAndState, recoveryNamespace.restoredReadiness},
+			{recoveryNamespace.orderedStartup, recoveryNamespace.jobFailures, recoveryNamespace.pendingLifecycle},
+			{recoveryNamespace.terminalLifecycle, recoveryNamespace.releaseRecovery},
+		}
+		for i, lane := range lanes {
+			t.Run(fmt.Sprintf("lane_%d", i+1), func(t *testing.T) {
+				t.Parallel()
+				fixture := newRecoveryNamespace(t)
+				for _, run := range lane {
+					run(fixture, t)
+				}
+			})
+		}
+	}) {
+		return
+	}
+
+	recoveryNamespace{base: base, name: namespace}.restart(t)
+}
+
+type cachedKubectl struct {
+	cacheDir string
+}
+
+func (k cachedKubectl) Run(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+	return (ExecRunner{Name: "kubectl"}).Run(ctx, input, append([]string{"--cache-dir", k.cacheDir}, args...)...)
+}
+
+type recoveryNamespace struct {
+	base Runner
+	name string
+}
+
+func newRecoveryNamespace(t *testing.T) recoveryNamespace {
+	t.Helper()
+	ctx := context.Background()
+	base := cachedKubectl{cacheDir: t.TempDir()}
+	manifest := []byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"generateName":"comma-release-e2e-"}}`)
+	out, err := base.Run(ctx, manifest, "create", "-f", "-", "-o", "jsonpath={.metadata.name}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	namespace := string(out)
+	if !strings.HasPrefix(namespace, "comma-release-e2e-") {
+		t.Fatalf("unexpected generated namespace %q", namespace)
+	}
+	t.Cleanup(func() {
+		// All assertions in this lane have finished. Stop the controllers before
+		// removing their placeholder Pods, then wait for namespace deletion.
+		if _, err := base.Run(ctx, nil, "-n", namespace, "delete", "statefulset,deployment,job", "--all", "--ignore-not-found=true", "--wait=false"); err != nil {
+			t.Errorf("delete controllers in %s: %v", namespace, err)
+		}
+		if _, err := base.Run(ctx, nil, "-n", namespace, "delete", "pod", "--all", "--ignore-not-found=true", "--grace-period=0", "--force"); err != nil {
+			t.Errorf("delete remaining Pods in %s: %v", namespace, err)
+		}
+		if _, err := base.Run(ctx, nil, "delete", "namespace", namespace, "--ignore-not-found=true", "--wait=true", "--timeout=2m"); err != nil {
+			t.Errorf("delete isolated namespace %s: %v", namespace, err)
+		}
+	})
+	if _, err := base.Run(ctx, nil, "-n", namespace, "wait", "--for=create", "serviceaccount/default", "--timeout=60s"); err != nil {
+		t.Fatal(err)
+	}
+	applyNamespaceFixtures(t, ctx, base, namespace)
+	for _, resource := range []string{"statefulset/comma", "deployment/comma-otel-collector"} {
+		if _, err := base.Run(ctx, nil, "-n", namespace, "rollout", "status", resource, "--timeout=2m"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return recoveryNamespace{base: base, name: namespace}
+}
+
+func recoveryBundle() []byte {
+	bundle, _ := json.Marshal(CandidateBundle{SchemaVersion: 1, Replacements: map[string]string{
+		"COMMA_SECRETS_NAME": "comma-e2e", "INSTANCE_CONNECTION_NAME": "project:region:instance", "SALIX_CONFIG_SECRET_NAME": "salix-e2e",
+	}})
+	return bundle
+}
+
+func (f recoveryNamespace) reset(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	t.Helper()
+	if _, err := base.Run(ctx, nil, "-n", namespace, "delete", "configmap/comma-release-state", "--ignore-not-found=true"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := base.Run(ctx, nil, "-n", namespace, "delete", "job", "-l", "app.kubernetes.io/name=comma-release", "--ignore-not-found=true", "--wait=true"); err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range []string{"statefulset/comma"} {
+		if _, err := base.Run(ctx, nil, "-n", namespace, "scale", resource, "--replicas=1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (f recoveryNamespace) replicas(t *testing.T, resource string) string {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	t.Helper()
+	body, err := base.Run(ctx, nil, "-n", namespace, "get", resource, "-o", "jsonpath={.spec.replicas}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func (f recoveryNamespace) newEngine(t *testing.T, plan Plan, runner *namespaceFaultRunner) (Engine, *namespacePlatform) {
+	namespace := f.name
+	t.Helper()
+	platform := &namespacePlatform{KubectlPlatform: KubectlPlatform{Kubectl: runner, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}, plan: plan}
+	return Engine{Store: KubectlStore{Runner: runner, Namespace: namespace}, Platform: platform, Now: e2eNow}, platform
+}
+
+func (f recoveryNamespace) providerAndState(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	bundle := recoveryBundle()
 	t.Run("legacy provider durable phase fails closed without mutation", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		state := NewState("e2e", "legacy-provider-phase", "busybox:1.36", 1, e2eNow())
 		state.Phase = Phase("provider")
 		stateBody, err := json.Marshal(state)
@@ -845,7 +940,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		}
 
 		runner := &namespaceFaultRunner{base: base}
-		engine, _ := newEngine(t, testPlan(t, ModeOnline), runner)
+		engine, _ := f.newEngine(t, testPlan(t, ModeOnline), runner)
 		for name, call := range map[string]func() error{
 			"status":    func() error { _, loadErr := engine.Store.Load(ctx); return loadErr },
 			"reconcile": func() error { _, reconcileErr := engine.Reconcile(ctx); return reconcileErr },
@@ -870,13 +965,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if currentCM.Metadata.ResourceVersion != createdCM.Metadata.ResourceVersion || strings.TrimSpace(string(jobs)) != "" || replicas(t, "statefulset/comma") != "1" {
+		if currentCM.Metadata.ResourceVersion != createdCM.Metadata.ResourceVersion || strings.TrimSpace(string(jobs)) != "" || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("legacy phase rejection mutated state or workloads: resourceVersion=%s/%s jobs=%q", createdCM.Metadata.ResourceVersion, currentCM.Metadata.ResourceVersion, jobs)
 		}
 	})
 
 	t.Run("provider completion owner observes one real asynchronous Job", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		state := NewState("e2e", "provider-complete", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("a", 64)
@@ -904,7 +999,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("provider failure retries with a second fenced Job", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		state := NewState("e2e", "provider-retry", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("b", 64)
@@ -931,7 +1026,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("provider create response loss reuses the exact landed Job", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		state := NewState("e2e", "provider-create-loss", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("c", 64)
@@ -954,7 +1049,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("provider outage times out degraded without reopening core", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		state := NewState("e2e", "provider-timeout", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		state.ManifestDigest = "sha256:" + strings.Repeat("d", 64)
@@ -975,7 +1070,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("partial V3 cutover with retired availability fails closed without mutation", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		state := NewState("e2e", "partial-v3-cutover", "busybox:1.36", 1, e2eNow())
 		state.Phase = PhaseSucceeded
 		var rawState map[string]any
@@ -1005,7 +1100,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		}
 
 		runner := &namespaceFaultRunner{base: base}
-		engine, _ := newEngine(t, testPlan(t, ModeOnline), runner)
+		engine, _ := f.newEngine(t, testPlan(t, ModeOnline), runner)
 		for name, call := range map[string]func() error{
 			"status":    func() error { _, loadErr := engine.Store.Load(ctx); return loadErr },
 			"reconcile": func() error { _, reconcileErr := engine.Reconcile(ctx); return reconcileErr },
@@ -1026,14 +1121,14 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if err = json.Unmarshal(current, &currentCM); err != nil {
 			t.Fatal(err)
 		}
-		if currentCM.Metadata.ResourceVersion != createdCM.Metadata.ResourceVersion || replicas(t, "statefulset/comma") != "1" {
+		if currentCM.Metadata.ResourceVersion != createdCM.Metadata.ResourceVersion || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("partial V3 cutover rejection mutated state or workloads: resourceVersion=%s/%s", createdCM.Metadata.ResourceVersion, currentCM.Metadata.ResourceVersion)
 		}
 		assertNoReleaseJobs(t, base, namespace)
 	})
 
 	t.Run("terminal verification rejects reintroduced Cloud SQL Secret drift", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		stalePatch := `[{"op":"add","path":"/spec/template/spec/containers/1/env","value":[{"name":"INSTANCE_CONNECTION_NAME","valueFrom":{"secretKeyRef":{"name":"bridge-e2e","key":"INSTANCE_CONNECTION_NAME"}}}]}]`
 		if _, err := base.Run(ctx, nil, "-n", namespace, "patch", "statefulset/comma", "--type=json", "-p="+stalePatch); err != nil {
 			t.Fatal(err)
@@ -1056,7 +1151,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("terminal state failure preserves snapshot candidate for recovery", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const releaseID = "terminal-save-failure"
 		const snapshotSecret = "comma-release-e2e-snapshot-secret"
 		candidate, _ := json.Marshal(map[string]any{
@@ -1109,9 +1204,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatalf("snapshot candidate disappeared during recovery: %v", err)
 		}
 	})
+}
 
+func (f recoveryNamespace) jobFailures(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	bundle := recoveryBundle()
 	t.Run("failed Kubernetes Job returns without waiting for Complete timeout", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		platform := KubectlPlatform{Kubectl: base, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}
 		bundleName, err := platform.EnsureBundle(ctx, BundleName(bundle), bundle)
 		if err != nil {
@@ -1125,7 +1224,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("unschedulable Kubernetes Job returns its scheduling reason", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const name = "comma-release-e2e-unschedulable"
 		manifest, _ := json.Marshal(map[string]any{
 			"apiVersion": "batch/v1",
@@ -1157,7 +1256,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("recovered state aborts fenced live Job before idempotent return", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const releaseID = "recovered-live"
 		attempt := NextAttempt(State{ReleaseID: releaseID}, "plan")
 		manifest, _ := json.Marshal(map[string]any{
@@ -1198,13 +1297,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if _, err = base.Run(ctx, nil, "-n", namespace, "get", "job/"+attempt.Name); err == nil || !containsNotFound(err.Error()) {
 			t.Fatalf("fenced live Job still exists after recovery: %v", err)
 		}
-		if replicas(t, "statefulset/comma") != "1" {
+		if f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatal("pre-cutover recovery mutated serving replicas")
 		}
 	})
 
 	t.Run("pending timeout is aborted before recovery becomes terminal", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const releaseID = "pending-timeout"
 		target := JobName(releaseID, "online", 1)
 		runner := &unschedulableJobRunner{base: base, target: target}
@@ -1235,13 +1334,17 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if _, err = base.Run(ctx, nil, "-n", namespace, "get", "job/"+target); err == nil || !containsNotFound(err.Error()) {
 			t.Fatalf("timed-out mutation Job survived terminal recovery: %v", err)
 		}
-		if replicas(t, "statefulset/comma") != "1" {
+		if f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatal("pending timeout recovery mutated serving replicas")
 		}
 	})
+}
 
+func (f recoveryNamespace) pendingLifecycle(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	bundle := recoveryBundle()
 	t.Run("lifecycle recovery reattaches the exact pending acquire Job before release", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const releaseID = "epoch-resume"
 		acquireJob := JobName(releaseID, "session-lifecycle-epoch-acquire", 1)
 		releaseJob := JobName(releaseID, "session-lifecycle-epoch-release", 2)
@@ -1293,9 +1396,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatalf("recovery did not create release only after exact acquire evidence: %v", err)
 		}
 	})
+}
 
+func (f recoveryNamespace) terminalLifecycle(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	bundle := recoveryBundle()
 	t.Run("terminal lifecycle acquire is foreground-replaced before exact recovery", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const releaseID = "epoch-term"
 		acquireJob := JobName(releaseID, "session-lifecycle-epoch-acquire", 1)
 		releaseJob := JobName(releaseID, "session-lifecycle-epoch-release", 2)
@@ -1390,9 +1497,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatalf("repair did not release only after exact acquire evidence: %v", err)
 		}
 	})
+}
 
+func (f recoveryNamespace) releaseRecovery(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	bundle := recoveryBundle()
 	t.Run("abort CAS cannot delete a same-name replacement Job", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const releaseID = "abort-cas"
 		attempt := NextAttempt(State{ReleaseID: releaseID}, "plan")
 		job := func(fence string) []byte {
@@ -1432,13 +1543,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatalf("abort deleted or changed the replacement Job: %q %v", body, err)
 		}
 		persisted, err := store.Load(ctx)
-		if err != nil || persisted.State.Phase != PhaseRecovering || replicas(t, "statefulset/comma") != "1" {
+		if err != nil || persisted.State.Phase != PhaseRecovering || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("failed abort persisted recovery or mutated serving state: %#v %v", persisted.State, err)
 		}
 	})
 
 	t.Run("durable recovery ownership converges same-fence replacement after abort claim", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const releaseID = "abort-post-claim"
 		attempt := NextAttempt(State{ReleaseID: releaseID}, "plan")
 		job := func() []byte {
@@ -1481,13 +1592,13 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		if _, err = base.Run(ctx, nil, "-n", namespace, "get", "job/"+attempt.Name); err == nil || !containsNotFound(err.Error()) {
 			t.Fatalf("same-fence replacement survived terminal recovery: %v", err)
 		}
-		if replicas(t, "statefulset/comma") != "1" {
+		if f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatal("post-claim replacement recovery mutated serving replicas")
 		}
 	})
 
 	t.Run("release Job kills an unready live proxy before bounded retry", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		const toolsName = "comma-release-e2e-unready-tools"
 		_, _ = base.Run(ctx, nil, "-n", namespace, "delete", "configmap/"+toolsName, "--ignore-not-found=true")
 		tools, _ := json.Marshal(map[string]any{
@@ -1541,22 +1652,22 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("online only never quiesces", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		runner := &namespaceFaultRunner{base: base, lostJobCreate: true}
-		engine, _ := newEngine(t, testPlan(t, ModeOnline), runner)
+		engine, _ := f.newEngine(t, testPlan(t, ModeOnline), runner)
 		var err error
 		if _, err = engine.Prepare(ctx, "e2e", "online", "busybox:1.36", bundle); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = engine.Migrate(ctx); err != nil || !runner.lostCreateLanded || replicas(t, "statefulset/comma") != "1" {
+		if _, err = engine.Migrate(ctx); err != nil || !runner.lostCreateLanded || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("online/create ambiguity failed: %v", err)
 		}
 	})
 
 	t.Run("stale recovery cannot touch a newer active release", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		runner := &namespaceFaultRunner{base: base}
-		engine, _ := newEngine(t, testPlan(t, ModeOnline), runner)
+		engine, _ := f.newEngine(t, testPlan(t, ModeOnline), runner)
 		if _, err := engine.Prepare(ctx, "e2e", "release-b", "busybox:1.36", bundle); err != nil {
 			t.Fatal(err)
 		}
@@ -1573,7 +1684,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			t.Fatal("stale recovery fence was accepted")
 		}
 		after, err := store.Load(ctx)
-		if err != nil || after.State.ReleaseID != "release-b" || after.State.Phase != PhaseOnline || replicas(t, "statefulset/comma") != "1" {
+		if err != nil || after.State.ReleaseID != "release-b" || after.State.Phase != PhaseOnline || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("stale recovery mutated release B: %#v %v", after.State, err)
 		}
 	})
@@ -1595,9 +1706,9 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		},
 	} {
 		t.Run("fresh recovery process reads durable "+tc.name+" runner loss", func(t *testing.T) {
-			reset(t)
+			f.reset(t)
 			runner := &namespaceFaultRunner{base: base}
-			engine, _ := newEngine(t, testPlan(t, ModeOnline), runner)
+			engine, _ := f.newEngine(t, testPlan(t, ModeOnline), runner)
 			releaseID := "fresh-" + tc.name
 			if _, err := engine.Prepare(ctx, "e2e", releaseID, "busybox:1.36", bundle); err != nil {
 				t.Fatal(err)
@@ -1614,9 +1725,9 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			}
 
 			wakeupRunner := &namespaceFaultRunner{base: base}
-			wakeup, _ := newEngine(t, testPlan(t, ModeOnline), wakeupRunner)
+			wakeup, _ := f.newEngine(t, testPlan(t, ModeOnline), wakeupRunner)
 			state, err := wakeup.Recover(ctx, releaseID)
-			if err != nil || state.Phase != PhaseRecovered || replicas(t, "statefulset/comma") != "1" {
+			if err != nil || state.Phase != PhaseRecovered || f.replicas(t, "statefulset/comma") != "1" {
 				t.Fatalf("fresh recovery process did not converge: %#v %v", state, err)
 			}
 			status, err := (KubectlStore{Runner: base, Namespace: namespace}).Load(ctx)
@@ -1625,7 +1736,7 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 			}
 
 			secondRunner := &namespaceFaultRunner{base: base}
-			secondWakeup, _ := newEngine(t, testPlan(t, ModeOnline), secondRunner)
+			secondWakeup, _ := f.newEngine(t, testPlan(t, ModeOnline), secondRunner)
 			again, err := secondWakeup.Recover(ctx, releaseID)
 			if err != nil || again.Phase != PhaseRecovered {
 				t.Fatalf("second fresh recovery was not idempotent: %#v %v", again, err)
@@ -1644,15 +1755,15 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	}
 
 	t.Run("quiesce failure restores exact snapshot and repeat is idempotent", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		runner := &namespaceFaultRunner{base: base, failScale: true}
-		engine, _ := newEngine(t, testPlan(t, ModeExclusive), runner)
+		engine, _ := f.newEngine(t, testPlan(t, ModeExclusive), runner)
 		_, _ = engine.Prepare(ctx, "e2e", "partial", "busybox:1.36", bundle)
 		if _, err := engine.Migrate(ctx); err == nil {
 			t.Fatal("expected quiesce failure")
 		}
 		first, err := engine.Recover(ctx, "partial")
-		if err != nil || first.Phase != PhaseRecovered || replicas(t, "statefulset/comma") != "1" {
+		if err != nil || first.Phase != PhaseRecovered || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("snapshot was not restored: %#v %v", first, err)
 		}
 		second, err := engine.Recover(ctx, "partial")
@@ -1662,23 +1773,23 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("cutover failure is forward only", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		runner := &namespaceFaultRunner{base: base}
-		engine, platform := newEngine(t, testPlan(t, ModeExclusive), runner)
+		engine, platform := f.newEngine(t, testPlan(t, ModeExclusive), runner)
 		platform.failStage = "cutover"
 		_, _ = engine.Prepare(ctx, "e2e", "cutover", "busybox:1.36", bundle)
 		if _, err := engine.Migrate(ctx); err == nil {
 			t.Fatal("expected cutover failure")
 		}
 		state, err := engine.Recover(ctx, "cutover")
-		if err != nil || state.Phase != PhaseForwardOnly || state.ForwardPhase != PhaseCutover || replicas(t, "statefulset/comma") != "0" {
+		if err != nil || state.Phase != PhaseForwardOnly || state.ForwardPhase != PhaseCutover || f.replicas(t, "statefulset/comma") != "0" {
 			t.Fatalf("cutover recovery restarted old writers: %#v %v", state, err)
 		}
 		if _, err = engine.Prepare(ctx, "e2e", "cutover-rerun", "busybox:1.36", bundle); err == nil {
 			t.Fatal("new release attempt replaced forward-only cutover")
 		}
 		persisted, err := engine.Store.Load(ctx)
-		if err != nil || persisted.State.ReleaseID != "cutover" || !persisted.State.CutoverMayHaveStarted || replicas(t, "statefulset/comma") != "0" {
+		if err != nil || persisted.State.ReleaseID != "cutover" || !persisted.State.CutoverMayHaveStarted || f.replicas(t, "statefulset/comma") != "0" {
 			t.Fatalf("new attempt lost cutover fence: %#v %v", persisted.State, err)
 		}
 		if _, err = engine.ResumeForward(ctx, "cutover", PhaseCutover, true); err != nil {
@@ -1686,31 +1797,31 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		}
 		platform.failStage = ""
 		state, err = engine.Migrate(ctx)
-		if err != nil || state.Phase != PhaseApplying || replicas(t, "statefulset/comma") != "0" {
+		if err != nil || state.Phase != PhaseApplying || f.replicas(t, "statefulset/comma") != "0" {
 			t.Fatalf("explicit forward resume did not converge cutover: %#v %v", state, err)
 		}
 	})
 
 	t.Run("external session status v2 manifest quiesces writers and cannot restore v1", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		runner := &namespaceFaultRunner{base: base}
-		engine, platform := newEngine(t, externalSessionActivityCutoverPlan(t), runner)
+		engine, platform := f.newEngine(t, externalSessionActivityCutoverPlan(t), runner)
 		platform.failStage = "cutover"
 		_, _ = engine.Prepare(ctx, "e2e", "external-activity-v2", "busybox:1.36", bundle)
 		if _, err := engine.Migrate(ctx); err == nil {
 			t.Fatal("expected cutover failure")
 		}
-		if runner.scaleCalls == 0 || replicas(t, "statefulset/comma") != "0" {
+		if runner.scaleCalls == 0 || f.replicas(t, "statefulset/comma") != "0" {
 			t.Fatal("external activity cutover reached its Job before proving writer absence")
 		}
 		state, err := engine.Recover(ctx, "external-activity-v2")
-		if err != nil || state.Phase != PhaseForwardOnly || state.ForwardPhase != PhaseCutover || replicas(t, "statefulset/comma") != "0" {
+		if err != nil || state.Phase != PhaseForwardOnly || state.ForwardPhase != PhaseCutover || f.replicas(t, "statefulset/comma") != "0" {
 			t.Fatalf("external activity cutover recovery restored a v1 writer: %#v %v", state, err)
 		}
 	})
 
 	t.Run("online migration Job retains eviction protection in Kubernetes", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		platform := KubectlPlatform{Kubectl: base, Spec: EnvironmentSpec{Namespace: namespace, Environment: "e2e"}}
 		name := "comma-release-e2e-protected-online"
 		job := platform.jobManifest(JobSpec{
@@ -1749,9 +1860,9 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 	})
 
 	t.Run("independent wakeup restores a runner lost during rollout verification", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		runner := &namespaceFaultRunner{base: base}
-		engine, _ := newEngine(t, testPlan(t, ModeOnline), runner)
+		engine, _ := f.newEngine(t, testPlan(t, ModeOnline), runner)
 		if _, err := engine.Prepare(ctx, "e2e", "verify-loss", "busybox:1.36", bundle); err != nil {
 			t.Fatal(err)
 		}
@@ -1773,19 +1884,23 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 		// Construct a fresh engine to model the default-branch watchdog waking
 		// without any process-local state from the vanished release runner.
 		wakeupRunner := &namespaceFaultRunner{base: base}
-		wakeup, _ := newEngine(t, testPlan(t, ModeOnline), wakeupRunner)
+		wakeup, _ := f.newEngine(t, testPlan(t, ModeOnline), wakeupRunner)
 		state, err := wakeup.Recover(ctx, "verify-loss")
-		if err != nil || state.Phase != PhaseRecovered || replicas(t, "statefulset/comma") != "1" {
+		if err != nil || state.Phase != PhaseRecovered || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("rollout recovery did not restore the durable snapshot: %#v %v", state, err)
 		}
 	})
+}
 
+func (f recoveryNamespace) restart(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	bundle := recoveryBundle()
 	t.Run("persistent namespace resumes after local Kubernetes restart", func(t *testing.T) {
 		container := os.Getenv("COMMA_RELEASE_E2E_RESTART_CONTAINER")
 		if container == "" {
 			t.Skip("set COMMA_RELEASE_E2E_RESTART_CONTAINER to exercise restart persistence")
 		}
-		reset(t)
+		f.reset(t)
 		persistenceFixture := strings.ReplaceAll(`apiVersion: v1
 kind: PersistentVolumeClaim
 metadata: {name: restart-evidence, namespace: NAMESPACE}
@@ -1814,7 +1929,7 @@ spec:
 			t.Fatal(err)
 		}
 		runner := &namespaceFaultRunner{base: base}
-		engine, platform := newEngine(t, testPlan(t, ModeOnline), runner)
+		engine, platform := f.newEngine(t, testPlan(t, ModeOnline), runner)
 		if _, err := engine.Prepare(ctx, "e2e", "restart-resume", "busybox:1.36", bundle); err != nil {
 			t.Fatal(err)
 		}
@@ -1896,16 +2011,19 @@ spec:
 		// Model an independent watchdog after the runner and API server both
 		// restarted: no process memory is reused, only Kubernetes facts.
 		wakeupRunner := &namespaceFaultRunner{base: base}
-		wakeup, _ := newEngine(t, testPlan(t, ModeOnline), wakeupRunner)
+		wakeup, _ := f.newEngine(t, testPlan(t, ModeOnline), wakeupRunner)
 		state, err := wakeup.Recover(ctx, "restart-resume")
-		if err != nil || state.Phase != PhaseRecovered || state.Attempts[len(state.Attempts)-1].Status != "aborted" || replicas(t, "statefulset/comma") != "1" {
+		if err != nil || state.Phase != PhaseRecovered || state.Attempts[len(state.Attempts)-1].Status != "aborted" || f.replicas(t, "statefulset/comma") != "1" {
 			t.Fatalf("restart resume did not recover from durable facts: %#v %v", state, err)
 		}
 		if _, err = base.Run(ctx, nil, "-n", namespace, "get", "job/"+attempt.Name); err == nil || !containsNotFound(err.Error()) {
 			t.Fatalf("recovery did not delete the surviving fenced Job: %v", err)
 		}
 	})
+}
 
+func (f recoveryNamespace) orderedStartup(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
 	t.Run("exclusive candidate startup follows ordered-ready zero then one", func(t *testing.T) {
 		manifest := strings.ReplaceAll(`apiVersion: v1
 kind: Service
@@ -1945,9 +2063,14 @@ spec:
 			t.Fatal(err)
 		}
 	})
+}
 
+func (f recoveryNamespace) restoredReadiness(t *testing.T) {
+	ctx, base, namespace := context.Background(), f.base, f.name
+	bundle := recoveryBundle()
+	// Keep this last in its lane. It replaces the shared StatefulSet template.
 	t.Run("recovery does not persist recovered before restored workloads are ready", func(t *testing.T) {
-		reset(t)
+		f.reset(t)
 		slowServing := strings.ReplaceAll(`apiVersion: apps/v1
 kind: StatefulSet
 metadata: {name: comma, namespace: NAMESPACE}
@@ -1973,7 +2096,7 @@ spec:
 		}
 
 		runner := &namespaceFaultRunner{base: base}
-		engine, _ := newEngine(t, testPlan(t, ModeOnline), runner)
+		engine, _ := f.newEngine(t, testPlan(t, ModeOnline), runner)
 		if _, err := engine.Prepare(ctx, "e2e", "ready-recovery", "busybox:1.36", bundle); err != nil {
 			t.Fatal(err)
 		}

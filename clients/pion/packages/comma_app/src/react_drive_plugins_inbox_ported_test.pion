@@ -271,7 +271,7 @@ test "plugins: Add MCP server waits for a URL, stays while it is asked, keeps wh
 fn dp_inbox(rows : Array[comma_app_state::TaskItem], unread : Array[String]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
   let now = comma_app_state::fixture_now_ms
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more: false, loading_more: false, more_error: "" }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L }))
   let fx = effects_of(m)
   let t = page(m)
   t.run_for(400.0)

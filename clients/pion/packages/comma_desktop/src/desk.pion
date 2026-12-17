@@ -493,12 +493,6 @@ pub fn read_local_device_id_scoped_with(user_data_dirs : Array[String], workspac
   ("", false)
 }
 
-///|
-/// Read this computer's device id for `workspace_id` from Electron/Pion connector files on disk ("" if absent).
-pub fn read_local_device_id(w : World, user_data_dirs : Array[String], workspace_id : String) -> String {
-  read_local_device_id_scoped(w, user_data_dirs, workspace_id).0
-}
-
 fn read_local_device_id_scoped(w : World, user_data_dirs : Array[String], workspace_id : String) -> (String, Bool) {
   let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
   read_local_device_id_scoped_with(user_data_dirs, workspace_id, fn(path : String) {

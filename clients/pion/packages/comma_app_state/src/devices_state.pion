@@ -248,3 +248,152 @@ fn AppModel::devices_do(self : AppModel, c : SettingsCmd) -> Option[Array[Effect
     _ => None
   }
 }
+
+///|
+/// Add device's ask for the Router's help (useDeviceSettingsCategory.tsx `openRouter`): none, waiting for the
+/// workspace's Router chat to be resolved (the prompt and the workspace it was asked in), or refused in a workspace
+/// (`settings_devices_router_failed` on the page until the next ask, another workspace or a sign-out).
+#derive(Eq)
+pub enum RouterAsk {
+  AskIdle
+  AskPending(String, String)
+  AskFailed(String)
+}
+
+// (Settings shown on `next` (None: put away), the one way it changes: anywhere but Devices, an ask still waiting is let
+// go and a failure it said goes with it, as useDeviceSettingsCategory aborts its attempt as it unmounts)
+fn AppModel::set_settings_tab(self : AppModel, next : Option[SettingsTab]) -> Unit {
+  self.settings.set(next)
+  if next != Some(SettingsTab::Devices) {
+    self.devices_router.set(RouterAsk::AskIdle)
+  }
+}
+
+///|
+/// Whether the Router can be asked here now (`registry && workspaceId`): signed in, in a workspace. Where it cannot,
+/// Add device offers no Guided setup button.
+pub fn AppModel::can_ask_router(self : AppModel) -> Bool {
+  self.login.get() == LoginStage::SignedIn && self.ui.workspace_id.get() != ""
+}
+
+///|
+/// Whether the last ask still waits for the Router's chat (`guidedDisabled`).
+pub fn AppModel::router_ask_pending(self : AppModel) -> Bool {
+  self.devices_router.get() is RouterAsk::AskPending(_, _)
+}
+
+///|
+/// Whether the last ask failed in the workspace shown now.
+pub fn AppModel::router_ask_failed(self : AppModel) -> Bool {
+  match self.devices_router.get() {
+    RouterAsk::AskFailed(ws) => ws == self.ui.workspace_id.get()
+    _ => false
+  }
+}
+
+///|
+/// `kept` with `prompt` in it (DraftEditor.ts `prefill`): kept as it is where it holds the prompt already, the prompt
+/// alone where it is blank, else after it with a blank line between.
+pub fn router_draft_with(kept : String, prompt : String) -> String {
+  if kept.contains(prompt) {
+    kept
+  } else if kept.trim(" \t\r\n").to_string() == "" {
+    prompt
+  } else {
+    kept + "\n\n" + prompt
+  }
+}
+
+// (a draft queued for the composer taken into `kept`: none blank or held already; one that is `kept` with more after it
+// (LinkCompose queues the whole draft) taken as it is; else after it with a blank line between)
+fn router_draft_merge_queued(kept : String, entry : String) -> String {
+  if entry.trim(" \t\r\n").to_string() == "" || kept.contains(entry) {
+    kept
+  } else if kept.trim(" \t\r\n").to_string() == "" || entry == kept || entry.starts_with(kept + "\n\n") || entry.starts_with(kept + "\n") {
+    entry
+  } else {
+    router_draft_with(kept, entry)
+  }
+}
+
+// (Guided setup pressed: done at once where the Router's chat is ready, waited for while it is being resolved (the
+// bridge opens it), refused where it cannot be had; a second press while one waits does nothing)
+fn AppModel::devices_ask_router(self : AppModel, prompt : String) -> Array[Effect] {
+  let ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  if prompt == "" || !signals::untracked(fn() { self.can_ask_router() }) || signals::untracked(fn() { self.router_ask_pending() }) {
+    return []
+  }
+  match signals::untracked(fn() { self.home_chat.get() }) {
+    "ready" => self.devices_router_ready(prompt)
+    "" | "idle" | "loading" => {
+      self.devices_router.set(RouterAsk::AskPending(prompt, ws))
+      []
+    }
+    // (read before and failed: resolved again for this ask, as `resolveWorkspaceChat` is on every press)
+    "failed" => {
+      self.home_retries.set(signals::untracked(fn() { self.home_retries.get() }) + 1)
+      self.devices_router.set(RouterAsk::AskPending(prompt, ws))
+      []
+    }
+    _ => {
+      self.devices_router.set(RouterAsk::AskFailed(ws))
+      []
+    }
+  }
+}
+
+// (Home's Router chat said `status` while an ask waited for it in this workspace)
+fn AppModel::devices_router_said(self : AppModel, status : String) -> Array[Effect] {
+  match signals::untracked(fn() { self.devices_router.get() }) {
+    RouterAsk::AskPending(prompt, ws) => {
+      if ws != signals::untracked(fn() { self.ui.workspace_id.get() }) {
+        self.devices_router.set(RouterAsk::AskIdle)
+        []
+      } else if status == "ready" {
+        self.devices_router_ready(prompt)
+      } else if status == "" || status == "idle" || status == "loading" {
+        []
+      } else {
+        self.devices_router.set(RouterAsk::AskFailed(ws))
+        []
+      }
+    }
+    _ => []
+  }
+}
+
+// (the chat is ready: the prompt in its draft (none sent), Settings closed, the Router's composer opened and focused,
+// its caret at the end: Home's embedded one on Home, the floating window elsewhere)
+fn AppModel::devices_router_ready(self : AppModel, prompt : String) -> Array[Effect] {
+  self.devices_router.set(RouterAsk::AskIdle)
+  let was = signals::untracked(fn() { self.draft_for("home") })
+  // (words a plugin or a link left for the composer and no composer took yet stay, before the prompt, once each)
+  let q = self.ui.draft_queue
+  let mut kept = was
+  if q.length() > 0 {
+    for item in q {
+      kept = router_draft_merge_queued(kept, item)
+    }
+  } else {
+    kept = router_draft_merge_queued(kept, signals::untracked(fn() { self.ui.draft.get().1 }))
+  }
+  let next = router_draft_with(kept, prompt)
+  let fx : Array[Effect] = []
+  if next != was {
+    for e in self.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft("home", next)))) {
+      fx.push(e)
+    }
+  }
+  if next != was || q.length() > 0 {
+    // (a composer shown takes the whole draft at once; one made later takes it as it is made: the draft is whole, so
+    // nothing queued before is joined to it again)
+    self.ui.draft_queue.clear()
+    self.ui.draft_queue.push(next)
+    self.ui.draft.set((self.ui.next(), next))
+  }
+  for e in self.dispatch(AppAction::CloseSettings) {
+    fx.push(e)
+  }
+  self.set_router_open(true)
+  fx
+}

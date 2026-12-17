@@ -1,13 +1,13 @@
 {
   "rpc": {
-    "open": { "op": "open", "session_id": "s1", "max_width": 1280, "crop": "active_window", "watchdog_ms": 5000 },
+    "open": { "op": "open", "session_id": "s1", "max_width": 1280, "crop": "active_window", "watchdog_ms": 5000, "ax_mode": "delta" },
     "frame_req": {
       "op": "frame_req", "session_id": "s1", "max_width": 1280, "crop": "active_window",
       "zoom_rect": null, "min_frame_seq": 0, "min_capture_ts_ms": 0
     },
     "act": {
       "op": "act", "session_id": "s1", "action_id": "a1", "expected_frame_seq": 1, "expected_geom_gen": 1,
-      "anchor_window_id": 7, "action": { "type": "click", "x": 120, "y": 80 }, "return_frame_after_ms": 80
+      "anchor_window_id": 7, "action": { "type": "click", "x": 120, "y": 80 }, "return_frame_after_ms": 80, "ax_base_seq": 1
     },
     "heartbeat": { "op": "heartbeat", "session_id": "s1" },
     "close": { "op": "close", "session_id": "s1" },
@@ -16,9 +16,12 @@
   "daemon": {
     "open": {
       "control": "live.control", "auth_token": "test-token", "session_id": "s1",
-      "options": { "max_width": 1280, "crop": "active_window", "watchdog_ms": 5000 }
+      "options": { "max_width": 1280, "crop": "active_window", "watchdog_ms": 5000, "ax_mode": "delta" }
     },
-    "ack": { "ok": true, "type": "ack", "session_id": "s1", "watchdog_ms": 5000 },
+    "ack": {
+      "ok": true, "type": "ack", "session_id": "s1", "watchdog_ms": 5000, "ax_mode": "delta",
+      "device_context": { "frontmost_app": "Example", "running_apps": ["Example", "Notes"], "display_count": 1 }
+    },
     "frame_req": {
       "id": "1", "op": "frame_req", "max_width": 1280, "crop": "active_window",
       "zoom_rect": null, "min_frame_seq": 0, "min_capture_ts_ms": 0
@@ -30,11 +33,19 @@
       "active_window": {
         "window_id": 7, "pid": 12, "app_name": "Example", "bundle_id": "com.example.app",
         "bounds_pt": { "x": 0, "y": 0, "width": 640, "height": 480 }
+      },
+      "ax": {
+        "v": 1, "mode": "full", "base_seq": null,
+        "upsert": [
+          { "id": 1, "role": "button", "rect_pt": { "x": 100, "y": 40, "width": 80, "height": 24 }, "enabled": true, "focused": false, "label": "Settings" },
+          { "id": 2, "role": "text_field", "rect_pt": { "x": 100, "y": 80, "width": 200, "height": 28 }, "enabled": true, "focused": true }
+        ],
+        "remove": [], "truncated": false
       }
     },
     "act": {
       "id": "2", "op": "act", "action_id": "a1", "expected_frame_seq": 1, "expected_geom_gen": 1,
-      "anchor_window_id": 7, "action": { "type": "click", "x": 120, "y": 80 }, "return_frame_after_ms": 80
+      "anchor_window_id": 7, "action": { "type": "click", "x": 120, "y": 80 }, "return_frame_after_ms": 80, "ax_base_seq": 1
     },
     "act_receipt": {
       "id": "2", "ok": true, "type": "act_receipt", "action_id": "a1", "outcome": "posted", "reason": null,
@@ -46,6 +57,13 @@
         "active_window": {
           "window_id": 7, "pid": 12, "app_name": "Example", "bundle_id": "com.example.app",
           "bounds_pt": { "x": 0, "y": 0, "width": 640, "height": 480 }
+        },
+        "ax": {
+          "v": 1, "mode": "delta", "base_seq": 1,
+          "upsert": [
+            { "id": 1, "role": "button", "rect_pt": { "x": 100, "y": 40, "width": 80, "height": 24 }, "enabled": true, "focused": true, "label": "Settings" }
+          ],
+          "remove": [2], "truncated": false
         }
       }
     },
@@ -57,9 +75,16 @@
   },
   "client": {
     "start": { "type": "session.start", "device_id": "device-1", "environment": "desktop", "crop": "active_window", "model_override": "claude-haiku-5-5" },
+    "prefetch": { "type": "frame.prefetch", "draft": "Click Ex" },
+    "cancel": { "type": "user.cancel" },
     "command": { "type": "user.command", "command_id": "c1", "text": "Click Example" },
     "ping": { "type": "ping" },
     "stop": { "type": "session.stop", "reason": "user_stop" }
+  },
+  "step_log": {
+    "session_id": "s1", "model": "claude-haiku-5-5", "coord_space": "pixel", "frame_source": "prefetch",
+    "fallback": false, "speculated": true, "step": 1, "queue_ms": 5, "observe_ms": 0, "ttft_ms": 100,
+    "model_ms": 115, "act_ms": 90, "elapsed_ms": 210, "action_type": "click", "outcome": "posted", "mac_act_ms": 85
   },
   "server": {
     "started": { "type": "session.started", "session_id": "s1", "model": "claude-haiku-5-5", "coord_space": "pixel" },
@@ -67,14 +92,15 @@
     "observing": { "type": "status", "state": "observing", "step": 1, "detail": null },
     "acting": { "type": "status", "state": "acting", "step": 1, "detail": null },
     "step": {
-      "type": "step", "step": 1, "action_id": "a1", "action": { "type": "click", "x": 120, "y": 80 },
+      "type": "step", "command_id": "c1", "step": 1, "action_id": "a1", "action": { "type": "click", "x": 120, "y": 80 },
       "receipt": {
         "action_id": "a1", "outcome": "posted", "reason": null, "snapped_ax": null,
         "cursor_pt": { "x": 120, "y": 80 }, "post_action_ts_ms": 200, "elapsed_ms": 85
       },
-      "ttft_ms": 100, "elapsed_ms": 210
+      "model": "claude-haiku-5-5", "coord_space": "pixel", "frame_source": "prefetch", "fallback": false, "speculated": true,
+      "queue_ms": 5, "observe_ms": 0, "ttft_ms": 100, "model_ms": 115, "act_ms": 90, "elapsed_ms": 210
     },
-    "say": { "type": "say", "text": "Finished" },
+    "say": { "type": "say", "command_id": "c1", "text": "Finished" },
     "done": { "type": "done", "command_id": "c1", "say": "Finished", "steps": 1 },
     "handoff": { "type": "handoff", "command_id": "c1", "reason": "task", "summary": "Review Example" },
     "error": { "type": "error", "code": "permission_denied", "message": "permission denied" },

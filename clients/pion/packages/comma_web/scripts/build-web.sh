@@ -148,14 +148,21 @@ if [ -f "$brand_icon" ]; then
   icon_copied=1
 fi
 
-# Inject build-time <meta> tags (channel into both index.html and task-panel.html; PostHog into index.html)
-# and favicon link using proper HTML escaping.
-python3 - "$out/index.html" "$out/task-panel.html" "$channel" "$icon_copied" <<'EOF'
+# The commit built (`COMMA_BUILD_SHA`, else Actions' `GITHUB_SHA`, else the checkout's HEAD) and the version said for
+# it (`COMMA_APP_VERSION`, none by default: the browser build has no version of its own), told the page as analytics'
+# `build_sha` and `app_version` (analytics.pion `web_build_of`).
+build_sha="${COMMA_BUILD_SHA:-${GITHUB_SHA:-$(git -C "$repo" rev-parse HEAD 2> /dev/null || true)}}"
+
+# Inject build-time <meta> tags (channel into both index.html and task-panel.html; PostHog and the build into
+# index.html) and favicon link using proper HTML escaping.
+COMMA_BUILD_SHA="$build_sha" python3 - "$out/index.html" "$out/task-panel.html" "$channel" "$icon_copied" <<'EOF'
 import html, os, sys
 
 index_path, task_panel_path, channel, icon_copied = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 posthog_host = os.environ.get("COMMA_POSTHOG_HOST", "").strip()
 posthog_key = os.environ.get("COMMA_POSTHOG_KEY", "").strip()
+build_sha = os.environ.get("COMMA_BUILD_SHA", "").strip()
+app_version = os.environ.get("COMMA_APP_VERSION", "").strip()
 
 def inject(path, is_index):
     with open(path, "r", encoding="utf-8") as f:
@@ -168,6 +175,10 @@ def inject(path, is_index):
             metas.append(f'<meta name="comma-posthog-host" content="{html.escape(posthog_host, quote=True)}">')
         if posthog_key:
             metas.append(f'<meta name="comma-posthog-key" content="{html.escape(posthog_key, quote=True)}">')
+        if build_sha:
+            metas.append(f'<meta name="comma-build-sha" content="{html.escape(build_sha, quote=True)}">')
+        if app_version:
+            metas.append(f'<meta name="comma-app-version" content="{html.escape(app_version, quote=True)}">')
     if metas:
         marker = '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
         assert marker in doc, f"viewport meta marker missing in {path}"

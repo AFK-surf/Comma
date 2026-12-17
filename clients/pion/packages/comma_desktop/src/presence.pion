@@ -64,30 +64,27 @@ pub fn notice_perm_may_post(permission : (Bool, String)) -> Bool {
 
 ///|
 /// Whether a Router reply in Home reaches the person now, as the Electron app's Main says it
-/// (`electron-main.module.ts:1195-1201`): Router notifications enabled on `os`, app not quitting, its first window not
+/// (`electron-main.module.ts:1195-1201`): app not quitting, its first window not
 /// closed and put away by its person (`put_away`: `ui::window_put_away_of(0)` — minimized, covered, or app-hidden
 /// including the onboarding sheet stays false, matching Electron `index.ts:572,986,1399`), System notifications and
 /// Router messages on (`notices_allowed`), and `hostapi::notice_permission_state()` able to post.
 pub fn home_replies_shown(
-  os~ : DesktopOs = DesktopOs::MacOS,
   quitting~ : Bool = false,
   put_away~ : Bool,
   notices_allowed~ : Bool,
   permission~ : (Bool, String),
 ) -> Bool {
-  router_notices_on(os) && !quitting && !put_away && notices_allowed && notice_perm_may_post(permission)
+  !quitting && !put_away && notices_allowed && notice_perm_may_post(permission)
 }
 
 ///|
-/// `home_replies_shown` as the desktop app stands now: OS, quit state, its first window, the model's settings and the
+/// `home_replies_shown` as the desktop app stands now: quit state, its first window, the model's settings and the
 /// host's reading.
 pub fn desktop_home_replies_shown(
   m : comma_app_state::AppModel,
-  os~ : DesktopOs = desktop_os(),
   quitting~ : Bool = false,
 ) -> Bool {
   home_replies_shown(
-    os~,
     quitting~,
     put_away=ui::window_put_away_of(0),
     notices_allowed=m.notices_allowed(true),

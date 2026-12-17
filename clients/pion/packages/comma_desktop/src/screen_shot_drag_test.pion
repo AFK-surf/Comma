@@ -1,0 +1,261 @@
+// The desktop's screenshot files for dragging out (screen_shot_drag.pion): written on the disk's thread as the
+// thumbnail shows, each in a folder of its own under its name made safe; one let go of goes at once, one taken by a
+// drop is kept its while (the latest so many) and goes by the clock alone, one that would not go is tried again a
+// while later so many times, a late answer of an earlier write is never taken for the latest, and the thread's end
+// takes what is left. Each test's failures are said only once its folder is gone and the port is as it was.
+
+import "comma_app"
+
+// (the disk's thread run inline, what it said held back until `deliver`, as a thread's answers come later; a clock
+// moved by hand and the wakes asked of it)
+struct SdRig {
+  w : World
+  temp : String
+  saving : ScreenSaving
+  sent : Array[String]
+  held : Array[ScreenFileEv]
+  wakes : Array[Double]
+  mut clock : Double
+  mut refuse : Bool
+  was : Option[comma_app::ScreenShotFiles]
+}
+
+fn sd_rig(w : World) -> (SdRig, ShotFiles) {
+  let temp = join_path(comma_store::temp_dir(), "comma-shot-drag-test-" + compute_uuid())
+  let _ = fs_mkdir_private(temp)
+  let r = SdRig::{ w, temp, saving: ScreenSaving::new(), sent: [], held: [], wakes: [], clock: 1000000.0, refuse: false, was: comma_app::screen_shot_file_port.v }
+  let f = ShotFiles::new(fn(c : ScreenFileCmd) {
+    if r.refuse {
+      return false
+    }
+    r.sent.push(match c { ScreenFileCmd::ShotWrite(_, id, seq, _, name, _) => "write \{id}/\{seq} \{name}"; ScreenFileCmd::ShotRemove(_, _, _) => "remove"; _ => "other" })
+    screen_file_step(w, r.saving, c, fn(ev) { r.held.push(ev) })
+    true
+  }, 7, temp, fn() { r.clock }, fn(at) { r.wakes.push(at) })
+  (r, f)
+}
+
+fn SdRig::deliver(self : SdRig, f : ShotFiles) -> Unit {
+  while self.held.length() > 0 {
+    let evs : Array[ScreenFileEv] = []
+    for e in self.held { evs.push(e) }
+    self.held.clear()
+    for e in evs { f.told(e) }
+  }
+}
+
+fn SdRig::folders(self : SdRig) -> Int {
+  fs_list_dir(self.w, self.temp).length()
+}
+
+fn SdRig::removes(self : SdRig) -> Int {
+  let mut n = 0
+  for s in self.sent {
+    if s == "remove" { n += 1 }
+  }
+  n
+}
+
+fn SdRig::end(self : SdRig, bad : Array[String]) -> Unit {
+  comma_app::screen_shot_file_port.v = self.was
+  for n in fs_list_dir(self.w, self.temp) {
+    let folder = join_path(self.temp, n)
+    for f in fs_list_dir(self.w, folder) { let _ = native_unlink_ok(join_path(folder, f)) }
+    let _ = native_rmdir_ok(folder)
+  }
+  let _ = native_rmdir_ok(self.temp)
+  if fs_exists(self.w, self.temp) { bad.push("the test's folder is left") }
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+test "screen shot drag: the file's name made safe on every desktop, ending .png" {
+  debug_assert(screen_shot_file_name("iPhone 17 2026-12-17 10.02.03.png") == "iPhone 17 2026-12-17 10.02.03.png", "kept")
+  debug_assert(screen_shot_file_name("../a/b\\c:d*?.png") == "a b c d__.png", "no way out, nothing Windows refuses: \{screen_shot_file_name("../a/b\\c:d*?.png")}")
+  debug_assert(screen_shot_file_name("CON") == "_CON.png" && screen_shot_file_name("") == "download.png" && screen_shot_file_name("shot") == "shot.png", "a device's name, nothing, no extension")
+}
+
+test "screen shot drag: written away from the frame, ready only once told; let go of, it goes at once" (w : World) {
+  let (r, f) = sd_rig(w)
+  let bad : Array[String] = []
+  f.keep(1, "Shot 1", "PNG first".to_bytes())
+  if f.ready(1) is Some(_) { bad.push("ready before the thread said so") }
+  r.deliver(f)
+  match f.ready(1) {
+    Some(p) => {
+      if !p.ends_with("Shot 1.png") || !p.starts_with(r.temp) { bad.push("its place: \{p}") }
+      if fs_read(w, p).unwrap_or("") != "PNG first" { bad.push("its bytes") }
+      f.done(1, false)
+      r.deliver(f)
+      if fs_exists(w, p) || r.folders() != 0 { bad.push("let go of: gone with its folder") }
+    }
+    None => bad.push("ready once told")
+  }
+  // (let go of while still written: it goes once it is)
+  f.keep(2, "Shot 2", "PNG".to_bytes())
+  f.done(2, false)
+  r.deliver(f)
+  if r.folders() != 0 || f.ready(2) is Some(_) { bad.push("let go of while written: gone once written: \{r.folders()}") }
+  r.end(bad)
+}
+
+test "screen shot drag: a late answer of an earlier write is not the latest's; the earlier one goes" (w : World) {
+  let (r, f) = sd_rig(w)
+  let bad : Array[String] = []
+  f.keep(1, "A", "PNG a".to_bytes())
+  f.done(1, false)
+  f.keep(1, "B", "PNG b".to_bytes())
+  // (A's answer comes first, then B's)
+  r.deliver(f)
+  match f.ready(1) {
+    Some(p) => if !p.ends_with("B.png") || fs_read(w, p).unwrap_or("") != "PNG b" { bad.push("the latest write's: \{p}") }
+    None => bad.push("B ready")
+  }
+  if r.folders() != 1 { bad.push("A's folder gone: \{r.folders()}") }
+  f.done(1, false)
+  r.deliver(f)
+  r.end(bad)
+}
+
+test "screen shot drag: taken by a drop, kept its while and gone by the clock alone; the latest so many kept, a refusal pushing none out" (w : World) {
+  let (r, f) = sd_rig(w)
+  let bad : Array[String] = []
+  f.keep(1, "Kept", "PNG".to_bytes())
+  r.deliver(f)
+  let p = f.ready(1).unwrap_or("")
+  f.done(1, true)
+  if r.wakes.length() == 0 || r.wakes[r.wakes.length() - 1] != r.clock + screen_shot_kept_ms { bad.push("the clock asked to wake as its while ends") }
+  // (nothing else happens: only the clock comes)
+  r.clock = r.clock + screen_shot_kept_ms
+  f.poll()
+  r.deliver(f)
+  if fs_exists(w, p) || r.folders() != 0 { bad.push("gone by the clock alone: \{r.folders()}") }
+  // (the latest so many kept; one refused, let go of at once, pushes none of them out)
+  let first : Array[String] = []
+  for i in 0..<screen_shot_kept_most {
+    f.keep(10 + i, "Many \{i}", "PNG".to_bytes())
+    r.deliver(f)
+    if i == 0 { first.push(f.ready(10).unwrap_or("")) }
+    f.done(10 + i, true)
+    r.deliver(f)
+  }
+  f.keep(99, "Refused", "PNG".to_bytes())
+  r.deliver(f)
+  f.done(99, false)
+  r.deliver(f)
+  if !fs_exists(w, first[0]) || r.folders() != screen_shot_kept_most { bad.push("a refusal pushes out none kept: \{r.folders()}") }
+  f.keep(100, "One more", "PNG".to_bytes())
+  r.deliver(f)
+  f.done(100, true)
+  r.deliver(f)
+  if fs_exists(w, first[0]) || r.folders() != screen_shot_kept_most { bad.push("one more taken: the earliest goes: \{r.folders()}") }
+  r.end(bad)
+}
+
+test "screen shot drag: one that would not go is tried again by the clock, so many times; one the thread could not be asked, too" (w : World) {
+  let (r, f) = sd_rig(w)
+  let bad : Array[String] = []
+  // (as a failed write's folder the thread could not take back is said)
+  let stuck = join_path(r.temp, "comma-screenshot-stuck")
+  f.told(ScreenFileEv::ShotRemoved(7, stuck, "", false))
+  if r.wakes.length() == 0 || r.wakes[r.wakes.length() - 1] != r.clock + screen_shot_retry_ms { bad.push("the clock asked for its next try") }
+  let mut asked = 0
+  for _ in 0..<(screen_shot_tries + 3) {
+    r.clock = r.clock + screen_shot_retry_ms
+    let before = r.removes()
+    f.poll()
+    let now_asked = r.removes() - before
+    asked += now_asked
+    // (the thread answers what it was asked: still there)
+    if now_asked > 0 { f.told(ScreenFileEv::ShotRemoved(7, stuck, "", false)) }
+  }
+  if asked != screen_shot_tries - 1 { bad.push("tried again \{screen_shot_tries - 1} times, then let be: \{asked}") }
+  // (the thread not taking the ask: asked again a while later)
+  f.keep(1, "Busy", "PNG".to_bytes())
+  r.deliver(f)
+  let p = f.ready(1).unwrap_or("")
+  r.refuse = true
+  f.done(1, false)
+  r.refuse = false
+  if !fs_exists(w, p) { bad.push("not asked yet: still there") }
+  r.clock = r.clock + screen_shot_retry_ms
+  f.poll()
+  r.deliver(f)
+  if fs_exists(w, p) { bad.push("asked again by the clock: gone") }
+  r.end(bad)
+}
+
+test "screen shot drag: a write that failed leaves nothing and nothing ready; the thread's end takes what is left" (w : World) {
+  let (r, f) = sd_rig(w)
+  let bad : Array[String] = []
+  // (a name the folder cannot hold: what was made of it goes)
+  screen_file_step(w, ScreenSaving::new(), ScreenFileCmd::ShotWrite(7, 1, 1, r.temp, "no/such/place.png", "PNG".to_bytes().to_imm()), fn(e) { r.held.push(e) })
+  let said_not = r.held.length() == 1 && (match r.held[0] { ScreenFileEv::ShotWritten(_, 1, 1, "", "") => true; _ => false })
+  if !said_not { bad.push("said not written, nothing else: \{r.held.length()}") }
+  r.held.clear()
+  if r.folders() != 0 { bad.push("nothing of it left: \{r.folders()}") }
+  let _ = f
+  let (worker, ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { screen_files_run(w, ctx) })
+    let _ = worker.send(ScreenFileCmd::ShotWrite(1, 1, 1, r.temp, "Left.png", "PNG".to_bytes().to_imm()))
+    worker.close()
+  })
+  if r.folders() != 0 { bad.push("the thread's end took what was left: \{r.folders()}") }
+  r.end(bad)
+}
+
+test "screen shot drag: installed, the port keeps, finds and lets go of files through the disk's thread" (w : World) {
+  let temp = join_path(comma_store::temp_dir(), "comma-shot-drag-test-" + compute_uuid())
+  let _ = fs_mkdir_private(temp)
+  let was = comma_app::screen_shot_file_port.v
+  let (worker, ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
+  let bad : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { screen_files_run(w, ctx) })
+    let _ = install_screen_shot_drag(ScreenFiles::new(worker), temp, fn() { 0.0 }, fn(_at) { () })
+    match comma_app::screen_shot_file_port.v {
+      Some(p) => {
+        (p.keep)(1, "Port", "PNG".to_bytes())
+        if (p.ready)(1) is Some(_) { bad.push("not ready before the thread answered") }
+        (p.done)(1, false)
+      }
+      None => bad.push("installed")
+    }
+    worker.close()
+  })
+  comma_app::screen_shot_file_port.v = was
+  let left = fs_list_dir(w, temp).length()
+  let _ = native_rmdir_ok(temp)
+  if left != 0 { bad.push("nothing left once the thread ended: \{left}") }
+  if fs_exists(w, temp) { bad.push("the test's folder is left") }
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+test "screen shot drag: the quit closes the disk's thread and waits for it, its files gone before the process ends; not ended in time, the quit goes on" (w : World) {
+  let temp = join_path(comma_store::temp_dir(), "comma-shot-drag-test-" + compute_uuid())
+  let _ = fs_mkdir_private(temp)
+  let bad : Array[String] = []
+  let (worker, ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
+  let stopped = AtomicInt::new(0)
+  let up = AtomicInt::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      screen_files_run(w, ctx)
+      stopped.store(1)
+    })
+    let _ = worker.send(ScreenFileCmd::ShotWrite(1, 1, 1, temp, "Kept.png", "PNG".to_bytes().to_imm()))
+    // (as `begin_quit` does, the window's loop still running: the thread closed, then waited for by the quit's waiter,
+    // its time no bound here: it returns once the thread has ended)
+    worker.close()
+    worker.close()
+    quit_waiter(up, up, 9223372036854775807L, also=[(stopped, "the screenshots' files")])
+    if stopped.load() != 1 || fs_list_dir(w, temp).length() != 0 { bad.push("waited for: its files gone as the waiter returns: \{fs_list_dir(w, temp).length()}") }
+  })
+  // (one that never says it stopped: the waiter gives up at its time (here gone already), saying what is left)
+  let said : Array[String] = []
+  quit_waiter(up, up, 0L, say=fn(l : String) { said.push(l) }, also=[(AtomicInt::new(0), "the screenshots' files")])
+  if said.length() != 1 || !said[0].contains("the screenshots' files") { bad.push("given up in time, said: \{said.join("; ")}") }
+  let _ = native_rmdir_ok(temp)
+  if fs_exists(w, temp) { bad.push("the test's folder is left") }
+  debug_assert(bad.is_empty(), bad.join("; "))
+}

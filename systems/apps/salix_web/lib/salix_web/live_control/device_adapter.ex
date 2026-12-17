@@ -7,9 +7,28 @@ defmodule SalixWeb.LiveControl.DeviceAdapter do
     with :ok <- Lease.live_control(t.device_id, :open) do
       result = call(t, "open", opts)
       if match?({:error, _}, result), do: Lease.live_control(t.device_id, :close)
-      with {:ok, _} <- result, do: {:ok, t}
+
+      with {:ok, ack} <- result,
+           do: {:ok, Map.put(t, :device_context, device_context(ack["device_context"]))}
     end
   end
+
+  @doc false
+  def device_context(%{"running_apps" => apps, "display_count" => n} = c)
+      when is_list(apps) and is_integer(n) and n > 0 do
+    front = c["frontmost_app"]
+    names = Enum.take(apps, 25)
+
+    if (is_nil(front) or is_binary(front)) and Enum.all?(names, &is_binary/1) do
+      %{
+        "running_apps" => Enum.map(names, &String.byte_slice(&1, 0, 48)),
+        "display_count" => n,
+        "frontmost_app" => front && String.byte_slice(front, 0, 48)
+      }
+    end
+  end
+
+  def device_context(_), do: nil
 
   @impl true
   def frame_req(t, opts), do: call(t, "frame_req", opts)

@@ -44,22 +44,10 @@ pub fn set_window_translucency(on : Bool) -> Unit {
 }
 
 ///|
-/// Current `windowTranslucency` preference.
-pub fn window_translucency() -> Bool {
-  window_translucency_said.get()
-}
-
-///|
 /// Set how much of the native system backdrop material shows through `bg_window` (`0..100`, default `50`).
 pub fn set_window_transparency(pct : Int) -> Unit {
   let clamped = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
   window_transparency_said.set(clamped)
-}
-
-///|
-/// Current `windowTransparency` percentage (`0..100`).
-pub fn window_transparency() -> Int {
-  window_transparency_said.get()
 }
 
 ///|
@@ -115,12 +103,6 @@ pub fn window_ground() -> Int64 {
 /// Whether buttons and interactive controls show the pointing hand cursor (Settings > Appearance > Pointer cursors).
 pub fn set_pointer_cursors(on : Bool) -> Unit {
   pointer_cursors_said.set(on)
-}
-
-///|
-/// Current `pointerCursors` preference.
-pub fn pointer_cursors() -> Bool {
-  pointer_cursors_said.get()
 }
 
 ///|

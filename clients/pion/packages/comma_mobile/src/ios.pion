@@ -187,10 +187,6 @@ pub let tab_accessory_gap : Double = 8.0
 pub let tab_glyph : Double = 24.0
 
 ///|
-/// GlassTabBar.Metrics.restLens height (the pill is 76 × 54).
-pub let tab_lens_height : Double = 54.0
-
-///|
 /// GlassTabBar.Metrics.maxStride: slots never stand further apart than this.
 pub let tab_max_stride : Double = 76.0
 

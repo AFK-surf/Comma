@@ -158,6 +158,8 @@ test "thread timestamps: drawn centred over each opening message, once each" {
   hf_reset()
   let chat = hf_stamped_chat()
   let t = ui::Tester::tree(fn(root : view::View) { let _ = thread_node(root, chat, []) }, w=900.0, h=1400.0, theme=comma_ui::ui_theme, platform=0)
+  // (a thread drawn without a model stamps by the host's time of day: the test's, set to the fixtures' day)
+  t.set_wall(comma_app_state::fixture_now_ms.to_double())
   t.run_for(400.0)
   let stamp = fn(at : Int64) { comma_app_state::message_stamp(at, comma_app_state::fixture_now_ms, false) }
   let first = stamp(hf_t0)
@@ -177,6 +179,24 @@ test "thread timestamps: drawn centred over each opening message, once each" {
   debug_assert(m3.1 + m3.3 < r4.1 && r4.1 + r4.3 < m4.1, "the stamp between the quiet gap's two messages")
   debug_assert((r1.0 + r1.2 / 2.0 - (r4.0 + r4.2 / 2.0)).abs() < 1.0 && (r4.0 + r4.2 / 2.0 - (r6.0 + r6.2 / 2.0)).abs() < 1.0, "centred as the first: \{hf_r(r1)} \{hf_r(r4)} \{hf_r(r6)}")
   t.dispose()
+}
+
+test "thread timestamps: a thread drawn without a model stamps by the host's time of day, never the fixtures' day" {
+  // (a message 40 days after the fixtures' day, the host a minute on: Today by the host's day, dated by the fixtures';
+  // drawn as the thread's last row, and as a settled row with a reply after it: each row's way draws its own stamp)
+  let at = comma_app_state::fixture_now_ms + 40L * 86400000L
+  let wall = at + 60000L
+  let by_host = comma_app_state::message_stamp(at, wall, false)
+  let by_fixture = comma_app_state::message_stamp(at, comma_app_state::fixture_now_ms, false)
+  debug_assert(by_host != by_fixture, "the two days stamp apart: \{by_host} \{by_fixture}")
+  for chat in [[hf_said("x", at, "Forty days on.")], [hf_said("x", at, "Forty days on."), hf_said("y", at + 20000L, "Noted.", from="Comma")]] {
+    hf_reset()
+    let t = ui::Tester::tree(fn(root : view::View) { let _ = thread_node(root, chat, []) }, w=900.0, h=1400.0, theme=comma_ui::ui_theme, platform=0)
+    t.set_wall(wall.to_double())
+    t.run_for(400.0)
+    debug_assert(hf_count(t, by_host) == 1 && hf_count(t, by_fixture) == 0, "stamped by the host's day (\{chat.length()} rows): " + hf_words(t).join(" | "))
+    t.dispose()
+  }
 }
 
 // ---- P1-2: Router Chat's open question first in the dock

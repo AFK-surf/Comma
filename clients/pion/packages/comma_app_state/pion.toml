@@ -13,3 +13,4 @@ comma_workspace = { workspace = true }
 dmath = { workspace = true }
 json = { workspace = true }
 url = { workspace = true }
+utf16 = { workspace = true }

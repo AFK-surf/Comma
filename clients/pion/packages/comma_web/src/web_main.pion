@@ -1,6 +1,7 @@
 // The browser's entry (wasm32 only: pion.toml [targets]): Invar's Web host, then the app at the page's address (the
 // demo, or the API `?api=` names).
 
+import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_ui"
@@ -10,6 +11,7 @@ import "view"
 
 fn main() -> Unit {
   host_web::install()
+  comma_app::order_names_as_host()
   set_web_drop_limit()
   let d = ui::env("dark")
   let dark = if d == "1" || d == "true" || d == "dark" {

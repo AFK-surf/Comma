@@ -1148,6 +1148,31 @@ defmodule CommaWeb.ProactiveResearchTest do
               "watch" => ["term:Factorio"]
             },
             %{
+              "kind" => "interest",
+              "text" => "关注 Hades",
+              "evidence" => ["memory"]
+            },
+            %{
+              "kind" => "interest",
+              "text" => "关注 Balatro",
+              "evidence" => ["memory"]
+            },
+            %{
+              "kind" => "interest",
+              "text" => "关注 Tunic",
+              "evidence" => ["memory"]
+            },
+            %{
+              "kind" => "interest",
+              "text" => "关注 Outer Wilds",
+              "evidence" => ["memory"]
+            },
+            %{
+              "kind" => "interest",
+              "text" => "关注 Obra Dinn",
+              "evidence" => ["memory"]
+            },
+            %{
               "kind" => "duty",
               "text" => "维护 Medalsmith 应用",
               "evidence" => ["memory"],
@@ -1159,8 +1184,8 @@ defmodule CommaWeb.ProactiveResearchTest do
         ~D[2026-11-27]
       )
 
-    # At most 5 interest entries survive; duty entry is preserved; interest drops #eng at build time.
-    assert Enum.count(entries, &(&1["kind"] == "interest")) == 5
+    # At most 10 interest entries survive; duty entry is preserved; interest drops #eng at build time.
+    assert Enum.count(entries, &(&1["kind"] == "interest")) == 10
     assert Enum.any?(entries, &(&1["kind"] == "duty" and &1["text"] =~ "Medalsmith"))
 
     one_piece_entry = Enum.find(entries, &(&1["text"] =~ "海贼王"))
@@ -1809,8 +1834,8 @@ defmodule CommaWeb.ProactiveResearchTest do
             },
             %{
               "kind" => "duty",
-              "text" => "Fabricated entry citing empty permalink",
-              "evidence" => [""]
+              "text" => "Fabricated entry citing unknown permalink",
+              "evidence" => ["https://acme.slack.com/archives/C1/p_unknown"]
             }
           ]
         },
@@ -1821,6 +1846,21 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert [place] = built
     assert place["kind"] == "place"
     assert place["watch"] == ["#comma-app", "#still-fail", "#general"]
+
+    assert {:error, :invalid_portrait} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{
+                     "kind" => "duty",
+                     "text" => "Fabricated entry citing empty permalink",
+                     "evidence" => [""]
+                   }
+                 ]
+               },
+               input,
+               ~D[2026-12-04]
+             )
   end
 
   test "RecommendationSlackMemberSource captures unpunctuated Chinese asks and resolves cold-cache @bot mentions before audience filtering" do
@@ -1998,10 +2038,91 @@ defmodule CommaWeb.ProactiveResearchTest do
         %{"source" => "github_file", "query" => "AFK-surf/Cue@main:.env.production"},
         %{"source" => "github_file", "query" => "AFK-surf/Cue@main:certs/release.pem"},
         %{"source" => "github_workflow_runs", "query" => "../bad/repo"},
-        %{"source" => "github_run_jobs", "query" => "AFK-surf/Cue#notanumber"}
+        %{"source" => "github_run_jobs", "query" => "AFK-surf/Cue#notanumber"},
+        %{"source" => "github_issue", "query" => "AFK-surf/Cue#0"},
+        %{"source" => "github_issue", "query" => "AFK-surf/Cue#abc"},
+        %{"source" => "github_issue", "query" => "../bad/repo#12"},
+        %{"source" => "github_issue", "query" => "https://example.com/AFK-surf/Cue/pull/12"}
       ])
 
     assert rejected == []
+
+    issue_queries =
+      ProactiveResearch.normalize_queries([
+        %{
+          "source" => "github_issue",
+          "query" => "https://github.com/AFK-surf/zan/pull/680/files"
+        },
+        %{"source" => "github_issue", "query" => "AFK-surf/zan#680"},
+        %{"source" => "github_issue", "query" => "https://github.com/AFK-surf/invar/issues/855"}
+      ])
+
+    assert issue_queries == [
+             %{"source" => "github_issue", "query" => "AFK-surf/zan#680"},
+             %{"source" => "github_issue", "query" => "AFK-surf/invar#855"}
+           ]
+
+    env =
+      ProactiveResearch.from_replay(%{
+        "github_issues" => [
+          %{
+            "repo" => "AFK-surf/zan",
+            "number" => 680,
+            "issue" => %{
+              "html_url" => "https://github.com/AFK-surf/zan/pull/680",
+              "title" => "Windows machine updater",
+              "state" => "open",
+              "merged" => false,
+              "draft" => false,
+              "user" => %{"login" => "CommaBot"},
+              "head" => %{"sha" => "c29622cc"},
+              "comments" => 6,
+              "review_comments" => 1,
+              "changed_files" => 4,
+              "body" => String.duplicate("a", 1_500)
+            },
+            "recent_comments" =>
+              for i <- 1..6 do
+                %{
+                  "user" => %{
+                    "login" => "user#{i}",
+                    "type" => if(i == 1, do: "Bot", else: "User")
+                  },
+                  "created_at" => "2026-12-17T10:0#{i}:00Z",
+                  "body" => "comment #{i}"
+                }
+              end
+          }
+        ]
+      })
+
+    assert [
+             %{
+               "source" => "github_issue",
+               "query" => "AFK-surf/zan#680",
+               "matches" => [
+                 %{
+                   "kind" => "github_pull_request",
+                   "state" => "open",
+                   "merged" => false,
+                   "head_sha" => "c29622cc",
+                   "comments_count" => 6,
+                   "review_comments" => 1,
+                   "changed_files" => 4,
+                   "body_truncated" => true,
+                   "comments_truncated" => true,
+                   "recent_comments" => comments
+                 } = match
+               ]
+             }
+           ] =
+             ProactiveResearch.run(
+               [%{"source" => "github_issue", "query" => "AFK-surf/zan#680"}],
+               env
+             )
+
+    assert byte_size(match["body"]) == 1_200
+    assert Enum.map(comments, & &1["body"]) == Enum.map(2..6, &"comment #{&1}")
   end
 
   test "ProactiveReplay executes bounded <=3-round GitHub investigation for Benchmark B first half and caps repeated or excessive rounds" do

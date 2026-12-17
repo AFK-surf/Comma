@@ -4663,6 +4663,16 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert {:ok, _} = SalixEnv.StationConnection.authorize(team_vmm_conn)
     assert {:ok, []} = SalixWeb.StationProfiles.profiles(team_vmm_conn)
 
+    # A membership read that fails (here: in a transaction a failed statement
+    # aborted) is no answer. The station is sent nothing and keeps what it was
+    # lent, instead of an empty list that takes its accounts away.
+    Comma.Repo.transaction(fn ->
+      assert {:error, _} = Comma.Repo.query("SELECT 1/0")
+      assert {:error, _} = SalixWeb.StationProfiles.profiles(team_vmm_conn)
+      assert {:error, _} = SalixWeb.StationProfiles.profiles(team_conn)
+      Comma.Repo.rollback(:read_failed)
+    end)
+
     assert {:error, "this station does not share that"} =
              SalixWeb.StationProfiles.handle(
                team_vmm_conn,

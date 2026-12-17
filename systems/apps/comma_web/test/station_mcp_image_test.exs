@@ -326,6 +326,51 @@ defmodule CommaWeb.StationMcpImageTest do
            ] = with_mcp.mcp_content
   end
 
+  test "a standard CFT Swarm's Router lists and reads team-proactive through StationMcp; other Groups cannot",
+       %{station: station, token: token, agent_id: agent_id} do
+    {:ok, %{"group_id" => group_id}} = SalixAgent.AgentControl.get_record(agent_id)
+    path = "/.runtime/skills/team-proactive/SKILL.md"
+
+    shapes = [
+      {%{"billing_owner" => %{"surface" => "bridge"}}, true},
+      {%{"billing_owner" => %{"surface" => "bridge"}, "purpose" => "collaboration"}, false},
+      {%{"billing_owner" => nil, "purpose" => nil}, false}
+    ]
+
+    for {{attrs, visible?}, id} <- Enum.with_index(shapes, 40) do
+      {:ok, _} =
+        SalixStore.CasRecord.update(SalixStore.Keys.ctl_group(group_id), fn group ->
+          Enum.reduce(attrs, group, fn
+            {key, nil}, acc -> Map.delete(acc, key)
+            {key, value}, acc -> Map.put(acc, key, value)
+          end)
+        end)
+
+      bundle = CommaWeb.CmftContextBundle.build(agent_id, "router", %{}, :station)
+      assert bundle["system_instructions"] =~ "- team-proactive: " == visible?
+
+      resp =
+        mcp_req(station, token, %{
+          "jsonrpc" => "2.0",
+          "id" => id,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "cft_tool_call",
+            "arguments" => %{"name" => "fs.read_file", "arguments" => %{"path" => path}}
+          }
+        })
+
+      assert resp.status == 200
+      result = Jason.decode!(resp.resp_body)["result"]
+      assert result["isError"] == not visible?, inspect(result)
+
+      if visible? do
+        assert [%{"type" => "text", "text" => text}] = result["content"]
+        assert text =~ "name: team-proactive"
+      end
+    end
+  end
+
   test "ImageRefs.resolve_mcp_content enforces verified kernel source gate and degrades missing images",
        %{agent_id: agent_id} do
     vfs_image =

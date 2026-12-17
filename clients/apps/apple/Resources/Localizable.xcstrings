@@ -23574,7 +23574,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "额度不足，没能开始。充值后再试。"
+            "value" : "额度不足，没能开始。补充额度后再试。"
           }
         }
       }

@@ -135,6 +135,8 @@ test "Inbox journey: day groups, unread-only filter, live M/K/stepper conversati
     has_more: true,
     loading_more: false,
     more_error: "",
+    source: "",
+    synced_at: 0L,
   }))
   let t = page(m)
   t.run_shown(600.0)

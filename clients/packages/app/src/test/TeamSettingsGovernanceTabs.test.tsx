@@ -356,6 +356,63 @@ describe("Settings › Team Workspace › Usage", () => {
     expect(hasSetting("team.usage.pool.expiring")).toBe(false);
   });
 
+  it("sends a self-serve owner who manages seats to the Members tab, never to the CFT console", async () => {
+    const baseline = teamOverview("owner");
+    const { user } = await openTab(
+      {
+        ...baseline,
+        general: { ...baseline.general, billing_tier: "self_serve" },
+        permissions: {
+          ...baseline.permissions,
+          capabilities: {
+            ...baseline.permissions.capabilities,
+            can_manage_seats: true,
+          },
+        },
+      },
+      "Usage"
+    );
+    expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
+    await user.click(
+      setting("team.usage.pool.seats").getByRole("button", { name: "Change seats" })
+    );
+    await flush();
+    expect(hasSetting("team.usage.pool.balance")).toBe(false);
+    expect(hasSetting("team.members.seats.none")).toBe(true);
+  });
+
+  it("shows a self-serve admin who may not manage seats no billing link at all", async () => {
+    const baseline = teamOverview("admin");
+    await openTab(
+      { ...baseline, general: { ...baseline.general, billing_tier: "self_serve" } },
+      "Usage"
+    );
+    expect(setting("team.usage.pool.balance").getByText("$380")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
+    expect(hasSetting("team.usage.pool.seats")).toBe(false);
+  });
+
+  it("offers no billing link when the organization's billing tier is unknown", async () => {
+    const baseline = teamOverview("owner");
+    await openTab(
+      {
+        ...baseline,
+        general: { ...baseline.general, billing_tier: null },
+        permissions: {
+          ...baseline.permissions,
+          capabilities: {
+            ...baseline.permissions.capabilities,
+            can_manage_seats: true,
+          },
+        },
+      },
+      "Usage"
+    );
+    expect(setting("team.usage.pool.balance").getByText("$380")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open CFT billing" })).toBeNull();
+    expect(hasSetting("team.usage.pool.seats")).toBe(false);
+  });
+
   it("tells the member their agents are paused when the organization pool is empty", async () => {
     const baseline = teamOverview("member");
     await openTab(

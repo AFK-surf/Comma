@@ -1,14 +1,27 @@
 import type { VoiceKeyCreated } from "@comma/core/contract";
+import { baseLocale, messages } from "@comma/i18n";
+import type { CommaBuildFlavor } from "../release-config";
 import log from "electron-log/main";
 import { WebSocket } from "ws";
 import type { QuickCuaStep } from "../quick-chat-host/messages";
 import { clockInterval } from "./clock";
 import type { QuickChatCua } from "./quick-chat";
-import type { QuickCuaOptions } from "./quick-cua";
+import { readMainLocale } from "./main-locale";
+import { localDoneText, localWorkingText, type QuickCuaOptions } from "./quick-cua";
+import { CONNECTOR, type LocalApp } from "./quick-cua-local";
 
 type Field = "type" | "state" | "code" | "command_id" | "say" | "text" | "summary";
-const times = ["observe_ms", "ttft_ms", "model_ms", "act_ms", "elapsed_ms"] as const;
+const times = [
+  "queue_ms",
+  "observe_ms",
+  "ttft_ms",
+  "model_ms",
+  "act_ms",
+  "elapsed_ms",
+] as const;
 const counts = ["step", "steps", ...times] as const;
+const validCount = (n: unknown) =>
+  typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 2_147_483_647;
 type ServerFrame = Partial<Record<Field, string>> &
   Partial<Record<(typeof counts)[number], number | null>> & {
     session_id?: string;
@@ -20,14 +33,23 @@ type ServerFrame = Partial<Record<Field, string>> &
     action?: { type: string; name?: string; text?: string };
     receipt?: { outcome: string; elapsed_ms?: number; reason?: string | null } | null;
   };
+type CachedKey = { ws: string; key: string; url: URL; exp: number; revoke: () => void };
 type Socket = Pick<WebSocket, "on" | "send" | "close" | "readyState">;
 type Options = Pick<
   QuickCuaOptions,
-  "clock" | "call" | "tell" | "workspace" | "canVoice" | "deviceId"
+  "clock" | "call" | "tell" | "workspace" | "canVoice" | "deviceId" | "local"
 > & {
+  locale?: QuickCuaOptions["locale"];
   fallback?: QuickChatCua;
   connect?(url: URL, key: string): Socket;
 };
+
+export function isLiveControlEnabled(
+  flavor: CommaBuildFlavor,
+  envVal = process.env.COMMA_LIVE_CONTROL
+): boolean {
+  return envVal === "1" || (envVal !== "0" && flavor === "staging");
+}
 
 export function liveControlUrl(sessionsUrl: string): URL | null {
   const url = URL.parse(sessionsUrl);
@@ -97,9 +119,12 @@ export class LiveControlClient implements QuickChatCua {
         heartbeat?: () => void;
         awaitingPong?: boolean;
         deadline?: () => void;
+        pendingDraft?: string | undefined;
       }
     | undefined;
+  #key: CachedKey | undefined;
   #command: { requestId: string; text: string; sent: boolean } | undefined;
+  #localOp: { id: string; opening: boolean; clear: () => void } | undefined;
   #typed = new Set<string>();
   #steps: QuickCuaStep[] = [];
   #feedback: string | undefined;
@@ -107,6 +132,11 @@ export class LiveControlClient implements QuickChatCua {
   constructor(private readonly opts: Options) {}
   workspace() {
     return this.opts.workspace();
+  }
+  workspaceChanged() {
+    const ws = this.workspace();
+    if (this.#workspace !== ws) this.close();
+    else if (this.#key && this.#key.ws !== ws) this.#dropKey();
   }
   preemptVoiceCall(workspace?: string) {
     this.opts.fallback?.preemptVoiceCall?.(workspace);
@@ -117,21 +147,25 @@ export class LiveControlClient implements QuickChatCua {
 
   listen(epoch: number, workspace: string | undefined) {
     if (workspace !== this.#workspace) this.close();
+    if (this.#key && this.#key.ws !== this.workspace()) this.#dropKey();
     this.#workspace = workspace;
+    if (this.#epoch !== epoch) this.#interruptLocal();
     this.#epoch = epoch;
     if (!this.#command) this.#steps = [];
     this.#ensure(workspace);
     this.#status();
   }
 
+  #allowed(workspace?: string): workspace is string {
+    return (
+      !!workspace &&
+      workspace === this.workspace() &&
+      this.opts.canVoice?.(workspace) !== false
+    );
+  }
+
   #device(workspace?: string) {
-    if (
-      !workspace ||
-      workspace !== this.workspace() ||
-      this.opts.canVoice?.(workspace) === false
-    )
-      return;
-    return this.opts.deviceId(workspace);
+    if (this.#allowed(workspace)) return this.opts.deviceId(workspace);
   }
 
   #ensure(workspace?: string) {
@@ -156,16 +190,28 @@ export class LiveControlClient implements QuickChatCua {
     };
     c.deadline = clock.setTimer(10_000, lost);
     try {
-      const expiresAt = Math.floor(clock.now() / 1000) + 900;
-      const params = { workspace, name: "Live Control", expiresAt };
-      const created = (await call("voice.createKey", params)) as VoiceKeyCreated;
-      const deletion = { workspace, key: created.key_id };
-      const revoke = () => void call("voice.deleteKey", deletion).catch(() => {});
-      if (!current()) return revoke();
-      c.revoke = revoke;
-      const url = liveControlUrl(created.sessions_url);
-      if (!url) return lost();
-      const socket = (this.opts.connect ?? connect)(url, created.key);
+      let entry = this.#key;
+      if (!entry || entry.ws !== workspace || entry.exp - clock.now() <= 60_000) {
+        this.#dropKey();
+        const expiresAt = Math.floor(clock.now() / 1000) + 900;
+        const params = { workspace, name: "Live Control", expiresAt };
+        const created = (await call("voice.createKey", params)) as VoiceKeyCreated;
+        const deletion = { workspace, key: created.key_id };
+        let done = false;
+        const revoke = () => {
+          if (done) return;
+          done = true;
+          void call("voice.deleteKey", deletion).catch(() => {});
+        };
+        if (!current()) return revoke();
+        c.revoke = revoke;
+        const url = liveControlUrl(created.sessions_url);
+        if (!url) return lost();
+        entry = { ws: workspace, key: created.key, url, exp: expiresAt * 1000, revoke };
+        this.#key = entry;
+      }
+      c.revoke = entry.revoke;
+      const socket = (this.opts.connect ?? connect)(entry.url, entry.key);
       c.socket = socket;
       socket.on("close", lost);
       socket.on("error", lost);
@@ -192,19 +238,79 @@ export class LiveControlClient implements QuickChatCua {
   }
 
   warm(workspace?: string, draft?: string) {
-    if (this.#command || this.#epoch === undefined || !this.#ensure(workspace)) return;
-    if (!this.#connection?.heartbeat) return;
+    const busy = this.#command || this.#localOp;
+    if (busy || this.#epoch === undefined || !this.#ensure(workspace)) return;
     const trimmed = draft?.trim();
     const hint =
       trimmed && Buffer.byteLength(trimmed, "utf8") <= 4096 ? trimmed : undefined;
+    if (!this.#connection?.heartbeat) {
+      if (hint && this.#connection) this.#connection.pendingDraft = hint;
+      return;
+    }
+    this.#connection.pendingDraft = undefined;
     this.#send({ type: "frame.prefetch", draft: hint });
   }
 
   submit(requestId: string, text: string, workspace?: string, _app?: string) {
-    if (this.#epoch === undefined || !this.#ensure(workspace))
+    if (
+      this.#epoch === undefined ||
+      workspace !== this.#workspace ||
+      !this.#allowed(workspace)
+    )
       return this.#reject(requestId, unavailable);
-    if (this.#command && !this.#command.sent)
-      this.#reject(this.#command.requestId, "Stopped");
+    this.#interruptLocal();
+    const local = this.opts.local;
+    const connectedClause = this.#command && CONNECTOR.test(text.trimStart());
+    if (this.#connection) this.#connection.pendingDraft = undefined;
+    if (this.#command && !this.#command.sent) this.cancel(workspace);
+    if (!local || connectedClause) return this.#remote(requestId, text, workspace);
+    const op = { id: requestId, opening: false, clear: () => {} };
+    this.#localOp = op;
+    const matched = async (app: LocalApp | null) => {
+      if (this.#localOp !== op || op.opening) return;
+      op.clear();
+      if (!this.#allowed(workspace)) return this.#interruptLocal();
+      if (!app) {
+        this.#localOp = undefined;
+        return this.#remote(requestId, text, workspace);
+      }
+      if (this.#command) {
+        this.#cancelRemote();
+        if (!this.#connection) return this.#interruptLocal();
+      }
+      op.opening = true;
+      this.#steps = [];
+      const locale = { locale: readMainLocale(this.opts.locale ?? baseLocale) };
+      this.opts.tell({ type: "result", requestId, ok: true });
+      this.#append(localWorkingText(app, locale), "working");
+      const ok = await local.open(app).then(
+        () => true,
+        () => false
+      );
+      if (this.#localOp !== op) return;
+      this.#localOp = undefined;
+      this.#finish(
+        ok
+          ? localDoneText(app, locale)
+          : messages.quick_control_computer_failed({}, locale),
+        ok ? "done" : "failed"
+      );
+    };
+    op.clear = this.opts.clock.setTimer(250, () => void matched(null));
+    void local.match(text).then(matched, () => matched(null));
+  }
+
+  #interruptLocal(message = "Stopped") {
+    const op = this.#localOp;
+    if (!op) return;
+    this.#localOp = undefined;
+    op.clear();
+    if (op.opening) this.#append(message, "stopped");
+    else this.#reject(op.id, message);
+  }
+
+  #remote(requestId: string, text: string, workspace: string) {
+    if (!this.#ensure(workspace)) return this.#reject(requestId, unavailable);
     this.#typed.clear();
     this.#feedback = undefined;
     this.#steps = [];
@@ -255,14 +361,16 @@ export class LiveControlClient implements QuickChatCua {
       fields.frame_source = frame_source;
     if (typeof fallback === "boolean") fields.fallback = fallback;
     if (typeof m.speculated === "boolean") fields.speculated = m.speculated;
-    for (const key of counts)
-      if (Number.isFinite(m[key]) || m[key] === null) fields[key] = m[key];
+    for (const key of counts) {
+      if (event === "step" && key === "steps") continue;
+      if (validCount(m[key]) || m[key] === null) fields[key] = m[key];
+    }
     if (action && (actions.has(action.type) || action.type === "open_app"))
       fields.action_type = action.type;
     if (receipt && ["posted", "rejected", "unknown"].includes(receipt.outcome))
       fields.outcome = receipt.outcome;
     if (receipt?.reason) fields.reason = knownCode(receipt.reason);
-    if (Number.isFinite(receipt?.elapsed_ms)) fields.mac_act_ms = receipt?.elapsed_ms;
+    if (validCount(receipt?.elapsed_ms)) fields.mac_act_ms = receipt?.elapsed_ms;
     if (event === "error") fields.code = knownCode(m.code);
     try {
       log.info(`live_control.${event} ${JSON.stringify(fields)}`);
@@ -289,7 +397,18 @@ export class LiveControlClient implements QuickChatCua {
         c.awaitingPong = true;
       });
       if (this.#epoch === undefined) this.dismiss();
-      return this.#flush();
+      this.#flush();
+      if (
+        !this.#command &&
+        this.#epoch !== undefined &&
+        c.pendingDraft &&
+        this.#device(this.#workspace) === c.device
+      ) {
+        const draft = c.pendingDraft;
+        c.pendingDraft = undefined;
+        this.#send({ type: "frame.prefetch", draft });
+      }
+      return;
     }
     const cmd = this.#command;
     const state = m.state;
@@ -307,16 +426,17 @@ export class LiveControlClient implements QuickChatCua {
     }
     if (m.type === "status" && state === "stopped")
       return this.#disconnect("Stopped", "stopped");
+    const matches =
+      cmd?.sent && (m.command_id === undefined || m.command_id === cmd.requestId);
     if (m.type === "step" && m.receipt?.outcome === "unknown") {
-      this.#log("step", m);
+      if (matches) this.#log("step", m);
       return this.#disconnect(uncertain, "failed", "outcome_unknown");
     }
     // A newer command can already have failed while the previous handoff was pending.
     if (m.type === "handoff" && m.command_id && !cmd && c.heartbeat)
       return this.#disconnect();
     // An idle status can belong to startup or the previous command. Only a matching terminal event completes this one.
-    if (!cmd?.sent || (m.command_id !== undefined && m.command_id !== cmd.requestId))
-      return;
+    if (!matches) return;
     const safe = (value: unknown, fallback: string) => {
       if (typeof value !== "string") return fallback;
       const text = singleLine(value);
@@ -372,7 +492,7 @@ export class LiveControlClient implements QuickChatCua {
   #status() {
     const epoch = this.#epoch;
     if (epoch === undefined) return;
-    const running = this.#command?.sent ? 1 : 0;
+    const running = this.#command?.sent || this.#localOp?.opening ? 1 : 0;
     const steps = this.#feedback
       ? this.#withStep(this.#feedback, "working")
       : this.#steps;
@@ -386,29 +506,50 @@ export class LiveControlClient implements QuickChatCua {
     if (this.#epoch === undefined) this.dismiss();
   }
 
+  #dropKey() {
+    const k = this.#key;
+    this.#key = undefined;
+    k?.revoke();
+  }
+
   #disconnect(
     message = unavailable,
     state: QuickCuaStep["state"] = "failed",
-    code?: string
+    code?: string,
+    revokeKey = true
   ) {
     const c = this.#connection;
     if (!c) return;
+    const showStartupFailure = !c.heartbeat && !this.#localOp?.opening;
     if (code) this.#log("error", { code });
+    if (
+      state === "stopped" ||
+      (code && unknownResult.has(code) && (this.#command || c.heartbeat))
+    )
+      this.#interruptLocal(state === "stopped" ? message : undefined);
     this.#generation++;
     this.#connection = undefined;
     if (this.#command && !this.#command.sent)
       this.#reject(this.#command.requestId, message);
-    const warn =
-      code !== undefined && unknownResult.has(code) && this.#epoch !== undefined;
-    if (this.#command || !c.heartbeat || warn) this.#finish(message, state);
+    const warn = message === uncertain && this.#epoch !== undefined;
+    if (this.#command || showStartupFailure || warn) this.#finish(message, state);
     c.deadline?.();
     c.heartbeat?.();
     c.socket?.close();
-    c.revoke?.();
+    if (revokeKey) {
+      if (this.#key?.revoke === c.revoke) this.#key = undefined;
+      c.revoke?.();
+    }
   }
 
   cancel(workspace: string) {
     if (workspace !== this.#workspace) return;
+    this.#interruptLocal();
+    this.#cancelRemote();
+  }
+
+  #cancelRemote() {
+    if (this.#connection) this.#connection.pendingDraft = undefined;
     const cmd = this.#command;
     if (!cmd) return;
     if (cmd.sent && !this.#send({ type: "user.cancel" }))
@@ -418,24 +559,36 @@ export class LiveControlClient implements QuickChatCua {
   }
 
   async stop(workspace?: string) {
-    if (workspace && workspace !== this.#workspace) return;
+    if (workspace && workspace !== this.#workspace && workspace !== this.#key?.ws)
+      return;
     this.#send({ type: "session.stop", reason: "user_stop" });
     this.#disconnect("Stopped", "stopped");
+    this.#interruptLocal();
+    this.#dropKey();
   }
 
   dismiss() {
     this.#epoch = undefined;
+    if (!this.#localOp?.opening) this.#interruptLocal();
     const c = this.#connection;
+    if (c) c.pendingDraft = undefined;
     if (this.#command && !this.#command.sent) return this.#disconnect();
-    if (!this.#command && c?.heartbeat) {
+    if (!this.#command && !this.#localOp && c?.heartbeat) {
       c.deadline?.();
-      c.deadline = this.opts.clock.setTimer(15_000, () => this.#disconnect());
+      c.deadline = this.opts.clock.setTimer(15_000, () => {
+        const keep = Boolean(
+          this.#key && this.#key.exp - this.opts.clock.now() > 60_000
+        );
+        this.#disconnect(unavailable, "failed", undefined, !keep);
+      });
     }
   }
 
   close() {
     this.#epoch = this.#workspace = undefined;
+    this.#interruptLocal();
     this.#disconnect();
+    this.#dropKey();
     this.#steps = [];
   }
   sessionEnded = this.close;

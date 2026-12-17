@@ -18,6 +18,8 @@ defmodule SalixAgent.Loops.LoopTasksReferenceTest do
   @lark "im_api.lark.get_thread_replies"
   @feishu "im_api.feishu.get_thread_replies"
   @command "env.exec"
+  @history "im_api.slack.get_channel_history"
+  @replies "im_api.slack.get_thread_replies"
   @scripts Path.expand(
              "../../../../../../resources/salix-system-files/skills/loop-tasks/scripts",
              __DIR__
@@ -28,6 +30,8 @@ defmodule SalixAgent.Loops.LoopTasksReferenceTest do
                     @conversation,
                     @lark,
                     @feishu,
+                    @history,
+                    @replies,
                     @command,
                     "loop.next_run",
                     "loop.state.put",
@@ -107,16 +111,18 @@ defmodule SalixAgent.Loops.LoopTasksReferenceTest do
 
     sources =
       @scripts
-      |> Path.join("*.c")
+      |> Path.join("*.{c,h}")
       |> Path.wildcard()
       |> Map.new(&{Path.basename(&1), File.read!(&1)})
 
     poll = compile!(sources, "poll.c")
+    slack = compile!(sources, "poll_slack.c")
     assert byte_size(poll) < 64_000
+    assert byte_size(slack) < 64_000
     compile!(%{"main.c" => Sdk.example_program()}, "main.c")
     compile!(%{"main.c" => Decide.example_program(:loop)}, "main.c")
 
-    %{elf: poll}
+    %{elf: poll, slack: slack}
   end
 
   setup do
@@ -603,6 +609,23 @@ defmodule SalixAgent.Loops.LoopTasksReferenceTest do
 
     assert {:ok, <<127, "ELF", _::binary>> = elf} = AgentWorkspace.read(context.agent_id, path)
 
+    slack_args = %{
+      "source_path" => "/.runtime/skills/loop-tasks/scripts/poll_slack.c",
+      "path" => "/loops/slack.elf"
+    }
+
+    assert {report, [_event]} = LoopTools.build(slack_args, context)
+    assert %{"state" => "succeeded", "elf_bytes" => slack_size} = Jason.decode!(report)
+    assert slack_size < 64_000
+
+    caller = Map.put(slack_args, "files", %{"poll_core.h" => "#error caller header"})
+    assert %{"state" => "failed"} = failed = Jason.decode!(LoopTools.build(caller, context))
+    assert inspect(failed) =~ "caller header"
+
+    assert_raise RuntimeError, ~r/spinfoam.h/, fn ->
+      LoopTools.build(Map.put(slack_args, "files", %{"spinfoam.h" => "int x;"}), context)
+    end
+
     guest = start_guest(elf, sources, %{context: context})
     reads = Enum.map([@conversation, @feishu, @lark, @http], &{&1, :capability})
     {guest, calls} = window(guest, reads)
@@ -641,6 +664,506 @@ defmodule SalixAgent.Loops.LoopTasksReferenceTest do
     {guest, calls} = window(guest, reads)
     assert [%{"source_ref" => ^chat, "first_seq" => 3, "last_seq" => 3}] = wake_changes(calls)
     assert map_size(guest.wakes) == 2
+    stop_guest(guest)
+  end
+
+  test "Slack channel history sets a quiet baseline and wakes for a new message, edit or reply count",
+       %{slack: elf} do
+    busy = slack_chat("busy", "C1")
+    empty = slack_chat("empty", "C2")
+    guest = start_guest(elf, [busy, empty])
+    rows = [srow(3, %{"user" => "U1"}), srow(2), srow(1)]
+
+    {guest, calls} = window(guest, [history(rows), history([])])
+
+    assert [
+             {@history,
+              %{"connect_id" => "slack-demo", "channel" => "C1", "compact" => true, "limit" => 30}},
+             {@history,
+              %{"connect_id" => "slack-demo", "channel" => "C2", "compact" => true, "limit" => 30}},
+             {"loop.state.put", _}
+           ] = calls
+
+    assert Map.keys(elem(hd(calls), 1)) |> Enum.sort() == ~w(channel compact connect_id limit)
+    assert guest.wakes == %{}
+    assert %{"anchor" => anchor} = guest.state["watermarks"]["busy"]["cursor"]
+    assert anchor == ts(3)
+
+    {guest, [{@history, _}, {@history, _}]} = window(guest, [history(rows), history([])])
+    assert guest.wakes == %{}
+
+    edited = [srow(3, %{"user" => "U1"}), srow(2, %{"edited_ts" => ts(9)}), srow(1)]
+    {guest, calls} = window(guest, [history(edited), history([])])
+
+    assert [%{"provider" => "slack", "mode" => "chat", "anchor" => ^anchor, "messages" => facts}] =
+             wake_changes(calls)
+
+    assert facts == Enum.map(edited, &facts/1)
+    assert %{"ts" => _, "reply_count" => 0, "stale" => false, "has_files" => false} = hd(facts)
+    refute Map.has_key?(hd(facts), "user")
+
+    replied = [srow(3, %{"reply_count" => 2}), srow(2, %{"edited_ts" => ts(9)}), srow(1)]
+    {guest, calls} = window(guest, [history(replied), history([])])
+    assert [%{"messages" => [%{"reply_count" => 2} | _]}] = wake_changes(calls)
+
+    broadcast =
+      srow(4, %{"thread_ts" => ts(3), "subtype" => "thread_broadcast", "has_files" => true})
+
+    {guest, calls} = window(guest, [history([broadcast | replied]), history([srow(1)])])
+
+    assert [
+             %{"source_ref" => "C1", "anchor" => anchor_4, "messages" => [new | _]},
+             %{"source_ref" => "C2", "messages" => [%{"ts" => ts_1}]}
+           ] = wake_changes(calls)
+
+    assert anchor_4 == ts(4) and ts_1 == ts(1)
+    assert new == facts(broadcast)
+    assert map_size(guest.wakes) == 3
+    stop_guest(guest)
+  end
+
+  test "Slack channel history follows cursors to its anchor, caps evidence and gaps after three pages",
+       %{slack: elf} do
+    guest = start_guest(elf, [slack_chat("busy", "C1")])
+    {guest, _calls} = window(guest, [history([srow(1)])])
+
+    {guest, calls} =
+      window(guest, [
+        history([srow(5)], "c1"),
+        history([srow(4)], "c2"),
+        history([srow(3), srow(1)])
+      ])
+
+    assert [{@history, first}, {@history, second}, {@history, third} | _] = calls
+    refute Map.has_key?(first, "cursor")
+    assert second == Map.put(first, "cursor", "c1")
+    assert third == Map.put(first, "cursor", "c2")
+    assert [%{"anchor" => anchor, "messages" => facts} = change] = wake_changes(calls)
+    refute Map.has_key?(change, "gap")
+    assert {anchor, Enum.map(facts, & &1["ts"])} == {ts(5), [ts(5), ts(4), ts(3)]}
+
+    newer = Enum.map(75..46//-1, &srow/1)
+    middle = Enum.map(45..16//-1, &srow/1)
+    {guest, calls} = window(guest, [history(newer, "e1"), history(middle, "e2")])
+
+    assert [%{"gap" => true, "previous_anchor" => old, "anchor" => anchor, "messages" => facts}] =
+             wake_changes(calls)
+
+    assert {old, anchor, length(facts)} == {ts(5), ts(75), 40}
+    assert guest.state["watermarks"]["busy"]["cursor"]["anchor"] == ts(75)
+
+    {guest, calls} =
+      window(guest, [
+        history([srow(80)], "d1"),
+        history([srow(79)], "d2"),
+        history([srow(78)], "d3")
+      ])
+
+    assert [%{"gap" => true, "previous_anchor" => ^anchor, "messages" => [_, _, _]}] =
+             wake_changes(calls)
+
+    assert Enum.count(calls, &match?({@history, _}, &1)) == 3
+    assert guest.state["watermarks"]["busy"]["cursor"]["anchor"] == ts(80)
+    stop_guest(guest)
+  end
+
+  test "a Slack thread reads replies oldest first and keeps its tail across edits, roots and empty pages",
+       %{slack: elf} do
+    guest = start_guest(elf, [slack_thread("thread", "C1", ts(1))])
+
+    base = %{
+      "connect_id" => "slack-demo",
+      "channel" => "C1",
+      "ts" => ts(1),
+      "compact" => true,
+      "limit" => 30
+    }
+
+    root = srow(1, %{"thread_ts" => ts(1), "reply_count" => 0})
+
+    {guest, [{@replies, args}, {"loop.state.put", _}]} = window(guest, [replies([root])])
+    assert args == base
+    assert guest.state["watermarks"]["thread"]["cursor"]["anchor"] == ts(1)
+
+    from_root = Map.merge(base, %{"oldest" => ts(1), "inclusive" => true})
+    edited_root = Map.put(root, "edited_ts", ts(500))
+    {guest, calls} = window(guest, [replies([edited_root])])
+    assert [{@replies, ^from_root} | _] = calls
+    assert [%{"anchor" => anchor, "messages" => [facts]}] = wake_changes(calls)
+    assert {anchor, facts} == {ts(1), facts(edited_root)}
+
+    {guest, [{@replies, _}]} = window(guest, [replies([edited_root])])
+
+    {guest, calls} = window(guest, [replies([edited_root, srow(2)])])
+    assert [%{"anchor" => anchor, "messages" => [%{"ts" => reply}]}] = wake_changes(calls)
+    assert {anchor, reply} == {ts(2), ts(2)}
+
+    from_reply =
+      Map.merge(base, %{"oldest" => ts(2), "inclusive" => true, "root_already_preloaded" => true})
+
+    {guest, [{@replies, ^from_reply}]} = window(guest, [replies([edited_root, srow(2)])])
+    assert guest.state["watermarks"]["thread"]["cursor"]["anchor"] == ts(2)
+
+    {guest, calls} = window(guest, [replies([srow(2, %{"edited_ts" => ts(600)})])])
+    assert [%{"messages" => [%{"ts" => reply, "edited_ts" => edit}]}] = wake_changes(calls)
+    assert {reply, edit} == {ts(2), ts(600)}
+
+    {guest, calls} = window(guest, [replies([])])
+    assert [%{"gap" => true, "previous_anchor" => anchor, "messages" => []}] = wake_changes(calls)
+    assert anchor == ts(2)
+    {guest, [{@replies, ^from_reply}]} = window(guest, [replies([])])
+    assert guest.state["watermarks"]["thread"]["cursor"]["anchor"] == ts(2)
+    assert map_size(guest.wakes) == 4
+
+    tail = srow(2, %{"edited_ts" => ts(600)})
+
+    {guest, calls} =
+      window(guest, [
+        replies([tail | Enum.map(3..31, &srow/1)], "n1"),
+        replies(Enum.map(32..61, &srow/1), "n2"),
+        replies(Enum.map(62..91, &srow/1), "n3")
+      ])
+
+    assert [{@replies, ^from_reply}, {@replies, second}, {@replies, third} | _] = calls
+    assert second == Map.put(from_reply, "cursor", "n1")
+    assert third == Map.put(from_reply, "cursor", "n2")
+    assert [%{"gap" => true, "anchor" => tail_ts, "messages" => facts}] = wake_changes(calls)
+    assert {tail_ts, length(facts), hd(facts)["ts"]} == {ts(91), 40, ts(3)}
+
+    {guest, calls} = window(guest, [replies(Enum.map(91..95, &srow/1))])
+    assert [{@replies, %{"oldest" => from}} | _] = calls
+    assert from == ts(91)
+    assert [change] = wake_changes(calls)
+    refute Map.has_key?(change, "gap")
+    assert Enum.map(change["messages"], & &1["ts"]) == Enum.map(92..95, &ts/1)
+
+    guest =
+      Enum.reduce(1..2, guest, fn _, guest ->
+        {guest, [{@replies, _}]} = window(guest, [replies([srow(95)])])
+        guest
+      end)
+
+    assert map_size(guest.wakes) == 6
+    stop_guest(guest)
+  end
+
+  test "a Slack incomplete range wakes once and the same range stays quiet", %{slack: elf} do
+    sources = [
+      slack_chat("chat", "C1"),
+      slack_thread("thread", "C2", ts(1)),
+      slack_thread("later", "C3", ts(1))
+    ]
+
+    guest = start_guest(elf, sources)
+    unsynced = %{"incomplete" => %{"reason" => "not_synced", "older_than" => ts(1)}}
+
+    {guest, calls} =
+      window(guest, [
+        history([srow(5)], nil, unsynced),
+        replies([srow(1)], nil, unsynced),
+        replies([srow(1)], "p2"),
+        replies([srow(2)], nil, unsynced)
+      ])
+
+    assert [
+             %{"source_ref" => "C1", "gap" => true, "anchor" => a},
+             %{"source_ref" => "C2", "gap" => true},
+             %{"source_ref" => "C3", "gap" => true, "anchor" => later}
+           ] = wake_changes(calls)
+
+    assert {a, later} == {ts(5), ts(2)}
+
+    quiet = [
+      history([srow(5)], nil, unsynced),
+      replies([srow(1)], nil, unsynced),
+      replies([srow(2)], nil, unsynced)
+    ]
+
+    {guest, [{@history, _}, {@replies, _}, {@replies, _}]} = window(guest, quiet)
+    {guest, [{@history, _}, {@replies, _}, {@replies, _}]} = window(guest, quiet)
+    assert map_size(guest.wakes) == 1
+
+    {guest, calls} =
+      window(guest, [
+        history([srow(6), srow(5)], nil, unsynced),
+        replies([srow(1), srow(3)], nil, unsynced),
+        replies([srow(2)])
+      ])
+
+    assert [%{"source_ref" => "C1"} = chat, %{"source_ref" => "C2"} = thread] =
+             wake_changes(calls)
+
+    refute Map.has_key?(chat, "gap") or Map.has_key?(thread, "gap")
+    refute Map.has_key?(guest.state["watermarks"]["later"]["cursor"], "incomplete")
+
+    {guest, _calls} =
+      window(guest, [history([srow(6), srow(5)]), replies([srow(3)]), replies([srow(2)])])
+
+    assert map_size(guest.wakes) == 2
+
+    {guest, calls} =
+      window(guest, [
+        history([srow(6), srow(5)], nil, unsynced),
+        replies([srow(3)]),
+        replies([srow(2)])
+      ])
+
+    assert [%{"source_ref" => "C1", "gap" => true}] = wake_changes(calls)
+    stop_guest(guest)
+  end
+
+  test "Slack sources reject a bad shape, keep their place on failures and replay a lost acknowledgment",
+       %{slack: elf} do
+    for arguments <- [
+          %{"channel" => "C1"},
+          %{"connect_id" => "slack-demo"},
+          %{"connect_id" => "slack-demo", "channel" => "C1", "cursor" => "c1"},
+          %{"connect_id" => "slack-demo", "channel" => "C1", "limit" => 5},
+          %{"connect_id" => "slack-demo", "channel" => "C1", "compact" => false}
+        ] do
+      assert_rejected(elf, [Map.put(slack_chat("chat", "C1"), "arguments", arguments)])
+    end
+
+    thread = slack_thread("thread", "C1", ts(1))
+    assert_rejected(elf, [update_in(thread, ["arguments"], &Map.delete(&1, "ts"))])
+
+    for key <- ~w(oldest before_ts root_already_preloaded inclusive latest) do
+      assert_rejected(elf, [put_in(thread, ["arguments", key], ts(1))])
+    end
+
+    state = %{
+      "watermarks" => %{
+        "chat" => %{"cursor" => "bad"},
+        "thread" => %{"cursor" => %{"anchor" => 7}}
+      },
+      "pending" => nil
+    }
+
+    guest = start_guest(elf, [slack_chat("chat", "C1"), thread], %{state: state})
+    {guest, calls} = window(guest, [history([srow(2)]), replies([srow(1), srow(2)])])
+    assert [{@history, _}, {@replies, args} | _] = calls
+    refute Map.has_key?(args, "oldest")
+
+    assert [
+             %{"mode" => "chat", "gap" => true, "previous_anchor" => ""},
+             %{"mode" => "thread", "gap" => true, "previous_anchor" => ""}
+           ] = wake_changes(calls)
+
+    {guest, [{@history, _}, {@replies, _}]} =
+      window(guest, [history([srow(2)]), replies([srow(2)])])
+
+    marks = guest.state["watermarks"]
+
+    assert %{
+             "chat" => %{"cursor" => %{"anchor" => a}},
+             "thread" => %{"cursor" => %{"anchor" => b}}
+           } = marks
+
+    assert {a, b} == {ts(2), ts(2)}
+
+    failed = [
+      [history([srow(4)], "c1"), {@history, {:error, "timeout"}}, replies([srow(2)])],
+      [
+        history([srow(4)], "c1"),
+        {@history, envelope(%{"truncated" => true})},
+        replies([srow(2)])
+      ],
+      [history([srow(2)]), replies([srow(2)], "c1"), {@replies, {:error, "timeout"}}],
+      [history([srow(2)]), replies([srow(2)], nil, %{"incomplete" => %{"reason" => "other"}})],
+      [history([srow(2)]), replies([srow(2)], nil, %{"incomplete" => true})]
+    ]
+
+    guest =
+      Enum.reduce(failed, guest, fn reads, guest ->
+        {guest, _calls} = window(guest, reads)
+
+        for {id, mark} <- marks,
+            do: assert(guest.state["watermarks"][id]["cursor"] == mark["cursor"])
+
+        guest
+      end)
+
+    assert [%{"status" => "unverified", "mode" => "thread"}] =
+             for(
+               {_key, %{"content" => content}} <- guest.wakes,
+               change <- Jason.decode!(content)["changes"],
+               change["status"] == "unverified",
+               do: change
+             )
+
+    {guest, calls} =
+      window(guest, [history([srow(9), srow(4)]), replies([srow(2)])], cut_at_wake: true)
+
+    assert [{"agent.notify", wake}] = for({"agent.notify", _} = call <- calls, do: call)
+    assert guest.state["pending"]["dedup_key"] == wake["dedup_key"]
+
+    :ok = Host.object_unload(guest.id)
+    guest = start_guest(elf, [slack_chat("chat", "C1"), thread], guest)
+
+    {guest, [{"agent.notify", ^wake}, {"loop.state.put", _}, {@history, _}, {@replies, _}]} =
+      window(guest, [history([srow(9), srow(4)]), replies([srow(2)])])
+
+    assert guest.state["watermarks"]["chat"]["cursor"]["anchor"] == ts(9)
+    assert guest.state["pending"] == nil
+    stop_guest(guest)
+  end
+
+  test "a Slack incomplete range wakes again only when its older_than bound changes",
+       %{slack: elf} do
+    guest = start_guest(elf, [slack_chat("chat", "C1")])
+    x = %{"incomplete" => %{"reason" => "not_synced", "older_than" => ts(100)}}
+    y = %{"incomplete" => %{"reason" => "not_synced", "older_than" => ts(50)}}
+    open = %{"incomplete" => %{"reason" => "not_synced"}}
+    rows = [srow(2), srow(1)]
+
+    {guest, calls} = window(guest, [history(rows, nil, x)])
+    assert [%{"gap" => true}] = wake_changes(calls)
+    {guest, [{@history, _}]} = window(guest, [history(rows, nil, x)])
+
+    {guest, calls} = window(guest, [history(rows, nil, y)], cut_at_wake: true)
+    assert [{"agent.notify", wake}] = for({"agent.notify", _} = call <- calls, do: call)
+    assert %{"changes" => [%{"gap" => true}]} = Jason.decode!(wake["content"])
+    :ok = Host.object_unload(guest.id)
+    guest = start_guest(elf, [slack_chat("chat", "C1")], guest)
+
+    {guest, [{"agent.notify", ^wake}, {"loop.state.put", _}, {@history, _}]} =
+      window(guest, [history(rows, nil, y)])
+
+    assert guest.state["watermarks"]["chat"]["cursor"]["incomplete"] == "not_synced:" <> ts(50)
+    {guest, [{@history, _}]} = window(guest, [history(rows, nil, y)])
+    {guest, calls} = window(guest, [history(rows, nil, open)])
+    assert [%{"gap" => true}] = wake_changes(calls)
+
+    {guest, calls} = window(guest, [history([srow(3)], "c1"), history(rows, nil, x)])
+    assert [%{"gap" => true, "messages" => [%{"ts" => new}]}] = wake_changes(calls)
+    assert new == ts(3)
+    assert guest.state["watermarks"]["chat"]["cursor"]["incomplete"] == "not_synced:" <> ts(100)
+    {guest, [{@history, _}]} = window(guest, [history([srow(3)], "c1")])
+
+    {guest, calls} = window(guest, [history([srow(4)], "c1"), history([srow(3) | rows], nil, x)])
+    assert [change] = wake_changes(calls)
+    refute Map.has_key?(change, "gap")
+    assert map_size(guest.wakes) == 5
+    stop_guest(guest)
+  end
+
+  test "Slack gaps of different kinds never silence each other", %{slack: elf} do
+    sources = [slack_thread("empty", "C1", ts(1)), slack_thread("lost", "C2", ts(1))]
+    guest = start_guest(elf, sources)
+    x = %{"incomplete" => %{"reason" => "not_synced", "older_than" => ts(100)}}
+    {guest, calls} = window(guest, [replies([]), replies([srow(1)], nil, x)])
+    assert [%{"source_ref" => "C2", "gap" => true}] = wake_changes(calls)
+
+    :ok = Host.object_unload(guest.id)
+    guest = start_guest(elf, sources, guest)
+    {guest, calls} = window(guest, [replies([]), replies([])])
+    assert [{@replies, empty_args}, {@replies, _} | _] = calls
+    refute Map.has_key?(empty_args, "oldest")
+    assert [%{"source_ref" => "C2", "gap" => true, "messages" => []}] = wake_changes(calls)
+
+    {guest, [{@replies, _}, {@replies, _}]} = window(guest, [replies([]), replies([])])
+    {guest, calls} = window(guest, [replies([srow(1)]), replies([], nil, x)])
+
+    assert [%{"source_ref" => "C1"} = first, %{"source_ref" => "C2", "gap" => true}] =
+             wake_changes(calls)
+
+    refute Map.has_key?(first, "gap")
+
+    {guest, calls} =
+      window(guest, [replies([srow(1)]), replies([srow(1)], nil, %{"has_more" => true})])
+
+    assert [%{"source_ref" => "C2", "gap" => true}] = wake_changes(calls)
+    stop_guest(guest)
+
+    chat = start_guest(elf, [slack_chat("chat", "C1")])
+    {chat, calls} = window(chat, [history([], nil, %{"has_more" => true})])
+    assert [%{"gap" => true, "messages" => []}] = wake_changes(calls)
+    {chat, _calls} = window(chat, [history([])])
+    {chat, calls} = window(chat, [history([srow(5)], nil, %{"has_more" => true})])
+    assert [%{"gap" => true, "messages" => [%{"ts" => new}]}] = wake_changes(calls)
+    assert new == ts(5)
+    stop_guest(chat)
+  end
+
+  test "a Slack cursor with a bad ts or hash rereads from the start as one gap", %{slack: elf} do
+    cursors = [
+      %{"anchor" => "bad", "hash" => "123"},
+      %{"anchor" => ts(1)},
+      %{"anchor" => ts(1), "hash" => String.duplicate("1", 21)},
+      %{"anchor" => "", "hash" => 123}
+    ]
+
+    threads =
+      for n <- 1..length(cursors), do: slack_thread("t#{n}", "C#{n}", ts(1))
+
+    sources = threads ++ [slack_chat("chat", "C0")]
+
+    marks =
+      cursors
+      |> Enum.with_index(1)
+      |> Map.new(fn {cursor, n} -> {"t#{n}", %{"cursor" => cursor}} end)
+      |> Map.put("chat", %{"cursor" => %{"anchor" => "bad", "hash" => "123"}})
+
+    guest = start_guest(elf, sources, %{state: %{"watermarks" => marks, "pending" => nil}})
+    thread = [srow(1), srow(2)]
+    reads = List.duplicate(replies(thread), length(threads)) ++ [history([srow(2)])]
+    {guest, calls} = window(guest, reads)
+    requests = for {name, args} <- calls, name in [@replies, @history], do: args
+    assert length(requests) == length(sources)
+    refute Enum.any?(requests, &Map.has_key?(&1, "oldest"))
+    changes = wake_changes(calls)
+    assert length(changes) == length(sources)
+    assert Enum.all?(changes, &match?(%{"gap" => true, "previous_anchor" => ""}, &1))
+
+    :ok = Host.object_unload(guest.id)
+    guest = start_guest(elf, sources, guest)
+    reads = List.duplicate(replies([srow(2)]), length(threads)) ++ [history([srow(2)])]
+    {guest, calls} = window(guest, reads)
+    assert length(calls) == length(sources)
+
+    assert Enum.all?(Enum.take(calls, length(threads)), fn {@replies, args} ->
+             args["oldest"] == ts(2)
+           end)
+
+    assert map_size(guest.wakes) == 1
+    stop_guest(guest)
+  end
+
+  test "16 Slack threads over the wake budget send one summary and reload at the new tails",
+       %{slack: elf} do
+    sources =
+      for n <- 1..16,
+          do:
+            slack_thread("t#{n}", "C#{n}", ts(1),
+              action: "Check.",
+              next_action: "Post changes.",
+              target: "demo"
+            )
+
+    guest = start_guest(elf, sources)
+    {guest, _calls} = window(guest, List.duplicate(replies([srow(1)]), 16))
+    burst = replies(Enum.map(1..30, &srow(&1, %{"edited_ts" => ts(900)})))
+    {guest, calls} = window(guest, List.duplicate(burst, 16))
+
+    assert %{"gap" => true, "instructions" => [_], "window" => _} = body = only_wake(calls)
+    refute Map.has_key?(body, "changes")
+
+    assert Enum.all?(guest.state["watermarks"], fn {_id, mark} ->
+             mark["cursor"]["anchor"] == ts(30)
+           end)
+
+    :ok = Host.object_unload(guest.id)
+    guest = start_guest(elf, sources, guest)
+
+    {guest, calls} =
+      window(guest, List.duplicate(replies([srow(30, %{"edited_ts" => ts(900)})]), 16))
+
+    assert Enum.all?(
+             calls,
+             &match?({@replies, %{"oldest" => _, "root_already_preloaded" => true}}, &1)
+           )
+
+    assert map_size(guest.wakes) == 1
     stop_guest(guest)
   end
 
@@ -968,6 +1491,57 @@ defmodule SalixAgent.Loops.LoopTasksReferenceTest do
   defp messages(tool, rows, token \\ nil) do
     {tool,
      envelope(%{"messages" => rows, "has_more" => is_binary(token), "next_page_token" => token})}
+  end
+
+  defp slack_chat(id, channel),
+    do:
+      source(id, "chat", channel,
+        provider: "slack",
+        arguments: %{"connect_id" => "slack-demo", "channel" => channel}
+      )
+
+  defp slack_thread(id, channel, root, extra \\ []),
+    do:
+      source(
+        id,
+        "thread",
+        channel,
+        [
+          provider: "slack",
+          arguments: %{"connect_id" => "slack-demo", "channel" => channel, "ts" => root}
+        ] ++ extra
+      )
+
+  defp ts(n), do: "1700000000." <> String.pad_leading("#{n}", 6, "0")
+  defp srow(n, extra \\ %{}), do: Map.merge(%{"ts" => ts(n), "has_files" => false}, extra)
+
+  defp facts(row),
+    do:
+      row
+      |> Map.take(~w(ts edited_ts thread_ts subtype has_files reply_count))
+      |> Map.merge(%{"reply_count" => row["reply_count"] || 0, "stale" => row["stale"] == true})
+
+  defp history(rows, cursor \\ nil, extra \\ %{}), do: slack_page(@history, rows, cursor, extra)
+  defp replies(rows, cursor \\ nil, extra \\ %{}), do: slack_page(@replies, rows, cursor, extra)
+
+  defp slack_page(tool, rows, cursor, extra) do
+    page = %{"messages" => rows, "has_more" => is_binary(cursor)}
+    page = if cursor, do: Map.put(page, "next_cursor", cursor), else: page
+    {tool, envelope(Map.merge(page, extra))}
+  end
+
+  defp assert_rejected(elf, sources) do
+    config = %{"sources" => sources, "state" => %{}, "loop_id" => "rejected", "incarnation" => 1}
+    owner = %{kind: :script, owner: self(), agent_id: "reference-test"}
+    assert {:ok, id} = Host.object_load(owner, elf, config, @capabilities)
+    assert :ok = Host.object_start(id)
+
+    SystemsRuntime.Proc.receive do
+      {:script_terminal, ^id, status} -> assert status["outcome"]["exit_code"] == 1
+      {:script_host_call, ^id, _rpc, name, _args} -> flunk("accepted: #{name}")
+    end
+
+    :ok = Host.object_unload(id)
   end
 
   defp wake_changes(calls), do: only_wake(calls)["changes"]

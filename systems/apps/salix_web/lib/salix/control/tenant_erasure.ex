@@ -1281,6 +1281,30 @@ defmodule Salix.Control.TenantErasure do
 
   defp delete_remaining_pg_rows!(tenant_id, group_ids) do
     with_pg_timeout(fn ->
+      # Acquire all 4 group-triage admin advisory locks in fixed alphabetical
+      # order and lock matching sources/chats top-down before deleting rows so
+      # erasure shares the exact deadlock-free lock order with group triage ops.
+      for provider <- ["feishu", "lark", "slack", "telegram"] do
+        Repo.query!(
+          "SELECT pg_advisory_xact_lock(hashtextextended('group_triage_admin:' || $1 || ':' || $2, 0))",
+          [tenant_id, provider]
+        )
+      end
+
+      for table <- ["lark_suite_triage_sources", "slack_group_triage_sources"] do
+        Repo.query!(
+          "SELECT 1 FROM #{table} WHERE tenant_id = $1 ORDER BY connect_id ASC FOR UPDATE",
+          [tenant_id]
+        )
+      end
+
+      for table <- ["lark_suite_triage_chats", "slack_group_triage_chats"] do
+        Repo.query!(
+          "SELECT 1 FROM #{table} WHERE tenant_id = $1 ORDER BY chat_id ASC, connect_id ASC FOR UPDATE",
+          [tenant_id]
+        )
+      end
+
       for table <- [
             "agent_group_api_keys",
             "tenant_api_keys",
@@ -1308,6 +1332,7 @@ defmodule Salix.Control.TenantErasure do
             "feishu_mirror_containers",
             "lark_mirror_backfill_connects",
             "lark_mirror_containers",
+            "triage_channel_context_entries",
             "lark_suite_triage_batches",
             "lark_suite_triage_chats",
             "lark_suite_triage_sources",

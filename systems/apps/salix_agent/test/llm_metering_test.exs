@@ -79,6 +79,16 @@ defmodule SalixAgent.LLMMeteringTest do
 
       :ok
     end
+
+    @impl true
+    def admit_model(fact) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_agent, :metering_test_pid),
+        {:meter_admit_model, fact}
+      )
+
+      SystemsRuntime.get_env(:salix_agent, :metering_test_admit_result, :ok)
+    end
   end
 
   defmodule ModelLog do
@@ -375,6 +385,90 @@ defmodule SalixAgent.LLMMeteringTest do
 
     refute decision.allowed?
     assert decision.reason == "fee_control_error"
+  end
+
+  test "platform_record_only skips attaching deduct platform_admit on deduct platform Router" do
+    alias SalixAgent.{AccountPool, ModelChoice, PlatformRouter}
+    alias SalixAgent.SubscriptionStore, as: Store
+
+    tenant = SalixStore.Ids.new_tenant_id()
+    platform = AccountPool.platform_tenant()
+
+    on_exit(fn ->
+      Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1", [platform])
+      PlatformRouter.delete(tenant)
+    end)
+
+    {:ok, _} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openrouter",
+        "api_key" => "sk-or-v1-platform-meter-0000"
+      })
+
+    {:ok, _} = PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "deduct"})
+
+    {:ok, record} =
+      ModelChoice.record(
+        %{"kind" => "catalog", "model" => "gpt-5.6-sol", "platform" => true},
+        tenant
+      )
+
+    {:ok, base_route} = ModelChoice.llm_config(record)
+
+    restricted =
+      base_route
+      |> Map.put("settlement", "record")
+      |> Map.put("platform_record_only", true)
+
+    assert {:error,
+            %{
+              "error_class" => "billing_unavailable",
+              "reason" => "platform_deduct_route",
+              "retryable" => false
+            }} = SalixAgent.LLM.complete([], [], restricted)
+
+    settle_receive({:meter_before, %{settlement: "record"}})
+    settle_receive({:meter_after, %{status: "error", settlement: "record"}})
+    refute_received {:meter_before, %{settlement: "deduct"}}
+
+    # Direct callback check: platform_record_only_admit_fun runs admit_model for "record" and rejects "deduct".
+    admit_fun = SalixAgent.LLM.platform_record_only_admit_fun(%{model: "gpt-5.6-sol"})
+    assert {:error, %{reason: "platform_deduct_route", retryable: false}} = admit_fun.("deduct")
+    refute_received {:meter_before, %{settlement: "deduct"}}
+    assert :ok = admit_fun.("record")
+    assert_received {:meter_admit_model, %{settlement: "record"}}
+
+    # On a record platform Router, LLM.complete attaches the record hosted-model allowance check and honors refusals.
+    {:ok, _} = PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "record"})
+    assert {:final, "ok", _} = SalixAgent.LLM.complete([], [], restricted)
+    settle_receive({:meter_before, %{settlement: "record"}})
+    settle_receive({:meter_admit_model, %{settlement: "record"}})
+    settle_receive({:meter_after, %{status: "ok", settlement: "record"}})
+
+    prev_admit = SystemsRuntime.get_env(:salix_agent, :metering_test_admit_result)
+    on_exit(fn -> restore(:metering_test_admit_result, prev_admit) end)
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :metering_test_admit_result,
+      {:error, {:billing_unavailable, %{reason: "model_not_in_plan"}}}
+    )
+
+    assert {:error, %{"error_class" => "billing_unavailable", "reason" => "model_not_in_plan"}} =
+             SalixAgent.LLM.complete([], [], restricted)
+
+    settle_receive({:meter_before, %{settlement: "record"}})
+    settle_receive({:meter_admit_model, %{settlement: "record"}})
+    settle_receive({:meter_after, %{status: "error", settlement: "record"}})
+
+    # Control: without platform_record_only on deduct, the second deduct platform_admit call runs.
+    {:ok, _} = PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "deduct"})
+    unrestricted = Map.put(base_route, "settlement", "record")
+    assert {:final, "ok", _} = SalixAgent.LLM.complete([], [], unrestricted)
+    settle_receive({:meter_before, %{settlement: "record"}})
+    settle_receive({:meter_before, %{settlement: "deduct"}})
+    settle_receive({:meter_after, %{status: "ok", settlement: "deduct"}})
   end
 
   defp restore(key, nil), do: SystemsRuntime.delete_env(:salix_agent, key)

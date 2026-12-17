@@ -1,0 +1,195 @@
+// A chat message's generated UI (DynamicUiWidget.tsx): its page in the host's sandboxed web view
+// (`WebSlot::DynamicUiSlot`), as tall as the page says (160 until it says, kept between [60, 12000] and remembered for
+// the 1024 widgets last told, so one mounted again holds its size). Under it: Reload when a newer page took its place
+// (the host runs three at once), the failure notice with Retry when the page said it failed or was not ready within
+// 5 s, and the words the page proposed with Add to chat. A host without web views (the browser, the pictures, the
+// tests) shows the widget's summary.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// What the host's web view of a generated UI said, checked: its runtime ready, its height, the words it proposed, a
+/// link it asked to open, what it saved (`"state"` or `"cards"`, JSON text), that it failed (why), that a newer page
+/// took its place while in view (Reload), or that it has no place while out of view (it runs again as it comes in).
+#derive(Eq)
+pub enum DynamicUiTold {
+  UiReady
+  UiHeight(Double)
+  UiRequest(String)
+  UiLink(String)
+  UiSaved(String, String)
+  UiError(String)
+  UiEvicted
+  UiWaiting
+}
+
+///|
+/// A generated UI as the host mounts it: the widget, what it saved as the core keeps it (state, cards; "" none, read
+/// tracked), the scheme (`"dark"` or `"light"`, tracked), the locale, and where the page's words go.
+pub struct DynamicUiMount {
+  pub widget : comma_app_state::UiWidget
+  pub saved : () -> (String, String)
+  pub scheme : () -> String
+  pub locale : String
+  pub told : (DynamicUiTold) -> Unit
+}
+
+///|
+/// One mount is another's while they carry the same widget.
+pub impl Eq for DynamicUiMount {
+  fn equal(a : DynamicUiMount, b : DynamicUiMount) -> Bool {
+    a.widget == b.widget
+  }
+}
+
+///|
+/// A widget's height until its page says its own, and the bounds of what it may say (DynamicUiWidget.tsx).
+pub let dynamic_ui_start_height : Double = 160.0
+pub let dynamic_ui_min_height : Double = 60.0
+pub let dynamic_ui_max_height : Double = 12000.0
+// (a page that has not said it is ready by then failed: "UI startup timed out")
+let UI_STARTUP_MS : Double = 5000.0
+let UI_HEIGHTS_MAX : Int = 1024
+// (each widget's last height by what it loads, the least recently told first)
+let ui_heights : Array[(String, Double)] = []
+
+///|
+/// The height a generated UI said (a number: the host's check), kept within [60, 12000].
+pub fn dynamic_ui_height(said : Double) -> Double {
+  if said < dynamic_ui_min_height {
+    return dynamic_ui_min_height
+  }
+  if said > dynamic_ui_max_height { dynamic_ui_max_height } else { said }
+}
+
+fn ui_height_of(load_scope : String) -> Double {
+  for e in ui_heights { if e.0 == load_scope { return e.1 } }
+  dynamic_ui_start_height
+}
+
+fn ui_height_keep(load_scope : String, h : Double) -> Unit {
+  for i, e in ui_heights { if e.0 == load_scope { let _ = ui_heights.remove(i); break } }
+  ui_heights.push((load_scope, h))
+  if ui_heights.length() > UI_HEIGHTS_MAX { let _ = ui_heights.remove(0) }
+}
+
+///|
+/// Where `v` stands in what scrolls it (cards.pion `thread_under`'s geometry, read tracked): 1 in view (or nothing
+/// scrolls it), 0 not laid out yet, -1 out of view.
+pub fn slot_in_view_state(v : view::View) -> Int {
+  match (match v.scroll_holding() { Some(sc) => sc.shown_by(); None => None }) {
+    Some(host) => {
+      let (_, hy, _, hh) = host.rect()
+      let (_, y, _, h) = v.rect()
+      if hh <= 0.0 || h <= 0.0 { 0 } else if y + h > hy && y < hy + hh { 1 } else { -1 }
+    }
+    None => 1
+  }
+}
+
+///|
+/// The generated UI `w` in `parent`, `m` taking what its page asks of the app. The node.
+pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget) -> view::View {
+  let load_scope = w.state_key + "\n" + w.id
+  parent.box(fn(n : view::View) -> Unit {
+    let _ = n.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
+    let height = signals::signal(ui_height_of(load_scope))
+    let proposal = signals::signal("")
+    // (0 running, 1 its place taken in view (Reload), 2 failed (Retry), 3 waiting out of view; with the attempt it is)
+    // (in what scrolls, it waits to be laid out in view before it takes one of the host's pages)
+    let phase : signals::Signal[(Int, Int, String)] = signals::signal((if has_web_views() && n.scroll_holding() is Some(_) { 3 } else { 0 }, 0, ""))
+    let set_phase = fn(p : Int, why : String) {
+      let (_, at, _) = signals::untracked(fn() { phase.get() })
+      phase.set((p, if p == 0 { at + 1 } else { at }, why))
+    }
+    let summary = fn(v : view::View) {
+      let _ = words_node(v, fn() { w.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    }
+    n.switch_by(fn() { phase.get() }, fn(slot_box : view::View, k : (Int, Int, String)) -> Unit {
+      let (p, _, _) = k
+      let _ = slot_box.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
+      if p == 1 {
+        // (Reload as wide as its words, not the column)
+        let _ = slot_box.lines_up(view::Live::Is(Some(view::Along::Start)))
+        summary(slot_box)
+        let _ = comma_ui::button_node(slot_box, fn() { msg("chat_ui_reload") }, fn() { set_phase(0, "") }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        return
+      }
+      if p == 2 {
+        summary(slot_box)
+        let _ = ui_failure_notice(slot_box, false, fn() { set_phase(0, "") })
+        return
+      }
+      if p == 3 {
+        // (its size held, empty; it runs once laid out in view: scrolled, the view grown or what is above it shrunk
+        // (DynamicUiWidget.tsx `released` "away"))
+        let _ = slot_box.height(view::Live::Is(Some(signals::untracked(fn() { height.get() }))))
+        let fired = signals::ref_new(false)
+        let run = fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+          if !fired.v && slot_in_view_state(slot_box) == 1 { fired.v = true; let _ = ui::after(slot_box, 0.0, fn() { set_phase(0, "") }) }
+        }
+        let _ = slot_box.on_layout(run)
+        match n.scroll_holding() { Some(sc) => match sc.shown_by() { Some(host) => { let _ = slot_box.owns(host.on_layout(run)) }; None => () }; None => () }
+        return
+      }
+      let ready = signals::ref_new(false)
+      let told = fn(t : DynamicUiTold) {
+        match t {
+          DynamicUiTold::UiReady => ready.v = true
+          DynamicUiTold::UiHeight(h) => {
+            let kept = dynamic_ui_height(h)
+            ui_height_keep(load_scope, kept)
+            height.set(kept)
+          }
+          DynamicUiTold::UiRequest(words) => if comma_app_state::dynamic_ui_units(words) <= comma_app_state::dynamic_ui_text_max { proposal.set(words) }
+          DynamicUiTold::UiLink(url) => { let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiOpenLink(url))) }
+          // (what the core would refuse fails it at once, never lost unsaid: its key, kind and 32 KiB as Core's)
+          DynamicUiTold::UiSaved(kind, text) =>
+            if w.state_key == "" || comma_app_state::dynamic_ui_units(w.state_key) > 1024 || text.to_bytes().length() > 32768 || (kind != "state" && kind != "cards") {
+              set_phase(2, "UI state could not be saved")
+            } else {
+              let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSave(w.state_key, kind, text)))
+            }
+          DynamicUiTold::UiError(reason) => set_phase(2, reason)
+          DynamicUiTold::UiEvicted => set_phase(1, "")
+          DynamicUiTold::UiWaiting => set_phase(3, "")
+        }
+      }
+      let slot = slot_box.box(fn(s : view::View) -> Unit {
+        let _ = s.height(view::Live::By(fn() { Some(height.get()) })).min_width(view::Live::Is(Some(0.0)))
+      })
+      let mount = DynamicUiMount::{
+        widget: w,
+        saved: fn() { m.ui_saved_for(w.state_key) },
+        scheme: fn() { if comma_ui::is_dark() { "dark" } else { "light" } },
+        locale: if locale() == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" },
+        told,
+      }
+      if try_web_slot(slot, WebSlot::DynamicUiSlot(mount)) {
+        let _ = ui::after(slot, UI_STARTUP_MS, fn() { if !ready.v { set_phase(2, "UI startup timed out") } })
+      } else {
+        // (no web view here: the widget's summary, nothing empty in its place)
+        let _ = slot.height(view::Live::Is(None)).laid_nowhere(view::Live::Is(true))
+        summary(slot_box)
+      }
+    })
+    // (the words the page proposed, and Add to chat putting them in the thread's composer (DynamicUiWidget.tsx:741))
+    n.switch_by(fn() { proposal.get() }, fn(pv : view::View, words : String) -> Unit {
+      if words == "" {
+        return
+      }
+      let _ = pv.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = words_node(pv, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+      let _ = comma_ui::button_node(pv, fn() { msg("chat_ui_add_to_chat") }, fn() {
+        let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words)))
+        proposal.set("")
+      }, size=comma_ui::Size::Xs)
+    })
+  })
+}

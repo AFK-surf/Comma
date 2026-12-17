@@ -9,6 +9,7 @@ restore() (
   set -euo pipefail
   config="${SYNCH_CACHE_SHARED_DIRECTORY:-/Volumes/My Shared Files/cache}/synch/s3.env"
   [[ -f "$config" && ! -e .git ]] || exit 0
+  # shellcheck source=/dev/null
   source "$config"
   repo_key="$(printf '%s' "$GITHUB_REPOSITORY" | od -An -tx1 | tr -d ' \n')"
   # A full-history checkout takes only a full snapshot; a shallow one takes
@@ -94,6 +95,7 @@ publish() (
     fi
     exit 0
   fi
+  # shellcheck source=/dev/null
   source "$config"
   repo_key="$(printf '%s' "$GITHUB_REPOSITORY" | od -An -tx1 | tr -d ' \n')"
   # A shallow clone publishes under its own name: a full-history checkout never takes it.
@@ -102,17 +104,21 @@ publish() (
   object="comma-git/v1/$repo_key/$GITHUB_SHA.$suffix"
   auth=(--aws-sigv4 "aws:amz:us-east-1:s3" --user "$SYNCH_S3_ACCESS_KEY:$SYNCH_S3_SECRET_KEY")
   transfer=(--fail --silent --show-error --connect-timeout 5 --speed-limit 1048576 --speed-time 30)
+  already_published() {
+    curl "${transfer[@]}" "${auth[@]}" -I -o /dev/null "$SYNCH_S3_ENDPOINT/$SYNCH_S3_READ_BUCKET/$object" 2>/dev/null ||
+      return 1
+    echo "Synch git: a peer already published $GITHUB_SHA"
+  }
   # Checkout holds the snapshot's cluster lock already; run alone, publish
   # takes it so concurrent publishers of one commit upload it once.
   release=:
+  already_published && exit 0
   if [[ -z "${synch_lock_url:-}" ]] && load_lock_library; then
     synch_lock_acquire "$object" || true
     release=synch_lock_release
-    trap "$release" EXIT
-  fi
-  if curl "${transfer[@]}" "${auth[@]}" -I -o /dev/null "$SYNCH_S3_ENDPOINT/$SYNCH_S3_READ_BUCKET/$object" 2>/dev/null; then
-    echo "Synch git: a peer already published $GITHUB_SHA"
-    exit 0
+    trap 'synch_lock_release' EXIT
+    # Another publisher may have finished while we waited.
+    already_published && exit 0
   fi
   # Checkout remains responsible for selecting the requested source revision.
   git cat-file -e "$GITHUB_SHA^{commit}"
@@ -233,15 +239,15 @@ fetch() {
   local delay="${PVG_FETCH_RETRY_DELAY:-2}"
   [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || max_attempts=3
   [[ "$delay" =~ ^[0-9]+$ ]] || delay=2
-  local auth=""
+  local header=""
   if [[ -n "${GH_TOKEN:-}" ]]; then
-    auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+    header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
   fi
   local attempt=1 status=0
   while true; do
-    if [[ -n "$auth" ]]; then
+    if [[ -n "$header" ]]; then
       if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
-        GIT_CONFIG_VALUE_0="$auth" git -c gc.auto=0 fetch --force "$@"; then
+        GIT_CONFIG_VALUE_0="$header" git -c gc.auto=0 fetch --force "$@"; then
         return 0
       else
         status=$?

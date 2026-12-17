@@ -249,6 +249,9 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
   const posthogKey = posthogKeyMeta && !posthogKeyMeta.startsWith("__COMMA_") ? posthogKeyMeta : "";
   const posthogHostMeta = (document.querySelector('meta[name="comma-posthog-host"]')?.getAttribute("content") || "").trim();
   const posthogHost = posthogHostMeta && !posthogHostMeta.startsWith("__COMMA_") ? posthogHostMeta : "";
+  // (the commit and the version build-web.sh built this page from, for analytics: "" where it said none)
+  const buildSha = (document.querySelector('meta[name="comma-build-sha"]')?.getAttribute("content") || "").trim();
+  const appVersion = (document.querySelector('meta[name="comma-app-version"]')?.getAttribute("content") || "").trim();
 
   let meshBridgePromise = null;
   const loadMeshBridge = () => {
@@ -276,6 +279,8 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
       if (name === "__origin") return location.origin || "";
       if (name === "__posthog_key") return posthogKey;
       if (name === "__posthog_host") return posthogHost;
+      if (name === "__build_sha") return buildSha;
+      if (name === "__app_version") return appVersion;
       if (name === "__cft_link_return") {
         const v = window.__cftLinkReturn || "";
         window.__cftLinkReturn = "";

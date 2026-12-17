@@ -597,21 +597,6 @@ fn oldest_seq(c : ChatState) -> Option[Int64] {
   best
 }
 
-fn newest_seq(c : ChatState) -> Option[Int64] {
-  let mut best : Option[Int64] = None
-  for m in c.messages {
-    match m.seq {
-      Some(s) =>
-      match best {
-        Some(b) => if s > b { best = Some(s) }
-        None => best = Some(s)
-      }
-      None => ()
-    }
-  }
-  best
-}
-
 fn Core::request_history(self : Core, c : ChatState, older : Bool) -> Unit {
   if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
     if older {

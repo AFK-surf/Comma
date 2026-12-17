@@ -50,6 +50,7 @@ fn CuPort::port(self : CuPort) -> ScreenPort {
     shutdown: fn(_d : String, _s : String, _i : String, done : (Bool) -> Unit) { done(false) },
     facts: fn(_d : String) { screen_facts_none() },
     debug: None,
+    asks: None,
     look: fn(slot : view::View, device : String, screen : String, apps : Array[String]) {
       self.looks.push((device, screen, apps))
       let _ = slot.owns(fn() { self.gone += 1 })

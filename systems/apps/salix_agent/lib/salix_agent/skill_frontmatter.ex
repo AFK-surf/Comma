@@ -108,6 +108,24 @@ defmodule SalixAgent.SkillFrontmatter do
     do: {:error, "workspace_capability must be one of: local_computers, cft_swarms, team_admin"}
 
   @doc """
+  Strictly parse `audience` metadata for shipped built-in skills.
+
+  `standard_cft_swarm` limits a built-in skill to the Agents of a `"standard"`
+  CFT Swarm (`SalixAgent.SkillProjection`). Empty or `nil` means every Agent.
+  """
+  @spec parse_builtin_audience(term()) :: {:ok, String.t() | nil} | {:error, String.t()}
+  def parse_builtin_audience(raw) when raw in [nil, ""], do: {:ok, nil}
+
+  def parse_builtin_audience(raw) when is_binary(raw) do
+    case raw |> scalar() |> String.downcase() do
+      "standard_cft_swarm" -> {:ok, "standard_cft_swarm"}
+      _ -> {:error, "audience must be standard_cft_swarm"}
+    end
+  end
+
+  def parse_builtin_audience(_), do: {:error, "audience must be standard_cft_swarm"}
+
+  @doc """
   Strictly parse and validate `requires_capability` metadata for shipped built-in skills.
 
   Supports comma-separated strings (with optional `[...]`) or lists of
@@ -282,7 +300,8 @@ defmodule SalixAgent.SkillFrontmatter do
               "activation",
               "roles",
               "workspace_capability",
-              "requires_capability"
+              "requires_capability",
+              "audience"
             ] and
               value != "",
        do: Map.put(acc, key, value)

@@ -8,6 +8,7 @@ import type {
   BillingPlan as CommaBillingPlan,
   CreditAllowance,
 } from "@comma/core-client";
+import { formatDisplayCredits } from "@comma/core/billing-display";
 import { panelTabButton } from "../panelTabButton";
 
 export type BillingPeriod = "month" | "year";
@@ -47,16 +48,15 @@ export function subscriptionPrice(plan: CommaBillingPlan, locale: string, zh: bo
 
 /**
  * A plan on sale: its price before tax (the plans sold now are priced tax exclusive; Stripe adds the tax at checkout)
- * and the credits it grants each month, with their worth in US dollars ($1 = 1,000,000 credits).
+ * and the credits it grants each month as display credits ($1 = 1,000; the plan's raw `grant_credits` are micro-credits,
+ * $1 = 1,000,000), with their worth in US dollars.
  */
 export function subscriptionPlanDetail(
   plan: CommaBillingPlan,
   locale: string,
   zh: boolean
 ) {
-  const credits = new Intl.NumberFormat(locale, { notation: "compact" }).format(
-    plan.grant_credits
-  );
+  const credits = formatDisplayCredits(plan.grant_credits, locale);
   const worth = new Intl.NumberFormat(locale, {
     style: "currency",
     currency: "USD",

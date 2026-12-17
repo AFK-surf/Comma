@@ -364,7 +364,7 @@ export function makeComputerUse(
           if (desktopControl?.held()) yield* syncDaemonRemoteHold();
           return;
         }
-        yield* Effect.sleep(Duration.millis(100));
+        yield* Effect.sleep(Duration.millis(15));
       }
       return yield* Effect.fail(new Error("computer_use daemon did not become ready within 15s"));
     }),

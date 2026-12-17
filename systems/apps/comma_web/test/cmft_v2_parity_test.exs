@@ -892,6 +892,235 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert retried["metadata"] == initial["metadata"]
   end
 
+  describe "loop__quiet on a CMFT Worker" do
+    setup %{org: org, project: project, router: router} do
+      bind_retention_workspace!(project, "workers_only")
+      SystemsClock.manual()
+      on_exit(&SystemsClock.reset/0)
+      worker = insert_worker!(org, project, "Watcher")
+      %{group: project.salix_group_id, router_id: router.salix_agent_id, worker: worker}
+    end
+
+    test "records only the run wakes its token signs; the Task's watch stays quiet for them and still follows a later wake",
+         ctx do
+      # The latest token signs B: both wakes are settled and the watch sends nothing.
+      task = quiet_task!(ctx, "signed")
+      {a, _token_a} = loop_wake!(ctx, task, "run-a")
+      {b, token_b} = loop_wake!(ctx, task, "run-b")
+      assert loop_quiet(token_b, %{}) == {:ok, wake_seq(ctx, task, b)}
+      assert quiet_seq(ctx, task) == wake_seq(ctx, task, b)
+
+      assert loop_quiet(token_b, %{"source_message_ids" => [a, b]}) ==
+               {:ok, wake_seq(ctx, task, b)}
+
+      worker_stops!(ctx, task)
+      advance_watch!()
+      assert watch_types(ctx, task) == []
+
+      # An old token signs A while the batch holds B too: only A is recorded,
+      # so the watch still reminds the Worker of B.
+      task = quiet_task!(ctx, "old-token")
+      {a, token_a} = loop_wake!(ctx, task, "run-a")
+      {b, _token_b} = loop_wake!(ctx, task, "run-b")
+      assert loop_quiet(token_a, %{}) == {:ok, wake_seq(ctx, task, a)}
+
+      assert loop_quiet(token_a, %{"source_message_ids" => [a, b]}) ==
+               {:ok, wake_seq(ctx, task, a)}
+
+      assert quiet_seq(ctx, task) == wake_seq(ctx, task, a)
+      worker_stops!(ctx, task)
+      advance_watch!()
+      assert "task_worker_nudge" in watch_types(ctx, task)
+    end
+
+    test "refuses a turn that holds more than signed run wakes; the watch then reminds and escalates",
+         ctx do
+      task = quiet_task!(ctx, "mixed")
+      {a, token_a} = loop_wake!(ctx, task, "run-a")
+
+      {:ok, note} =
+        ConversationServer.append_group_conversation_agent_message(
+          ctx.group,
+          task.conversation,
+          ctx.router_id,
+          %{"content" => "Please also check the archive.", "kind" => "message"}
+        )
+
+      note_dispatch = worker_dispatch!(task.conversation)
+      {:ok, %{source_message_ids: [person]}} = CmftMcpToken.verify(token(note_dispatch))
+      {b, token_b} = loop_wake!(ctx, task, "run-b")
+      {lifecycle, token_lifecycle} = loop_wake!(ctx, task, "lifecycle:paused")
+
+      for {token, meta} <- [
+            {token_b, %{"source_message_ids" => [person, b]}},
+            {token_a, %{"source_message_ids" => [a, person]}},
+            {token(note_dispatch), %{}},
+            {token(note_dispatch), %{"source_message_ids" => [a]}},
+            {token_lifecycle, %{}},
+            {token_b, %{"source_message_ids" => [b, lifecycle]}}
+          ] do
+        assert {:error, _text} = loop_quiet(token, meta)
+      end
+
+      assert note["seq"] > 0
+      assert quiet_seq(ctx, task) == nil
+      worker_stops!(ctx, task)
+      advance_watch!()
+      assert "task_worker_nudge" in watch_types(ctx, task)
+    end
+
+    test "a Worker that ends without loop__quiet is reminded, then reported as unconfirmed",
+         ctx do
+      task = quiet_task!(ctx, "crash")
+      {a, _token_a} = loop_wake!(ctx, task, "run-a")
+      worker_stops!(ctx, task)
+      advance_watch!()
+      assert watch_types(ctx, task) == ["task_worker_nudge"]
+      nudge = worker_dispatch!(task.conversation)
+
+      # The reminder's token signs no run wake named in `_meta`: nothing is bound.
+      assert {:error, _text} = loop_quiet(token(nudge), %{"source_message_ids" => [a]})
+      assert quiet_seq(ctx, task) == nil
+      worker_stops!(ctx, task)
+      advance_watch!()
+
+      assert [notice] =
+               Enum.filter(messages(ctx, task), &(type(&1) == "task_worker_stopped"))
+
+      assert get_in(notice, ["metadata", "task_worker_watch", "reason"]) ==
+               "external_worker_unconfirmed_after_reminder"
+    end
+  end
+
+  # A Task whose CMFT Worker answered its command, so only later inputs owe a result.
+  defp quiet_task!(ctx, label) do
+    assert {:ok, %{"conversation_id" => conversation}} =
+             TaskSchedules.create_task_conversation(ctx.group, ctx.router_id, ctx.worker, %{
+               "title" => "Watch #{label}",
+               "content" => "Watch the example queue (#{label})."
+             })
+
+    opening = worker_dispatch!(conversation)
+
+    assert {:ok, _} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group,
+               conversation,
+               ctx.worker,
+               %{"content" => "Watching the example queue.", "client_request_id" => "w-" <> label}
+             )
+
+    %{conversation: conversation, session: opening["metadata"]["cft_session_id"]}
+  end
+
+  defp loop_wake!(ctx, task, key) do
+    source = "loop:lop1_quiet:" <> key
+
+    assert {:ok, :created} =
+             ConversationServer.task_loop_wake(
+               ctx.group,
+               task.conversation,
+               %{
+                 "loop_id" => "lop1_quiet",
+                 "agent_id" => ctx.worker,
+                 "session_id" => task.session
+               },
+               %{content: "Background loop run"},
+               source
+             )
+
+    token = token(worker_dispatch!(task.conversation))
+    assert {:ok, %{source_message_ids: [^source]}} = CmftMcpToken.verify(token)
+    {source, token}
+  end
+
+  defp worker_dispatch!(conversation) do
+    settle_receive(
+      {:workspace_request, "run_retention", "cmft.dispatch",
+       %{"metadata" => %{"role" => "worker", "conversation_id" => ^conversation}} = params, _}
+    )
+
+    params
+  end
+
+  defp token(dispatch) do
+    "Bearer " <> token = dispatch["session_mcp"]["cft"]["headers"]["Authorization"]
+    token
+  end
+
+  defp loop_quiet(token, meta) do
+    resp =
+      bearer_mcp(token, %{
+        "jsonrpc" => "2.0",
+        "id" => 1,
+        "method" => "tools/call",
+        "params" => %{"name" => "loop__quiet", "arguments" => %{}, "_meta" => meta}
+      })
+
+    assert resp.status == 200, resp.resp_body
+
+    case Jason.decode!(resp.resp_body)["result"] do
+      %{"isError" => false, "content" => [%{"text" => text}]} ->
+        %{"status" => "quiet", "seq" => seq} = Jason.decode!(text)
+        {:ok, seq}
+
+      %{"isError" => true, "content" => [%{"text" => text}]} ->
+        {:error, text}
+    end
+  end
+
+  defp messages(ctx, task) do
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(ctx.group, task.conversation, limit: 100)
+
+    messages
+  end
+
+  defp type(message), do: get_in(message, ["metadata", "message_type"])
+
+  defp wake_seq(ctx, task, source),
+    do: Enum.find(messages(ctx, task), &(&1["source_message_id"] == source))["seq"]
+
+  defp quiet_seq(ctx, task) do
+    {:ok, conversation} = Conversations.get_group_conversation(ctx.group, task.conversation)
+
+    conversation
+    |> get_in(["metadata", "task_loop_quiet"])
+    |> Kernel.||(%{})
+    |> Map.values()
+    |> List.first()
+  end
+
+  defp watch_types(ctx, task) do
+    messages(ctx, task)
+    |> Enum.map(&type/1)
+    |> Enum.filter(&(&1 in ["task_worker_nudge", "task_worker_stopped"]))
+  end
+
+  # The CMFT machine reports the Worker's turn ended.
+  defp worker_stops!(ctx, task) do
+    {:ok, _} =
+      SalixAgent.AgentActor.SessionCommand.external_activity(
+        ctx.worker,
+        task.session,
+        "idle",
+        nil
+      )
+
+    Phoenix.PubSub.broadcast(
+      SalixWeb.PubSub,
+      SalixWeb.PubSubNotifier.session_activity_topic(ctx.worker, task.session),
+      {:session_activity_updated, ctx.worker, task.session}
+    )
+
+    SystemsClock.settle()
+  end
+
+  defp advance_watch! do
+    SystemsClock.advance(SalixIM.TaskWorkerWatch.external_recheck_ms() + 1)
+    SystemsClock.settle()
+  end
+
   defp bind_retention_workspace!(project, mode) do
     device_id = "dvc_retention"
 
@@ -1287,7 +1516,8 @@ defmodule CommaWeb.CmftV2ParityTest do
       %{"name" => "fs.read_file", "description" => "read"},
       %{"name" => "fs.write_file", "description" => "write"},
       %{"name" => "agent.create_worker", "description" => "router may not"},
-      %{"name" => "web.search", "description" => "search the web"}
+      %{"name" => "web.search", "description" => "search the web"},
+      %{"name" => "web.http_request", "description" => "perform HTTP requests"}
     ]
 
     SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx -> core ++ many end)
@@ -1309,6 +1539,7 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert "ui__create" in names
     assert "oauth__request_authorization" in names
     assert "web__search" in names
+    assert "web__http_request" in names
     refute "agent__create_worker" in names
 
     assert Enum.all?(
@@ -3287,6 +3518,89 @@ defmodule CommaWeb.CmftV2ParityTest do
     sock
   end
 
+  defmodule CountingParityMcp do
+    def snapshot(_agent_id) do
+      if c = SystemsRuntime.get_env(:salix_agent, :cmft_parity_mcp_counter) do
+        :counters.add(c, 1, 1)
+      end
+
+      {:ok, %{status: :ok, provider_state: %{}, entries: []}}
+    end
+  end
+
+  test "router StationMcp tools/call reuses catalog runtime_config for unbound (cron) and mixed-source turns without double-rebuilding" do
+    org = insert_org!("cmft-no-double-rebuild")
+    project = insert_project!(org, "swarm-no-double-rebuild")
+    router = insert_router_agent!(org, project)
+    {station, _sock} = setup_cmft_station!(project, "no-double-rebuild")
+
+    prev_ttl = SystemsRuntime.get_env(:salix_agent, :external_tool_config_cache_ttl_ms)
+    prev_mcp = SystemsRuntime.get_env(:salix_agent, :mcp_provider_mod)
+    counter = :counters.new(1, [])
+    SystemsRuntime.put_env(:salix_agent, :external_tool_config_cache_ttl_ms, 0)
+    SystemsRuntime.put_env(:salix_agent, :cmft_parity_mcp_counter, counter)
+    SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, CountingParityMcp)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_agent, :cmft_parity_mcp_counter)
+
+      if prev_ttl,
+        do: SystemsRuntime.put_env(:salix_agent, :external_tool_config_cache_ttl_ms, prev_ttl),
+        else: SystemsRuntime.delete_env(:salix_agent, :external_tool_config_cache_ttl_ms)
+
+      if prev_mcp,
+        do: SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, prev_mcp),
+        else: SystemsRuntime.delete_env(:salix_agent, :mcp_provider_mod)
+    end)
+
+    router_id = router.salix_agent_id
+    {:ok, router_record} = SalixAgent.AgentControl.get_record(router_id)
+    {:ok, router_session} = SalixStore.RuntimeIds.persisted_router_session_id(router_record)
+
+    # 1. Unbound / cron call (bound == [], ids == []): builds runtime_session_config once.
+    before_cron = :counters.get(counter, 1)
+    cron_result = call(station, "im.connects_list", %{})
+    refute cron_result["isError"], inspect(cron_result)
+    assert :counters.get(counter, 1) == before_cron + 1
+
+    # 2. Mixed-source turn (ids != bound): builds runtime_session_config once.
+    {:ok, token, _} =
+      CmftMcpToken.sign(%{
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        project_id: project.id,
+        agent_id: router_id,
+        cft_session_id: router_session,
+        role: "router",
+        station_id: station.id,
+        source_message_ids: ["src_bound"]
+      })
+
+    before_mixed = :counters.get(counter, 1)
+
+    resp =
+      mcp_req(
+        station,
+        %{
+          "jsonrpc" => "2.0",
+          "id" => 2,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "im.connects_list",
+            "arguments" => %{},
+            "_meta" => %{"source_message_ids" => ["src_other", "src_bound"]}
+          }
+        },
+        [{"x-cmft-session-token", token}]
+      )
+
+    assert resp.status == 200, resp.resp_body
+    decoded = Jason.decode!(resp.resp_body)
+    refute Map.has_key?(decoded, "error"), inspect(decoded)
+    refute get_in(decoded, ["result", "isError"]) == true, inspect(decoded)
+    assert :counters.get(counter, 1) == before_mixed + 1
+  end
+
   defp call(station, name, args) do
     mcp_result!(station, "tools/call", %{"name" => name, "arguments" => args})
   end
@@ -3392,6 +3706,168 @@ defmodule CommaWeb.CmftV2ParityTest do
     SalixStore.Repo.delete_all(from(c in "tenant_configs", where: c.tenant_id == ^tenant_id))
   rescue
     _ -> :ok
+  end
+
+  defmodule BlockingMcpProvider do
+    def snapshot(_agent_id) do
+      if test_pid = SystemsRuntime.get_env(:salix_agent, :cmft_mcp_block_test_pid) do
+        SystemsRuntime.Proc.send(test_pid, {:mcp_snapshot_blocked, SystemsRuntime.Proc.self()})
+      end
+
+      SystemsRuntime.Proc.receive do
+        :unblock -> {:ok, %{status: :ok, provider_state: %{}, entries: []}}
+      end
+    end
+  end
+
+  test "CFT MCP returns retryable JSON-RPC -32603 when tool catalog is overloaded or times out, and recovers",
+       %{project: project} do
+    {station, _sock} = setup_cmft_station!(project, "mcp-unavail")
+    SalixAgent.ExternalToolConfigCache.clear()
+
+    prev_max = SystemsRuntime.get_env(:salix_agent, :external_tool_config_cache_max_in_flight)
+
+    prev_timeout =
+      SystemsRuntime.get_env(:salix_agent, :external_tool_config_cache_build_timeout_ms)
+
+    prev_mcp = SystemsRuntime.get_env(:salix_agent, :mcp_provider_mod)
+    test_pid = SystemsRuntime.Proc.self()
+
+    on_exit(fn ->
+      SalixAgent.ExternalToolConfigCache.clear()
+      SystemsRuntime.delete_env(:salix_agent, :cmft_mcp_block_test_pid)
+
+      if prev_max == nil,
+        do: SystemsRuntime.delete_env(:salix_agent, :external_tool_config_cache_max_in_flight),
+        else:
+          SystemsRuntime.put_env(
+            :salix_agent,
+            :external_tool_config_cache_max_in_flight,
+            prev_max
+          )
+
+      if prev_timeout == nil,
+        do: SystemsRuntime.delete_env(:salix_agent, :external_tool_config_cache_build_timeout_ms),
+        else:
+          SystemsRuntime.put_env(
+            :salix_agent,
+            :external_tool_config_cache_build_timeout_ms,
+            prev_timeout
+          )
+
+      if prev_mcp == nil,
+        do: SystemsRuntime.delete_env(:salix_agent, :mcp_provider_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, prev_mcp)
+    end)
+
+    # 1. Overloaded: occupy the single in-flight slot with another key.
+    SystemsRuntime.put_env(:salix_agent, :external_tool_config_cache_max_in_flight, 1)
+
+    blocker_task =
+      SystemsRuntime.TaskSupervisor.async_nolink(SalixAgent.TaskSup, fn ->
+        SalixAgent.ExternalToolConfigCache.get_or_build(
+          "agt_other_blocker",
+          "router",
+          %{tenant_id: "t_block", group_id: "g_block", purpose: nil},
+          fn ->
+            SystemsRuntime.Proc.send(test_pid, {:blocker_started, SystemsRuntime.Proc.self()})
+
+            SystemsRuntime.Proc.receive do
+              :release ->
+                {:ok, %{tenant_id: "t_block", group_id: "g_block", purpose: nil}, false}
+            end
+          end
+        )
+      end)
+
+    blocker_pid =
+      SystemsRuntime.Proc.receive do
+        {:blocker_started, pid} -> pid
+      end
+
+    list_overloaded =
+      mcp_req(station, %{
+        "jsonrpc" => "2.0",
+        "id" => 101,
+        "method" => "tools/list",
+        "params" => %{}
+      })
+
+    assert list_overloaded.status == 200
+    list_err = Jason.decode!(list_overloaded.resp_body)["error"]
+    assert list_err["code"] == -32_603
+    assert list_err["message"] =~ "tool_catalog_unavailable"
+
+    call_overloaded =
+      mcp_req(station, %{
+        "jsonrpc" => "2.0",
+        "id" => 102,
+        "method" => "tools/call",
+        "params" => %{"name" => "web__search", "arguments" => %{"query" => "hi"}}
+      })
+
+    assert call_overloaded.status == 200
+    call_err = Jason.decode!(call_overloaded.resp_body)["error"]
+    assert call_err["code"] == -32_603
+    assert call_err["message"] =~ "tool_catalog_unavailable"
+
+    # Release blocker -> capacity freed.
+    SystemsRuntime.Proc.send(blocker_pid, :release)
+    assert {:ok, {:ok, _}} = SystemsClock.yield(blocker_task, 5_000)
+
+    # 2. Timeout: block MCP snapshot and expire build_timeout_ms deterministically.
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    SalixAgent.ExternalToolConfigCache.clear()
+    SystemsRuntime.put_env(:salix_agent, :external_tool_config_cache_max_in_flight, 8)
+    SystemsRuntime.put_env(:salix_agent, :external_tool_config_cache_build_timeout_ms, 500)
+    SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, BlockingMcpProvider)
+    SystemsRuntime.put_env(:salix_agent, :cmft_mcp_block_test_pid, test_pid)
+
+    timeout_list_task =
+      SystemsRuntime.TaskSupervisor.async_nolink(SalixAgent.TaskSup, fn ->
+        mcp_req(station, %{
+          "jsonrpc" => "2.0",
+          "id" => 103,
+          "method" => "tools/list",
+          "params" => %{}
+        })
+      end)
+
+    blocked_pid =
+      SystemsRuntime.Proc.receive do
+        {:mcp_snapshot_blocked, pid} -> pid
+      end
+
+    mon = SystemsRuntime.Proc.monitor(blocked_pid)
+    SystemsClock.advance(500)
+    assert {:ok, timeout_list_conn} = SystemsClock.yield(timeout_list_task, 5_000)
+
+    SystemsRuntime.Proc.receive do
+      {:DOWN, ^mon, :process, ^blocked_pid, _reason} -> :ok
+    end
+
+    timeout_err = Jason.decode!(timeout_list_conn.resp_body)["error"]
+    assert timeout_err["code"] == -32_603
+    assert timeout_err["message"] =~ "tool_catalog_unavailable"
+
+    # 3. Restore normal MCP provider and clock -> tools/list and cft_tool_help recover cleanly.
+    SystemsClock.reset()
+
+    if prev_mcp == nil,
+      do: SystemsRuntime.delete_env(:salix_agent, :mcp_provider_mod),
+      else: SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, prev_mcp)
+
+    SystemsRuntime.delete_env(:salix_agent, :external_tool_config_cache_build_timeout_ms)
+    SalixAgent.ExternalToolConfigCache.clear()
+
+    recovered_list = mcp_result!(station, "tools/list", %{})
+    recovered_names = Enum.map(recovered_list["tools"], & &1["name"])
+    assert "web__search" in recovered_names
+    assert "cft_tool_help" in recovered_names
+
+    help = call!(station, "cft_tool_help", %{"names" => ["web.search"]})
+    assert [%{"name" => "web.search"}] = Enum.map(help["tools"], &Map.take(&1, ["name"]))
   end
 
   defp insert_org!(slug) do

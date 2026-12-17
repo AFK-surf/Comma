@@ -22,7 +22,7 @@ import {
   SubmenuTrigger,
 } from "@comma/ui/components/menu";
 import { motionDuration, spacing } from "@comma/ui/tokens";
-import { useState } from "react";
+import { type Ref, useState } from "react";
 import { Button as AriaButton } from "react-aria-components";
 import { drivePrimaryButton, driveSecondaryButton } from "./driveButtonStyles";
 import { DriveSyncPanel } from "./DriveSyncPanel";
@@ -237,6 +237,7 @@ export function DriveToolbar({
   onUploadFiles,
   onUploadFolder,
   originDeviceId,
+  transferToggleRef,
   versionPolicy,
   writable,
 }: {
@@ -256,6 +257,7 @@ export function DriveToolbar({
   onUploadFiles: () => void;
   onUploadFolder: () => void;
   originDeviceId: string;
+  transferToggleRef?: Ref<HTMLButtonElement>;
   versionPolicy: DriveVersionPolicy;
   writable: boolean;
 }) {
@@ -290,6 +292,7 @@ export function DriveToolbar({
           className={cx(toolbarSecondaryButton, "pl-md pr-lg")}
           data-testid="drive-transfer-toggle"
           onClick={onToggleTransfers}
+          ref={transferToggleRef}
           type="button"
         >
           <ArrowTopBottomIcon aria-hidden className="size-4 text-quaternary" />

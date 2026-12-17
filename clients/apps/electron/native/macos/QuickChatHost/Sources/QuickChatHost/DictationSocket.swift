@@ -25,14 +25,19 @@ final class DictationSocket: DictationConnection {
     private let continuation: AsyncStream<DictationEvent>.Continuation
     private let task: URLSessionWebSocketTask
 
-    /// `fast`: Salix keeps the live provider's words, with no second hearing.
-    /// `utterances`: enables explicit `cut` sealing and server-tagged `utterance` IDs on `partial`/`final`.
-    init?(ticket: DictationTicket, fast: Bool = false, utterances: Bool = false) {
+    /// Builds the live dictation socket URL (`?ticket=…`, optional `&fast=1` and `&utterances=1`).
+    nonisolated static func socketURL(ticket: DictationTicket, fast: Bool = false, utterances: Bool = false) -> URL? {
         guard var components = URLComponents(string: ticket.url) else { return nil }
         components.queryItems = [URLQueryItem(name: "ticket", value: ticket.ticket)]
             + (fast ? [URLQueryItem(name: "fast", value: "1")] : [])
             + (utterances ? [URLQueryItem(name: "utterances", value: "1")] : [])
-        guard let url = components.url else { return nil }
+        return components.url
+    }
+
+    /// `fast`: Salix keeps the live provider's words, with no second hearing.
+    /// `utterances`: enables explicit `cut` sealing and server-tagged `utterance` IDs on `partial`/`final`.
+    init?(ticket: DictationTicket, fast: Bool = false, utterances: Bool = false) {
+        guard let url = Self.socketURL(ticket: ticket, fast: fast, utterances: utterances) else { return nil }
         (events, continuation) = AsyncStream.makeStream(of: DictationEvent.self)
         task = URLSession.shared.webSocketTask(with: url)
         task.resume()

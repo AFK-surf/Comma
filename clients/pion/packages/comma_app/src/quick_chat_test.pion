@@ -660,7 +660,13 @@ test "B23 Quick Chat: cancel animates every display frame and stops on close" {
   for i in 0..<10 {
     let n = drawn.length()
     t.frame(ms=1000.0 / 120.0)
-    let a = match qcw_drawn(t, "Motion check") { Some(d) => d.alpha, None => -1.0 }
+    // (still drawn, however faint: the fade starts a display frame on, so its last frames are under 1%)
+    let mut a = -1.0
+    for d in t.drawn() {
+      if d.runs.length() > 0 && d.runs[0].text.starts_with("Motion") && d.halo.0 > 0.0 && d.alpha > 0.0 {
+        a = d.alpha
+      }
+    }
     debug_assert(drawn.length() > n && drawn[drawn.length() - 1].backdrop < drawn[n - 1].backdrop, "missing cancel frame \{i}")
     debug_assert(a > 0.0 && a < alpha, "words at frame \{i}: \{alpha} -> \{a}")
     alpha = a

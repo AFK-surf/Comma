@@ -4037,6 +4037,7 @@ defmodule SalixAgent.InternalSessionActor do
       data
     else
       SalixAgent.RoundConfigPrewarm.discard(data.agent_id)
+      SalixAgent.ExternalToolConfigCache.discard(data.agent_id)
 
       %{
         data

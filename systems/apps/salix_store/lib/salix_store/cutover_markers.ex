@@ -167,4 +167,52 @@ defmodule SalixStore.CutoverMarkers do
 
     :ok
   end
+
+  @doc """
+  Atomically locks a strictly monotonic protocol floor in `salix_cutover_markers`
+  via a single SQL `INSERT ... ON CONFLICT DO UPDATE` using `GREATEST(...)`,
+  never reading-then-overwriting. Returns `{:ok, locked_version}` or
+  `{:error, :unavailable}`.
+  """
+  @spec lock_monotonic_floor(String.t(), pos_integer(), map()) ::
+          {:ok, pos_integer()} | {:error, :unavailable}
+  def lock_monotonic_floor(name, min_protocol_version, extra_evidence \\ %{})
+      when is_binary(name) and name != "" and is_integer(min_protocol_version) and
+             min_protocol_version > 0 and is_map(extra_evidence) do
+    initial_evidence =
+      extra_evidence
+      |> Map.put("phase", "locked")
+      |> Map.put("min_protocol_version", min_protocol_version)
+      |> Map.put("failed", 0)
+
+    case Repo.query(
+           """
+           INSERT INTO salix_cutover_markers (name, completed_at, evidence)
+           VALUES ($1, now(), $2::jsonb)
+           ON CONFLICT (name) DO UPDATE
+           SET completed_at = now(),
+               evidence = (salix_cutover_markers.evidence || EXCLUDED.evidence)
+                 || jsonb_build_object(
+                   'phase', 'locked',
+                   'min_protocol_version',
+                   GREATEST(
+                     COALESCE((salix_cutover_markers.evidence->>'min_protocol_version')::bigint, 0),
+                     $3::bigint
+                   )
+                 )
+           RETURNING (evidence->>'min_protocol_version')::bigint
+           """,
+           [name, initial_evidence, min_protocol_version]
+         ) do
+      {:ok, %{rows: [[locked]]}} when is_integer(locked) and locked >= min_protocol_version ->
+        {:ok, locked}
+
+      _error ->
+        {:error, :unavailable}
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    _kind, _reason -> {:error, :unavailable}
+  end
 end

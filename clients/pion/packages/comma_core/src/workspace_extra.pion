@@ -892,13 +892,6 @@ pub fn Core::fill_pref_if_absent(self : Core, key : String, value : String) -> B
 }
 
 ///|
-/// Whether this device's kept preferences hold rows this core does not understand (kept as they were), or could not be
-/// read at all.
-pub fn Core::prefs_have_kept_rows(self : Core) -> Bool {
-  self.extra.prefs_whole_unreadable || self.extra.prefs_kept_rows.length() > 0
-}
-
-///|
 /// This device's preference `key` as kept and read, signed in or not; None where none was read (see
 /// `device_pref_unreadable`: none read is not none kept).
 pub fn Core::device_pref(self : Core, key : String) -> Option[String] {

@@ -75,7 +75,7 @@ test "inbox: a renamed Task keeps its row; the old title leaves as the new one a
     None => None
   }
   debug_assert(before is Some(_), "the row")
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [dp_row("i1", "Launch checklist", comma_app_state::TaskState::InProgress)], unread: [], has_more: false, loading_more: false, more_error: "" }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [dp_row("i1", "Launch checklist", comma_app_state::TaskState::InProgress)], unread: [], has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L }))
   let mut both = false
   let mut arriving = false
   for _ in 0..<20 {

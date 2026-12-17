@@ -1,0 +1,112 @@
+// The free space the Drive sync picker says, as this computer's system reads it (native/host_data.c), and how it
+// reaches the Drive model: read on the synch worker, carried in its snapshot.
+
+import "comma_bridge"
+import "comma_net"
+import "comma_protocol"
+
+// (a folder that is never there)
+let df_gone : String = "/no/such/comma/disk/c3"
+
+test "disk free: a folder that is there reads its disk (none negative); one not there reads -2, else -1" {
+  debug_assert(disk_free_bytes(".") >= 0L, "the folder this runs in: its disk's free bytes")
+  // (Windows says such a path in its own words: only that it reads none)
+  let gone = disk_free_reading(df_gone)
+  debug_assert(if desktop_os() == DesktopOs::Windows { gone < 0L } else { gone == -2L }, "not there: -2")
+  debug_assert(disk_free_bytes(df_gone) == -1L, "not there, as said: -1")
+  debug_assert(disk_free_reading("") == -1L && disk_free_bytes("") == -1L, "no path: -1")
+}
+
+// (a stand-in for the system's reading: each folder's free bytes, -2 where it is not there, -1 where it is refused)
+fn df_disks(folders : Array[(String, Int64)]) -> (String) -> Int64 {
+  fn(path : String) -> Int64 {
+    for f in folders {
+      if f.0 == path {
+        return f.1
+      }
+    }
+    -2L
+  }
+}
+
+test "disk free: the sync root's own disk, exactly, a full one as 0, the home never asked" {
+  let read = df_disks([("/Users/lin/Comma Drive", 40960L), ("/Volumes/Full/Comma Drive", 0L)])
+  let no_home = fn() -> String { abort("home asked") }
+  debug_assert(drive_free_bytes("/Users/lin/Comma Drive", no_home, allow_home_fallback=true, read~) == 40960L, "the root's disk")
+  debug_assert(drive_free_bytes("/Volumes/Full/Comma Drive", no_home, allow_home_fallback=true, read~) == 0L, "a full disk: 0")
+}
+
+test "disk free: the home's disk stands in only for no root, or the default root not made yet" {
+  let read = df_disks([("/Users/lin", 12288L), ("/Users/lin/Locked", -1L), ("C:\\Users\\Lin", 8192L)])
+  let home = fn() { "/Users/lin" }
+  debug_assert(drive_free_bytes("", home, read~) == 12288L, "no root: the home's disk")
+  debug_assert(drive_free_bytes("/Users/lin/Comma Drive", home, allow_home_fallback=true, read~) == 12288L, "the default root, not made: the home's disk")
+  debug_assert(drive_free_bytes("C:\\Users\\Lin\\Comma Drive", fn() { "C:\\Users\\Lin" }, allow_home_fallback=true, read~) == 8192L, "Windows: the default root, not made")
+  debug_assert(drive_free_bytes("", fn() { "/nowhere" }, read~) == -1L, "no root, no home: none")
+}
+
+test "disk free: a root the person chose that is gone, or any root refused, says none, the home not asked" {
+  let read = df_disks([("/Users/lin", 12288L), ("/Users/lin/Locked", -1L), ("C:\\Users\\Lin", 8192L)])
+  let no_home = fn() -> String { abort("home asked") }
+  // (chosen roots, even in the home or through `..`: gone, none)
+  debug_assert(drive_free_bytes("/Users/lin/mnt/Work/Sync", no_home, read~) == -1L, "mounted in the home, gone: none")
+  debug_assert(drive_free_bytes("/Users/lin/../../Volumes/Work/Sync", no_home, read~) == -1L, "through ..: none")
+  debug_assert(drive_free_bytes("/Volumes/Work/Comma Drive", no_home, read~) == -1L, "another disk, gone: none")
+  debug_assert(drive_free_bytes("D:\\Sync", no_home, read~) == -1L, "Windows: another drive, gone: none")
+  // (refused: none, the default one too)
+  debug_assert(drive_free_bytes("/Users/lin/Locked", no_home, allow_home_fallback=true, read~) == -1L, "refused: none")
+}
+
+test "disk free: on this computer, a real root refused to this account reads none (POSIX)" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = "/tmp/comma-disk-free-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_p(w, dir + "/locked/Comma Drive")
+  if disk_free_reading(dir + "/locked/Comma Drive") < 0L {
+    return
+  }
+  let _ = proc_exec_capture(w, ["/bin/chmod", "000", dir + "/locked"])
+  // (refused where this runs as anyone but root; as root it is still there and reads its disk)
+  let n = drive_free_bytes(dir + "/locked/Comma Drive", fn() { dir }, allow_home_fallback=true)
+  let refused = disk_free_reading(dir + "/locked/Comma Drive") == -1L
+  let _ = proc_exec_capture(w, ["/bin/chmod", "755", dir + "/locked"])
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
+  debug_assert(if refused { n == -1L } else { n >= 0L }, "refused: none, not the home's: " + n.to_string())
+}
+
+// (a host over a demo app's bridge, as the Drive tests make one)
+fn df_host() -> SynchHost {
+  let demo = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let bridge = comma_bridge::Bridge::new(demo.ports(fn(_u : String) { () }, platform_now(), false))
+  // (a workspace that may use this computer's Drive: the node's state is shown)
+  bridge.model.workspace_local_drive.set(true)
+  SynchHost::{ bridge, worker: SynchLink::new(), local_root: "" }
+}
+
+test "disk free: the worker's snapshot carries the sync root's free space to the Drive model; none or a negative is -1" (w : World) {
+  let st = SynchWorkerState::new()
+  st.local_root = "."
+  st.node_status = "ready"
+  let host = df_host()
+  let free = fn() { host.bridge.model.ui.drive_local.get().local_free_bytes }
+  host.apply_snapshot(st.encode_snapshot(w))
+  debug_assert(free() >= 0L, "the root's disk, read on the worker: " + free().to_string())
+  // (a root the person chose, gone: none, though the home reads; the default one not made yet: the home's disk)
+  let home = system_user_home()
+  st.default_root = home + "/Comma Drive c3-not-made"
+  st.local_root = "/no/such/comma/disk/c3/Sync"
+  host.apply_snapshot(st.encode_snapshot(w))
+  debug_assert(free() == -1L, "a chosen root, gone: none, not the home disk's: " + free().to_string())
+  st.local_root = st.default_root
+  host.apply_snapshot(st.encode_snapshot(w))
+  debug_assert(home == "" || free() >= 0L, "the default root, not made: the home's disk: " + free().to_string())
+  host.apply_snapshot("{\"status\":\"ready\",\"local_sync_root\":\".\",\"local_free_bytes\":5368709120}")
+  debug_assert(free() == 5368709120L, "a positive said: kept")
+  host.apply_snapshot("{\"status\":\"ready\",\"local_sync_root\":\".\",\"local_free_bytes\":0}")
+  debug_assert(free() == 0L, "a full disk: 0, kept")
+  host.apply_snapshot("{\"status\":\"ready\",\"local_sync_root\":\".\"}")
+  debug_assert(free() == -1L, "none said: -1")
+  host.apply_snapshot("{\"status\":\"ready\",\"local_sync_root\":\".\",\"local_free_bytes\":-7}")
+  debug_assert(free() == -1L, "a negative said: -1")
+}

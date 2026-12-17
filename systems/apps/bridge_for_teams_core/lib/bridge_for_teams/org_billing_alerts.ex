@@ -160,6 +160,34 @@ defmodule BridgeForTeams.OrgBillingAlerts do
         do: "Organization #{period} spend limit reached",
         else: "Organization spend reached #{pct}% of the #{period} limit"
 
-    {title, "Your organization used #{used} of #{cap} credits for #{key} UTC."}
+    {title, "Your organization used #{usd(used)} of #{usd(cap)} for #{key} UTC."}
+  end
+
+  @doc """
+  Raw credits (US$1 = 1,000,000) in US dollars, as the Comma for Teams console
+  writes them: `"$500"` when whole, else with cents rounded half up
+  (`"$12.50"`), grouped by thousands.
+  """
+  @spec usd(integer()) :: String.t()
+  def usd(credits) when is_integer(credits) do
+    sign = if credits < 0, do: "-", else: ""
+    raw = abs(credits)
+    cents = div(raw + 5_000, 10_000)
+    dollars = group(Integer.to_string(div(cents, 100)))
+
+    if rem(raw, 1_000_000) == 0 do
+      "#{sign}$#{dollars}"
+    else
+      "#{sign}$#{dollars}.#{cents |> rem(100) |> Integer.to_string() |> String.pad_leading(2, "0")}"
+    end
+  end
+
+  defp group(digits) do
+    digits
+    |> String.reverse()
+    |> String.graphemes()
+    |> Enum.chunk_every(3)
+    |> Enum.map_join(",", &Enum.join/1)
+    |> String.reverse()
   end
 end

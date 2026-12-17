@@ -120,6 +120,8 @@ defmodule CommaWeb.StationMcp do
     fs.list_files
     web.search
     web.read_pages
+    web.http_request
+    loop.quiet
   )
 
   @meta_tools ~w(cft_tool_search cft_tool_help cft_tool_call cft_vfs_read cft_vfs_write)
@@ -454,7 +456,15 @@ defmodule CommaWeb.StationMcp do
     |> Map.put(:role, role)
     |> Map.put(:disabled_tools, disabled)
     |> Map.put(:inspector_policy, agent["inspector_policy"])
+    |> maybe_put_control_record(agent)
   end
+
+  defp maybe_put_control_record(ctx, %{"agent_id" => id} = agent)
+       when is_binary(id) and id != "" do
+    Map.put(ctx, :control_record, SalixAgent.AgentRuntimeConfig.from_control(agent))
+  end
+
+  defp maybe_put_control_record(ctx, _agent), do: ctx
 
   # ── JSON-RPC ───────────────────────────────────────────────────────────
 
@@ -486,6 +496,13 @@ defmodule CommaWeb.StationMcp do
     {:reply, provenance_unavailable(req["id"])}
   end
 
+  defp handle_rpc(%{"jsonrpc" => "2.0", "method" => method} = req, %{
+         catalog_unavailable: _reason
+       })
+       when method in ["tools/list", "tools/call"] do
+    {:reply, catalog_unavailable(req["id"])}
+  end
+
   defp handle_rpc(%{"jsonrpc" => "2.0", "method" => "tools/list"} = req, ctx) do
     catalog = allowed_catalog(ctx)
 
@@ -513,6 +530,18 @@ defmodule CommaWeb.StationMcp do
       {:error, {:provenance_unavailable, _reason}} ->
         {:reply, provenance_unavailable(id)}
 
+      {:error, reason}
+      when reason in [
+             :external_tool_config_overloaded,
+             :external_tool_config_timeout,
+             :external_tool_config_unavailable
+           ] ->
+        {:reply, catalog_unavailable(id)}
+
+      {:error, {tag, _detail}}
+      when tag in [:cache_build_exit, :cache_build_exception, :parallel_runtime_read_failed] ->
+        {:reply, catalog_unavailable(id)}
+
       result ->
         {:reply, %{"jsonrpc" => "2.0", "id" => id, "result" => format_tool_result(result)}}
     end
@@ -529,6 +558,9 @@ defmodule CommaWeb.StationMcp do
 
   defp provenance_unavailable(id),
     do: rpc_error(id, -32_603, "provenance_unavailable: try again")
+
+  defp catalog_unavailable(id),
+    do: rpc_error(id, -32_603, "tool_catalog_unavailable: try again")
 
   defp call_tool("cft_tool_search", args, _ids, ctx), do: {:ok, tool_search(args, ctx)}
   defp call_tool("cft_tool_help", args, _ids, ctx), do: {:ok, tool_help(args, ctx)}
@@ -603,9 +635,20 @@ defmodule CommaWeb.StationMcp do
           ctx
           |> Map.put(:bound_source_ids, bound)
           |> Map.put(:session_context, session_context)
-          |> Map.put(:runtime_config, runtime_config(ctx, session_context))
 
-        Map.put(ctx, :catalog, request_catalog(allowed_catalog(ctx), ctx))
+        case fetch_runtime_config(ctx, session_context) do
+          {:ok, config} ->
+            ctx = Map.put(ctx, :runtime_config, config)
+            Map.put(ctx, :catalog, request_catalog(allowed_catalog(ctx), ctx))
+
+          {:error, reason} ->
+            if transient_catalog_error?(reason) and not custom_tools_fn_configured?() do
+              Map.put(ctx, :catalog_unavailable, reason)
+            else
+              ctx = Map.put(ctx, :runtime_config, nil)
+              Map.put(ctx, :catalog, request_catalog(allowed_catalog(ctx), ctx))
+            end
+        end
 
       # The bound inputs' provenance (meeting and Triage scopes, grants) could
       # not be read: no tool is listed or runs without it.
@@ -686,20 +729,48 @@ defmodule CommaWeb.StationMcp do
     :exit, reason -> {:error, reason}
   end
 
-  defp runtime_config(ctx, session_context) do
+  defp fetch_runtime_config(ctx, session_context) do
+    session_context =
+      case ctx[:control_record] do
+        %{} = control_record -> Map.put(session_context, :control_record, control_record)
+        _ -> session_context
+      end
+
     case SalixAgent.ExternalToolCall.runtime_session_config(
            ctx.agent_id,
            ctx.role,
            session_context
          ) do
-      {:ok, config} -> config
-      _ -> nil
+      {:ok, config} -> {:ok, config}
+      {:error, reason} -> {:error, reason}
+      other -> {:error, other}
     end
   rescue
-    _ -> nil
+    error -> {:error, error}
   catch
-    :exit, _ -> nil
+    :exit, reason -> {:error, reason}
   end
+
+  defp custom_tools_fn_configured? do
+    case SystemsRuntime.get_env(:comma_web, :station_mcp_tools_fn) do
+      fun when is_function(fun, 1) or is_function(fun, 0) -> true
+      _ -> false
+    end
+  end
+
+  defp transient_catalog_error?(reason)
+       when reason in [
+              :external_tool_config_overloaded,
+              :external_tool_config_timeout,
+              :external_tool_config_unavailable
+            ],
+       do: true
+
+  defp transient_catalog_error?({tag, _})
+       when tag in [:cache_build_exit, :cache_build_exception, :parallel_runtime_read_failed],
+       do: true
+
+  defp transient_catalog_error?(_), do: false
 
   defp raw_entries(ctx) do
     case SystemsRuntime.get_env(:comma_web, :station_mcp_tools_fn) do
@@ -1185,6 +1256,9 @@ defmodule CommaWeb.StationMcp do
         ids = Keyword.get(exec_opts, :source_message_ids, [])
         bound = Keyword.fetch!(exec_opts, :requester_source_message_ids)
 
+        # Router tool disclosure does not depend on `source_message_ids` or
+        # `trusted_origins` (only Workers resolve Task-delegated IM grants,
+        # triage_investigation, and quick_cua from origins).
         opts =
           [
             role: ctx.role,
@@ -1198,7 +1272,9 @@ defmodule CommaWeb.StationMcp do
               do: [source_message_ids_truncated: true],
               else: []
             ) ++
-            if(is_map(ctx[:runtime_config]) and bound != [] and ids in [[], bound],
+            if(
+              is_map(ctx[:runtime_config]) and
+                (ctx.role != "worker" or (bound != [] and ids in [[], bound])),
               do: [config: ctx.runtime_config],
               else: []
             )

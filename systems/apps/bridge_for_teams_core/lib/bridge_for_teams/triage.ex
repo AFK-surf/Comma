@@ -59,6 +59,42 @@ defmodule BridgeForTeams.Triage do
   def resolve_scope(_tenant_id, _group_id, _router_agent_id), do: :none
 
   @doc """
+  Resolves the active product `project_id` for a Salix Group
+  (`SalixIM.Ports.GroupTriageScope.resolve_project_id/2`). Returns `:none` when
+  the organization or project is missing/inactive/archived, and
+  `{:error, :unavailable}` on storage failure (fail-closed).
+  """
+  @spec resolve_project_id(String.t(), String.t()) ::
+          {:ok, String.t()} | :none | {:error, :unavailable}
+  def resolve_project_id(tenant_id, group_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    query =
+      from(o in Organization,
+        join: p in Project,
+        on: p.org_id == o.id,
+        where:
+          o.salix_tenant_id == ^tenant_id and
+            o.status == "active" and
+            p.salix_group_id == ^group_id and
+            p.status == "active" and
+            is_nil(p.archived_at),
+        select: p.id,
+        limit: 1
+      )
+
+    case Repo.one(query) do
+      project_id when is_binary(project_id) and project_id != "" -> {:ok, project_id}
+      nil -> :none
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    _kind, _reason -> {:error, :unavailable}
+  end
+
+  def resolve_project_id(_tenant_id, _group_id), do: :none
+
+  @doc """
   Provisioned router agents for a single project in `org`, without reading
   unrelated projects' rosters.
   """

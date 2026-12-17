@@ -123,6 +123,7 @@ describe("client CI CLI", () => {
       "clients/apps/electron/src/main/modules/synchronicity/control.proto",
       "clients/apps/electron/src/main/test/synchronicity-control.test.ts",
       "clients/scripts/synch-smoke.mjs",
+      "clients/vitest.host-smoke.config.ts",
       "pnpm-lock.yaml",
       ".github/workflows/client-checks.yml",
     ]) {

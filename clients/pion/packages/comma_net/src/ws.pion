@@ -596,15 +596,6 @@ pub fn WsConn::uses_tls_buffering(self : WsConn) -> Bool {
 }
 
 ///|
-/// Whether this connection runs over a TLS stack with an internal loopback relay (`Network.framework` on macOS/iOS).
-pub fn WsConn::uses_relay(self : WsConn) -> Bool {
-  match self.conn {
-    Conn::Plain(_, _) => false
-    Conn::Secure(_) => comma_tls::secure_uses_relay()
-  }
-}
-
-///|
 /// Sends a binary frame (e.g. 16 kHz mono s16le PCM).
 pub fn WsConn::send_binary(self : WsConn, w : World, data : Bytes) -> Result[Unit, String] {
   if self.closed || self.intr.fired() {

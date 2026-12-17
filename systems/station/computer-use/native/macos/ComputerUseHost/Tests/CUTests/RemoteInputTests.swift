@@ -110,6 +110,24 @@ func theEventAddressesTheWindowAndItsPointNotTheScreen() throws {
 }
 
 @Test
+func testRemoteInputScrollPreservesTargetPointAndPixelDeltas() throws {
+    let input = RemoteWindowInput(
+        pid: getpid(), windowNumber: 1234, windowFrame: CGRect(x: -510, y: 497, width: 230, height: 408), flags: .maskShift
+    )
+    let point = CGPoint(x: -475, y: 708)
+    let wheel = try #require(input.scrollEvent(at: point, dx: 23, dy: -87))
+    #expect(wheel.type == .scrollWheel)
+    #expect(wheel.location == point)
+    #expect(wheel.timestamp > 0)
+    #expect(wheel.flags.contains(.maskShift))
+    #expect(wheel.getIntegerValueField(CGEventField(rawValue: 51)!) == 1234)
+    let seen = try #require(NSEvent(cgEvent: wheel))
+    #expect(seen.windowNumber == 1234)
+    #expect(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == -87)
+    #expect(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 23)
+}
+
+@Test
 func textGoesWhereTheKeysGo() {
     let (input, poster) = injector()
     input.handle(["type": "down", "x": 300, "y": 110, "button": 0], mapPoint: screen)

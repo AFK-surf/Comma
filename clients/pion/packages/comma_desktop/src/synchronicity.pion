@@ -10,26 +10,12 @@ import "proc"
 extern "C" fn comma_fs_write_exclusive_file(path : Ptr, data : Ptr, len : Int64) -> Int
 
 ///|
-/// Control protocol wire version (`control-client.ts` `synchControlWireVersion`).
-pub let SYNCH_CONTROL_WIRE_VERSION : String = "8"
-
-///|
 /// Auth token file inside the daemon's data directory (`control-client.ts` `TOKEN_FILE`).
 pub let SYNCH_TOKEN_FILE : String = "control.token"
 
 ///|
 /// Exact byte length of `control.token` (`control-client.ts` `TOKEN_BYTES`).
 pub let SYNCH_TOKEN_BYTES : Int = 32
-
-///|
-/// Control protocol headers (`control-client.ts`).
-pub let SYNCH_VERSION_HEADER : String = "x-synch-control-version"
-
-///|
-pub let SYNCH_TOKEN_HEADER : String = "x-synch-control-token-bin"
-
-///|
-pub let SYNCH_ERROR_CODE_HEADER : String = "x-synch-error-code"
 
 ///|
 /// Space settings file inside the node's data directory (`index.ts` `SETTINGS_FILE`).
@@ -454,72 +440,6 @@ pub fn parse_synch_peer_origins(text : String) -> Array[String] {
   out
 }
 
-fn extract_count_after(text : String, label : String) -> Int {
-  let key = label + " "
-  let at = text.index_of(key)
-  if at < 0 {
-    return 0
-  }
-  let mut i = at + key.length()
-  let n = text.length()
-  while i < n && text.code_unit_at(i) == 0x20 {
-    i = i + 1
-  }
-  let start = i
-  while i < n && text.code_unit_at(i) >= 0x30 && text.code_unit_at(i) <= 0x39 {
-    i = i + 1
-  }
-  if i == start { 0 } else { text.slice(start, i).to_int().unwrap_or(0) }
-}
-
-///|
-/// Counts parsed from `synch adopt-tree` (`index.ts` `parseSynchAdoptTree`).
-#derive(Eq)
-pub struct SynchAdoptCounts {
-  pub adopt : Int
-  pub current : Int
-  pub differing : Int
-  pub skipped : Int
-}
-
-pub fn parse_synch_adopt_tree(text : String) -> SynchAdoptCounts {
-  let a1 = extract_count_after(text, "would adopt")
-  let a2 = extract_count_after(text, "adopted")
-  SynchAdoptCounts::{
-    adopt: if a1 > 0 { a1 } else { a2 },
-    current: extract_count_after(text, "current"),
-    differing: extract_count_after(text, "differing"),
-    skipped: extract_count_after(text, "skipped"),
-  }
-}
-
-///|
-/// Counts parsed from `synch replica sync` (`index.ts` `parseSynchReplicaSync`).
-#derive(Eq)
-pub struct SynchReplicaCounts {
-  pub written : Int
-  pub current : Int
-  pub removed : Int
-  pub blocked : Int
-}
-
-pub fn parse_synch_replica_sync(text : String) -> SynchReplicaCounts {
-  let mut line = ""
-  for raw in text.split("\n") {
-    let t = raw.trim(" \t\r").to_string()
-    if t.starts_with("checkout ") {
-      line = t
-      break
-    }
-  }
-  SynchReplicaCounts::{
-    written: extract_count_after(line, "written"),
-    current: extract_count_after(line, "current"),
-    removed: extract_count_after(line, "removed"),
-    blocked: extract_count_after(line, "blocked"),
-  }
-}
-
 ///|
 /// Parses `synch id` output -> `(origin, domain, waiting_on)`.
 pub fn parse_synch_id(text : String) -> (String, String, String) {
@@ -712,10 +632,6 @@ pub fn decode_drive_settings(raw : String) -> DriveSettingsData {
   DriveSettingsData::{ next_space_seq: next_seq, spaces: out }
 }
 
-pub fn load_drive_settings(w : World, data_dir : String) -> Array[SpaceLocalSetting] {
-  load_drive_settings_data(w, data_dir).spaces
-}
-
 pub fn save_drive_settings_data(w : World, data_dir : String, data : DriveSettingsData) -> Bool {
   let doc = encode_drive_settings(data)
   let path = data_dir + "/" + SYNCH_SETTINGS_FILE
@@ -749,10 +665,6 @@ pub fn encode_drive_settings(data : DriveSettingsData) -> String {
     ("spaces", comma_protocol::jobj(pairs)),
   ])) + "\n"
   doc
-}
-
-pub fn save_drive_settings(w : World, data_dir : String, settings : Array[SpaceLocalSetting]) -> Bool {
-  save_drive_settings_data(w, data_dir, DriveSettingsData::{ next_space_seq: 1, spaces: settings })
 }
 
 ///|

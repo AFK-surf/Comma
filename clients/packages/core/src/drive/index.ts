@@ -707,6 +707,10 @@ export class DriveFiles {
       versionPolicy: this.#policy,
       localSyncEnabled: this.#nodeSpaces.some((space) => space.synced === true),
       localSyncRoot: this.#state?.localRoot ?? "",
+      // (the node's state as `#loadNode` last read it: the free space comes with each read of that state)
+      ...(this.#state?.localFreeBytes === undefined
+        ? {}
+        : { localFreeBytes: this.#state.localFreeBytes }),
       syncHistory: this.#history,
       transfers: this.#transfers.rows,
     };

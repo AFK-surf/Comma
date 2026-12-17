@@ -1,0 +1,392 @@
+// The client control's module calls on the render thread (client_control_host.pion) over a signed-in bridge, held to
+// the Electron app's client-control-api.test.ts: settings read and changed through the model and answered with what
+// holds after, every refused input a 400; a restart answered first and asked only once its answer went out; a
+// station's access change answered once the station said so, never after its call was let go; the station's answers
+// matched to its own commands in order.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+struct CcRig {
+  t : ui::Tester
+  b : comma_bridge::Bridge
+  q : ui::EventQueue[ClientControlCall]
+  written : ui::EventQueue[(Int, Bool)]
+  // (id, status, body, then)
+  replies : Array[(Int, Int, json::Json, Bool)]
+  // (workspace, access, done) asked of the station
+  scopes : Array[(String, String, (Result[Unit, String]) -> Unit)]
+  relaunched : Array[Int]
+  mut can : Bool
+  mut relaunch_ok : Bool
+  mut now : Int64
+  mut next : Int
+}
+
+fn cc_rig() -> CcRig {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=320.0, h=240.0, platform=3)
+  let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
+  let written : ui::EventQueue[(Int, Bool)] = ui::EventQueue::new()
+  let r = CcRig::{ t, b, q, written, replies: [], scopes: [], relaunched: [], can: true, relaunch_ok: true, now: 1000L, next: 0 }
+  let _ = install_client_control(b, q, written, fn(id, status, body, then) { r.replies.push((id, status, json::parse(body).unwrap_or(json::Json::null()), then)) }, set_scope=fn(ws, access, done) { r.scopes.push((ws, access, done)) }, can_relaunch=fn() { r.can }, relaunch=fn() { r.relaunched.push(r.next); r.relaunch_ok }, now_ms=fn() { r.now })
+  r
+}
+
+// (a call handed over with its flag and a frame run: its id)
+fn CcRig::send(self : CcRig, module_id : String, api : String, input : String, canceled~ : AtomicInt = AtomicInt::new(0), ms~ : Int64 = 28000L) -> Int {
+  self.next = self.next + 1
+  self.q.emit(ClientControlCall::{ id: self.next, module_id, api, input, deadline: self.now + ms, canceled })
+  self.t.frame()
+  self.next
+}
+
+// (the answer to `id`, taken)
+fn CcRig::reply(self : CcRig, id : Int) -> Option[(Int, json::Json, Bool)] {
+  for i, x in self.replies {
+    if x.0 == id {
+      let _ = self.replies.remove(i)
+      return Some((x.1, x.2, x.3))
+    }
+  }
+  None
+}
+
+fn CcRig::call(self : CcRig, module_id : String, api : String, input : String) -> (Int, json::Json) {
+  let id = self.send(module_id, api, input)
+  match self.reply(id) {
+    Some((s, v, _)) => (s, v)
+    None => abort(module_id + "." + api + ": no answer")
+  }
+}
+
+fn cc_e(v : json::Json) -> String { comma_protocol::encode(v) }
+
+// (a value as JSON text, "-" for none)
+fn cc_o(v : Option[json::Json]) -> String {
+  match v { Some(x) => comma_protocol::encode(x); None => "-" }
+}
+
+fn cc_at(v : json::Json, path : String) -> json::Json {
+  let mut x = v
+  for k in path.split(".") { x = x.get(k.to_string()).unwrap_or(json::Json::null()) }
+  x
+}
+
+test "client control host: global settings read and changed as Settings changes them; every refused patch a 400" {
+  let r = cc_rig()
+  let (s0, g0) = r.call("global-settings", "get", "{}")
+  debug_assert(s0 == 200 && g0.get("clientSettings") is None && g0.get_bool("showInDock") == Some(true) && cc_o(g0.get("airDropName")) == "null" && g0.get_i64("notchSideWidth") == Some(156L) && g0.get_bool("systemNotifications") == Some(true), "the defaults: " + cc_e(g0))
+  let (s1, g1) = r.call("global-settings", "update", "{\"showInDock\":false}")
+  debug_assert(s1 == 200 && g1.get_bool("showInDock") == Some(false) && g1.get("clientSettings").unwrap_or(json::Json::null()).get_str("localePreference") is Some(_), "answered whole: " + cc_e(g1))
+  debug_assert(signals::untracked(fn() { r.b.model.pref("showInDock", "") }) == "false", "kept as Settings keeps it")
+  let (_, g2) = r.call("global-settings", "update", "{\"notchSideWidth\":200,\"notificationSound\":false,\"notifyRouterMessages\":false,\"quickChatEnabled\":false,\"showComputerUseInNotch\":true,\"showInAirDrop\":false,\"showInNotch\":true,\"keepAwakeWhenLidClosed\":true,\"airDropName\":\"  Office Mac \"}")
+  debug_assert(g2.get_i64("notchSideWidth") == Some(200L) && g2.get_bool("notificationSound") == Some(false) && g2.get_bool("notifyRouterMessages") == Some(false) && g2.get_bool("quickChatEnabled") == Some(false) && g2.get_bool("showComputerUseInNotch") == Some(true) && g2.get_bool("showInAirDrop") == Some(false) && g2.get_bool("showInNotch") == Some(true) && g2.get_bool("keepAwakeWhenLidClosed") == Some(true) && g2.get_str("airDropName") == Some("Office Mac"), "each changed: " + cc_e(g2))
+  debug_assert(signals::untracked(fn() { r.b.model.pref("routerNotifications", "") }) == "false", "the Router's notifications under their own preference")
+  let (_, g3) = r.call("global-settings", "update", "{\"airDropName\":null,\"launchAtLogin\":true,\"showInMenuBar\":false}")
+  debug_assert(cc_o(g3.get("airDropName")) == "null" && g3.get_bool("launchAtLogin") == Some(true) && g3.get_str("launchAtLoginStatus") == Some("enabled") && g3.get_bool("showInMenuBar") == Some(false), "the default name again, login and the menu bar through the model: " + cc_e(g3))
+  for bad in ["{\"systemNotifications\":false}", "{}", "{\"rendererSecret\":\"no\"}", "{\"notchSideWidth\":500}", "{\"notchSideWidth\":100.5}", "{\"airDropName\":\"\"}", "{\"airDropName\":\"   \"}", "{\"airDropName\":\"" + ba_rep("x", 65) + "\"}", "{\"showInDock\":\"no\"}", "[]"] {
+    let (s, v) = r.call("global-settings", "update", bad)
+    debug_assert(s == 400 && v.get_str("error") == Some("Invalid API input."), "refused: " + bad)
+  }
+  debug_assert(r.call("global-settings", "get", "{\"x\":1}").0 == 400 && r.call("client-settings", "get", "null").0 == 400, "get takes {} alone")
+  r.t.dispose()
+}
+
+test "client control host: client settings changed field by field, a partial appearance or proactivity keeping the rest" {
+  let r = cc_rig()
+  let (s0, c0) = r.call("client-settings", "get", "{}")
+  debug_assert(s0 == 200 && cc_at(c0, "appearance.theme").as_str() == Some("default") && c0.get_bool("usageAnalyticsEnabled") == Some(true) && c0.get_str("defaultHomeView") == Some("home") && cc_at(c0, "openCommaShortcut.key").as_str() == Some("comma") && cc_o(c0.get("quickChatShortcut")) == "null" && cc_at(c0, "proactivity.fileLocalMatchEnabled").as_bool() == Some(true), "the defaults: " + cc_e(c0))
+  for bad in ["{\"onboardingCompletedUserIds\":[]}", "{\"routerProfileNoticeSeen\":true}", "{\"usageAnalyticsEnabled\":true}", "{}", "{\"appearance\":{\"theme\":\"neon\"}}", "{\"appearance\":{\"x\":1}}", "{\"appearance\":{\"customHue\":400}}", "{\"openCommaShortcut\":{\"key\":\"a\",\"modifiers\":{\"alt\":false,\"control\":false,\"meta\":false,\"shift\":false}}}", "{\"quickChatShortcut\":{\"tap\":\"fn\"}}", "{\"proactivity\":{\"authorizedDocRoots\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\",\"k\",\"l\",\"m\",\"n\",\"o\",\"p\",\"q\"]}}", "{\"proactivity\":{\"paused\":true}}", "{\"localePreference\":\"fr\"}", "{\"appShortcutOverrides\":{\"go-nowhere\":null}}", "{\"sidebarNavOrder\":[1]}"] {
+    let (s, v) = r.call("client-settings", "update", bad)
+    debug_assert(s == 400 && v.get_str("error") == Some("Invalid API input."), "refused: " + bad)
+  }
+  let (s1, c1) = r.call("client-settings", "update", "{\"appearance\":{\"reducedMotion\":true,\"theme\":\"dark\"},\"localePreference\":\"zh-CN\"}")
+  debug_assert(s1 == 200 && cc_at(c1, "appearance.reducedMotion").as_bool() == Some(true) && cc_at(c1, "appearance.theme").as_str() == Some("dark") && c1.get_str("localePreference") == Some("zh-CN"), "changed: " + cc_e(c1))
+  // (a later patch of one appearance field keeps the others; a sample made keeps the theme the patch did not name)
+  let (_, c2) = r.call("client-settings", "update", "{\"appearance\":{\"fontSize\":\"large\",\"customHue\":120}}")
+  debug_assert(cc_at(c2, "appearance.theme").as_str() == Some("dark") && cc_at(c2, "appearance.reducedMotion").as_bool() == Some(true) && cc_at(c2, "appearance.fontSize").as_str() == Some("large") && cc_e(cc_at(c2, "appearance.customHue")) == cc_e(json::Json::Float(120.0)), "the rest kept: " + cc_e(c2))
+  let (_, c3) = r.call("client-settings", "update", "{\"proactivity\":{\"blockedAppBundleIds\":[\"com.example.mail\"]},\"defaultHomeView\":\"inbox\",\"requestSound\":false}")
+  let (_, c4) = r.call("client-settings", "update", "{\"proactivity\":{\"sensorEnabled\":true}}")
+  debug_assert(cc_e(cc_at(c3, "proactivity.blockedAppBundleIds")) == "[\"com.example.mail\"]" && cc_e(cc_at(c4, "proactivity.blockedAppBundleIds")) == "[\"com.example.mail\"]" && cc_at(c4, "proactivity.sensorEnabled").as_bool() == Some(true) && c4.get_str("defaultHomeView") == Some("inbox") && c4.get_bool("requestSound") == Some(false), "proactivity patched field by field: " + cc_e(c4))
+  // (the shortcuts as this app keeps them, read back in the Electron app's shapes)
+  let (_, c5) = r.call("client-settings", "update", "{\"openCommaShortcut\":null,\"pointToAskShortcut\":{\"key\":\"space\",\"modifiers\":{\"alt\":false,\"control\":true,\"meta\":false,\"shift\":true}},\"quickChatShortcut\":{\"tap\":\"shift\"},\"appShortcutOverrides\":{\"go-search\":{\"kind\":\"chord\",\"stroke\":{\"code\":\"KeyK\",\"modifiers\":{\"alt\":false,\"control\":false,\"meta\":true,\"shift\":true}}},\"go-inbox\":null,\"go-drive\":{\"kind\":\"sequence\",\"codes\":[\"KeyG\",\"KeyD\"]}},\"sidebarNavOrder\":[\"tasks\",\"bogus\",\"home\",\"tasks\"]}")
+  debug_assert(cc_o(c5.get("openCommaShortcut")) == "null" && signals::untracked(fn() { r.b.model.pref(comma_app_state::point_to_ask_pref, "") }) == "Ctrl+Shift+Space" && cc_at(c5, "pointToAskShortcut.modifiers.control").as_bool() == Some(true) && cc_at(c5, "quickChatShortcut.tap").as_str() == Some("shift"), "global shortcuts: " + cc_e(c5))
+  debug_assert(cc_at(c5, "appShortcutOverrides.go-search.stroke.code").as_str() == Some("KeyK") && cc_at(c5, "appShortcutOverrides.go-search.stroke.modifiers.meta").as_bool() == Some(true) && cc_o(c5.get("appShortcutOverrides").unwrap_or(json::Json::null()).get("go-inbox")) == "null" && cc_e(cc_at(c5, "appShortcutOverrides.go-drive.codes")) == "[\"KeyG\",\"KeyD\"]", "app shortcuts: " + cc_e(cc_at(c5, "appShortcutOverrides")))
+  debug_assert(cc_o(c5.get("sidebarNavOrder")) == "[\"tasks\",\"bogus\",\"home\",\"tasks\"]", "the rail's order as given: " + cc_e(cc_at(c5, "sidebarNavOrder")))
+  r.t.dispose()
+}
+
+test "client control host: the language one of the app's or the system's" {
+  let r = cc_rig()
+  let (_, l1) = r.call("client-settings", "update", "{\"localePreference\":\"en\"}")
+  let (_, l2) = r.call("client-settings", "update", "{\"localePreference\":\"system\"}")
+  debug_assert(l1.get_str("localePreference") == Some("en") && l2.get_str("localePreference") == Some("system"), "English, then the system's: " + cc_e(l2))
+  r.t.dispose()
+}
+
+test "client control host: a restart answered first, asked once only after all its answer went out; never where it could not" {
+  let r = cc_rig()
+  let id = r.send("app", "restart", "{}")
+  match r.reply(id) {
+    Some((200, v, then)) => debug_assert(v.get_bool("relaunching") == Some(true) && then, "answered, its going out waited on")
+    _ => abort("no answer")
+  }
+  r.t.frame()
+  debug_assert(r.relaunched.length() == 0, "not before the answer went out")
+  r.written.emit((id + 100, true))
+  r.t.frame()
+  debug_assert(r.relaunched.length() == 0, "another answer's going out is not this one's")
+  // (an answer that could not go out: let go of, never a restart; told again, nothing)
+  r.written.emit((id, false))
+  r.t.frame()
+  r.written.emit((id, true))
+  r.t.frame()
+  debug_assert(r.relaunched.length() == 0, "its answer not written: no restart")
+  // (two in one frame: asked once)
+  r.next = r.next + 2
+  r.q.emit(ClientControlCall::{ id: r.next - 1, module_id: "app", api: "restart", input: "{}", deadline: r.now + 28000L, canceled: AtomicInt::new(0) })
+  r.q.emit(ClientControlCall::{ id: r.next, module_id: "app", api: "restart", input: "{}", deadline: r.now + 28000L, canceled: AtomicInt::new(0) })
+  r.t.frame()
+  r.written.emit((r.next - 1, true))
+  r.written.emit((r.next, true))
+  r.t.frame()
+  debug_assert(r.relaunched.length() == 1, "asked once: \{r.relaunched.length()}")
+  let (s1, v1) = r.call("app", "restart", "{}")
+  r.t.frame()
+  debug_assert(s1 == 200 && v1.get_bool("relaunching") == Some(true) && r.relaunched.length() == 1, "one under way: said, not asked again")
+  r.t.dispose()
+  let r2 = cc_rig()
+  r2.can = false
+  let (s, v) = r2.call("app", "restart", "{}")
+  debug_assert(s == 200 && v.get_bool("relaunching") == Some(false) && r2.relaunched.length() == 0, "this build cannot now: said, never asked")
+  r2.can = true
+  debug_assert(r2.call("app", "restart", "{\"now\":true}").0 == 400, "restart takes {} alone")
+  // (a call let go of before it is taken: never run)
+  let gone = r2.send("app", "restart", "{}", canceled=AtomicInt::new(1))
+  let late = r2.send("app", "restart", "{}", ms=0L)
+  debug_assert(r2.reply(gone) is None && r2.reply(late) is None, "let go of or out of time: not run")
+  r2.t.dispose()
+}
+
+test "client control host: a station's access set as Settings sets it, answered once the station said so; let go of, never answered" {
+  let r = cc_rig()
+  let a = r.send("devices", "set-access", "{\"workspaceId\":\"wsp_owned\",\"allow_operations\":true}")
+  let b = r.send("devices", "set-access", "{\"workspaceId\":\"wsp_owned\",\"allow_operations\":false}")
+  debug_assert(r.scopes.length() == 2 && r.scopes[0].0 == "wsp_owned" && r.scopes[0].1 == "" && r.scopes[1].1 == "local_file_read" && r.reply(a) is None, "asked of the station, unanswered meanwhile")
+  (r.scopes[1].2)(Ok(()))
+  (r.scopes[0].2)(Ok(()))
+  let said = fn(id : Int) { match r.reply(id) { Some((st, v, then)) => st.to_string() + " " + cc_e(v) + " " + cc_tf(then); None => "-" } }
+  debug_assert(said(a) == "200 {\"allows_operations\":true} false" && said(b) == "200 {\"allows_operations\":false} false", "each answered with what it allows")
+  let c = r.send("devices", "set-access", "{\"workspaceId\":\"wsp_owned\",\"allow_operations\":true}")
+  (r.scopes[2].2)(Err("connector_home_unavailable"))
+  match r.reply(c) {
+    Some((500, v, _)) => debug_assert(v.get_str("error") == Some("Client-control request failed."), "refused: a 500")
+    _ => abort("no 500")
+  }
+  let flag = AtomicInt::new(0)
+  let d = r.send("devices", "set-access", "{\"workspaceId\":\"w\",\"allow_operations\":true}", canceled=flag)
+  flag.store(1)
+  (r.scopes[3].2)(Ok(()))
+  let e = r.send("devices", "set-access", "{\"workspaceId\":\"w\",\"allow_operations\":true}")
+  r.now = r.now + 28000L
+  (r.scopes[4].2)(Ok(()))
+  r.now = r.now - 28000L
+  debug_assert(r.reply(d) is None && r.reply(e) is None, "let go of, or its time up: not answered (the serving thread answers it)")
+  let n = r.scopes.length()
+  for bad in ["{\"workspaceId\":\"\",\"allow_operations\":true}", "{\"workspaceId\":\"" + ba_rep("w", 257) + "\",\"allow_operations\":true}", "{\"workspaceId\":\"w\"}", "{\"workspaceId\":\"w\",\"allow_operations\":\"yes\"}", "{\"workspaceId\":\"w\",\"allow_operations\":true,\"x\":1}"] {
+    debug_assert(r.call("devices", "set-access", bad).0 == 400, "refused: " + bad)
+  }
+  debug_assert(r.scopes.length() == n && r.send("devices", "set-access", "{\"workspaceId\":\"w\",\"allow_operations\":true}", canceled=AtomicInt::new(1)) > 0 && r.scopes.length() == n, "nothing asked of the station for them")
+  r.t.dispose()
+}
+
+test "client control host: the station's answers matched to their own requests, Settings' own apart; refused when it gives up or stops" {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=320.0, h=240.0, platform=3)
+  let pending : Array[(StationCmd, (StationEv) -> Unit)] = []
+  let sw : ui::Worker[StationCmd, StationEv] = ui::Worker::inline(fn(cmd : StationCmd, emit : (StationEv) -> Unit) { pending.push((cmd, emit)) })
+  let (aw, _actx) : (ui::Worker[StationAuxCmd, StationEv], ui::WorkerCtx[StationAuxCmd, StationEv]) = ui::Worker::pair()
+  let host = LocalStationHost::new(b, sw, aw)
+  let got : Array[String] = []
+  let said = fn(tag : String) { fn(res : Result[Unit, String]) { got.push(tag + ":" + (match res { Ok(_) => "ok"; Err(e) => e })) } }
+  host.set_scope("w_1", "", said("a"))
+  // (Settings' own change between them: its answer no one's here)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLocalConnectorScope("local_file_read"))))
+  host.set_scope("w_1", "local_file_read", said("b"))
+  let reqs : Array[Int] = []
+  for p in pending { match p.0 { StationCmd::SetScope(q, _, _) => reqs.push(q); _ => () } }
+  debug_assert(reqs.length() == 3 && reqs[1] == 0 && reqs[0] > 0 && reqs[2] > reqs[0], "each its own id, Settings' 0: \{reqs.length()}")
+  let answer = fn(req : Int, res : Result[Unit, String]) {
+    for p in pending {
+      match p.0 {
+        StationCmd::SetScope(q, ws, sc) if q == req => { (p.1)(StationEv::ScopeDone(q, ws, sc, res)); t.frame(); return }
+        _ => ()
+      }
+    }
+  }
+  // (answered out of order: each to its own)
+  answer(reqs[2], Err("x"))
+  answer(0, Ok(()))
+  debug_assert(got.join(",") == "b:x", "the second's to the second: " + got.join(","))
+  answer(reqs[0], Ok(()))
+  answer(reqs[0], Ok(()))
+  debug_assert(got.join(",") == "b:x,a:ok", "then the first's, once: " + got.join(","))
+  // (the station given up, or stopping: what still waits refused)
+  host.set_scope("w_1", "", said("c"))
+  pending[0].1(StationEv::StationUnavailable("local_station_taken"))
+  t.frame()
+  host.set_scope("w_1", "", said("d"))
+  debug_assert(got.join(",") == "b:x,a:ok,c:local_station_taken,d:local_station_taken", "given up: refused: " + got.join(","))
+  let stopping = LocalStationHost::new(b, sw, aw)
+  stopping.set_scope("w_1", "", said("e"))
+  stopping.shutdown()
+  debug_assert(got[got.length() - 1] == "e:station_stopped", "stopping: refused")
+  stopping.set_scope("w_1", "", said("g"))
+  debug_assert(got[got.length() - 1] == "g:local_connector_unavailable", "stopped: refused at once")
+  let asked = pending.length()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLocalConnectorScope(""))))
+  debug_assert(pending.length() == asked, "stopped: Settings' own change not asked of the station either")
+  let held = LocalStationHost::new(b, sw, aw, held="station_taken")
+  held.set_scope("w_1", "", said("f"))
+  debug_assert(got[got.length() - 1] == "f:station_taken", "held: refused at once")
+  t.dispose()
+}
+
+test "client control host r2: document folders only taken away, the whole patch refused for one not allowed or twice" {
+  let r = cc_rig()
+  let roots = fn() { signals::untracked(fn() { r.b.model.pref(comma_app_state::proactivity_doc_roots_pref, "") }) }
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::proactivity_doc_roots_pref, comma_app_state::proactivity_list_text(["/Users/lin/Docs", "/Users/lin/Work"])))))
+  let kept = roots()
+  for bad in ["[\"/Users/lin/Docs\",\"/etc\"]", "[\"/Users/lin/Docs\",\"/Users/lin/Docs\"]", "[\"/\"]"] {
+    let (s, v) = r.call("client-settings", "update", "{\"requestSound\":false,\"proactivity\":{\"sensorEnabled\":true,\"authorizedDocRoots\":" + bad + "}}")
+    debug_assert(s == 500 && v.get_str("error") == Some("Client-control request failed."), "refused: " + bad)
+    debug_assert(roots() == kept && signals::untracked(fn() { r.b.model.pref("requestSound", "") }) == "" && !signals::untracked(fn() { r.b.model.pref_on("proactivitySensorEnabled", false) }), "nothing of it made: " + bad)
+  }
+  let (s, v) = r.call("client-settings", "update", "{\"requestSound\":false,\"proactivity\":{\"authorizedDocRoots\":[\"/Users/lin/Work\"]}}")
+  debug_assert(s == 200 && cc_e(cc_at(v, "proactivity.authorizedDocRoots")) == "[\"/Users/lin/Work\"]" && v.get_bool("requestSound") == Some(false), "one taken away: " + cc_e(v))
+  let (s2, _) = r.call("client-settings", "update", "{\"proactivity\":{\"authorizedDocRoots\":[]}}")
+  debug_assert(s2 == 200 && cc_e(cc_at(r.call("client-settings", "get", "{}").1, "proactivity.authorizedDocRoots")) == "[]", "all taken away")
+  r.t.dispose()
+}
+
+test "client control host r2: revision, launch, permission and shortcut states said; shortcuts kept by their kind; the rail's order kept as given" {
+  let r = cc_rig()
+  let (_, g0) = r.call("global-settings", "get", "{}")
+  debug_assert(g0.get_i64("revision") == Some(0L) && g0.get_str("computerMeshAtLaunch") == Some("on") && g0.get_bool("quickChatSupported") is Some(_) && g0.get_str("openCommaShortcutStatus") == Some("registered") && g0.get_str("quickChatShortcutStatus") == Some("unset") && g0.get("systemNotificationsStatus") is None, "at start: " + cc_e(g0))
+  let (_, g1) = r.call("global-settings", "update", "{\"showInDock\":false}")
+  let (_, g2) = r.call("global-settings", "update", "{\"showInDock\":false}")
+  let (_, c3) = r.call("client-settings", "update", "{\"computerMesh\":\"off\"}")
+  let (_, g3) = r.call("global-settings", "get", "{}")
+  debug_assert(g1.get_i64("revision") == Some(1L) && g2.get_i64("revision") == Some(1L) && g3.get_i64("revision") == Some(2L) && g3.get_str("computerMeshAtLaunch") == Some("on") && c3.get_str("computerMesh") == Some("off"), "raised by a change only; the mesh as launched")
+  r.b.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, notifications: comma_app_state::PermStatus::PermDenied, microphone: comma_app_state::PermStatus::PermGranted }))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("openCommaShortcutStatus", "unavailable"))))
+  let (_, g4) = r.call("global-settings", "get", "{}")
+  debug_assert(g4.get_str("systemNotificationsStatus") == Some("denied") && g4.get_str("systemMicrophoneStatus") == Some("authorized") && g4.get_str("systemLocationStatus") == Some("notDetermined") && g4.get_str("openCommaShortcutStatus") == Some("unavailable"), "the host's: " + cc_e(g4))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat"]))))
+  // (a chord that carries `tap` too is a chord; Quick Chat's `{tap}` alone its double tap)
+  let (_, c5) = r.call("client-settings", "update", "{\"openCommaShortcut\":{\"key\":\"k\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":false,\"shift\":false},\"tap\":\"meta\"},\"quickChatShortcut\":{\"key\":\"j\",\"modifiers\":{\"alt\":false,\"control\":true,\"meta\":false,\"shift\":false},\"tap\":\"shift\"}}")
+  debug_assert(signals::untracked(fn() { r.b.model.pref(comma_app_state::open_comma_pref, "") }) == "Alt+K" && signals::untracked(fn() { r.b.model.pref(comma_app_state::quick_chat_pref, "") }) == "Ctrl+J" && cc_at(c5, "quickChatShortcut.key").as_str() == Some("j"), "chords: " + cc_e(c5))
+  let (_, g5) = r.call("global-settings", "get", "{}")
+  debug_assert(g5.get_str("quickChatShortcutStatus") == Some("registered"), "a chord held")
+  let (_, c6) = r.call("client-settings", "update", "{\"quickChatShortcut\":{\"tap\":\"alt\"},\"sidebarNavOrder\":[\"tasks\",\"bogus\",\"home\",\"tasks\",\"a,b%c\"],\"appShortcutOverrides\":{\"go-drive\":{\"kind\":\"sequence\",\"codes\":[\"KeyG\",\"KeyD\",\"KeyX\"]},\"go-search\":{\"kind\":\"sequence\",\"codes\":[\"KeyQ\",\"KeyS\"]},\"go-inbox\":null,\"new-task\":{\"kind\":\"chord\",\"stroke\":{\"code\":\"KeyN\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":true,\"shift\":false}}}}}")
+  debug_assert(cc_o(c6.get("sidebarNavOrder")) == "[\"tasks\",\"bogus\",\"home\",\"tasks\",\"a,b%c\"]" && comma_app::rail_order(signals::untracked(fn() { r.b.model.pref(comma_app::rail_order_pref, "") }))[0] == comma_app_state::Nav::Tasks, "kept as given, the rail its own: " + cc_e(cc_at(c6, "sidebarNavOrder")))
+  debug_assert(cc_e(cc_at(c6, "appShortcutOverrides")) == "{\"go-drive\":{\"codes\":[\"KeyG\",\"KeyD\",\"KeyX\"],\"kind\":\"sequence\"},\"go-search\":{\"codes\":[\"KeyQ\",\"KeyS\"],\"kind\":\"sequence\"},\"go-inbox\":null,\"new-task\":{\"kind\":\"chord\",\"stroke\":{\"code\":\"KeyN\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":true,\"shift\":false}}}}" && cc_at(c6, "quickChatShortcut.tap").as_str() == Some("alt"), "three keys, two, null and a chord round trip: " + cc_e(cc_at(c6, "appShortcutOverrides")))
+  debug_assert(r.call("global-settings", "get", "{}").1.get_str("quickChatShortcutStatus") == Some("unset"), "a double tap holds no global shortcut")
+  r.t.dispose()
+}
+
+test "client control host r3: the mesh as the core read it at launch; the revision raised by any change, whoever made it" {
+  let r = cc_rig()
+  let (_, c) = r.call("client-settings", "update", "{\"computerMesh\":\"salix\"}")
+  debug_assert(r.call("global-settings", "get", "{}").1.get_str("computerMeshAtLaunch") == Some("on"), "the core's at launch, not the change")
+  // (the core's own, as the bridge hands it over)
+  let feed = signals::untracked(fn() { r.b.model.settings_feed.get() })
+  r.b.model.settings_feed.set(comma_app_state::SettingsFeed::{ ..feed, mesh_at_launch: "off" })
+  let (_, g) = r.call("global-settings", "get", "{}")
+  debug_assert(c.get_str("computerMesh") == Some("salix") && g.get_str("computerMeshAtLaunch") == Some("off"), "the core's at launch: " + cc_e(g))
+  let rev = fn() { r.call("global-settings", "get", "{}").1.get_i64("revision").unwrap_or(-1L) }
+  let r0 = rev()
+  debug_assert(rev() == r0, "nothing changed: the same")
+  // (Settings' own change, and the host turning one back)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInDock", "false"))))
+  let r1 = rev()
+  r.b.act(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ ..signals::untracked(fn() { r.b.model.desktop.get() }), in_menu_bar: false }))
+  let r2 = rev()
+  r.b.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true }))
+  let r3 = rev()
+  debug_assert(r1 == r0 + 1L && r2 == r1 + 1L && r3 == r2 + 1L, "each counted once: \{r0} \{r1} \{r2} \{r3}")
+  // (changed and changed back between two reads: both counted, as each frame saw them)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("notificationSound", "false"))))
+  r.t.frame()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("notificationSound", "true"))))
+  r.t.frame()
+  debug_assert(rev() == r3 + 2L, "there and back: two")
+  r.t.dispose()
+}
+
+test "client control host r3: a restart that could not start is not held as one under way; one asked as the app stops is not started" {
+  let r = cc_rig()
+  r.relaunch_ok = false
+  let a = r.send("app", "restart", "{}")
+  r.written.emit((a, true))
+  r.t.frame()
+  debug_assert(r.relaunched.length() == 1, "asked, and refused")
+  r.relaunch_ok = true
+  let b = r.send("app", "restart", "{}")
+  match r.reply(b) {
+    Some((200, v, then)) => debug_assert(v.get_bool("relaunching") == Some(true) && then, "the next asks again")
+    _ => abort("no answer")
+  }
+  r.written.emit((b, true))
+  r.t.frame()
+  debug_assert(r.relaunched.length() == 2, "asked again")
+  r.t.dispose()
+  let s = cc_rig()
+  let c = s.send("app", "restart", "{}")
+  s.can = false
+  s.written.emit((c, true))
+  s.t.frame()
+  debug_assert(s.relaunched.length() == 0, "the app stopping as its answer went out: not asked")
+  s.t.dispose()
+}
+
+test "client control host r3: a global shortcut's state unset where this app has no Quick Chat, it is off or a double tap" {
+  let r = cc_rig()
+  let status = fn() { r.call("global-settings", "get", "{}").1.get_str("quickChatShortcutStatus").unwrap_or("-") }
+  let _ = r.call("client-settings", "update", "{\"quickChatShortcut\":{\"key\":\"j\",\"modifiers\":{\"alt\":false,\"control\":true,\"meta\":false,\"shift\":false}}}")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickChatShortcutStatus", "unavailable"))))
+  debug_assert(status() == "unset", "no Quick Chat here: unset, never its refusal")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat"]))))
+  debug_assert(status() == "unavailable", "here: refused as the shell said")
+  let _ = r.call("global-settings", "update", "{\"quickChatEnabled\":false}")
+  debug_assert(status() == "unset", "off: unset")
+  r.t.dispose()
+}
+
+test "client control host r4: each update counted at once, two in one frame two; a language change counted once however often read" {
+  let r = cc_rig()
+  let rev = fn(g : json::Json) { g.get_i64("revision").unwrap_or(-1L) }
+  let r0 = rev(r.call("global-settings", "get", "{}").1)
+  // (two updates handed over in one frame, then one that changes nothing)
+  r.next = r.next + 3
+  for i, v in ["false", "true", "true"] {
+    r.q.emit(ClientControlCall::{ id: r.next - 2 + i, module_id: "client-settings", api: "update", input: "{\"requestSound\":" + v + "}", deadline: r.now + 28000L, canceled: AtomicInt::new(0) })
+  }
+  r.t.frame()
+  let r1 = rev(r.call("global-settings", "get", "{}").1)
+  debug_assert(r1 == r0 + 2L, "each its own: \{r0} -> \{r1}")
+  // (the core's language, which no signal tells)
+  let _ = r.call("client-settings", "update", "{\"localePreference\":\"zh-CN\"}")
+  let r2 = rev(r.call("global-settings", "get", "{}").1)
+  r.t.frame()
+  r.t.frame()
+  let r3 = rev(r.call("global-settings", "get", "{}").1)
+  debug_assert(r2 == r1 + 1L && r3 == r2, "counted once: \{r1} \{r2} \{r3}")
+  r.t.dispose()
+}

@@ -245,20 +245,9 @@ test "skills: read once for every surface, again only after 5 minutes; a failed 
   h.advance(300001L)
   h.cmd(mx(ChatMoreCmd::OpenSkills("")))
   debug_assert(wx_count(h, "GET", "/v1/comma/workspaces/ws_1/skills") == 3, "older than 5 minutes: read again")
-  // The `/` menu over them (mentions.ts).
+  // The `/` mentions in a message (mentions.ts).
   let skills = h.core.skills().skills.unwrap_or([])
-  let text = "please /re"
-  match comma_protocol::detect_mention_trigger(text, text.length()) {
-    Some(t) => {
-      debug_assert(t.query == "re" && t.start == 7, "the trigger")
-      let menu = comma_protocol::filter_skills(t.query, skills, [])
-      debug_assert(menu.length() == 1 && menu[0].skill_id == "review", "the prefix match")
-      let (next, caret) = comma_protocol::insert_mention(text, t, text.length(), menu[0])
-      debug_assert(next == "please /review " && caret == 15, "inserted")
-      debug_assert(comma_protocol::derive_mentioned_skills(next + " and /STANDUP twice /standup", skills) == ["/skills/review", "/skills/standup"], "each skill once")
-    }
-    None => debug_assert(false, "a trigger")
-  }
+  debug_assert(comma_protocol::derive_mentioned_skills("please /review and /STANDUP twice /standup", skills) == ["/skills/review", "/skills/standup"], "each skill once")
 }
 
 test "mentions: a Group's Tasks newest first, kept a minute; a failed read shows none and asks again; the @ menu of Drive's files" {

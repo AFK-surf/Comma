@@ -4,10 +4,10 @@
 #
 # Prints the test files of shard INDEX (1-based) out of COUNT, one per line.
 # Every test file under the given directories belongs to exactly one
-# shard. Files are placed longest first
-# on the least-loaded shard, weighted by
-# `beam_test_timings.json`; a file without a recorded duration weighs
-# @default_seconds. Stale timings only affect balance, never coverage.
+# shard. Place the longest files first on the least-loaded shard. Use the
+# recorded duration or @default_seconds for a new file. Add @file_overhead_seconds
+# to each file when balancing shards and jobs, even for a duration of zero.
+# Only recorded or default durations determine how many processes to run.
 #
 # Mix's own `--partitions` deals sorted files round-robin, which puts several
 # multi-minute modules on the same process; this keeps the slowest process
@@ -47,6 +47,7 @@
 defmodule BeamTestShard do
   @timings_path Path.join(__DIR__, "beam_test_timings.json")
   @default_seconds 1.0
+  @file_overhead_seconds 0.3
   @target_seconds 115
   @max_partitions 10
   @systems_dir Path.expand("../..", __DIR__)
@@ -103,7 +104,32 @@ defmodule BeamTestShard do
     IO.puts("Recorded #{map_size(recorded)} test files in #{@timings_path}")
   end
 
-  def main([index, count | dirs]) when dirs != [] do
+  def main(["--batch", dir, shards]) do
+    timings = recorded_timings()
+
+    # Validate every selection before publishing any lists to the test step.
+    shards
+    |> String.split(";")
+    |> Enum.map(fn shard -> {shard, select(String.split(shard), timings)} end)
+    |> Enum.with_index(1)
+    |> Enum.each(fn {{shard, files}, p} ->
+      File.write!(Path.join(dir, "shard-#{p}"), [shard, "\n"])
+      File.write!(Path.join(dir, "files-#{p}"), files)
+    end)
+  end
+
+  def main([_, _, _ | _] = args), do: IO.write(select(args, recorded_timings()))
+
+  def main(_args) do
+    IO.puts(
+      :stderr,
+      "usage: beam_test_shard.exs INDEX COUNT TEST_DIR... | --batch DIR SHARDS | --plan CHANGED_FILES|--full | --timings JOB_LOG..."
+    )
+
+    System.halt(2)
+  end
+
+  defp select([index, count | dirs], timings) when dirs != [] do
     {index, ""} = Integer.parse(index)
     {count, ""} = Integer.parse(count)
 
@@ -119,7 +145,7 @@ defmodule BeamTestShard do
 
     shard =
       files
-      |> assign(count, recorded_timings())
+      |> assign(count, timings)
       |> Map.fetch!(index)
 
     # An empty file list would make `mix test` run every test path.
@@ -127,16 +153,7 @@ defmodule BeamTestShard do
       raise ArgumentError, "shard #{index}/#{count} is empty; lower the shard count"
     end
 
-    shard |> Enum.sort() |> Enum.each(&IO.puts/1)
-  end
-
-  def main(_args) do
-    IO.puts(
-      :stderr,
-      "usage: beam_test_shard.exs INDEX COUNT TEST_DIR... | --plan CHANGED_FILES|--full | --timings JOB_LOG..."
-    )
-
-    System.halt(2)
+    Enum.map(Enum.sort(shard), &[&1, "\n"])
   end
 
   defp plan(selection) do
@@ -159,19 +176,29 @@ defmodule BeamTestShard do
           dirs = for(app <- group_apps, app in apps, do: "apps/#{app}/test"),
           files = native_files(dirs),
           files != [] do
-        load = files |> Enum.map(&Map.get(timings, &1, @default_seconds)) |> Enum.sum()
-        most = min(length(files), max(1, ceil(load / @target_seconds)))
-        %{group: group, dirs: dirs, files: length(files), load: load, most: most, count: 1}
+        raw_load = files |> Enum.map(&Map.get(timings, &1, @default_seconds)) |> Enum.sum()
+        most = min(length(files), max(1, ceil(raw_load / @target_seconds)))
+        eff_load = raw_load + length(files) * @file_overhead_seconds
+
+        %{
+          group: group,
+          dirs: dirs,
+          files: length(files),
+          raw_load: raw_load,
+          eff_load: eff_load,
+          most: most,
+          count: 1
+        }
       end
 
-    total = groups |> Enum.map(& &1.load) |> Enum.sum()
+    total = groups |> Enum.map(& &1.raw_load) |> Enum.sum()
     processes = max(1, ceil(total / (@target_seconds * @max_partitions))) * @max_partitions
 
     shards =
       groups
       |> fill(processes)
-      |> Enum.sort_by(&(-&1.load / &1.count))
-      |> Enum.flat_map(fn %{group: group, dirs: dirs, files: files, load: load, count: count} ->
+      |> Enum.sort_by(&(-&1.eff_load / &1.count))
+      |> Enum.flat_map(fn %{group: group, dirs: dirs, files: files, eff_load: load, count: count} ->
         IO.puts(:stderr, "#{group}: #{files} files, #{round(load)}s in #{count} shard(s)")
         for index <- 1..count, do: {group, load / count, Enum.join([index, count | dirs], " ")}
       end)
@@ -210,14 +237,14 @@ defmodule BeamTestShard do
   end
 
   # Gives the groups shards up to `processes` in all: the next one to the
-  # group with the most recorded time per shard that may still take one.
+  # group with the most estimated time per shard that may still take one.
   defp fill(groups, processes) do
     open = Enum.filter(groups, &(&1.count < &1.most))
 
     if open == [] or Enum.sum(Enum.map(groups, & &1.count)) >= processes do
       groups
     else
-      next = Enum.max_by(open, &(&1.load / &1.count))
+      next = Enum.max_by(open, &(&1.eff_load / &1.count))
 
       groups
       |> Enum.map(&if(&1.group == next.group, do: %{&1 | count: &1.count + 1}, else: &1))
@@ -228,7 +255,7 @@ defmodule BeamTestShard do
   # `{group, seconds, shard}` triples, longest group first, into `count` jobs.
   # Every job takes `div(k, count)` of a group's k shards; the remaining
   # `rem(k, count)` go to as many different jobs with the fewest shards, then
-  # the least recorded time, then the lowest index. So a group's shards in two
+  # the least estimated time, then the lowest index. So a group's shards in two
   # jobs differ by at most one, and so do the jobs' shard counts: `count` jobs
   # of @max_partitions always have room. A group's first shard, its longest
   # file, goes to the job with the fewest first shards, then the least time.
@@ -334,7 +361,7 @@ defmodule BeamTestShard do
     bins = Map.new(1..count, &{&1, {0.0, []}})
 
     files
-    |> Enum.map(&{Map.get(timings, &1, @default_seconds), &1})
+    |> Enum.map(&{Map.get(timings, &1, @default_seconds) + @file_overhead_seconds, &1})
     |> Enum.sort_by(fn {seconds, file} -> {-seconds, file} end)
     |> Enum.reduce(bins, fn {seconds, file}, bins ->
       {index, {load, members}} = Enum.min_by(bins, fn {index, {load, _}} -> {load, index} end)

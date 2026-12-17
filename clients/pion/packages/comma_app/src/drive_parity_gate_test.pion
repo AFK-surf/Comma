@@ -382,7 +382,10 @@ test "P1-042 P2-195 P2-406 Transfers: 12 rows scroll inside 500; Upload and Down
   }
   debug_assert(seen_part, "a frame part way in (alpha 0.2–0.8)")
   t.run_for(300.0)
+  let tr = t.get(view::Role::Button, label=msg("drive_toolbar_transfer")).rect
   let panel = t.get(view::Role::Dialog, label=msg("drive_transfers_title")).rect
+  debug_assert((panel.1 - (tr.1 + tr.3 + comma_tokens::space_xs)).abs() <= 1.0, "below Transfer button: \{panel.1} vs \{tr.1 + tr.3 + comma_tokens::space_xs}")
+  debug_assert(((panel.0 + panel.2) - (tr.0 + tr.2)).abs() <= 1.0, "right-aligned to Transfer button: \{panel.0 + panel.2} vs \{tr.0 + tr.2}")
   debug_assert(panel.3 <= drive_transfers_max_height + 0.5, "no taller than 500: \{panel.3}")
   debug_assert(t.query(view::Role::Tab, label=msg("drive_transfers_download_tab", args=[("done", "0"), ("total", "12")]), selected=true) is Some(_), "Download chosen: only downloads")
   debug_assert(t.query(view::Role::Tab, label=msg("drive_transfers_upload_tab", args=[("done", "0"), ("total", "0")])) is Some(_), "Upload 0/0")
@@ -429,7 +432,9 @@ test "P1-042 P2-195 P2-406 Transfers: 12 rows scroll inside 500; Upload and Down
   m.act(comma_app_state::AppAction::PreviewFile(Some("t5")))
   t.run_for(500.0)
   let side = t.get(view::Role::Group, label=msg("drive_preview_sidebar")).rect
+  let tr3 = t.get(view::Role::Button, label=msg("drive_toolbar_transfer")).rect
   let p3 = t.get(view::Role::Dialog, label=msg("drive_transfers_title")).rect
+  debug_assert(((p3.0 + p3.2) - (tr3.0 + tr3.2)).abs() <= 1.0, "follows Transfer button when preview opens: \{p3.0 + p3.2} vs \{tr3.0 + tr3.2}")
   debug_assert(p3.0 + p3.2 <= side.0, "clear of the preview: \{p3.0 + p3.2} vs \{side.0}")
   // (closed by its X: it leaves over panel-exit (its words first, its ground last), then is gone)
   let panel_ground = fn() -> Double {

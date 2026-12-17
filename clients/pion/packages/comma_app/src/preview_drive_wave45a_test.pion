@@ -215,7 +215,7 @@ test "Wave 4.5A Keep Offline: the menu names what the press does, the checked cl
   t.dispose()
 }
 
-test "Wave 4.5A video menu: Copy as the host puts files on the clipboard, Copy Current Frame off (no frame read here), Save on" {
+test "Wave 4.5A video menu: Copy as the host puts files on the clipboard, Copy Current Frame as it puts pictures there, Save on" {
   let bytes : Map[String, Bytes] = Map::new()
   bytes.set("w-mp4", "0000ftypisom".to_bytes())
   w45_reader(bytes)
@@ -230,17 +230,137 @@ test "Wave 4.5A video menu: Copy as the host puts files on the clipboard, Copy C
   let frame = t.query(view::Role::MenuItem, label=msg("video_context_copy_frame"))
   debug_assert(copy is Some(_) && frame is Some(_) && t.query(view::Role::MenuItem, label=msg("video_context_save")) is Some(_), "Add to context, Copy, Copy Current Frame, Save video")
   match (copy, frame) {
-    (Some(c), Some(f)) => debug_assert(c.disabled && f.disabled, "both off without a file clipboard")
+    (Some(c), Some(f)) => debug_assert(c.disabled && !f.disabled, "Copy off without a file clipboard, the frame on")
     _ => ()
   }
-  // (a host that puts files on the clipboard: Copy on, the frame still off)
+  // (a host that puts files on the clipboard: Copy on too)
   t.key(ui::key_escape)
   t.run_for(300.0)
   t.clipboard_files_supported(true)
   t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 3.0)
   t.run_for(300.0)
   debug_assert(!t.get(view::Role::MenuItem, label=msg("common_copy")).disabled, "Copy on with a file clipboard")
-  debug_assert(t.get(view::Role::MenuItem, label=msg("video_context_copy_frame")).disabled, "the frame still off")
+  debug_assert(!t.get(view::Role::MenuItem, label=msg("video_context_copy_frame")).disabled, "the frame on")
+  // (no frame of it shown yet, its size not known: the frame off)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.set_player(w45_video(t), natural=(0.0, 0.0))
+  t.run_for(50.0)
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 3.0)
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::MenuItem, label=msg("video_context_copy_frame")).disabled, "no frame shown: off")
+  set_file_reader(None)
+  t.dispose()
+}
+
+// (the video's grabs asked of its view: (view, ms) of each "control <view> 21 <ms>" the host was told)
+fn w45_grabs(t : ui::Tester) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for l in t.views() {
+    let parts = l.split(" ")
+    if parts.length() == 4 && parts[0] == "control" && parts[2] == "21" {
+      out.push((parts[1], parts[3]))
+    }
+  }
+  out
+}
+
+fn w45_gave_up(t : ui::Tester, view : String) -> Int {
+  let mut n = 0
+  for l in t.views() {
+    if l == "control \{view} 23 0" {
+      n += 1
+    }
+  }
+  n
+}
+
+// (the video view opened last)
+fn w45_video(t : ui::Tester) -> Int {
+  let mut id = 0
+  for l in t.views() {
+    let parts = l.split(" ")
+    if parts.length() > 1 && parts[0] == "open" {
+      id = 0
+      let b = parts[1].to_bytes()
+      for i in 0..<b.length() {
+        id = id * 10 + b[i].to_int() - 0x30
+      }
+    }
+  }
+  id
+}
+
+fn w45_copy_frame(t : ui::Tester, r : (Double, Double, Double, Double)) -> Unit {
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 3.0)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("video_context_copy_frame"))
+  t.run_for(50.0)
+}
+
+test "Wave 4.5A Copy Current Frame: the frame where the menu opened grabbed, put on the clipboard and said; none grabbed said failed; one late after the file went, or asked again, never copied" {
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("w-mp4", "0000ftypisom".to_bytes())
+  bytes.set("w-mov", "0000ftypqt  ".to_bytes())
+  bytes.set("w-m4v", "0000ftypM4V ".to_bytes())
+  w45_reader(bytes)
+  let (m, _fx, t) = dpp_drive(files=[dpp_file("w-mp4", "clip.mp4"), dpp_file("w-mov", "other.mov"), dpp_file("w-m4v", "third.m4v")])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-mp4")))
+  t.run_for(600.0)
+  let r = t.get(view::Role::Group, label="clip.mp4").rect
+  let notice = fn() { match m.ui.notice.get() { Some(n) => (n.tone, n.title); None => (comma_app_state::NoticeTone::NoticeDone, "") } }
+  // (copied: the frame where it was as the menu opened, though it played on before the press, grabbed, put on the
+  // clipboard and said once the system took it)
+  t.set_player(w45_video(t), position=2000.0)
+  t.run_for(50.0)
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 3.0)
+  t.run_for(300.0)
+  t.set_player(w45_video(t), position=7000.0)
+  t.run_for(50.0)
+  t.click(view::Role::MenuItem, label=msg("video_context_copy_frame"))
+  t.run_for(50.0)
+  let g = w45_grabs(t)
+  debug_assert(g.length() == 1 && g[0].1 == 2000.0.to_string(), "one grab asked, at the menu's moment: \{g.length()} \{if g.length() > 0 { g[0].1 } else { "" }}")
+  let v = g[0].0
+  debug_assert(t.view_said("{\"still\":{\"view\":\{v}},\"b\":\"89504e470d0a1a0a\"}"), "the host's frame")
+  t.run_for(50.0)
+  debug_assert(t.clipboard_image() is Some(n) && n > 0, "the frame on the clipboard")
+  debug_assert(notice() == (comma_app_state::NoticeTone::NoticeDone, msg("video_context_copied")), "copied, said: \{notice().1}")
+  let kept = t.clipboard_image()
+  // (asked again while one goes: that one given up)
+  w45_copy_frame(t, r)
+  w45_copy_frame(t, r)
+  debug_assert(w45_grabs(t).length() == 3 && w45_gave_up(t, v) == 1, "the first given up as the second is asked")
+  // (the file let go of while its frame is grabbed: a frame late from it copies nothing)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-mov")))
+  t.run_for(600.0)
+  let _ = t.view_said("{\"still\":{\"view\":\{v}},\"b\":\"89504e47\"}")
+  t.run_for(50.0)
+  debug_assert(w45_gave_up(t, v) == 2, "the grab going given up as its file went")
+  debug_assert(t.clipboard_image() == kept && notice().1 == msg("video_context_copied"), "nothing copied or said from the file let go of")
+  // (grabbed, the file let go of before the clipboard answered: nothing said)
+  t.set_player(w45_video(t), position=0.0)
+  t.run_for(50.0)
+  w45_copy_frame(t, t.get(view::Role::Group, label="other.mov").rect)
+  let g2 = w45_grabs(t)
+  let v2 = g2[g2.length() - 1].0
+  debug_assert(g2.length() == 4 && v2 != v, "the other file's view asked")
+  debug_assert(t.view_said("{\"still\":{\"view\":\{v2}},\"b\":\"89504e470d0a1a0a\"}"), "its frame")
+  t.frame(ms=16.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify("marker", "", comma_app_state::NoticeTone::NoticeDone)))
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-m4v")))
+  t.run_for(600.0)
+  debug_assert(notice().1 == "marker", "nothing said for the file let go of: \{notice().1}")
+  // (none grabbed: failed)
+  t.set_player(w45_video(t), position=0.0)
+  t.run_for(50.0)
+  w45_copy_frame(t, t.get(view::Role::Group, label="third.m4v").rect)
+  let g3 = w45_grabs(t)
+  let v3 = g3[g3.length() - 1].0
+  debug_assert(g3.length() == 5 && v3 != v2, "the third file's view asked")
+  debug_assert(t.view_said("{\"view\":{\"view\":\{v3},\"what\":2,\"text\":\"-1\"}}"), "the host could not")
+  t.run_for(50.0)
+  debug_assert(notice() == (comma_app_state::NoticeTone::NoticeFailed, msg("video_context_copy_failed")), "failed, said: \{notice().1}")
   set_file_reader(None)
   t.dispose()
 }

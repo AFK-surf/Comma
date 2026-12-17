@@ -21,6 +21,7 @@ import "ui"
 
 extern "C" fn comma_audio_open(device : Ptr, rate : Int, channels : Int) -> Int
 extern "C" fn comma_audio_open_system(rate : Int, channels : Int) -> Int
+extern "C" fn comma_audio_system_access() -> Int
 extern "C" fn comma_audio_abort_open() -> Unit
 extern "C" fn comma_audio_read(h : Int, out : Ptr, max_frames : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_audio_rate(h : Int) -> Int
@@ -48,6 +49,50 @@ pub let WAV_TARGET_RATE : Int = 16000
 ///|
 /// The longest recording (2 hours: 230 MB of mono 16 kHz PCM held until it is finalized).
 pub let RECORDING_MAX_MS : Int64 = 7200000L
+
+///|
+/// How much of a meeting's audio is heard between two reads of the system audio grant while the system has not asked
+/// the person (2 s at `WAV_TARGET_RATE`: the Electron app's `SYSTEM_AUDIO_ACCESS_RECHECK_MS`). One in-process query per
+/// 2 s, only during the one recording a device runs, and only until the person answers the system's prompt.
+pub let SYSTEM_ACCESS_RECHECK_SAMPLES : Int = WAV_TARGET_RATE * 2
+
+///|
+/// The system's grant to record its audio as the recording's thread reads it (`comma_audio_system_access`: it waits on
+/// the system, so never on the window's thread): once before the first frame, then, while `Undecided`, again after each
+/// `SYSTEM_ACCESS_RECHECK_SAMPLES` heard, by the recording's own count of what it wrote (no timer, nothing while
+/// paused), until the person answered.
+pub struct SystemAccessWatch {
+  pub mut access : comma_app_state::SystemAudioAccess
+  mut heard : Int
+  read : () -> Int
+}
+
+///|
+/// Reads the grant the first time, through `read` (the native read, or a test's).
+pub fn SystemAccessWatch::first(read : () -> Int) -> SystemAccessWatch {
+  SystemAccessWatch::{ access: comma_app_state::system_audio_access_of(read()), heard: 0, read }
+}
+
+///|
+/// `samples` more of the recording heard: the system's new answer where a read due changed it, else None. Once the
+/// answer is anything but `Undecided` it is not read again.
+pub fn SystemAccessWatch::heard(self : SystemAccessWatch, samples : Int) -> Option[comma_app_state::SystemAudioAccess] {
+  if self.access != comma_app_state::SystemAudioAccess::Undecided {
+    return None
+  }
+  self.heard = self.heard + samples
+  if self.heard < SYSTEM_ACCESS_RECHECK_SAMPLES {
+    return None
+  }
+  // (what was heard past the 2 s counts toward the next read)
+  self.heard = self.heard % SYSTEM_ACCESS_RECHECK_SAMPLES
+  let next = comma_app_state::system_audio_access_of((self.read)())
+  if next == self.access {
+    return None
+  }
+  self.access = next
+  Some(next)
+}
 
 ///|
 /// The RMS of interleaved samples in [-1, 1] (0 for none).
@@ -741,6 +786,8 @@ pub enum AudioEv {
   MicUnavailable
   // Microphone recovered via live switch while recording (symmetrically clears degraded mic state).
   MicRestored
+  // The system's grant to record its audio, read before the first frame and again while undecided (`SystemAccessWatch`).
+  SystemAccess(comma_app_state::SystemAudioAccess)
   // Actual active capture tracks changed: `(system_audio_active, mic_active)`.
   TracksChanged(Bool, Bool)
   // Both tracks became inactive while recording (e.g. system audio degraded and mic muted/failed).
@@ -1291,6 +1338,12 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
       return
     }
   }
+  // (a denied grant is known before the first frame: the tap gives no error for it, only silence)
+  let access : Option[SystemAccessWatch] = if scripted <= 0 && sys_active { Some(SystemAccessWatch::first(fn() { comma_audio_system_access() })) } else { None }
+  match access {
+    Some(a) if a.access != comma_app_state::SystemAudioAccess::Unknown => emit(AudioEv::SystemAccess(a.access))
+    _ => ()
+  }
   emit(AudioEv::Started(WAV_TARGET_RATE, 1))
   emit(AudioEv::TracksChanged(sys_active, mic_active))
 
@@ -1424,11 +1477,21 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
             comma_audio_close(sys_h)
             sys_h = -1
             sys_active = false
+            // (no tap any more: its grant says nothing of what is recorded now; told once the track is said off, so
+            // the silence counted under the grant never reads as a missing one)
+            let forget_access = fn() {
+              match access {
+                Some(a) if a.access != comma_app_state::SystemAudioAccess::Unknown => emit(AudioEv::SystemAccess(comma_app_state::SystemAudioAccess::Unknown))
+                _ => ()
+              }
+            }
             if mic_active {
               emit(AudioEv::SystemAudioDegraded("unavailable"))
               emit(AudioEv::TracksChanged(false, true))
+              forget_access()
             } else {
               emit(AudioEv::TracksChanged(false, false))
+              forget_access()
               failed = "the system audio stream stopped"
               break
             }
@@ -1518,6 +1581,14 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     if wrote > 0 {
       since_level = since_level + wrote
       since_sync = since_sync + wrote
+      match access {
+        Some(a) if sys_active =>
+          match a.heard(wrote) {
+            Some(next) => emit(AudioEv::SystemAccess(next))
+            None => ()
+          }
+        _ => ()
+      }
       let level_every = WAV_TARGET_RATE / 10
       if since_sync >= WAV_TARGET_RATE {
         sink.sync_disk()
@@ -1913,6 +1984,10 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       } else {
         comma_app::meeting_levels_heard(combined, Some(sys_level))
       }
+    }
+    AudioEv::SystemAccess(a) =>
+    if !self.dictation {
+      comma_app::meeting_system_access_heard(a)
     }
     AudioEv::Devices(names) => {
       let arr = names.to_array()

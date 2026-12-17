@@ -204,6 +204,190 @@ defmodule SalixWeb.PluginSystemE2ETest do
     check.(true)
   end
 
+  test "CMFT ExternalToolCall immediately reflects group, tenant, restart, and 60s-expiry plugin updates",
+       %{
+         tenant_id: tenant,
+         group_a: group_a,
+         router: router_a
+       } do
+    SalixAgent.ExternalToolConfigCache.clear()
+
+    {:ok, group_b} = Groups.create(%{"name" => "Plugin B"}, tenant)
+
+    {:ok, router_b} =
+      SalixAgent.Control.create(
+        %{"group_id" => group_b["group_id"], "name" => "Plugin Router B", "role" => "router"},
+        tenant
+      )
+
+    agent_a = router_a["agent_id"]
+    agent_b = router_b["agent_id"]
+    session_a = Ids.new_session_id()
+    session_b = Ids.new_session_id()
+    {:ok, _} = SalixAgent.TestSupport.SessionFixture.create(agent_a, session_a)
+    {:ok, _} = SalixAgent.TestSupport.SessionFixture.create(agent_b, session_b)
+
+    call_compute = fn agent_id, session_id ->
+      assert {:ok, cfg} =
+               SalixAgent.ExternalToolCall.runtime_session_config(agent_id, "router", %{
+                 session_id: session_id
+               })
+
+      assert {:ok, result} =
+               SalixAgent.ExternalToolCall.execute(
+                 agent_id,
+                 session_id,
+                 "compute.workloads.list",
+                 %{},
+                 role: "router",
+                 requester_source_message_ids: [],
+                 config: cfg
+               )
+
+      {cfg, result}
+    end
+
+    # (a) Warm ExternalToolConfigCache for both group_a and group_b.
+    {warm_a, res_a} = call_compute.(agent_a, session_a)
+    {warm_b, res_b} = call_compute.(agent_b, session_b)
+    assert "virtual-compute" in warm_a.plugin_projection["enabled_plugin_ids"]
+    assert "virtual-compute" in warm_b.plugin_projection["enabled_plugin_ids"]
+    assert res_a.error_class == "compute_workspace_unavailable"
+    assert res_b.error_class == "compute_workspace_unavailable"
+    assert SalixAgent.ExternalToolConfigCache.size() == 2
+
+    # Directly disable virtual-compute on group_a -> group_a rejects immediately, group_b unaffected.
+    assert {:ok, _} = Plugins.disable_group(tenant, group_a["group_id"], "virtual-compute")
+    assert SalixAgent.ExternalToolConfigCache.size() == 2
+
+    {disabled_a, disabled_res_a} = call_compute.(agent_a, session_a)
+    {still_enabled_b, res_b2} = call_compute.(agent_b, session_b)
+    refute "virtual-compute" in disabled_a.plugin_projection["enabled_plugin_ids"]
+    assert disabled_res_a.status == "guidance"
+    assert Jason.decode!(disabled_res_a.content)["guidance_reason"] == "not_callable"
+    assert "virtual-compute" in still_enabled_b.plugin_projection["enabled_plugin_ids"]
+    assert res_b2.error_class == "compute_workspace_unavailable"
+
+    # (b) Restart ONLY PluginCatalogCache while ExternalToolConfigCache stays warm ->
+    # group_a must remain disabled (never resurrect stale snapshot from outer cache).
+    catalog_pid = Process.whereis(PluginCatalogCache)
+    assert is_pid(catalog_pid)
+    mon = Process.monitor(catalog_pid)
+    Process.exit(catalog_pid, :kill)
+
+    receive do
+      {:DOWN, ^mon, :process, ^catalog_pid, _reason} -> :ok
+    end
+
+    # Synchronously ensure SalixWeb.Supervisor finished restarting PluginCatalogCache and its ETS table.
+    assert Enum.any?(
+             Supervisor.which_children(SalixWeb.Supervisor),
+             fn
+               {PluginCatalogCache, pid, _, _} when is_pid(pid) and pid != catalog_pid -> true
+               _ -> false
+             end
+           )
+
+    assert {:ok, _} = PluginCatalogCache.snapshot(tenant, group_a["group_id"])
+    assert SalixAgent.ExternalToolConfigCache.size() == 2
+
+    {after_restart_a, after_restart_res_a} = call_compute.(agent_a, session_a)
+    refute "virtual-compute" in after_restart_a.plugin_projection["enabled_plugin_ids"]
+    assert after_restart_res_a.status == "guidance"
+    assert Jason.decode!(after_restart_res_a.content)["guidance_reason"] == "not_callable"
+
+    # Restore group_a -> immediately available again.
+    assert :ok = Plugins.clear_group_enablement(tenant, group_a["group_id"], "virtual-compute")
+    {restored_a, restored_res_a} = call_compute.(agent_a, session_a)
+    assert "virtual-compute" in restored_a.plugin_projection["enabled_plugin_ids"]
+    assert restored_res_a.error_class == "compute_workspace_unavailable"
+
+    # (c) Tenant-level plugin mutation affects both group_a and group_b immediately while warm.
+    assert {:ok, tenant_plugin} =
+             Plugins.create_tenant_definition(tenant, %{
+               "name" => "Tenant Ext Cache Test",
+               "refs" => %{"tool_refs" => ["tenant.ext.cache.tool"]}
+             })
+
+    assert {:ok, _} =
+             Plugins.enable_group(tenant, group_a["group_id"], tenant_plugin["plugin_id"])
+
+    assert {:ok, _} =
+             Plugins.enable_group(tenant, group_b["group_id"], tenant_plugin["plugin_id"])
+
+    assert {:ok, cfg_a_before} =
+             SalixAgent.ExternalToolCall.runtime_session_config(agent_a, "router", %{
+               session_id: session_a
+             })
+
+    assert {:ok, cfg_b_before} =
+             SalixAgent.ExternalToolCall.runtime_session_config(agent_b, "router", %{
+               session_id: session_b
+             })
+
+    assert tenant_plugin["plugin_id"] in cfg_a_before.plugin_projection["enabled_plugin_ids"]
+    assert tenant_plugin["plugin_id"] in cfg_b_before.plugin_projection["enabled_plugin_ids"]
+
+    assert {:ok, _} =
+             Plugins.update_tenant_definition(tenant, tenant_plugin["plugin_id"], %{
+               "description" => "updated tenant definition"
+             })
+
+    assert {:ok, cfg_a_after} =
+             SalixAgent.ExternalToolCall.runtime_session_config(agent_a, "router", %{
+               session_id: session_a
+             })
+
+    assert {:ok, cfg_b_after} =
+             SalixAgent.ExternalToolCall.runtime_session_config(agent_b, "router", %{
+               session_id: session_b
+             })
+
+    assert cfg_a_after.plugin_projection_revision != cfg_a_before.plugin_projection_revision
+    assert cfg_b_after.plugin_projection_revision != cfg_b_before.plugin_projection_revision
+    assert SalixAgent.ExternalToolConfigCache.size() == 2
+
+    # (d) Simulated missed cross-node invalidation crossing the 60s PluginCatalogCache TTL:
+    # Snapshot the cached enabled catalog, persist disable in S3, restore the stale enabled entry
+    # into PluginCatalogCache (simulating missed remote multicall), then expire ONLY the
+    # PluginCatalogCache entry while ExternalToolConfigCache remains warm.
+    catalog_key = {:catalog, tenant, group_a["group_id"]}
+
+    assert [{^catalog_key, _old_gens, old_exp, old_snap}] =
+             :ets.lookup(PluginCatalogCache, catalog_key)
+
+    assert {:ok, _} = Plugins.disable_group(tenant, group_a["group_id"], "virtual-compute")
+
+    cur_group_gen =
+      case :ets.lookup(PluginCatalogCache, {:group_generation, group_a["group_id"]}) do
+        [{_, v}] -> v
+        [] -> 0
+      end
+
+    cur_tenant_gen =
+      case :ets.lookup(PluginCatalogCache, {:tenant_generation, tenant}) do
+        [{_, v}] -> v
+        [] -> 0
+      end
+
+    cur_gens = {cur_group_gen, cur_tenant_gen}
+    :ets.insert(PluginCatalogCache, {catalog_key, cur_gens, old_exp, old_snap})
+
+    # While PluginCatalogCache entry is not yet expired, CMFT sees the stale missed-invalidation state.
+    {missed_cfg, _} = call_compute.(agent_a, session_a)
+    assert "virtual-compute" in missed_cfg.plugin_projection["enabled_plugin_ids"]
+    assert SalixAgent.ExternalToolConfigCache.size() == 2
+
+    # Expire ONLY PluginCatalogCache's entry (past 60s); ExternalToolConfigCache is still warm.
+    expired_at = SystemsClock.monotonic_time(:millisecond) - 1
+    :ets.insert(PluginCatalogCache, {catalog_key, cur_gens, expired_at, old_snap})
+
+    {expired_cfg, expired_res} = call_compute.(agent_a, session_a)
+    refute "virtual-compute" in expired_cfg.plugin_projection["enabled_plugin_ids"]
+    assert expired_res.status == "guidance"
+    assert Jason.decode!(expired_res.content)["guidance_reason"] == "not_callable"
+  end
+
   @tag :hidden_runtime_catalog
   test "hidden groups retain runtime plugins without exposing their catalog to the dashboard", %{
     tenant_id: tenant_id,

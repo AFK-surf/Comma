@@ -367,7 +367,7 @@ fn devices_error(feed : comma_app_state::DevicesFeed, held~ : String = "") -> St
   }
 }
 
-fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_state::DevicesFeed) -> Unit {
+fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_state::DevicesFeed, router_failed~ : Bool = false) -> Unit {
   let _ = c.box(fn(l : view::View) -> Unit {
     // (this computer first, then the others online, the Cloud VM, and the offline ones last)
     let rows : Array[comma_app_state::DeviceRow] = []
@@ -395,7 +395,9 @@ fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_
       devices_notice(l, msg("common_loading"))
     }
     local_hold_notice(l, m, inset=(0.0, 0.0, 0.0, comma_tokens::space_md))
-    let err = devices_error(feed, held=signals::untracked(fn() { m.local_hold.get().0 }))
+    // (Add device's ask for the Router refused here: said in the others' place, useDeviceSettingsCategory.tsx's
+    // `actionError`)
+    let err = if router_failed { msg("settings_devices_router_failed") } else { devices_error(feed, held=signals::untracked(fn() { m.local_hold.get().0 })) }
     if err != "" {
       devices_notice(l, err, error=true)
     }
@@ -843,8 +845,8 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
   // own, its request kind, deadline and problem say them); another workspace or account lets go what was open of them)
   c.reacts(fn() { compute_workloads_place(m) }, fn(k : (String, Int)) -> Unit { compute_workloads_open(k.0) })
   c.reacts(fn() { match compute_port() { Some(p) => match p.node.get() { Some(n) => ((n.binding_workspace_id, n.binding_registration_id, n.eligible, n.status), (n.request_kind, n.deadline_at, n.problem, n.facets)); None => (("", "", false, ""), ("", 0L, "", "")) }; None => (("", "", false, "-"), ("", 0L, "", "")) } }, fn(_k : ((String, String, Bool, String), (String, Int64, String, String))) -> Unit { compute_workloads_refresh() }, at_start=false)
-  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::Devices), m.devices.get(), locale(), compute_page_key(), compute_sandbox_open(), compute_workloads_key()) }, fn(v : view::View, k : (Option[SettingsSubpage], comma_app_state::DevicesFeed, comma_i18n::Locale, (Bool, String), Bool, WorkloadsKey)) -> Unit {
-    let (sub, feed, _, _, sandbox, _) = k
+  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::Devices), m.devices.get(), locale(), compute_page_key(), compute_sandbox_open(), compute_workloads_key(), m.router_ask_failed()) }, fn(v : view::View, k : (Option[SettingsSubpage], comma_app_state::DevicesFeed, comma_i18n::Locale, (Bool, String), Bool, WorkloadsKey, Bool)) -> Unit {
+    let (sub, feed, _, _, sandbox, _, router_failed) = k
     match sub { Some(SettingsSubpage::Workload(_)) => return compute_workloads_screen(v, f); _ => () }
     let opened = match sub {
       Some(SettingsSubpage::Device(id)) => feed.row(id)
@@ -855,7 +857,7 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
     match (opened, shown) {
       (Some(r), Some(p)) if device_is_local(feed, r) => compute_sandbox_page(v, compute_port_here(m, p))
       (Some(r), _) => device_page(v, f, feed, r)
-      (None, _) => devices_list(v, m, feed)
+      (None, _) => devices_list(v, m, feed, router_failed~)
     }
   })
 }

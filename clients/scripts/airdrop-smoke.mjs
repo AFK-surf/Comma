@@ -31,7 +31,7 @@ execFileSync(
     "apps/electron/src/main/test/airdrop.test.ts",
     "apps/electron/test/opendropkit-release.test.ts",
     "--config",
-    "vitest.config.ts",
+    "vitest.host-smoke.config.ts",
   ],
   {
     stdio: "inherit",

@@ -17,12 +17,6 @@ pub enum Nav {
 }
 
 ///|
-/// The rail's places in SidebarChrome's default order.
-pub fn rail_places() -> Array[Nav] {
-  [Nav::Home, Nav::Inbox, Nav::People, Nav::Drive, Nav::Tasks, Nav::Apps, Nav::Plugins]
-}
-
-///|
 /// The places the rail shows in the parity baselines (People is reached from a person, not the rail, until it ships
 /// there): Home, Inbox, Tasks, Drive, Apps, Plugins.
 pub fn rail_shown() -> Array[Nav] {
@@ -101,7 +95,7 @@ pub fn task_state_of(id : String) -> Option[TaskState] {
 /// - `"escalated" | "needs_review" | "ready_for_review" | "review" | "waiting_for_review"` -> `"needs_review"`
 /// - anything else -> `"in_progress"`
 pub fn task_status_bucket_id(status : String) -> String {
-  let n = lower(status.trim(" \t\r\n").to_string())
+  let n = ascii_lower(status.trim(" \t\r\n").to_string())
   match n {
     "archived" => "archived"
     "cancelled" | "canceled" | "failed" | "error" => "cancelled"

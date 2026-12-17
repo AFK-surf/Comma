@@ -81,7 +81,7 @@ pub fn email_valid(email : String) -> Bool {
 ///|
 /// An address as it is kept: trimmed, lower case (ASCII letters).
 pub fn email_kept(email : String) -> String {
-  lower_ascii(email.trim(" \t\r\n").to_string())
+  ascii_lower(email.trim(" \t\r\n").to_string())
 }
 
 fn AppModel::together_key(self : AppModel) -> String {

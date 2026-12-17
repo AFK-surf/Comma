@@ -471,19 +471,6 @@ pub fn oauth_handle_shaped(s : String) -> Bool {
   true
 }
 
-fn lower_ascii(s : String) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<s.length() {
-    let c = s.code_unit_at(i)
-    if c >= 0x41 && c <= 0x5A {
-      sb.write_byte((c + 32).to_byte())
-    } else {
-      sb.write_string(s.slice(i, i + 1))
-    }
-  }
-  sb.to_string()
-}
-
 ///|
 /// The station a new Task on `device` goes to: the one chosen for it before while the device still lists it, else the
 /// device's own ("" when it says none).
@@ -557,24 +544,6 @@ fn AppModel::drop_routine_by_key(self : AppModel, key : String) -> Unit {
     let items : Array[RoutineItem] = []
     for it in c.items {
       if dismiss_key_of(it) != key {
-        items.push(it)
-      }
-    }
-    if items.length() > 0 || c.items.length() == 0 {
-      cards.push(RoutineCard::{ ..c, items })
-    }
-  }
-  self.recommendations.set(RoutinesFeed::{ ..f, cards })
-}
-
-// A row taken off Home at once (the core's answer confirms it).
-fn AppModel::drop_routine(self : AppModel, id : String) -> Unit {
-  let f = signals::untracked(fn() { self.recommendations.get() })
-  let cards : Array[RoutineCard] = []
-  for c in f.cards {
-    let items : Array[RoutineItem] = []
-    for it in c.items {
-      if it.id != id {
         items.push(it)
       }
     }
@@ -866,7 +835,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       if !oauth_handle_shaped(h) {
         return none
       }
-      let handle = lower_ascii(h)
+      let handle = ascii_lower(h)
       if signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
         self.oauth_held = None
         [Effect::OauthResume(handle)]
@@ -1233,10 +1202,6 @@ fn js_trim_start(s : String) -> String {
   s.slice(a, n)
 }
 
-fn ascii_lower_of(s : String) -> String {
-  lower_ascii(s)
-}
-
 fn split_on_newlines(s : String) -> Array[String] {
   let out : Array[String] = []
   let mut from = 0
@@ -1279,11 +1244,11 @@ fn normalize_comparable(t : String) -> String {
     }
     i += w
   }
-  ascii_lower_of(js_trim(sb.to_string()))
+  ascii_lower(js_trim(sb.to_string()))
 }
 
 fn starts_with_ci(s : String, at : Int, word : String) -> Bool {
-  at + word.length() <= s.length() && ascii_lower_of(s.slice(at, at + word.length())) == word
+  at + word.length() <= s.length() && ascii_lower(s.slice(at, at + word.length())) == word
 }
 
 // (each match of `find(s, i)` (its end, or -1) at the leftmost place on, taken out)
@@ -1748,7 +1713,7 @@ pub fn strip_duplicate_author_prefix(text : String, author : String) -> String {
   if text == "" || a == "" {
     return text
   }
-  if !starts_with_ci(text, 0, ascii_lower_of(a)) && !text.starts_with(a) {
+  if !starts_with_ci(text, 0, ascii_lower(a)) && !text.starts_with(a) {
     return text
   }
   let mut k = a.length()
@@ -1801,12 +1766,12 @@ pub fn origin_relationship_key(relationship : String) -> String {
 }
 
 fn mail_app(app : String) -> Bool {
-  let a = ascii_lower_of(app)
+  let a = ascii_lower(app)
   a.contains("mail") || a == "gmail" || a == "outlook"
 }
 
 fn chat_app(app : String) -> Bool {
-  let a = ascii_lower_of(app)
+  let a = ascii_lower(app)
   a.contains("slack") || a.contains("feishu") || a.contains("lark") || a.contains("telegram") || a.contains("wechat") || a.contains("imessage")
 }
 
@@ -1958,7 +1923,7 @@ pub fn routine_review(card_title : String, it : RoutineItem) -> RoutineReview {
 pub fn card_header_brand(app_id : String) -> String {
   // (the app's name as a brand: lower case, its letters and digits only)
   let sb = StringBuilder::new()
-  let a = ascii_lower_of(app_id)
+  let a = ascii_lower(app_id)
   for i in 0..<a.length() {
     let c = a.code_unit_at(i)
     if (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x7A) {
@@ -2322,7 +2287,7 @@ fn label_of(line : String) -> Option[(String, String)] {
   if digits {
     return None
   }
-  let lk = ascii_lower_of(k)
+  let lk = ascii_lower(k)
   if lk == "re" || lk == "fw" || lk == "fwd" || lk == "aw" || lk == "sv" || k == "回复" || k == "转发" || k == "答复" {
     return None
   }

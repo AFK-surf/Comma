@@ -1212,10 +1212,10 @@ fn hex_u64(v : Int64) -> String {
 
 // Exclusively create a new private temporary directory (`0700` on POSIX, current-user protected DACL on Windows).
 // Never reuses an existing directory (retries with fresh 128-bit random suffixes on collision).
-fn create_exclusive_temp_dir(temp_dir : String) -> Option[String] {
+fn create_exclusive_temp_dir(temp_dir : String, prefix~ : String = "comma-cookie-import-") -> Option[String] {
   for _ in 0..<16 {
     let tag = hex_u64(comma_net::os_random_i64()) + hex_u64(comma_net::os_random_i64())
-    let folder = join_path(temp_dir, "comma-cookie-import-" + tag)
+    let folder = join_path(temp_dir, prefix + tag)
     let rc = native_mkdir_exclusive(folder)
     if rc == 0 {
       return Some(folder)

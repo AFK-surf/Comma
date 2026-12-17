@@ -1236,22 +1236,7 @@ config :comma_core,
   proactive_demo_user_ids:
     SalixStore.ConfigJson.get(salix_config, ~w(comma proactive_demo_user_ids))
     |> List.wrap()
-    |> Enum.filter(&(is_binary(&1) and &1 != "")),
-  # Server-only personal Proactive V2 shadow flags (never exposed to clients).
-  proactive_v2_mode:
-    SalixStore.ConfigJson.string(salix_config, ~w(comma proactive_v2_mode)) || "off",
-  proactive_v2_user_ids:
-    SalixStore.ConfigJson.get(salix_config, ~w(comma proactive_v2_user_ids))
-    |> List.wrap()
-    |> Enum.filter(&(is_binary(&1) and &1 != "")),
-  proactive_v2_notes_enabled:
-    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_v2_notes_enabled)) == true,
-  proactive_v2_dream_enabled:
-    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_v2_dream_enabled)) != false,
-  proactive_v2_dream_interval_hours:
-    SalixStore.ConfigJson.integer(salix_config, ~w(comma proactive_v2_dream_interval_hours)) || 24,
-  proactive_v2_dream_min_dirty:
-    SalixStore.ConfigJson.integer(salix_config, ~w(comma proactive_v2_dream_min_dirty)) || 1
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
 
 # Serving Comma nodes export to the configured PostHog project automatically.
 # Release jobs do not send product observations.

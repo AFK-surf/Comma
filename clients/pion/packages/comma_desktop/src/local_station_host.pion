@@ -26,7 +26,8 @@ pub enum StationCmd {
   TokenCreated(String, Result[comma_protocol::ConnectorToken, (Int, String)])
   // Whether the connections' files say `mesh` (the core's `own_computers()`), sent before each credential
   DeviceMesh(Bool)
-  SetScope(String, String)
+  // (a client control's request's id, 0 Settings' own; workspace; access)
+  SetScope(Int, String, String)
   // (req_id, ws, conv, text, owner_user_id, [(source_path, display_name, media_type)])
   SnapshotLocalFiles(Int, String, String, String, String, ImmArray[(String, String, String)])
   // (req_id, ws, owner_user_id, display_name, media_type, bytes) — Point-to-Ask region PNG snapshot & register
@@ -62,7 +63,7 @@ pub enum StationEv {
   // Local-file snapshot channel readiness for `ws` (true iff `.status.json` acks `connected` + `local_file_index_version == 2`)
   LocalFilesReadinessChanged(String, Bool)
   // Async result for `P1-098` offline local computer scope switch
-  ScopeDone(String, String, Result[Unit, String])
+  ScopeDone(Int, String, String, Result[Unit, String])
   // Async result for `P1-118` Settings › Models › Local model servers
   LocalModelsLoaded(comma_app_state::LocalModelsFeed, Bool)
   // Ask Core to register a snapshotted local file ref: (req_id, ws, run_id, ref_id, device_id)
@@ -421,9 +422,9 @@ pub fn station_step_at(
         emit(StationEv::ConnectorBlocked(f.0, f.1))
       }
     }
-    StationCmd::SetScope(ws, access_scope) => {
+    StationCmd::SetScope(req, ws, access_scope) => {
       let res = if state.connector.root_dir == "" { Err("connector_home_unavailable") } else { state.connector.set_scope(ws, access_scope) }
-      emit(StationEv::ScopeDone(ws, access_scope, res))
+      emit(StationEv::ScopeDone(req, ws, access_scope, res))
     }
     StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, owner_user_id, files) => {
       let entries : Array[LocalFileSnapshotEntry] = []
@@ -614,6 +615,11 @@ pub struct LocalStationHost {
   mut held : String
   /// The station given up after its HELD tries (`StationUnavailable`): why; the worker runs on
   mut unavailable : String
+  // (the access changes asked of the worker that someone waits on, by their request's id, and the next id)
+  scope_waits : Map[Int, (Result[Unit, String]) -> Unit]
+  mut scope_req : Int
+  // (stopping: no access change asked any more)
+  mut stopped : Bool
 }
 
 pub fn LocalStationHost::new(
@@ -639,13 +645,18 @@ pub fn LocalStationHost::new(
     drive_told: None,
     held,
     unavailable: "",
+    scope_waits: Map::new(),
+    scope_req: 0,
+    stopped: false,
   }
   bridge.set_local_models_available(held == "")
   bridge.on_local_connector_scope_async(fn(ws : String, sc : String) {
-    if h.held != "" || h.unavailable != "" {
+    if h.stopped {
+      h.bridge.local_connector_scope_done(ws, sc, Err("local_connector_unavailable"))
+    } else if h.held != "" || h.unavailable != "" {
       h.bridge.local_connector_scope_done(ws, sc, Err(if h.held != "" { h.held } else { h.unavailable }))
     } else {
-      let _ = h.to_worker(StationCmd::SetScope(ws, sc))
+      let _ = h.to_worker(StationCmd::SetScope(0, ws, sc))
     }
   })
   bridge.on_local_models_refresh(fn(ws : String) { let _ = h.to_aux(StationAuxCmd::RefreshLocalModels(ws)) })
@@ -684,6 +695,28 @@ fn LocalStationHost::to_aux(self : LocalStationHost, cmd : StationAuxCmd) -> Boo
     return false
   }
   self.aux.send(cmd)
+}
+
+///|
+/// This computer's station's access for workspace `ws` set to `access` ("" every operation, `local_file_read` files
+/// only), as Settings › Devices sets it; `done` told how it went once the station answered its own request, at once
+/// where it runs none, and refused if the station gives up or stops first.
+pub fn LocalStationHost::set_scope(self : LocalStationHost, ws : String, access : String, done : (Result[Unit, String]) -> Unit) -> Unit {
+  if self.held != "" || self.unavailable != "" {
+    done(Err(if self.held != "" { self.held } else { self.unavailable }))
+    return
+  }
+  if self.stopped {
+    done(Err("local_connector_unavailable"))
+    return
+  }
+  self.scope_req = self.scope_req + 1
+  let req = self.scope_req
+  self.scope_waits.set(req, done)
+  if !self.to_worker(StationCmd::SetScope(req, ws, access)) {
+    let _ = self.scope_waits.remove(req)
+    done(Err("local_connector_unavailable"))
+  }
 }
 
 fn LocalStationHost::fresh_id(self : LocalStationHost) -> Int {
@@ -843,7 +876,21 @@ pub fn LocalStationHost::release(self : LocalStationHost) -> Unit {
 }
 
 pub fn LocalStationHost::shutdown(self : LocalStationHost) -> Unit {
+  self.stopped = true
   let _ = self.to_worker(StationCmd::Shutdown)
+  self.refuse_scope_waits("station_stopped")
+}
+
+// (every access change still waited on refused with `why`: its answer will not come)
+fn LocalStationHost::refuse_scope_waits(self : LocalStationHost, why : String) -> Unit {
+  let reqs : Array[Int] = []
+  for k in self.scope_waits.keys() { reqs.push(k) }
+  for k in reqs {
+    match self.scope_waits.get(k) {
+      Some(done) => { let _ = self.scope_waits.remove(k); done(Err(why)) }
+      None => ()
+    }
+  }
 }
 
 fn LocalStationHost::on_rpc_result(self : LocalStationHost, r : comma_core::HostRpcResult) -> Unit {
@@ -879,6 +926,7 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
       // (access changes answered with why, local models off, the page told; the worker still runs and still takes the
       // quit's Shutdown: `held` is for a launch that has no worker at all)
       self.unavailable = why
+      self.refuse_scope_waits(why)
       self.bridge.set_local_models_available(false)
       self.bridge.set_local_station_unavailable(why)
     }
@@ -906,7 +954,10 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
           self.ready_workspaces.remove(ws)
         }
       }
-    StationEv::ScopeDone(ws, sc, res) => self.bridge.local_connector_scope_done(ws, sc, res)
+    StationEv::ScopeDone(req, ws, sc, res) => {
+      match self.scope_waits.get(req) { Some(done) => { let _ = self.scope_waits.remove(req); done(res) }; None => () }
+      self.bridge.local_connector_scope_done(ws, sc, res)
+    }
     StationEv::LocalModelsLoaded(feed, close_dialog) => {
       self.bridge.local_models_loaded(feed)
       if close_dialog && feed.action_error == "" {

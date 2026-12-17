@@ -419,6 +419,14 @@ defmodule CommaWeb.CollaborationMiniAppTest do
     assert SalixWeb.CodingSandboxes.github_group_id(group_id) == home_group_id
     assert CommaWeb.Coding.SandboxAdmission.admitted?(host.workspace["salix_tenant_id"], group_id)
 
+    # A Group that cannot be read now decides nothing: it is no restriction.
+    SalixStore.S3.Fake.blackhole({:fail, 503, :get, SalixStore.Keys.ctl_group(group_id)})
+
+    assert {:error, :unavailable} =
+             CommaWeb.Coding.SandboxAdmission.check(host.workspace["salix_tenant_id"], group_id)
+
+    SalixStore.S3.Fake.clear_blackhole()
+
     # A suspended or deleted host Workspace admits no sandbox, in its own Group or one it hosts.
     host_row = Repo.get!(Comma.Data.Workspace, host.workspace["id"])
 
@@ -427,11 +435,9 @@ defmodule CommaWeb.CollaborationMiniAppTest do
 
       for group <- [group_id, home_group_id],
           do:
-            refute(
-              CommaWeb.Coding.SandboxAdmission.admitted?(
-                host.workspace["salix_tenant_id"],
-                group
-              )
+            assert(
+              {:error, :restricted} ==
+                CommaWeb.Coding.SandboxAdmission.check(host.workspace["salix_tenant_id"], group)
             )
     end
 

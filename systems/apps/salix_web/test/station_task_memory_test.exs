@@ -89,4 +89,47 @@ defmodule SalixWeb.StationTaskMemoryTest do
   test "returns empty string when group or router memory is absent" do
     assert StationTaskMemory.snapshot("ten-missing", "grp-missing") == ""
   end
+
+  test "strips portrait spans including multiline comments and hides malformed marker tails" do
+    {tenant_id, group_id, agent_id} = setup_router_group("portrait")
+
+    clean = """
+    - Handwritten before.
+
+    <!-- comma:portrait: meta -->
+    - Secret portrait line
+    <!-- /comma:portrait -->
+
+    - Handwritten after.
+    """
+
+    write_memory(agent_id, "/memory/semantic/user.md", clean)
+    snap = StationTaskMemory.snapshot(tenant_id, group_id)
+    assert snap =~ "Handwritten before."
+    assert snap =~ "Handwritten after."
+    refute snap =~ "Secret portrait line"
+
+    for bad <- [
+          "- Prefix.\n\n<!--\ncomma:portrait -->\n- Secret\n<!-- /comma:portrait -->\n- Tail.\n",
+          "- Prefix.\n\n<!-- comma:portrait -->\n- Secret unclosed\n",
+          "- Prefix.\n\n<!-- comma:portrait -->\n<!-- comma:portrait -->\n- Secret nested\n<!-- /comma:portrait -->\n- Between\n<!-- /comma:portrait -->\n",
+          "- Prefix.\n\n<!-- comma:portrait: unfinished\n<!-- comma:portrait -->\n- Secret inner\n<!-- /comma:portrait -->\n- Private outer\n",
+          "- Prefix.\n\n<!-- comma:portrait: unfinished\n<!-- comma:portrait -->\n- Secret inner\n<!-- /comma:portrait -->\n- Private outer\n<!-- /comma:portrait -->\n",
+          "- Prefix.\n\n<!-- /comma:portrait -->\n- After stray\n",
+          "\uFEFF<!-- comma:portrait -->\n- Secret bom\n<!-- /comma:portrait -->\n",
+          "- Prefix.\n\n- <!-- comma:portrait -->\n- Secret bullet\n<!-- /comma:portrait -->\n"
+        ] do
+      write_memory(agent_id, "/memory/semantic/user.md", bad)
+      s = StationTaskMemory.snapshot(tenant_id, group_id)
+
+      if String.contains?(bad, "Prefix."),
+        do: assert(s =~ "Prefix."),
+        else: assert(s == "")
+
+      refute s =~ "Secret"
+      refute s =~ "Between"
+      refute s =~ "Private outer"
+      refute s =~ "After stray"
+    end
+  end
 end

@@ -13,6 +13,7 @@ defmodule SalixIM.GroupTriage.Admin do
 
   alias SalixIM.{GroupDirectory, GroupTriage, ProviderConnects}
   alias SalixIM.GroupTriage.Adapter
+  alias SalixIM.Ports.GroupTriageScope
 
   @providers Adapter.providers()
   @max_new_chats 20
@@ -95,6 +96,8 @@ defmodule SalixIM.GroupTriage.Admin do
            (not request[:enabled] or
               present(Adapter.for(connect["provider"]).bot_identity(connect)) != nil) ||
              {:error, :bot_identity_missing},
+         {:ok, knowledge_project_id} <-
+           resolve_project_for_admin(group["tenant_id"], group["group_id"], request[:enabled]),
          {:ok, source} <-
            GroupTriage.store(connect["provider"]).upsert_source(%{
              tenant_id: group["tenant_id"],
@@ -103,7 +106,8 @@ defmodule SalixIM.GroupTriage.Admin do
              group_id: group["group_id"],
              router_agent_id: group["router_agent_id"],
              enabled: request[:enabled],
-             updated_by: request[:updated_by]
+             updated_by: request[:updated_by],
+             knowledge_project_id: knowledge_project_id
            }) do
       {:ok, %{enabled: source.enabled}}
     end
@@ -119,6 +123,8 @@ defmodule SalixIM.GroupTriage.Admin do
          :ok <- require_router(group, request),
          {:ok, connect} <- connect(group, request),
          {:ok, chats, invalid_ids} <- new_chats(connect, request[:chats]),
+         {:ok, knowledge_project_id} <-
+           resolve_project_for_admin(group["tenant_id"], group["group_id"], true),
          {:ok, _source} <- ensure_source(group, connect, request[:updated_by]) do
       results =
         Enum.map(chats, fn chat ->
@@ -132,7 +138,8 @@ defmodule SalixIM.GroupTriage.Admin do
             connect_id: connect["connect_id"],
             group_id: group["group_id"],
             chat_id: chat.chat_id,
-            chat_name: name || ""
+            chat_name: name || "",
+            knowledge_project_id: knowledge_project_id
           }
           |> add_chat()
           |> then(&{chat.chat_id, name, &1})
@@ -188,14 +195,19 @@ defmodule SalixIM.GroupTriage.Admin do
          {:ok, connect} <- connect(group, request),
          chat_id when is_binary(chat_id) <-
            present(request[:chat_id]) || {:error, :invalid_request},
-         true <- is_boolean(request[:enabled]) || {:error, :invalid_request} do
+         true <- is_boolean(request[:enabled]) || {:error, :invalid_request},
+         {:ok, knowledge_project_id} <-
+           resolve_project_for_admin(group["tenant_id"], group["group_id"], request[:enabled]) do
+      store_opts =
+        if request[:enabled], do: [knowledge_project_id: knowledge_project_id], else: []
+
       case GroupTriage.store(connect["provider"]).set_chat_enabled(
              group["tenant_id"],
              connect["provider"],
              connect["connect_id"],
              chat_id,
              request[:enabled],
-             []
+             store_opts
            ) do
         {:ok, chat} ->
           if chat.group_id == group["group_id"],
@@ -407,6 +419,16 @@ defmodule SalixIM.GroupTriage.Admin do
   end
 
   defp new_chats(_connect, _chats), do: {:error, :invalid_request}
+
+  defp resolve_project_for_admin(_tenant_id, _group_id, false), do: {:ok, nil}
+
+  defp resolve_project_for_admin(tenant_id, group_id, true) do
+    case GroupTriageScope.resolve_project_id(tenant_id, group_id) do
+      {:ok, project_id} -> {:ok, project_id}
+      :none -> {:ok, nil}
+      {:error, :unavailable} -> {:error, :unavailable}
+    end
+  end
 
   defp claimed?({:chat_already_claimed, _owner}), do: true
   defp claimed?(_reason), do: false

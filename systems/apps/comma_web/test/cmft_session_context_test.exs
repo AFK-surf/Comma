@@ -49,6 +49,21 @@ defmodule CommaWeb.CmftSessionContextTest do
     assert workspace["system_instructions"] =~ "Use the configured placement for this workspace"
   end
 
+  test "a standard CFT Swarm's Router and Worker get the team skill in their CMFT index; another Group's do not" do
+    for {attrs, listed?} <- [{%{"billing_owner" => %{"surface" => "bridge"}}, true}, {%{}, false}],
+        role <- ["router", "worker"] do
+      tenant_id = SalixAgent.TestSupport.new_tenant_id()
+      group_id = SalixStore.Ids.new_group_id(tenant_id)
+      SalixAgent.TestSupport.create_control_group!(group_id, attrs)
+
+      %{"agent_id" => agent_id} =
+        SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{role: role})
+
+      bundle = CommaWeb.CmftContextBundle.build(agent_id, role, %{}, :station)
+      assert bundle["system_instructions"] =~ "- team-proactive: " == listed?
+    end
+  end
+
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 

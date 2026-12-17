@@ -276,9 +276,10 @@ fn drive_toolbar(
   sync_open : signals::Signal[Bool],
   sync_picker_open : signals::Signal[Bool],
   sync_history_open : signals::Signal[Bool],
-) -> Unit {
+) -> view::View {
   let m = f.model
   let add_open = signals::signal(false)
+  let transfer_btn : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = content_header(parent, fn(h : view::View) {
     let _ = h.lies_along(view::Live::Is(view::Lies::Between)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl - comma_tokens::space_xs, 0.0)))
     let _ = h.box(fn(lead : view::View) -> Unit {
@@ -288,7 +289,8 @@ fn drive_toolbar(
     let _ = h.box(fn(tail : view::View) -> Unit {
       let _ = tail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
       // (`transfersOpen ? setTransfersOpen(false) : openTransfers()`)
-      let _ = drive_button(tail, msg("drive_toolbar_transfer"), false, lead="ArrowTopBottomIcon", fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleTransfers)) })
+      let tr = drive_button(tail, msg("drive_toolbar_transfer"), false, lead="ArrowTopBottomIcon", fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleTransfers)) })
+      transfer_btn.v = Some(tr)
       let add = drive_button(tail, msg("drive_toolbar_add_files"), true, trail="ChevronDownSmallIcon", fn() { if writable() { comma_ui::cause(fn() { add_open.set(!signals::untracked(fn() { add_open.get() })) }) } }, disabled=fn() { !writable() })
       comma_ui::menu_node(f.layer, add, add_open, fn() {
         [
@@ -298,6 +300,10 @@ fn drive_toolbar(
       }, label=msg("drive_toolbar_add_files"), width=comma_ui::tw(52.0), side=view::Side::Bottom)
     })
   })
+  match transfer_btn.v {
+    Some(tr) => tr
+    None => parent
+  }
 }
 
 
@@ -310,16 +316,6 @@ pub fn drive_filter_label(k : comma_app_state::DriveFilter) -> String {
     comma_app_state::DriveFilter::FilterImages => msg("drive_filter_images")
     comma_app_state::DriveFilter::FilterCode => msg("drive_filter_code")
     comma_app_state::DriveFilter::FilterFolders => msg("drive_filter_folders")
-  }
-}
-
-fn drive_filter_icon(k : comma_app_state::DriveFilter) -> String {
-  match k {
-    comma_app_state::DriveFilter::FilterAll => "LayoutGridIcon"
-    comma_app_state::DriveFilter::FilterDocuments => "FileTextIcon"
-    comma_app_state::DriveFilter::FilterImages => "ImageIcon"
-    comma_app_state::DriveFilter::FilterCode => "CodeIcon"
-    comma_app_state::DriveFilter::FilterFolders => "Folder1Icon"
   }
 }
 
@@ -1713,7 +1709,7 @@ pub fn drive_document_height(m : comma_app_state::AppModel) -> Double {
 /// player (over `layer`; a chip without one), an Office file read natively, or for a PDF the host's web view slot
 /// (this client draws none; the host mounts its web view in the slot's place), `fill_height` tall where given.
 pub fn file_preview_body(parent : view::View, fl : comma_app_state::DriveFile, model? : comma_app_state::AppModel, layer? : comma_ui::Layer, fill_height? : () -> Double, fill~ : Bool = false) -> Unit {
-  let m = match model { Some(x) => x; None => comma_app_state::AppModel::new(tasks=[], threads=[]) }
+  let m = match model { Some(x) => x; None => detached_model() }
   match preview_of(fl) {
     comma_app_state::PreviewAs::AsMarkdown => {
       let _ = ui::words_picked(parent)
@@ -2084,20 +2080,109 @@ pub fn drive_media_act(m : comma_app_state::AppModel, fl : comma_app_state::Driv
   }
 }
 
-// (a picture's or a video's secondary press in a preview: Add to Context, Copy image (a picture's), Save)
-fn media_menu(anchor : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, picture : Option[Bytes]) -> Unit {
+// (a picture's or a video's secondary press in a preview: Add to Context, Copy image (a picture's), Save; a video's
+// Copy Current Frame through `video`)
+fn media_menu(anchor : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, picture : Option[Bytes], video? : player::Media) -> Unit {
   let cm = comma_ui::ContextMenu::new()
   let _ = comma_ui::context_menu_on(anchor, cm)
   let image = picture is Some(_)
+  let copy_frame = match video {
+    Some(v) => Some(video_frame_copier(anchor, m, fl, v))
+    None => None
+  }
   comma_ui::context_menu_node(layer, anchor, cm, fn() {
     // (a video's: Copy (the whole file, where the host puts files on the clipboard: `canCopyFile`) and Copy Current
-    // Frame (off until a frame of it can be read))
+    // Frame, the frame where it is as the menu opens, of the picture shown then (`captureVideoFrame`): only while a frame
+    // of it is shown (ready, its size known, not seeking) and the host puts pictures on the clipboard)
     if image {
       comma_ui::media_menu_entries(fn(id : String) { drive_media_act(m, fl, picture, id) }, add_to_context=msg("image_context_add"), copy=msg("drive_preview_copy_image"), save=msg("image_context_save"))
     } else {
-      comma_ui::media_menu_entries(fn(id : String) { drive_media_act(m, fl, picture, id) }, can_copy=hostapi::host().clipboard_files_supported(), can_copy_frame=false, add_to_context=msg("image_context_add"), copy=msg("common_copy"), copy_frame=msg("video_context_copy_frame"), save=msg("video_context_save"))
+      let (at, shown) = match video {
+        Some(v) =>
+          signals::untracked(fn() {
+            let st = v.status()
+            let seeking = v.scrubbing() is Some(_)
+            let ready = st.state == 1 && st.width > 0.0 && st.height > 0.0 && !seeking
+            let n = if ready { v.native() } else { None }
+            (st.position, n)
+          })
+        None => (0.0, None)
+      }
+      let can_copy_frame = shown is Some(_) && hostapi::host().clipboard_set_image_then is Some(_)
+      comma_ui::media_menu_entries(fn(id : String) {
+        match (id, copy_frame, shown) {
+          ("copy-frame", Some(f), Some(n)) => f(n, at)
+          _ => drive_media_act(m, fl, picture, id)
+        }
+      }, can_copy=hostapi::host().clipboard_files_supported(), can_copy_frame~, add_to_context=msg("image_context_add"), copy=msg("common_copy"), copy_frame=msg("video_context_copy_frame"), save=msg("video_context_save"))
     }
   }, label=msg(if image { "image_context_menu" } else { "video_context_menu" }))
+}
+
+// (Copy Current Frame of `media` shown in `owner` (useMediaContextMenu `copy-frame`): the frame at `ms` of its native
+// view `n` grabbed as a PNG, put on the clipboard, said as the system answers: copied, or it failed (none grabbed, the
+// view gone or made again meanwhile). One at a time: asked again, the one going is given up, its answer never read and
+// its clipboard's answer never said; given up too as `owner` goes, so a frame late from a file let go of reaches no
+// clipboard and says nothing)
+fn video_frame_copier(owner : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, media : player::Media) -> (ui::NativeView, Double) -> Unit {
+  let going : signals::Ref[Option[ui::NativeView]] = signals::ref_new(None)
+  let asks = signals::signal(0)
+  let alive = signals::ref_new(true)
+  let gen = signals::ref_new(0)
+  let say = fn(ok : Bool) {
+    if ok {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("video_context_copied"), msg("drive_preview_copied_description", args=[("name", fl.name)]), comma_app_state::NoticeTone::NoticeDone)))
+    } else {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("video_context_copy_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    }
+  }
+  let give_up = fn() {
+    match going.v {
+      Some(n) => n.give_up_grab()
+      None => ()
+    }
+    going.v = None
+    gen.v = gen.v + 1
+  }
+  let _ = owner.owns(fn() {
+    alive.v = false
+    give_up()
+  })
+  owner.reacts(fn() { (asks.get(), match media.native() { Some(n) => (n.id(), n.grabs_told()); None => (0, 0) }) }, fn(x : (Int, (Int, Int))) {
+    match going.v {
+      // (its view gone or made again: given up, said failed)
+      Some(n) if n.id() != x.1.0 => {
+        give_up()
+        say(false)
+      }
+      Some(n) =>
+        match n.grabbed() {
+          // (none grabbed: empty, which the clipboard refuses)
+          Some(png) => {
+            going.v = None
+            let mine = gen.v
+            ui::clipboard_set_image_then(png, fn(ok : Bool) {
+              if alive.v && mine == gen.v {
+                say(ok)
+              }
+            })
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }, at_start=false)
+  fn(n : ui::NativeView, ms : Double) {
+    give_up()
+    match media.native() {
+      Some(now) if now.id() == n.id() => {
+        n.grab_frame(ms)
+        going.v = Some(n)
+        asks.set(asks.untracked() + 1)
+      }
+      _ => say(false)
+    }
+  }
 }
 
 // (a media type for the player by the name's extension (driveStore.ts `mediaTypeByExtension`))
@@ -2128,7 +2213,7 @@ fn media_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
         media.open(bytes_track(fl.name, media_mime(fl.name), b, audio), play=false)
         let _ = comma_ui::media_player_node(slot, l, media, kind=if audio { comma_ui::MediaKind::Audio } else { comma_ui::MediaKind::Video }, label=fl.name, pip=signals::signal(false))
         if !audio {
-          media_menu(slot, l, m, fl, None)
+          media_menu(slot, l, m, fl, None, video=media)
         }
       }
       (2, Some(Err(why)), _) => read_failed_node(slot, m, fl, why)
@@ -2980,10 +3065,11 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
         sync_open.set(false)
       }
     })
+    let transfer_btn : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let _ = page.box(fn(main : view::View) -> Unit {
       let _ = main.fill()
       // (System Files take no file from Add files (the space is not writable: drive/index.ts SYSTEM_SPACE_ROW))
-      drive_toolbar(main, f, fn() { writable() && !system.get() }, sync_open, sync_picker_open, sync_history_open)
+      transfer_btn.v = Some(drive_toolbar(main, f, fn() { writable() && !system.get() }, sync_open, sync_picker_open, sync_history_open))
       // (this computer's data held this launch: why its local sync is off, over the list; the files in the cloud stay)
       local_hold_notice(main, m, drive=true, inset=(comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, 0.0))
       let _ = main.box(fn(body : view::View) -> Unit {
@@ -3035,19 +3121,12 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
       resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
       tip=(f.layer, fn() { msg("shell_sidebar_drag_to_resize") }),
     )
-    // (DriveTransferPanel: `fixed right-3xl bottom-3xl z-[9]`, floating over the window in the root's layer (never faded
-    // with the page as it comes in), stepping left of the preview and the Chat Sidebar where open
-    // (`--comma-toast-obstruction-right`); the window's own inset at its edge kept. Low in the layer: under the floating
-    // Router (router-floating.css: its layer `z-index: 30`), so the Router's 44px launcher in the same corner stays in
-    // sight and takes its press over the panel, and under every menu and dialog; there while Drive is the page shown.)
+    // (DriveTransferPanel: anchored below the Transfer button, right-aligned (`bottom end`), floating in the root's low
+    // layer so it stays under every menu, dialog and the floating Router while remaining non-modal; shown while Drive is
+    // the active route.)
     let corner = f.layer.low_holder(page, fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) })
-    let _ = corner.points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::End))
-    .padding(view::Live::By(fn() {
-      // (left of a System File's preview, and of the Chat Sidebar where it is open: a Drive file's tab in it)
-      let side = (if preview_open() { m.clamped_sidebar_width() } else { 0.0 }) + (if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap } else { 0.0 })
-      (0.0, 0.0, comma_tokens::space_3xl + comma_tokens::space_xs + side, comma_tokens::space_3xl + comma_tokens::space_xs)
-    }))
-    transfers_panel(corner, m)
+    let _ = corner.points(view::Live::Is(false))
+    transfers_panel(corner, m, anchor?=transfer_btn.v)
   })
   // (DriveDeleteDialog: the files named, Delete in the destructive tone; the host deletes them)
   comma_ui::dialog_node(f.layer, delete_open, fn() {
@@ -3318,10 +3397,16 @@ fn transfer_row(parent : view::View, m : comma_app_state::AppModel, t : comma_ap
 /// it opens) and Close, then the tab's rows, the list as tall as the taller tab and no taller than the panel leaves it
 /// (`panelMaxHeightPx`), scrolling past that. It comes in over `panel-enter` (from 8px lower, faded) and leaves over
 /// `panel-exit` before it is let go.
-pub fn transfers_panel(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+pub fn transfers_panel(parent : view::View, m : comma_app_state::AppModel, anchor? : view::View) -> Unit {
   let open = fn() { m.ui.transfers_open.get() }
   parent.show(open, leave=comma_tokens::ms_panel_exit, fn(p : view::View) -> Unit {
     let e = comma_ui::opening(p, open, comma_tokens::ms_panel_enter, comma_tokens::ms_panel_exit, in_ease=comma_tokens::ease_smooth_out, out_ease=comma_tokens::ease_smooth_out)
+    match anchor {
+      Some(a) => {
+        let _ = p.beside(a.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
+      }
+      None => ()
+    }
     // (the tab under way as it opens: uploads, unless only downloads are there)
     let first = signals::untracked(fn() { m.ui.transfers.get() })
     let mut ups = 0
@@ -3345,7 +3430,7 @@ pub fn transfers_panel(parent : view::View, m : comma_app_state::AppModel) -> Un
     .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("drive_transfers_title")))))
     // (its ground before its words, so the list under it never shows through them: `ground_share`, `words_share`)
     .alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
-    .offset(view::Live::By(fn() { (0.0, comma_tokens::space_md * (1.0 - e.shown(p))) }))
+    .offset(view::Live::By(fn() { (0.0, -comma_tokens::space_md * (1.0 - e.shown(p))) }))
     let words_seen = fn() { comma_ui::words_share(e.shown(p)) }
     comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
     let _ = p.box(fn(h : view::View) -> Unit {

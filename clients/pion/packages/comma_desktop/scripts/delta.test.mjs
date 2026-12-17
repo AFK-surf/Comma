@@ -10,6 +10,7 @@ import { deflateRawSync, gzipSync } from "node:zlib";
 import {
   apply,
   checkPath,
+  compilerFailure,
   extractInstalled,
   lastMaker,
   makeTreeDelta,
@@ -22,6 +23,30 @@ import { feedText, makeFeed } from "./gen-update-feed.mjs";
 import { baseArchiveName, buildPlatformDeltas, collectBaseCodes, deltaFileName } from "./make-release-deltas.mjs";
 
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
+
+const warning = "delta-fast.c:81:76: warning: 'strerror' is deprecated";
+
+test("compiler failure with only a warning reports the exit status", () => {
+  assert.equal(compilerFailure({ status: 1, stderr: warning }), "cc status=1");
+});
+
+test("compiler failure reports the diagnostic after a warning", () => {
+  for (const line of ["a.c:3:1: error: missing token", "LINK : fatal error LNK1104: file not found"]) {
+    assert.equal(compilerFailure({ status: 2, stderr: `${warning}\r\n${line}\r\n` }), `cc status=2: ${line}`);
+  }
+});
+
+test("compiler terminated by signal reports the signal", () => {
+  assert.equal(compilerFailure({ status: null, signal: "SIGTERM", stderr: warning }), "cc signal=SIGTERM status=null");
+});
+
+test("compiler spawn error takes precedence over diagnostics", () => {
+  assert.equal(compilerFailure({ status: null, error: new Error("spawn ENOENT"), stderr: "error: other" }), "spawn ENOENT");
+});
+
+test("a warning does not fail a successful compile", () => {
+  assert.equal(compilerFailure({ status: 0, stderr: warning }), null);
+});
 
 // Minimal deterministic ZIP builder (supports method 0 stored or method 8 deflate, Unix modes).
 function makeZip(entries) {

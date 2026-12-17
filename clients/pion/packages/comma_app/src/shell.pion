@@ -295,7 +295,7 @@ pub fn workspace_label(w : comma_app_state::WorkspaceRef) -> String {
 fn settings_keys(m : comma_app_state::AppModel) -> String {
   let b = comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), comma_app_state::Shortcut::GoSettings)
   let caps = comma_app_state::binding_caps(b, m.platform)
-  let sep = match b { comma_app_state::Binding::Sequence(_, _) => " "; _ => "" }
+  let sep = match b { comma_app_state::Binding::Sequence(_, _, _) => " "; _ => "" }
   let mut out = ""
   for i, c in caps {
     out = if i == 0 { c } else { out + sep + c }
@@ -856,21 +856,6 @@ fn rail_drag(r : view::View, m : comma_app_state::AppModel, count : Int, draggin
     .alpha(view::Live::By(fn() { match dragging.get() { Some((f, t)) => if f != t { 1.0 } else { 0.0 }; None => 0.0 } }))
     .ground(view::Live::By(fn() { comma_ui::colors().fg_brand_primary }))
   })
-}
-
-///|
-/// The recent tasks' rows (the newest first; a task no longer known left out), or one row saying there is none yet.
-pub fn recent_items(m : comma_app_state::AppModel) -> Array[comma_ui::MenuRow] {
-  let rows : Array[comma_ui::MenuRow] = []
-  for t in m.recent_tasks() {
-    let id = t.id
-    rows.push(comma_ui::menu_item(t.title, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id)))) }, icon=status_of(t.state).glyph()))
-  }
-  if rows.length() == 0 {
-    // (none opened yet: the tasks page)
-    rows.push(comma_ui::menu_item(msg("tasks_all"), fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(comma_app_state::Nav::Tasks, view=signals::untracked(fn() { m.tasks_view.get() })))) }, icon=ic("ListChecksIcon")))
-  }
-  rows
 }
 
 ///|

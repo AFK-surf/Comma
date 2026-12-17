@@ -143,25 +143,6 @@ test "proactivity_preview: constants, safe_file_name, URL & partition isolation,
   debug_assert(!is_openable_source_url("https://user:pass@example.com/a"), "blocks credentials in URL")
   debug_assert(!is_openable_source_url("javascript:alert(1)"), "blocks javascript scheme")
 
-  debug_assert(validate_preview_partition(preview_partition(1)) is Ok(_), "memory partition ok")
-  debug_assert(validate_preview_partition("persist:bad") is Err(_), "rejects persist partition")
-
-  let allowed = ["https://app.comma.test", "assets://."]
-  debug_assert(is_preview_request_allowed(HTML_PREVIEW_RUNTIME_URL, allowed), "allows runtime URL")
-  debug_assert(is_preview_request_allowed("data:image/png;base64,AA==", allowed), "allows data URL")
-  debug_assert(is_preview_request_allowed("blob:null/abc", allowed), "allows blob URL")
-  debug_assert(is_preview_request_allowed("assets://./index.html", allowed), "allows packaged assets")
-  debug_assert(is_preview_request_allowed("https://app.comma.test/chunk.js", allowed), "allows listed origin")
-  debug_assert(!is_preview_request_allowed("https://evil.example.com/x.js", allowed), "blocks external origin")
-  debug_assert(
-    !is_preview_subframe_request_allowed("https://app.comma.test/api", "comma-preview://runtime/index.html", [], allowed),
-    "blocks app origin from inside comma-preview iframe",
-  )
-  debug_assert(
-    is_preview_subframe_request_allowed("blob:comma-preview/1", "comma-preview://runtime/index.html", [], allowed),
-    "allows blob inside comma-preview iframe",
-  )
-
   // Atomic write: written, expired (unlink), disk_full (ENOSPC + unlink), write_failed
   let ops : Array[String] = []
   let make_fs = fn(fail_stage : String, err_code : String) -> AtomicFs {

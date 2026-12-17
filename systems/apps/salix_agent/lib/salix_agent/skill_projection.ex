@@ -38,7 +38,8 @@ defmodule SalixAgent.SkillProjection do
   @doc "Build the session-visible skill projection."
   @spec materialize(ctx()) :: {:ok, projection()} | {:error, term()}
   def materialize(ctx) when is_map(ctx) do
-    with {:ok, ctx} <- AgentRuntimeConfig.complete_context(ctx), do: materialize_completed(ctx)
+    with {:ok, ctx} <- AgentRuntimeConfig.complete_context(ctx),
+         do: ctx |> with_swarm_scope() |> materialize_completed()
   end
 
   defp materialize_completed(ctx) do
@@ -77,19 +78,23 @@ defmodule SalixAgent.SkillProjection do
           {:cached, projection()} | {:states, [SkillStore.State.t()]},
           ctx()
         ) :: {:ok, projection()} | {:error, term()}
-  def finish_materialization({:cached, _projection}, ctx) when is_map(ctx) do
+  def finish_materialization(prepared, ctx) when is_map(ctx) do
+    finish_scoped(prepared, with_swarm_scope(ctx))
+  end
+
+  defp finish_scoped({:cached, _projection}, ctx) do
     case lookup_cache(ctx) do
       {:ok, current} ->
         {:ok, current}
 
       :miss ->
         with {:ok, states} <- ctx |> SkillStore.projection_scopes() |> read_scopes() do
-          finish_materialization({:states, states}, ctx)
+          finish_scoped({:states, states}, ctx)
         end
     end
   end
 
-  def finish_materialization({:states, states}, ctx) when is_list(states) and is_map(ctx) do
+  defp finish_scoped({:states, states}, ctx) when is_list(states) do
     with {:ok, projection} <- build_projection(states, ctx) do
       store_cache(ctx, projection)
       {:ok, projection}
@@ -108,6 +113,8 @@ defmodule SalixAgent.SkillProjection do
   @spec revision(ctx()) :: {:ok, String.t()} | {:error, term()}
   def revision(ctx) do
     with {:ok, ctx} <- AgentRuntimeConfig.complete_context(ctx) do
+      ctx = with_swarm_scope(ctx)
+
       case cached_revision(ctx) do
         {:ok, revision} ->
           {:ok, revision}
@@ -386,7 +393,50 @@ defmodule SalixAgent.SkillProjection do
   @spec skill_path(String.t(), String.t()) :: String.t()
   def skill_path(skill_id, rel_path), do: @runtime_prefix <> "/" <> skill_id <> "/" <> rel_path
 
+  @doc """
+  Whether the Agents of the context's Group are a `"standard"` CFT Swarm's
+  (`standard_cft_swarm_group?/1`): only they see a
+  built-in skill with `audience: standard_cft_swarm`. A context that already
+  carries `:standard_cft_swarm` (the round's Group read) is not read again.
+  """
+  @spec standard_cft_swarm?(ctx()) :: boolean()
+  def standard_cft_swarm?(ctx) do
+    case Map.get(ctx, :standard_cft_swarm) do
+      flag when is_boolean(flag) ->
+        flag
+
+      _ ->
+        with {:ok, tenant_id} <- required(ctx, :tenant_id),
+             {:ok, group_id} <- required(ctx, :group_id),
+             {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id) do
+          standard_cft_swarm_group?(group)
+        else
+          _ -> false
+        end
+    end
+  end
+
+  @doc """
+  Whether `group` is a `"standard"` CFT Swarm's own Group
+  (`SalixAgent.Tools.CrossSwarmAsk.standard_swarm?/1`) and not a Collaborative
+  Task's Group (`purpose: "collaboration"`), which an org may also pay for.
+  """
+  @spec standard_cft_swarm_group?(term()) :: boolean()
+  def standard_cft_swarm_group?(%{} = group) do
+    group["purpose"] != "collaboration" and
+      SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group)
+  end
+
+  def standard_cft_swarm_group?(_group), do: false
+
   # ---- internal ----
+
+  defp with_swarm_scope(ctx), do: Map.put(ctx, :standard_cft_swarm, standard_cft_swarm?(ctx))
+
+  defp audience_visible?(ctx, %{"audience" => "standard_cft_swarm"}),
+    do: Map.get(ctx, :standard_cft_swarm) == true
+
+  defp audience_visible?(_ctx, _skill), do: true
 
   defp read_scopes(scopes) do
     observability_context = SystemsObservability.Context.capture()
@@ -438,6 +488,7 @@ defmodule SalixAgent.SkillProjection do
         state.skills
         |> Map.values()
         |> Enum.filter(&SalixAgent.PluginPolicy.visible_skill?(ctx, &1["skill_id"]))
+        |> Enum.filter(&(not builtin? or audience_visible?(ctx, &1)))
         |> Enum.sort_by(& &1["skill_id"])
         |> Enum.reduce({skills, ids, names}, fn skill, {skills, ids, names} ->
           skill =
@@ -480,7 +531,9 @@ defmodule SalixAgent.SkillProjection do
       end)
 
     %{
-      revision: projection_revision(Enum.map(states, &elem(&1, 0))),
+      revision:
+        projection_revision(Enum.map(states, &elem(&1, 0))) <>
+          if(Map.get(ctx, :standard_cft_swarm) == true, do: "|standard_cft_swarm", else: ""),
       skills: skills,
       paths: paths
     }
@@ -605,7 +658,7 @@ defmodule SalixAgent.SkillProjection do
   # A cache key holds the revision it was stored under, so a fresh row
   # answers the revision without copying the projection out of ETS.
   defp cached_revision(ctx) do
-    with {:ok, {_tenant, _group, _agent, revision, _plugins, _builtin} = key} <-
+    with {:ok, {_tenant, _group, _agent, revision, _plugins, _builtin, _swarm} = key} <-
            requested_cache_key(ctx),
          inserted_at when is_integer(inserted_at) <-
            SystemsRuntime.ETS.lookup_element(cache_table(), key, 3, nil),
@@ -656,7 +709,7 @@ defmodule SalixAgent.SkillProjection do
         {:ok, builtin} ->
           {:ok,
            {tenant_id, group_id, agent_id, revision, plugin_projection_revision(ctx),
-            builtin.revision}}
+            builtin.revision, standard_cft_swarm?(ctx)}}
 
         _ ->
           :miss

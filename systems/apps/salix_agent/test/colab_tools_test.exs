@@ -1,6 +1,15 @@
 defmodule SalixAgent.Colab.ToolsTestPluginStoreFast do
   def plugin_enabled?(_tenant_id, _group_id, "google-colab"), do: true
   def plugin_enabled?(_tenant_id, _group_id, _plugin_id), do: false
+
+  def runtime_projection(_attrs) do
+    {:ok,
+     %{
+       "revision" => "colab-test-fast",
+       "enabled_plugin_ids" => ["google-colab"],
+       "plugins" => []
+     }}
+  end
 end
 
 defmodule SalixAgent.Colab.ToolsTestPluginStoreDisabled do
@@ -254,6 +263,64 @@ defmodule SalixAgent.Colab.ToolsTest do
     other_ctx = %{tenant_id: tenant, group_id: group, agent_id: agent, session_id: "sess-other"}
     disc_other = ToolDisclosure.materialize_static("worker", :internal, other_ctx)
     refute Enum.any?(disc_other["tools"], &String.starts_with?(&1["name"], "colab."))
+  end
+
+  test "ExternalToolCall.runtime_session_config preserves per-session Colab lease tools when account is retired",
+       %{tenant: tenant, group: group, user_id: user_id} do
+    SalixAgent.ExternalToolConfigCache.clear()
+    SalixAgent.TestSupport.create_control_group!(group)
+
+    worker =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "role" => "worker",
+        "name" => "Colab Lease Worker"
+      })
+
+    agent_id = worker["agent_id"]
+    session_a = "sess-colab-holder"
+    session_b = "sess-colab-other"
+
+    acc = connect_colab!(tenant, group, user_id, sub: "sub-ext-lease-1")
+
+    {:ok, scope_a} =
+      Leases.owner_scope(%{
+        tenant_id: tenant,
+        group_id: group,
+        agent_id: agent_id,
+        session_id: session_a
+      })
+
+    spec = %{variant: "GPU", accelerator: "G4", high_mem: false}
+    {:ok, lease, _} = Leases.insert_assigning(tenant, group, scope_a, nil, acc.binding_id, spec)
+    {:ok, _} = Leases.promote_active(lease.vm_id, 1, "m-s-ext-1", "https://abc.prod.colab.dev")
+
+    {:ok, _} =
+      Repo.query("UPDATE colab_accounts SET state = 'retired' WHERE binding_id = $1", [
+        acc.binding_id
+      ])
+
+    colab_tools_for = fn session_id ->
+      assert {:ok, cfg} =
+               SalixAgent.ExternalToolCall.runtime_session_config(agent_id, "worker", %{
+                 session_id: session_id
+               })
+
+      cfg.tool_disclosure["tools"]
+      |> List.wrap()
+      |> Enum.map(& &1["name"])
+      |> Enum.filter(&String.starts_with?(&1, "colab."))
+      |> Enum.sort()
+    end
+
+    # Warm cache with Session B (no lease) first -> Session B sees no colab.* tools,
+    # and Session A (lease holder) STILL sees colab.status and colab.stop on warm hit.
+    assert colab_tools_for.(session_b) == []
+    assert colab_tools_for.(session_a) == ["colab.status", "colab.stop"]
+
+    # Reverse warming order: warm with Session A first -> Session B STILL sees no colab.* tools.
+    SalixAgent.ExternalToolConfigCache.clear()
+    assert colab_tools_for.(session_a) == ["colab.status", "colab.stop"]
+    assert colab_tools_for.(session_b) == []
   end
 
   test "cross-scope isolation (session vs task) and CapabilityRequests.complete_plugin_install_strict/3",

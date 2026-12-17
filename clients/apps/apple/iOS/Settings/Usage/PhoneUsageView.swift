@@ -27,7 +27,7 @@ struct PhoneUsageView: View {
             VStack(alignment: .leading, spacing: GroupedSurface.groupSpacing) {
                 if model.unlimited { Text("Unlimited").font(.largeTitle.weight(.semibold)) }
                 else {
-                    Text(model.credits, format: .number).font(.largeTitle.weight(.semibold)).monospacedDigit()
+                    Text(verbatim: formatDisplayCredits(model.credits)).font(.largeTitle.weight(.semibold)).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.5)
                 }
                 if !model.unlimited, model.credits == 0 {
@@ -75,7 +75,7 @@ struct PhoneUsageView: View {
                         SettingsRow(Text(label), value: Text(date, style: .date))
                     }
                     if let other = usage.int("otherCredits"), other > 0 {
-                        SettingsRow(Text("Other credits"), value: Text(other, format: .number))
+                        SettingsRow(Text("Other credits"), value: Text(verbatim: formatDisplayCredits(Int64(other))))
                     }
                 }
             }
@@ -84,7 +84,7 @@ struct PhoneUsageView: View {
                 SettingsSection(Text("Credit balances")) {
                     ForEach(Array(model.grants.enumerated()), id: \.offset) { _, grant in
                         VStack(alignment: .leading, spacing: 4) {
-                            SettingsRow(grantTitle(grant.string("source_type")), value: Text(grant.int64("remaining_credits") ?? 0, format: .number))
+                            SettingsRow(grantTitle(grant.string("source_type")), value: Text(verbatim: formatDisplayCredits(grant.int64("remaining_credits") ?? 0)))
                             if let expiry = PhoneUsageModel.date(grant.string("expires_at")) {
                                 Text("Expires \(expiry.formatted(date: .abbreviated, time: .omitted))")
                                     .font(.footnote).foregroundStyle(CommaTheme.textTertiary)
@@ -165,7 +165,7 @@ struct PhoneUsageView: View {
     }
 
     private func planCredits(_ plan: NSDictionary) -> Text {
-        let credits = (plan.int64("grant_credits") ?? 0).formatted(.number.notation(.compactName))
+        let credits = formatDisplayCredits(plan.int64("grant_credits") ?? 0)
         guard plan.string("mode") == "subscription" else { return Text("\(credits) credits") }
         return Text("\(credits) credits / month")
     }
@@ -200,4 +200,22 @@ struct PhoneUsageView: View {
         default: Text("Credits")
         }
     }
+}
+
+/// Raw micro-credits as the display credits a person reads (`formatDisplayCredits` in `@comma/core/billing-display`):
+/// stored and API amounts stay raw (US$1 = 1,000,000), a person reads US$1 = 1,000. Nothing or less is "0", above
+/// nothing but under one display credit "<1", else the whole display credits rounded down, grouped in full ("80,000",
+/// never "80K"), every three digits with the locale's separator, four-digit amounts too (as `useGrouping: "always"`).
+/// Add raw amounts before converting a total.
+func formatDisplayCredits(_ raw: Int64, locale: Locale = .current) -> String {
+    if raw <= 0 { return "0" }
+    if raw < 1_000 { return "<1" }
+    let digits = String(raw / 1_000)
+    let separator = locale.groupingSeparator ?? ","
+    var shown = ""
+    for (index, digit) in digits.enumerated() {
+        if index > 0, (digits.count - index) % 3 == 0 { shown += separator }
+        shown.append(digit)
+    }
+    return shown
 }

@@ -22,10 +22,21 @@ defmodule SalixIM.Ports.AgentDelivery do
   @callback notify_conversation(String.t(), map()) :: :ok | {:error, term()}
   @callback conversation_progress(String.t(), String.t(), String.t()) ::
               {:ok, map() | nil} | {:error, term()}
+  @callback external_shell_input_committed?(String.t(), String.t(), String.t()) ::
+              {:ok, boolean()} | {:error, term()}
   @optional_callbacks consult_memory: 5,
                       notify_conversation: 2,
                       conversation_progress: 3,
+                      external_shell_input_committed?: 3,
                       prepare_conversation_input: 1
+
+  def external_shell_input_committed?(a, s, src) do
+    {m, f} = {impl(), :external_shell_input_committed?}
+
+    if SystemsRuntime.Proc.ensure_loaded?(m) and function_exported?(m, f, 3),
+      do: m.external_shell_input_committed?(a, s, src),
+      else: {:error, :agent_delivery_not_configured}
+  end
 
   def conversation_progress(agent_id, session_id, participant_id) do
     module = impl()

@@ -1,0 +1,76 @@
+// The client control's global settings reach the desktop's own file (`desktop-prefs.json`, DeskHost) through the shell's
+// followers, as Settings › General's do, not the model alone: the Notch's width, the menu bar's icon, AirDrop's name and
+// visibility, keep-awake and the Notch, read back as Comma starts again on the same data directory.
+
+import "comma_app"
+import "comma_host"
+import "comma_protocol"
+import "json"
+import "ui"
+import "view"
+
+test "client control r2: a global settings update kept in the desktop's file as Comma starts again" {
+  let files : Map[String, String] = Map::new()
+  let b = signed_in_bridge()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let desk_worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { disk(files, cmd, emit) })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let prefs = desk_prefs_of(files.get(MB_DIR + "/desktop-prefs.json").unwrap_or(""))
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini, prefs~)
+    let desk = DeskHost::new(b, desk_worker, MB_DIR, script_book([], []), prefs~)
+    sh.attach(desk~)
+    sh.follow(root)
+  })
+  t.frame(ms=16.0)
+  let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
+  let written : ui::EventQueue[(Int, Bool)] = ui::EventQueue::new()
+  let replies : Array[(Int, Int)] = []
+  let _ = install_client_control(b, q, written, fn(id, status, _body, _then) { replies.push((id, status)) })
+  q.emit(ClientControlCall::{ id: 1, module_id: "global-settings", api: "update", input: "{\"notchSideWidth\":200,\"showInMenuBar\":false,\"showInAirDrop\":false,\"airDropName\":\"Office Mac\",\"keepAwakeWhenLidClosed\":true,\"showInNotch\":true}", deadline: ui::clock_now().to_int64() + 28000L, canceled: AtomicInt::new(0) })
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(replies.length() == 1 && replies[0].1 == 200, "answered")
+  let kept = desk_prefs_of(files.get(MB_DIR + "/desktop-prefs.json").unwrap_or(""))
+  debug_assert(kept.notch_side_width == 200 && !kept.in_menu_bar && !kept.show_in_airdrop && kept.airdrop_name == "Office Mac" && kept.keep_awake_when_lid_closed && kept.show_in_notch, "in the desktop's file: " + files.get(MB_DIR + "/desktop-prefs.json").unwrap_or("-"))
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  desk_worker.close()
+  t.dispose()
+  let _ = json::Json::null()
+}
+
+test "client control r3: the Notch's width alone kept in the desktop's file, nothing else asked of the host again" {
+  let files : Map[String, String] = Map::new()
+  let b = signed_in_bridge()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let asked : Array[String] = []
+  let desk_worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) {
+    asked.push(match cmd { DeskCmd::Save(path, _) => "save:" + path; DeskCmd::Load(_) => "load"; _ => "other" })
+    disk(files, cmd, emit)
+  })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let prefs = desk_prefs_of(files.get(MB_DIR + "/desktop-prefs.json").unwrap_or(""))
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini, prefs~)
+    let desk = DeskHost::new(b, desk_worker, MB_DIR, script_book([], []), prefs~)
+    sh.attach(desk~)
+    sh.follow(root)
+  })
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  asked.clear()
+  let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
+  let written : ui::EventQueue[(Int, Bool)] = ui::EventQueue::new()
+  let _ = install_client_control(b, q, written, fn(_id, _status, _body, _then) { () })
+  q.emit(ClientControlCall::{ id: 1, module_id: "global-settings", api: "update", input: "{\"notchSideWidth\":90}", deadline: ui::clock_now().to_int64() + 28000L, canceled: AtomicInt::new(0) })
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(asked.join(",") == "save:" + MB_DIR + "/desktop-prefs.json" && desk_prefs_of(files.get(MB_DIR + "/desktop-prefs.json").unwrap_or("")).notch_side_width == 90, "the width saved, nothing else asked: " + asked.join(","))
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  desk_worker.close()
+  t.dispose()
+}

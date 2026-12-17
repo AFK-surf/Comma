@@ -2,6 +2,71 @@
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "json"
+
+fn lc_json(text : String) -> json::Json {
+  match json::parse(text) { Ok(j) => j; Err(_) => panic("invalid live control JSON") }
+}
+
+fn lc_fixture(world : World) -> json::Json {
+  let mut sparse = false
+  for root in ["", "../", "../../", "../../../", "../../../../"] {
+    if !(fs_read_bytes(world, root + "clients/pion/pion.toml") is Ok(_)) { continue }
+    if fs_read_bytes(world, root + "systems/station/test/fixtures/live-control-v1.json") is Ok(data) {
+      return lc_json(data.to_string())
+    }
+    sparse = fs_read_bytes(world, root + "systems/AGENTS.md") is Err(_)
+    break
+  }
+  debug_assert(sparse, "the full checkout must supply the Station fixture")
+  // The Pion CI sparse checkout excludes systems/. Exercise the same wire values there.
+  return lc_json("{\"client\":{\"prefetch\":{\"type\":\"frame.prefetch\",\"draft\":\"Click Ex\"},\"cancel\":{\"type\":\"user.cancel\"}},"
+    + "\"server\":{\"say\":{\"type\":\"say\",\"command_id\":\"c1\",\"text\":\"Finished\"},"
+    + "\"step\":{\"type\":\"step\",\"command_id\":\"c1\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\",\"x\":120,\"y\":80},"
+    + "\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\",\"elapsed_ms\":85},"
+    + "\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\",\"frame_source\":\"prefetch\",\"fallback\":false,\"speculated\":true,"
+    + "\"queue_ms\":5,\"observe_ms\":0,\"ttft_ms\":100,\"model_ms\":115,\"act_ms\":90,\"elapsed_ms\":210}},"
+    + "\"step_log\":{\"session_id\":\"s1\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\",\"frame_source\":\"prefetch\","
+    + "\"fallback\":false,\"speculated\":true,\"step\":1,\"queue_ms\":5,\"observe_ms\":0,\"ttft_ms\":100,\"model_ms\":115,"
+    + "\"act_ms\":90,\"elapsed_ms\":210,\"action_type\":\"click\",\"outcome\":\"posted\",\"mac_act_ms\":85}}")
+}
+
+test "live control shared frames and the exact step log for the active command" (world : World) {
+  let fixture = lc_fixture(world)
+  let client = fixture.get("client").unwrap_or(json::Json::Null)
+  let server = fixture.get("server").unwrap_or(json::Json::Null)
+  let step = comma_protocol::encode(server.get("step").unwrap_or(json::Json::Null))
+  let say = server.get("say").unwrap_or(json::Json::Null)
+  let prefetch = client.get("prefetch").unwrap_or(json::Json::Null)
+  debug_assert(lc_json(comma_protocol::encode_live_control_prefetch(draft=Some("Click Ex"))).eq(prefetch), "draft prefetch")
+  debug_assert(lc_json(comma_protocol::encode_live_control_cancel()).eq(client.get("cancel").unwrap_or(json::Json::Null)), "cancel")
+  let r = cua_rig()
+  let logs : Array[String] = []
+  r.q.lc.log_step = fn(line : String) { logs.push(line) }
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r)
+  debug_assert(r.q.lc.submit("c1", "Click Example", "ws-1", "dev-1", r.clock[0]), "command")
+  r.host.lc_frame(cid, step)
+  r.host.lc_frame(cid, comma_protocol::encode(say))
+  r.q.tick()
+  let prefix = "live_control.step "
+  debug_assert(logs.length() == 1 && logs[0].starts_with(prefix), "one step")
+  let fields = lc_json(logs[0].slice(prefix.length(), logs[0].length()))
+  debug_assert(fields.eq(fixture.get("step_log").unwrap_or(json::Json::Null)), "only the shared log fields")
+  debug_assert(say.get_str("command_id") == Some("c1") && r.q.lc.feedback == Some("Finished"), "say routed")
+  r.q.lc.cancel(r.clock[0])
+  r.host.lc_frame(cid, step)
+  r.q.tick()
+  debug_assert(r.q.lc.submit("c2", "Next command", "ws-1", "dev-1", r.clock[0]), "next command")
+  r.host.lc_frame(cid, step)
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"c2\",\"step\":1,\"action_id\":\"a2\",\"action\":{\"type\":\"open_url\",\"url\":\"https://example.com\"},"
+    + "\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"unknown\",\"reason\":\"transport_error\"},\"elapsed_ms\":12}")
+  r.q.tick()
+  debug_assert(logs.length() == 2 && r.host.live_control_closes.contains(cid), "only the active unknown logs before close")
+  let unknown = "{\"session_id\":\"s1\",\"step\":1,\"elapsed_ms\":12,\"action_type\":\"open_url\",\"outcome\":\"unknown\",\"reason\":\"transport_error\"}"
+  debug_assert(logs[1].starts_with(prefix) && lc_json(logs[1].slice(prefix.length(), logs[1].length())).eq(lc_json(unknown)), "unknown log")
+}
 
 fn lc_answer_open(r : CuaRig, key_id~ : String = "vk-1") -> Int {
   let body = "{\"key_id\":\"" + key_id + "\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
@@ -28,6 +93,78 @@ test "quick_cua default-off: never opens LiveControl and preserves VoiceCall pre
   debug_assert(r.host.core.voice_call().phase == comma_core::VoiceCallPhase::Calling, "default-off dials VoiceCall")
 }
 
+test "quick cua speech began prefetches a frame without a draft before any pause" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "listening")
+  let cid = lc_answer_open(r)
+  debug_assert(r.host.live_control_sends.is_empty(), "idle connection")
+  r.speech(true)
+  debug_assert(r.host.live_control_sends == [(cid, comma_protocol::encode_live_control_prefetch())], "immediate draftless prefetch")
+}
+
+test "quick cua speech began skips prefetch outside Live Control, after a workspace switch, or during a command" {
+  let off = cua_rig()
+  debug_assert(off.q.summon(), "listening without Live Control")
+  off.speech(true)
+  debug_assert(off.q.lc.workspace() == "" && off.host.live_control_sends.is_empty(), "no Live Control connection")
+
+  let moved = cua_rig()
+  moved.q.set_live_control(true)
+  debug_assert(moved.q.summon(), "listening before switch")
+  let _ = lc_answer_open(moved)
+  moved.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  moved.speech(true)
+  debug_assert(moved.host.live_control_sends.is_empty(), "no prefetch on the previous workspace before tick")
+
+  let busy = cua_rig()
+  busy.q.set_live_control(true)
+  debug_assert(busy.q.summon(), "listening during a command")
+  let _ = lc_answer_open(busy)
+  debug_assert(busy.q.lc.submit("c1", "Scroll down", "ws-1", "dev-1", busy.clock[0]), "command started")
+  let sent = busy.host.live_control_sends.copy()
+  busy.speech(true)
+  debug_assert(busy.q.lc.cmd_sent && busy.host.live_control_sends == sent, "no prefetch during a command")
+}
+
+test "quick cua warms a late draft once and submits the final words without another prefetch" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "listening")
+  let cid = lc_answer_open(r)
+  r.speech(true)
+  r.speech(false)
+  r.heard([(0, "Open", false)])
+  r.heard([(0, "Open", false)])
+  r.heard([(0, " Open ", false)])
+  let empty = (cid, comma_protocol::encode_live_control_prefetch())
+  let draft = (cid, comma_protocol::encode_live_control_prefetch(draft=Some("Open")))
+  debug_assert(r.host.live_control_sends == [empty, empty, draft], "one prefetch for the late draft")
+  r.heard([(0, "Open Notes", true)])
+  debug_assert(r.host.live_control_sends.length() == 4 && lc_frame_count(r, "user.command") == 1, "only the command follows")
+}
+
+test "quick cua updates only the first unsettled draft after two pauses" {
+  let r = cua_rig()
+  r.q.use_slots(fn(_) { () })
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "listening")
+  let cid = lc_answer_open(r)
+  r.speech(true)
+  r.heard([(0, "Open Cal", false)])
+  r.speech(false)
+  r.speech(true)
+  r.heard([(0, "Open Cal", false), (1, "and add", false)])
+  r.speech(false)
+  let at_pause = r.host.live_control_sends.copy()
+  debug_assert(at_pause.length() == 4, "only speech and pause edges so far")
+  r.heard([(0, "Open Cal", false), (1, "and add lunch", false)])
+  debug_assert(r.host.live_control_sends == at_pause, "the second draft waits")
+  r.heard([(0, "Open Calend", false), (1, "and add lunch", false)])
+  at_pause.push((cid, comma_protocol::encode_live_control_prefetch(draft=Some("Open Calend"))))
+  debug_assert(r.host.live_control_sends == at_pause, "only the head draft changed the prefetch")
+}
+
 test "quick_cua live_control: prewarm, pause frame.prefetch, command, step/say/done redaction, and stop" {
   let r = cua_rig()
   r.q.set_live_control(true, model=Some("claude-haiku-5-5"))
@@ -39,11 +176,11 @@ test "quick_cua live_control: prewarm, pause frame.prefetch, command, step/say/d
   r.speech(true)
   r.heard([(0, "click submit", false)])
   r.speech(false)
-  debug_assert(r.host.live_control_sends.length() == 1 && r.host.live_control_sends[0].1.contains("\"frame.prefetch\""), "pause triggers frame.prefetch")
+  debug_assert(r.host.live_control_sends.length() == 2 && r.host.live_control_sends[1].1.contains("\"frame.prefetch\""), "pause triggers frame.prefetch")
 
   // Final piece settles -> sends user.command.
   r.heard([(0, "click submit", true)])
-  debug_assert(r.host.live_control_sends.length() == 2 && r.host.live_control_sends[1].1.contains("\"user.command\""), "settle sends user.command")
+  debug_assert(r.host.live_control_sends.length() == 3 && r.host.live_control_sends[2].1.contains("\"user.command\""), "settle sends user.command")
   let cmd_id = "qcc-1-1-1"
 
   // Step + independent redaction assertions: command prefix (collapsed ws/case), URL, salix_vk_, typed text + next-cmd clear.
@@ -145,8 +282,8 @@ test "quick_cua live_control: 20s ping/pong half-open detection and 10s connect 
   debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2", 204, ""), "half-open revokes key")
 }
 
-test "quick_cua live_control R2: bypasses local app match, fences workspace switch, and 15s dismiss + re-summon" {
-  // #1: LC mode sends 'open Calculator' to LC and never triggers local find_app/open_app even when local_on=true.
+test "quick_cua live_control R2: interrupts local app match, fences workspace switch, and 15s dismiss + re-summon" {
+  // Esc during lookup closes LiveControl and drops the late local match.
   let r = cua_rig()
   r.local_on[0] = true
   r.q.set_live_control(true)
@@ -154,7 +291,9 @@ test "quick_cua live_control R2: bypasses local app match, fences workspace swit
   let cid1 = lc_answer_open(r, key_id="vk-r1")
   r.say("open Calculator")
   (r.q.ui().escape)()
-  debug_assert(r.finds.is_empty() && r.opens.is_empty(), "LC mode never triggers local app match/open")
+  debug_assert(r.finds.length() == 1 && r.host.live_control_closes.contains(cid1), "lookup interrupted")
+  r.q.app_found(r.finds[0].0, "Calculator", "/Applications/Calculator.app")
+  debug_assert(r.opens.is_empty(), "late match discarded")
   let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r1", 204, "")
 
   // #2a: Queued command in ws-1 + switch to ws-2 before session.started -> never sends user.command & closes ws-1 LC.
@@ -187,11 +326,16 @@ test "quick_cua live_control R2: bypasses local app match, fences workspace swit
   r.clock[0] = r.clock[0] + 15000L
   r.q.tick()
   debug_assert(r.host.live_control_closes.contains(cid3), "prewarm dismiss closes 15s after session.started")
-  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r3", 204, "")
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r3", 204, ""), "15s dismiss keeps cached key")
 
-  // Dismiss while running -> done -> 15s later closes; and re-summon clears old steps.
+  // Dismiss while running -> done -> 15s later closes; re-summon reuses vk-r3 without remint and clears old steps.
+  let mints_before_reuse = lc_key_mints(r.host)
   debug_assert(r.q.summon(), "summoned for running dismiss")
-  let cid4 = lc_answer_open(r, key_id="vk-r4")
+  debug_assert(lc_key_mints(r.host) == mints_before_reuse, "re-summon reuses cached key without POST")
+  let cid4 = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
+  r.host.lc_open(cid4)
+  r.host.lc_frame(cid4, "{\"type\":\"session.started\",\"session_id\":\"s4\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
   r.say("check inbox")
   r.q.close()
   r.host.lc_frame(cid4, "{\"type\":\"done\",\"command_id\":\"" + r.q.lc.cmd_id + "\",\"say\":\"All clear\",\"steps\":1}")
@@ -200,16 +344,20 @@ test "quick_cua live_control R2: bypasses local app match, fences workspace swit
   r.clock[0] = r.clock[0] + 15000L
   r.q.tick()
   debug_assert(r.host.live_control_closes.contains(cid4), "running dismiss closes 15s after done")
-  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r4", 204, "")
-  // Re-summon clears old steps immediately (no stale flash), then close + switch ws while CuaIdle closes LC.
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r3", 204, ""), "done dismiss keeps cached key")
+  // Re-summon clears old steps immediately (no stale flash), then close + switch ws while CuaIdle closes LC & revokes.
   debug_assert(r.q.summon(), "re-summon clears old steps")
   debug_assert(r.over().steps.is_empty(), "old steps cleared on re-summon")
-  let cid5 = lc_answer_open(r, key_id="vk-r5")
+  debug_assert(lc_key_mints(r.host) == mints_before_reuse, "third summon still reuses cached key")
+  let cid5 = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
+  r.host.lc_open(cid5)
+  r.host.lc_frame(cid5, "{\"type\":\"session.started\",\"session_id\":\"s5\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
   r.q.close()
   r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
   r.q.tick()
   debug_assert(r.host.live_control_closes.contains(cid5), "CuaIdle workspace switch closes LC")
-  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r5", 204, "")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r3", 204, ""), "workspace switch revokes cached key")
   let _ = cid1
 }
 
@@ -398,6 +546,8 @@ test "quick_cua live_control PR-2B: late outcome unknown after cancel disconnect
   r.q.set_live_control(true)
   debug_assert(r.q.summon(), "summoned")
   let cid = lc_answer_open(r, key_id="vk-2b4")
+  let logs : Array[String] = []
+  r.q.lc.log_step = fn(line : String) { logs.push(line) }
 
   r.say("click send")
   let cmd1 = r.q.lc.cmd_id
@@ -407,6 +557,7 @@ test "quick_cua live_control PR-2B: late outcome unknown after cancel disconnect
   // Late step with receipt.outcome == "unknown" for the canceled command must still disconnect and warn.
   r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"" + cmd1 + "\",\"step\":1,\"action\":{\"type\":\"click\"},\"action_id\":\"a9\",\"receipt\":{\"action_id\":\"a9\",\"outcome\":\"unknown\"},\"elapsed_ms\":30}")
   r.q.tick()
+  debug_assert(logs.is_empty(), "late unknown does not log after cancel")
   debug_assert(r.host.live_control_closes.contains(cid), "late outcome=unknown closes socket even after cancel")
   debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b4", 204, ""), "late outcome=unknown revokes key")
   let steps = r.over().steps
@@ -556,4 +707,303 @@ test "quick_cua live_control PR-2B R2: pre-tick workspace switch blocks prefetch
   r.heard([(0, "stale ws draft", false)])
   r.speech(false)
   debug_assert(r.host.live_control_sends.length() == sends_ws, "workspace switch before pause blocks frame.prefetch")
+}
+
+test "quick_cua live_control PR-4B: buffers draft before session.started and clears it on submit or dismiss" {
+  // (a) warm(draft) before session.started flushes frame.prefetch(draft) upon session.started.
+  let r1 = cua_rig()
+  r1.q.set_live_control(true)
+  debug_assert(r1.q.summon(), "summoned r1")
+  let b1 = "{\"key_id\":\"vk-4b1\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r1.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, b1), "minted r1")
+  let cid1 = r1.host.live_control_opens[r1.host.live_control_opens.length() - 1].0
+  r1.host.lc_open(cid1)
+  r1.q.lc.warm("ws-1", "dev-1", r1.clock[0], draft=Some("  open settings  "))
+  debug_assert(r1.host.live_control_sends.length() == 0, "does not send before session.started")
+  r1.host.lc_frame(cid1, "{\"type\":\"session.started\",\"session_id\":\"s4b1\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r1.q.tick()
+  debug_assert(
+    r1.host.live_control_sends.length() == 1 &&
+      r1.host.live_control_sends[0].1.contains("\"frame.prefetch\"") &&
+      r1.host.live_control_sends[0].1.contains("\"draft\":\"open settings\""),
+    "flushes buffered draft immediately on session.started",
+  )
+
+  // (b1) submit() before session.started clears pending_draft so only user.command is sent.
+  let r2 = cua_rig()
+  r2.q.set_live_control(true)
+  debug_assert(r2.q.summon(), "summoned r2")
+  let b2 = "{\"key_id\":\"vk-4b2\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r2.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, b2), "minted r2")
+  let cid2 = r2.host.live_control_opens[r2.host.live_control_opens.length() - 1].0
+  r2.host.lc_open(cid2)
+  r2.q.lc.warm("ws-1", "dev-1", r2.clock[0], draft=Some("stale draft"))
+  r2.say("click ok")
+  r2.host.lc_frame(cid2, "{\"type\":\"session.started\",\"session_id\":\"s4b2\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r2.q.tick()
+  debug_assert(
+    r2.host.live_control_sends.length() == 1 && r2.host.live_control_sends[0].1.contains("\"user.command\""),
+    "submit clears pre-start draft",
+  )
+
+  // (b2) dismiss() + re-summon before session.started reuses the socket and clears pending_draft.
+  let r3 = cua_rig()
+  r3.q.set_live_control(true)
+  debug_assert(r3.q.summon(), "summoned r3")
+  let b3 = "{\"key_id\":\"vk-4b3\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r3.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, b3), "minted r3")
+  let cid3 = r3.host.live_control_opens[r3.host.live_control_opens.length() - 1].0
+  r3.host.lc_open(cid3)
+  let opens_r3 = r3.host.live_control_opens.length()
+  r3.q.lc.warm("ws-1", "dev-1", r3.clock[0], draft=Some("stale draft"))
+  r3.q.close()
+  debug_assert(r3.q.summon(), "re-summoned r3 before session.started")
+  debug_assert(r3.host.live_control_opens.length() == opens_r3, "re-summon reuses pending connection")
+  r3.host.lc_frame(cid3, "{\"type\":\"session.started\",\"session_id\":\"s4b3\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r3.q.tick()
+  debug_assert(r3.host.live_control_sends.length() == 0, "dismiss + re-summon clears pre-start draft")
+}
+
+test "speech pause hear_edge: 200ms prewarm, mid-sentence reset without re-began, and 550ms pause" {
+  let p = SpeechPause::new()
+  let edges : Array[Int] = []
+  for _i in 0..<50 {
+    let e = p.hear_edge(0.01, 0.02)
+    if e != 0 { edges.push(e) }
+  }
+  debug_assert(edges.is_empty() && !p.speaking(), "hum yields no edge")
+  for _i in 0..<25 {
+    let e = p.hear_edge(0.2, 0.02)
+    if e != 0 { edges.push(e) }
+  }
+  debug_assert(edges == [1] && p.speaking(), "began once on speech onset")
+  for _i in 0..<9 {
+    let e = p.hear_edge(0.01, 0.02)
+    if e != 0 { edges.push(e) }
+  }
+  debug_assert(edges == [1] && p.speaking(), "180ms quiet has not prewarmed yet")
+  for _i in 0..<9 {
+    let e = p.hear_edge(0.01, 0.02)
+    if e != 0 { edges.push(e) }
+  }
+  debug_assert(edges == [1, 2] && p.speaking(), "360ms mid-sentence gap emits prewarm at 200ms without pausing")
+  for _i in 0..<35 {
+    let e = p.hear_edge(0.2, 0.02)
+    if e != 0 { edges.push(e) }
+  }
+  debug_assert(edges == [1, 2] && p.speaking(), "resumed speech resets prewarm without re-emitting began")
+  for _i in 0..<27 {
+    let e = p.hear_edge(0.01, 0.02)
+    if e != 0 { edges.push(e) }
+  }
+  debug_assert(edges == [1, 2, 2] && p.speaking(), "540ms quiet prewarmed at 200ms and not paused yet")
+  let e_pause = p.hear_edge(0.01, 0.02)
+  if e_pause != 0 { edges.push(e_pause) }
+  debug_assert(edges == [1, 2, 2, -1] && !p.speaking(), "sentence end prewarms at 200ms then pauses at 550ms")
+}
+
+test "quick_cua prewarm: emits lc.warm without segment or slot side effects and enforces guards" {
+  let r = cua_rig()
+  r.q.use_slots(fn(_) { () })
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let _ = lc_answer_open(r)
+  r.speech(true)
+  r.heard([(0, "open set", false)])
+  r.q.prewarm(1, slot_id=0)
+  debug_assert(
+    r.host.live_control_sends.length() == 2 &&
+      r.host.live_control_sends[1].1.contains("\"frame.prefetch\"") &&
+      r.host.live_control_sends[1].1.contains("\"draft\":\"open set\""),
+    "prewarm sends frame.prefetch with open draft",
+  )
+  debug_assert(
+    r.q.segments.length() == 0 && r.q.current_slot() == 0 && r.q.speaking && r.q.owner.length() == 0 && r.q.quiet_due == -1L,
+    "prewarm has zero segment/slot/speaking side effects",
+  )
+  // Stale heard_n or slot_id is ignored.
+  r.q.prewarm(99, slot_id=0)
+  r.q.prewarm(1, slot_id=1)
+  debug_assert(r.host.live_control_sends.length() == 2, "stale heard_n or slot_id ignored")
+  // Resumed speech updates the same open slot and prewarms again without sealing.
+  r.heard([(0, "open settings", false)])
+  r.q.prewarm(1, slot_id=0)
+  debug_assert(
+    r.host.live_control_sends.length() == 3 && r.host.live_control_sends[2].1.contains("\"draft\":\"open settings\""),
+    "second prewarm sends updated draft",
+  )
+  debug_assert(r.q.segments.length() == 0 && r.q.current_slot() == 0, "still unsealed after prewarm")
+  r.speech(false)
+  debug_assert(r.q.segments.length() == 1 && r.q.current_slot() == 1, "pause seals slot 0")
+  // Workspace switch blocks prewarm.
+  let sends_before_ws = r.host.live_control_sends.length()
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.q.prewarm(1, slot_id=1)
+  debug_assert(r.host.live_control_sends.length() == sends_before_ws, "workspace switch blocks prewarm")
+  // Closed/not-listening blocks prewarm.
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-1"))
+  r.q.close()
+  r.q.prewarm(1, slot_id=1)
+  debug_assert(r.host.live_control_sends.length() == sends_before_ws, "closed overlay blocks prewarm")
+  // Default-off (live_control == false) never emits lc.warm.
+  let off = cua_rig()
+  off.q.use_slots(fn(_) { () })
+  debug_assert(off.q.summon(), "summoned off")
+  off.speech(true)
+  off.heard([(0, "open mail", false)])
+  off.q.prewarm(1, slot_id=0)
+  debug_assert(off.host.live_control_sends.is_empty() && off.q.segments.is_empty(), "non-live_control ignores prewarm")
+}
+
+test "quick_cua live_control PR-V2-8A: idle dismiss reuses key, remints on expiry/4401, and revokes on disable" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid1 = lc_answer_open(r, key_id="vk-8a1")
+  r.q.close()
+  r.clock[0] = r.clock[0] + 15000L
+  r.host.advance(15000L)
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid1), "15s dismiss releases socket")
+  debug_assert(lc_key_mints(r.host) == 1, "only 1 key minted")
+
+  // Re-summon reuses vk-8a1; pre-start 4401 close clears & revokes cache so next summon mints vk-8a2.
+  debug_assert(r.q.summon(), "re-summoned")
+  debug_assert(lc_key_mints(r.host) == 1, "reused key without POST")
+  let cid2 = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
+  r.host.lc_close(cid2, 4401, "unauthorized")
+  r.q.tick()
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-8a1", 204, ""), "4401 revokes cached key")
+
+  r.q.close()
+  debug_assert(r.q.summon(), "summoned after 4401")
+  let cid3 = lc_answer_open(r, key_id="vk-8a2")
+  debug_assert(lc_key_mints(r.host) == 2, "fresh key minted after 4401")
+  r.q.close()
+  r.clock[0] = r.clock[0] + 15000L
+  r.host.advance(15000L)
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid3), "second 15s dismiss releases socket")
+
+  // Advancing past 840s (<= 60s left on vk-8a2) revokes vk-8a2 and mints vk-8a3 on next summon.
+  r.clock[0] = r.clock[0] + 825000L
+  r.host.advance(825000L)
+  debug_assert(r.q.summon(), "summoned at <= 60s TTL")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-8a2", 204, ""), "expiring key revoked")
+  let cid4 = lc_answer_open(r, key_id="vk-8a3")
+  debug_assert(lc_key_mints(r.host) == 3, "reminted fresh key on expiry")
+  r.q.close()
+  r.clock[0] = r.clock[0] + 15000L
+  r.host.advance(15000L)
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid4), "third 15s dismiss releases socket")
+
+  // Disabling Quick CUA while idle-disconnected revokes cached vk-8a3 immediately.
+  r.q.set_enabled(false)
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-8a3", 204, ""), "disable revokes idle cached key")
+}
+
+fn lc_frame_count(r : CuaRig, kind : String) -> Int {
+  let mut n = 0
+  for frame in r.host.live_control_sends {
+    if lc_json(frame.1).get_str("type") == Some(kind) { n += 1 }
+  }
+  n
+}
+
+test "live_control executes local actions before session.started and keeps their steps" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.q.set_live_control(true)
+  r.say("open Safari")
+  debug_assert(r.finds.length() == 1, "local lookup")
+  r.q.app_found(r.finds[0].0, "Safari", "/Applications/Safari.app")
+  debug_assert(r.opens == [(r.finds[0].0, "/Applications/Safari.app")], "local launch")
+  r.q.app_opened(r.opens[0].0, true)
+  let done = r.steps()
+  let _ = lc_answer_open(r)
+  debug_assert(done.length() == 2 && r.steps() == done, "socket startup preserves the local result")
+  for text in ["mute", "open https://example.org/page"] {
+    r.say(text)
+    debug_assert(r.q.local_opening, "local action")
+    r.q.app_opened(r.q.local_id, true)
+  }
+  debug_assert(lc_frame_count(r, "user.command") == 0 && r.q.requests.is_empty(), "zero commands and pending requests")
+}
+
+test "live_control routes compound commands and connectors remotely and cancels before local replacement" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.q.set_live_control(true)
+  let _ = r.q.summon()
+  let _ = lc_answer_open(r)
+  r.say("open Safari and click Settings")
+  r.say("然后打开 Safari")
+  debug_assert(lc_frame_count(r, "user.command") == 2 && r.finds.is_empty(), "remote sequence")
+  r.say("open Safari")
+  debug_assert(r.finds.length() == 1, "independent action looks up app")
+  r.q.app_found(r.finds[0].0, "Safari", "/Applications/Safari.app")
+  debug_assert(lc_frame_count(r, "user.cancel") == 1 && r.opens.length() == 1, "cancel then open")
+  r.q.app_opened(r.opens[0].0, true)
+  debug_assert(r.steps().length() == 2 && r.q.requests.is_empty(), "completed local steps")
+}
+
+test "live_control routes a lookup timeout remotely once and drops interrupted local operations" {
+  for action in ["timeout", "stop", "move", "close", "disable"] {
+    let r = cua_rig()
+    r.local_on[0] = true
+    r.q.set_live_control(true)
+    let _ = r.q.summon()
+    let _ = lc_answer_open(r)
+    r.say("open Safari")
+    debug_assert(r.finds.length() == 1, "lookup")
+    let id = r.finds[0].0
+    if action == "timeout" {
+      r.clock[0] = r.clock[0] + 249L; r.q.tick()
+      debug_assert(lc_frame_count(r, "user.command") == 0, "wait for match deadline")
+      r.clock[0] = r.clock[0] + 1L; r.q.tick()
+      debug_assert(lc_frame_count(r, "user.command") == 1, "remote fallback")
+    } else if action == "stop" { r.q.press() }
+    else if action == "move" { r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2")); r.q.tick() }
+    else if action == "close" { r.q.close() }
+    else { r.q.set_enabled(false) }
+    r.q.app_found(id, "Safari", "/Applications/Safari.app")
+    debug_assert(r.opens.is_empty() && r.q.requests.is_empty(), "late match ignored")
+  }
+}
+
+test "live_control ignores a late open after stop or workspace change" {
+  for moved in [false, true] {
+    let r = cua_rig()
+    r.local_on[0] = true
+    r.q.set_live_control(true)
+    r.say("mute")
+    debug_assert(r.q.local_opening, "volume change in progress")
+    let id = r.q.local_id
+    if moved { r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2")) }
+    else { r.q.press() }
+    let after = r.steps()
+    r.q.app_opened(id, true)
+    debug_assert((if moved { !r.q.open } else { r.steps() == after }) && r.q.requests.is_empty(), "late result ignored")
+  }
+}
+
+test "live_control replaces an unsent remote command before the local lookup completes" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.q.set_live_control(true)
+  let _ = r.q.summon()
+  r.say("click Settings")
+  r.say("open Safari")
+  debug_assert(r.finds.length() == 1 && r.opens.is_empty(), "Safari lookup in progress")
+  let _ = lc_answer_open(r)
+  let sent = lc_frame_count(r, "user.command")
+  debug_assert(sent == 0, "commands sent during lookup: " + sent.to_string())
+  let id = r.finds[0].0
+  r.q.app_found(id, "Safari", "/Applications/Safari.app")
+  debug_assert(r.opens == [(id, "/Applications/Safari.app")], "Safari opened locally")
+  r.q.app_opened(id, true)
+  debug_assert(r.steps() == ["Opening Safari", "Opened Safari"], "finished local action")
+  debug_assert(lc_frame_count(r, "user.command") == 0, "no remote command after completion")
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-1", 204, ""), "cached key retained")
 }

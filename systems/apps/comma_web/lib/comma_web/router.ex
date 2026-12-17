@@ -3961,7 +3961,9 @@ defmodule CommaWeb.Router do
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, result} <- Comma.Salix.Client.get_workspace_agent_models(workspace) do
-        conn |> put_resp_header("cache-control", "no-store") |> send_json(200, result)
+        conn
+        |> put_resp_header("cache-control", "no-store")
+        |> send_json(200, member_agent_models(result))
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -12568,4 +12570,36 @@ defmodule CommaWeb.Router do
       value -> [message_limit: value |> parse_int(1_000) |> max(1) |> min(1_000)]
     end
   end
+
+  # A member reads the model each role follows by default only as the
+  # platform's name (`SalixAgent.PlatformModels.name/0`), as
+  # `SalixAgent.ModelChoice.public_json/1` says a platform tier: the platform's
+  # underlying model, its id and its vendor stay in the Admin projection
+  # (`Comma.Admin.get_user_workspace_agent_models/1`). A role with no default
+  # stays nil.
+  defp member_agent_models(%{"platform_defaults" => defaults} = result) when is_map(defaults) do
+    Map.put(
+      result,
+      "platform_defaults",
+      Map.new(defaults, fn {role, model} -> {role, comma_platform_model(model)} end)
+    )
+  end
+
+  defp member_agent_models(result), do: result
+
+  defp comma_platform_model(model) when is_map(model) do
+    name = SalixAgent.PlatformModels.name()
+
+    %{
+      "scope" => "platform",
+      "name" => name,
+      "model" => name,
+      "provider" => "comma",
+      "model_display_name" => name,
+      "model_vendor" => "comma",
+      "model_icon" => "comma"
+    }
+  end
+
+  defp comma_platform_model(model), do: model
 end

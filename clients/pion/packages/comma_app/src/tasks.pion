@@ -45,18 +45,6 @@ fn row_role() -> comma_tokens::TypeRole {
   comma_ui::with_tracking(comma_ui::with_line(comma_tokens::type_small, comma_ui::tw(5.0)), -0.14 / comma_tokens::type_small.size)
 }
 
-// (TitleSwap (TitleSwap.tsx): when a card or row's title renames in place for the same Task, the new title enters
-// with a smooth fade + 2px upward glide over `ms_state_swap_enter` without ever stacking two visible texts)
-fn title_swap_node(parent : view::View, title : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_medium, wrap~ : Bool = false, max_lines~ : Int = 0) -> view::View {
-  let w = words_node(parent, title, role, ink, weight~, wrap~, max_lines~)
-  parent.reacts(title, fn(_next : String) -> Unit {
-    let e = comma_ui::Eased::new(0.0)
-    e.go(w, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_smooth_out)
-    let _ = w.alpha(view::Live::By(fn() { e.shown(w) })).offset(view::Live::By(fn() { (0.0, 2.0 * (1.0 - e.shown(w))) }))
-  }, at_start=false)
-  w
-}
-
 // (status icon cross-fade: keeps the 18x18 slot stable without an eager Display::Contents `switch_by`; initial mount
 // attaches the glyph directly inside `slot` at rest, and only replaces + fades in over `ms_icon_swap` on status change)
 fn status_icon_swap(slot : view::View, state : () -> comma_app_state::TaskState, stop : () -> Option[(String, Bool)], standing : () -> Option[Standing], step : () -> String, spins : Bool) -> Unit {
@@ -621,63 +609,6 @@ fn task_with_menu_on(wrap : view::View, target : view::View, f : Frame, id : Str
   task_with_menu_on_dyn(wrap, target, f, fn() { id }, can_archive, list, can_close~, on_request_close~, dragged~, right_pad~)
 }
 
-// (live wrapper for task_with_menu: keeps node identity when `archivable` changes; lazily instantiates ContextMenu,
-// context_menu_node, and the More button on first right-click / hover / focus-within / touch with zero Display::Contents
-// `show` slots on unhovered cards or rows)
-fn task_with_menu_live(parent : view::View, f : Frame, id : String, can_archive : () -> Bool, list : Bool, body : (view::View) -> view::View, can_close~ : () -> Bool = fn() { false }, on_request_close~ : (String) -> Unit = fn(_) { () }, dragged~ : () -> Bool = fn() { false }) -> view::View {
-  parent.box(fn(wrap : view::View) -> Unit {
-    let target = body(wrap)
-    task_with_menu_on(wrap, target, f, id, can_archive, list, can_close~, on_request_close~, dragged~)
-  })
-}
-
-///|
-/// A Task's card or list row with its menu (TaskArchiveMenu, `overlay="task-card"` or `"task-list-item"`): `body` makes
-/// the card or row in the wrapper and gives it back. Where the Task may be archived, a right press on it, or its More
-/// button, opens Archive task. The More button (taskMoreButtonClassName: `size-5 rounded-sm p-xxs
-/// text-sidebar-icon-primary`, `bg-sidebar-bg-item` under the pointer and while the menu is open, its glyph `size-4`) is
-/// shown under the pointer and while the menu is open: on a card at its title line's end (`.comma-task-card-action`:
-/// `top: spacing-md`, `right: spacing-lg - spacing-xxs`), on a row at its end, centred (`.comma-task-list-action`: `right:
-/// spacing-lg`); its menu opens under it at its end (`placement="bottom end"`). Pressing it never opens the Task.
-pub fn task_with_menu(parent : view::View, f : Frame, t : comma_app_state::TaskItem, list : Bool, body : (view::View) -> view::View) -> view::View {
-  let m = f.model
-  let id = t.id
-  parent.box(fn(wrap : view::View) -> Unit {
-    let target = body(wrap)
-    if !archivable(t) {
-      return
-    }
-    let cm = comma_ui::ContextMenu::new()
-    let _ = comma_ui::context_menu_on(target, cm)
-    let top = if list { 0.0 } else { comma_tokens::space_md }
-    let right = if list { comma_tokens::space_lg } else { comma_tokens::space_lg - comma_tokens::space_xxs }
-    let menu_w = comma_ui::tw(44.0)
-    wrap.show(fn() { cm.is_open() || wrap.pointed_in() || wrap.focus_within() || ui::pointing() == ui::Pointing::Finger }, fn(o : view::View) -> Unit {
-      if list {
-        let _ = o.over(view::Live::Is(true), edges=(None, Some(0.0), Some(right), Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
-      } else {
-        let _ = o.over(view::Live::Is(true), edges=(None, Some(top), Some(right), None))
-      }
-      let _ = plain_button(o, fn() { msg("tasks_archive") }, fn() {
-        if signals::untracked(fn() { cm.is_open() }) {
-          cm.close()
-        } else {
-          let (ww, wh) = wrap.laid_size()
-          let foot = if list { (wh + comma_tokens::space_2xl) * 0.5 } else { top + comma_tokens::space_2xl }
-          cm.open_at(ww - right - menu_w - comma_tokens::space_xs, foot)
-        }
-      }, fn(b : view::View) {
-        let _ = b.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        .ground(view::Live::By(fn() { if cm.is_open() || comma_ui::lit(b, fn() { true }) { comma_ui::colors().sidebar_bg_item } else { 0L } }))
-        let _ = comma_ui::icon_node(b, ic("MoreHorizontalIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().sidebar_icon_primary })
-      })
-    })
-    comma_ui::context_menu_node(f.layer, wrap, cm, fn() {
-      [comma_ui::context_row(comma_ui::menu_item(msg("tasks_archive"), fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id)))) }, icon=ic("ArchiveIcon")))]
-    }, label=msg("tasks_archive"), min_width=menu_w)
-  })
-}
-
 // (a SelectionBar button (selectionBarButtonClasses with `px-md`): its 20 glyph and words `px-xxs`. `why`: why it
 // cannot be used now ("" it can): it stays under the hand at half opacity (`aria-disabled`, never `disabled`), a press
 // doing nothing, and its tooltip says why)
@@ -765,12 +696,6 @@ fn tasks_shown_for_filter(m : comma_app_state::AppModel, filter : Option[comma_a
     return m.tasks.get()
   }
   comma_app_state::tasks_let_through(m.tasks.get(), m.more.task_meta.get(), known_labels(m), choice, now_ms, status=link)
-}
-
-///|
-/// The Tasks the page shows: the list as the filter lets it through at `now_ms` (TasksRoute.tsx visibleTasks).
-pub fn tasks_shown(m : comma_app_state::AppModel, now_ms : Int64) -> Array[comma_app_state::TaskItem] {
-  tasks_shown_for_filter(m, task_filter(m), now_ms)
 }
 
 ///|
@@ -2200,7 +2125,7 @@ fn tasks_list(list : view::View, f : Frame, stores : TasksStores, picked : signa
     let _ = hv.height(view::Live::Is(Some(comma_tokens::space_sm)))
   }, foot=fn(fv : view::View) -> Unit {
     let _ = fv.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
-    page_end_window(fv, list, scroll, m, false)
+    page_end_window(fv, list, scroll, m)
   })
 }
 
@@ -2325,93 +2250,11 @@ fn task_list_row_live_dyn(parent : view::View, f : Frame, read_id_untracked : ()
   row
 }
 
-// (a group's rows as a fold's content (`fold_look`, the Collapse content's look), at rest where the group is open as the
-// list is made (Collapse's `data-skip-enter`): only a fold or an unfold moves them)
-fn list_fold_look(v : view::View, open : () -> Bool) -> Unit {
-  let e = comma_ui::Eased::new(if signals::untracked(open) { 1.0 } else { 0.0 })
-  let first = signals::ref_new(true)
-  v.reacts(open, fn(now : Bool) -> Unit {
-    if first.v {
-      first.v = false
-      return
-    }
-    e.go(v, if now { 1.0 } else { 0.0 }, comma_tokens::css_collapse_content_duration, comma_ui::collapse_content_ease())
-  })
-  let _ = v
-  .alpha(view::Live::By(fn() { let s = e.shown(v); comma_tokens::css_collapse_content_opacity_hidden + (1.0 - comma_tokens::css_collapse_content_opacity_hidden) * s }))
-  .scale(view::Live::By(fn() { let s = e.shown(v); comma_tokens::css_collapse_content_scale_hidden + (1.0 - comma_tokens::css_collapse_content_scale_hidden) * s }))
-  .offset(view::Live::By(fn() { let s = e.shown(v); (0.0, comma_tokens::css_collapse_content_translate_y_hidden * (1.0 - s)) }))
-}
-
 ///|
 /// A list row's date (TaskWorkspace.tsx `taskUpdatedAtLabel`): "Updated Jul 4" on this machine's clock, or "Updated
 /// recently" where the Task says no time.
 pub fn task_row_date(t : comma_app_state::TaskItem) -> String {
   if t.updated_ms == 0L { msg("tasks_updated_recently") } else { msg("tasks_updated_date", args=[("date", task_date(t.updated_ms))]) }
-}
-
-// (a row of the list (TaskListItem `layout="content"`, TaskWorkspaceListRow): `min-h-11 gap-lg p-lg rounded-xl text-sm
-// leading-5 tracking-[-0.14px]`, `hover:bg-sidebar-bg-item`; its main `gap-md`: the 18 slot under the group's chevron
-// (taskListItemContentHandle), its checkbox (`sm`, shown under the pointer, while focused or checked), its glyph and
-// title `font-medium`; its chips; its date `text-quaternary`. Checked: the brand wash over it all
-// (taskListItemChecked `bg-utility-brand-50/30`, `/45` under the pointer). A press opens it; Shift and a press, or any
-// press while rows are checked, checks it instead (TaskWorkspace.tsx pressTask))
-fn task_list_row(parent : view::View, m : comma_app_state::AppModel, t : comma_app_state::TaskItem, meta : Option[comma_app_state::TaskMeta], chips : Option[(view::View) -> Unit], picked : signals::Signal[Array[String]]) -> view::View {
-  let id = t.id
-  let stop = loop_stop(t.state, meta)
-  let standing = if stop is Some(_) { None } else { loop_standing(t.state, meta) }
-  let glyph : Option[comma_ui::LoopGlyph] = match (stop, standing) {
-    (Some((_, failed)), _) => Some(if failed { comma_ui::LoopGlyph::LoopFailed } else { comma_ui::LoopGlyph::LoopPaused })
-    (None, Some(x)) => Some(x.glyph)
-    _ => None
-  }
-  let checked = fn() { picked.get().contains(id) }
-  let toggle = fn() { comma_ui::cause(fn() { picked.set(toggled(signals::untracked(fn() { picked.get() }), id)) }) }
-  parent.box(fn(wrap : view::View) -> Unit {
-    let row = plain_button(wrap, fn() { t.title }, fn() {
-      if (ui::mods_held() & ui::mod_shift_key) != 0 || signals::untracked(fn() { picked.get() }).length() > 0 {
-        toggle()
-      } else {
-        m.act(comma_app_state::AppAction::SelectTask(Some(id)))
-      }
-    }, fn(v : view::View) {
-      let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-      let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
-      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg + comma_tokens::space_2xl + comma_tokens::space_md, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true))
-      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(v)) }))
-      let _ = v.box(fn(main : view::View) -> Unit {
-        // (before the glyph, the 18 slot and the checkbox's room (`size-4`), each `gap-md` on: the box itself is drawn
-        // over the row so its press never opens the Task)
-        let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-        .padding(view::Live::Is((18.0 + comma_tokens::space_md + comma_tokens::space_xl + comma_tokens::space_md, 0.0, 0.0, 0.0)))
-        match glyph {
-          Some(g) => { let _ = comma_ui::loop_glyph_node(main, g, 18.0) }
-          None => { let _ = status_glyph_node(main, t.state, 18.0, spins=true) }
-        }
-        let _ = words_node(main, fn() { t.title }, row_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-      })
-      let _ = v.box(fn(bs : view::View) -> Unit {
-        let _ = bs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-        match chips {
-          Some(make) => make(bs)
-          None => ()
-        }
-      })
-      let _ = v.box(fn(d : view::View) -> Unit {
-        let _ = d.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { task_row_date(t) }), look=comma_ui::words_in(row_role())).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
-      })
-      let _ = v.box(fn(w : view::View) -> Unit {
-        let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { if checked() { comma_ui::alpha(comma_ui::colors().utility_brand_50, 0.3 + 0.15 * hand.shown(v)) } else { 0L } }))
-      })
-    })
-    // (the checkbox over its room: `opacity-0 group-hover/task-row:opacity-100 focus-within:opacity-100`, whole while
-    // checked)
-    let _ = wrap.box(fn(o : view::View) -> Unit {
-      let _ = o.over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg + 18.0 + comma_tokens::space_md), Some(0.0), None, Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
-      let cb = comma_ui::check_node(o, checked, fn(_on : Bool) { toggle() }, fn() { msg("tasks_select_task", args=[("title", t.title)]) })
-      let _ = cb.alpha(view::Live::By(fn() { if checked() || row.pointed_in() || o.pointed_in() || cb.focus_shown() { 1.0 } else { 0.0 } }))
-    })
-  })
 }
 
 // (an origin as taskOrigin.tsx taskOriginLabel names it; Comma for any other)
@@ -2559,6 +2402,7 @@ fn task_detail_pane(
           let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = words_node(t, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
         })
+        chat_sync_paused_node(tw_, m, id)
         // (ConversationView.tsx:3302-3319: offered once the Task is read (never while it connects), and never for a Task
         // together: it holds its members' words, which they did not publish)
         tw_.switch_by(fn() { !m.is_together(id) && !m.chat_loading.get() }, fn(sl : view::View, shared : Bool) -> Unit {
@@ -2619,46 +2463,6 @@ fn task_detail_pane(
   })
 }
 
-///|
-/// A task's link copied (the host makes it), said in a notice.
-pub fn copy_task_link(m : comma_app_state::AppModel, id : String) -> Unit {
-  if id == "" {
-    return
-  }
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CopyLink(id)))
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), msg("chat_copy_link"), comma_app_state::NoticeTone::NoticeDone)))
-}
-
-///|
-/// The conversation's outline beside it while on (the document outline's rail: `w-[240px] border-l-0.5 border-primary
-/// p-md`, a row per message: who and its first words; a row opens nothing, it shows where the thread is).
-pub fn outline_rail(parent : view::View, m : comma_app_state::AppModel, thread : () -> Array[comma_app_state::Message]) -> Unit {
-  parent.show(fn() { m.ui.outline.get() }, fn(rail : view::View) -> Unit {
-    let _ = rail.width(view::Live::Is(Some(comma_ui::tw(60.0)))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_outline")))))
-    let _ = rail.box(fn(rule : view::View) -> Unit {
-      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-    })
-    let _ = comma_ui::scroll_area_node(rail, fn(s : view::View) {
-      s.switch_by(thread, fn(list : view::View, msgs : Array[comma_app_state::Message]) -> Unit {
-        let _ = list.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_xs))
-        let _ = words_node(list, fn() { msg("file_preview_document_outline") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-        for msg_ in msgs {
-          let first = outline_words(msg_)
-          if first == "" {
-            continue
-          }
-          let _ = list.box(fn(r : view::View) -> Unit {
-            let _ = r.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
-            let who = if msg_.from != "" { msg_.from } else { msg("task_you") }
-            let _ = words_node(r, fn() { who }, comma_tokens::type_micro, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
-            let _ = words_node(r, fn() { first }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=2)
-          })
-        }
-      })
-    }, label=msg("file_preview_document_outline"))
-  })
-}
-
 // (a message's first words for the outline: its first heading or line)
 fn outline_words(msg_ : comma_app_state::Message) -> String {
   for p in msg_.parts {
@@ -2712,14 +2516,15 @@ fn panel_section(p : view::View, heading : () -> String, body : (view::View) -> 
 // heading; a pill that acts (`button.comma-task-panel-pill`) fills `bg-quaternary-hover` under the pointer, and while
 // `on`, and presses to the tactile scale. `lead` its 20 glyph; `trail` after its words (a file's size, `font-normal
 // text-quaternary`); `quiet`: its words `font-normal text-tertiary` (a way to more). The pill)
-fn panel_pill(parent : view::View, lead : (view::View) -> Unit, words : () -> String, press? : () -> Unit, on~ : () -> Bool = fn() { false }, label~ : String = "", trail~ : String = "", quiet~ : Bool = false) -> view::View {
+fn panel_pill(parent : view::View, lead : (view::View) -> Unit, words : () -> String, press? : () -> Unit, on~ : () -> Bool = fn() { false }, label~ : String = "", trail~ : String = "", quiet~ : Bool = false, disabled~ : () -> Bool = fn() { false }) -> view::View {
   let made : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = parent.box(fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_xxs))
     let look = fn(b : view::View, acts : Bool) {
       let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((-(comma_tokens::space_xs + comma_tokens::space_xxs), 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full))
       if acts {
-        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || on() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        // (`button.comma-task-panel-pill:disabled`: no fill under the pointer)
+        let hand = comma_ui::eased_by(b, fn() { (comma_ui::lit(b, fn() { true }) || on()) && !disabled() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
         let _ = b.ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
         comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
       }
@@ -2739,7 +2544,7 @@ fn panel_pill(parent : view::View, lead : (view::View) -> Unit, words : () -> St
       }
     }
     match press {
-      Some(go) => made.v = Some(plain_button(row, fn() { if label != "" { label } else { words() } }, go, fn(b : view::View) { look(b, true) }))
+      Some(go) => made.v = Some(plain_button(row, fn() { if label != "" { label } else { words() } }, go, fn(b : view::View) { look(b, true) }, disabled~))
       None => made.v = Some(row.box(fn(b : view::View) -> Unit { look(b, false) }))
     }
   })
@@ -3004,6 +2809,7 @@ fn environment_section(p : view::View, f : Frame, id : String, switching : signa
   let box_of = fn() { match m.coding_task(id) { Some(c) => c.sandbox; None => None } }
   let sessions = fn() { match detail_of(m, id) { Some(d) => d.workers.length(); None => 0 } }
   let stillfail = fn() { match meta_of(m, id) { Some(x) => x.runs_on is Some(_); None => false } }
+  let ask = task_keepalive_dialog(p, f, id)
   p.switch_by(fn() { (match detail_of(m, id) { Some(d) => d.run; None => None }, box_of(), sessions(), stillfail(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::TaskRunView], Option[comma_app_state::SandboxView], Int, Bool, comma_i18n::Locale)) -> Unit {
     let r = match k.0 { Some(r) => r; None => return }
     let (_, sandbox, workers, on_stillfail, _) = k
@@ -3035,7 +2841,7 @@ fn environment_section(p : view::View, f : Frame, id : String, switching : signa
         }
       }
       match sandbox {
-        Some(s) => sandbox_rows(sec, f, id, s)
+        Some(s) => sandbox_rows(sec, f, id, s, ask)
         None => ()
       }
     })
@@ -3675,31 +3481,9 @@ fn keepalive_credits_usd(credits : Int64) -> String {
 fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   let more = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
-  let renewing = signals::signal(false)
-  let days = signals::signal(7)
-  let renew_target : signals::Signal[String] = signals::signal("")
-  let renew_until : signals::Signal[String] = signals::signal("")
-  let renew_seq_at_open : signals::Signal[Int] = signals::signal(0)
+  let ask = KeepaliveAsk::new()
+  keepalive_dialog(parent, f, ask, fn() { m.more.keepalive.get() }, names_target=true)
   parent.switch_by(fn() { m.more.keepalive.get() }, fn(slot : view::View, k : Option[comma_app_state::Keepalive]) -> Unit {
-    // Close an open Renew dialog only when SetKeepalive succeeded (`renew_seq` advanced) or the target lease vanished.
-    if signals::untracked(fn() { renewing.get() }) {
-      let target = signals::untracked(fn() { renew_target.get() })
-      let opened_seq = signals::untracked(fn() { renew_seq_at_open.get() })
-      let should_close = match k {
-        None => true
-        Some(x) =>
-          x.renew_seq > opened_seq ||
-          !x.active ||
-          (target != "" && x.task_ids.length() > 0 && !x.task_ids.contains(target))
-      }
-      if should_close {
-        comma_ui::cause(fn() {
-          renewing.set(false)
-          renew_target.set("")
-          renew_until.set("")
-        })
-      }
-    }
     let x = match k { Some(x) => x; None => return }
     if !x.active || x.until == "" || comma_app_state::iso_ms(x.until) == 0L {
       return
@@ -3720,21 +3504,114 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
         let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
         if can_renew {
           let _ = comma_ui::button_node(acts, fn() { msg("sandbox_keepalive_renew") }, fn() {
-            comma_ui::cause(fn() {
-              days.set(7)
-              renew_target.set(renew_task_id)
-              renew_until.set(x.until)
-              renew_seq_at_open.set(x.renew_seq)
-              renewing.set(true)
-            })
+            ask.show(renew_task_id, x.until, x.renew_seq, true, false)
           }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { x.busy })
         }
         let _ = comma_ui::button_node(acts, fn() { msg("sandbox_keepalive_stop") }, fn() { more(comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { x.busy })
       })
     })
   })
-  // (Renew: CodingKeepaliveDialog)
-  comma_ui::dialog_node(f.layer, renewing, fn() { msg("sandbox_keepalive_dialog_renew_title") }, body=fn(b : view::View) {
+}
+
+// (CodingKeepaliveDialog: the one dialog that turns a Task's Always-On sandbox on and renews it, the Tasks' notice's
+// and the Task's details' (`isRenewal`: its title and its confirm); its days, the summary card (the pinned Task where
+// `names_target`, the lease's current end, the new one, the seats, the cost, the credits left, and whether the
+// sandbox's disk lasts: shared or the Task's own), and its warnings. It closes only once a SetKeepalive succeeded
+// (`renew_seq` advanced) or, renewing, the lease is gone: a failure keeps it open with its days)
+struct KeepaliveAsk {
+  open : signals::Signal[Bool]
+  days : signals::Signal[Int]
+  target : signals::Signal[String]
+  until : signals::Signal[String]
+  seq_at_open : signals::Signal[Int]
+  renewal : signals::Signal[Bool]
+  isolated : signals::Signal[Bool]
+}
+
+fn KeepaliveAsk::new() -> KeepaliveAsk {
+  KeepaliveAsk::{ open: signals::signal(false), days: signals::signal(7), target: signals::signal(""), until: signals::signal(""), seq_at_open: signals::signal(0), renewal: signals::signal(false), isolated: signals::signal(false) }
+}
+
+// (opened for `target`'s lease ending `until` ("" none yet), as the lease's `renew_seq` stands: 7 days chosen)
+fn KeepaliveAsk::show(self : KeepaliveAsk, target : String, until : String, seq : Int, renewal : Bool, isolated : Bool) -> Unit {
+  comma_ui::cause(fn() {
+    self.days.set(7)
+    self.target.set(target)
+    self.until.set(until)
+    self.seq_at_open.set(seq)
+    self.renewal.set(renewal)
+    self.isolated.set(isolated)
+    self.open.set(true)
+  })
+}
+
+fn KeepaliveAsk::close(self : KeepaliveAsk) -> Unit {
+  comma_ui::cause(fn() {
+    self.open.set(false)
+    self.target.set("")
+    self.until.set("")
+  })
+}
+
+// (`read`: the lease it is about, the workspace's for the notice, the Task's own for its details)
+// (`running`: whether the sandbox it is about still runs; once not, it closes and sends nothing)
+fn keepalive_dialog(owner : view::View, f : Frame, ask : KeepaliveAsk, read : () -> Option[comma_app_state::Keepalive], names_target~ : Bool, running~ : () -> Bool = fn() { true }) -> Unit {
+  let m = f.model
+  let more = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  // (its pinned Task's own count and busy: the lease read names another Task first once the workspace's order changes)
+  let seq_of = fn(x : comma_app_state::Keepalive) -> Int {
+    let target = ask.target.get()
+    if x.task == target { x.renew_seq } else { comma_app_state::keepalive_task_seq_of(m.more.keepalive_task_seq.get(), target) }
+  }
+  let busy = fn() {
+    match read() {
+      Some(x) if x.task == ask.target.get() || ask.target.get() == "" => x.busy
+      Some(_) => { let b = m.more.busy.get(); b.contains("keepalive:" + ask.target.get()) || b.contains("keepalive:ws") }
+      None => false
+    }
+  }
+  // (the Task's details: whether its lease is on, and till when, as its latest read says, the days chosen kept
+  // (`CodingKeepaliveSection.tsx` `isRenewal`, `currentUntil`); the notice's, as opened)
+  let renewal = fn() -> Bool {
+    if names_target {
+      ask.renewal.get()
+    } else {
+      match read() { Some(x) => x.active && x.task_ids.contains(ask.target.get()) && comma_app_state::iso_ms(x.until) > 0L; None => ask.renewal.get() }
+    }
+  }
+  let current_until = fn() -> String {
+    if names_target {
+      ask.until.get()
+    } else if renewal() {
+      match read() { Some(x) => x.until; None => ask.until.get() }
+    } else {
+      ""
+    }
+  }
+  let _ = owner.reacts(running, fn(on : Bool) {
+    if !on && signals::untracked(fn() { ask.open.get() }) {
+      ask.close()
+    }
+  }, at_start=false)
+  // (and each Task's count: its pinned Task's success may come with a lease read the same as before)
+  let _ = owner.reacts(fn() { (read(), m.more.keepalive_task_seq.get()) }, fn(now : (Option[comma_app_state::Keepalive], Array[(String, Int)])) {
+    if !signals::untracked(fn() { ask.open.get() }) {
+      return
+    }
+    let k = now.0
+    let target = signals::untracked(fn() { ask.target.get() })
+    let done = match k {
+      None => true
+      Some(x) =>
+        signals::untracked(fn() { seq_of(x) }) > signals::untracked(fn() { ask.seq_at_open.get() }) ||
+        (signals::untracked(fn() { ask.renewal.get() }) && (!x.active || (target != "" && x.task_ids.length() > 0 && !x.task_ids.contains(target))))
+    }
+    if done {
+      ask.close()
+    }
+  }, at_start=false)
+  // (while its change is out, neither Escape nor the scrim closes it)
+  comma_ui::dialog_node(f.layer, ask.open, owner=owner, dismiss_while=fn() { !busy() }, fn() { msg(if renewal() { "sandbox_keepalive_dialog_renew_title" } else { "sandbox_keepalive_dialog_title" }) }, body=fn(b : view::View) {
     let _ = b.gap(view::Live::Is(comma_tokens::space_md))
     // (Duration radio pills: 1 / 7 / 30 days)
     let _ = b.box(fn(dur : view::View) -> Unit {
@@ -3745,8 +3622,8 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
         for opt in keepalive_days {
           let d = opt
           let label_fn = fn() { if d == 1 { msg("sandbox_keepalive_days_one", args=[("days", "1")]) } else { msg("sandbox_keepalive_days_other", args=[("days", "\{d}")]) } }
-          let _ = plain_button(rg, label_fn, fn() { comma_ui::cause(fn() { days.set(d) }) }, fn(pill : view::View) {
-            let selected = fn() { days.get() == d }
+          let _ = plain_button(rg, label_fn, fn() { comma_ui::cause(fn() { ask.days.set(d) }) }, fn(pill : view::View) {
+            let selected = fn() { ask.days.get() == d }
             // (an unchosen one under the hand as a secondary-gray Button: bg-secondary and text-primary, held bg-tertiary;
             // either held sunk as a flat Button's; never a scale)
             let hd = comma_ui::hand(pill)
@@ -3762,22 +3639,22 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
       let _ = card.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
       comma_ui::face(card, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
       let is_zh = fn() { locale() == comma_i18n::Locale::ZhCn }
-      card.show(fn() { renew_target.get() != "" }, fn(r : view::View) -> Unit {
-        let _ = words_node(r, fn() { msg("sandbox_keepalive_target_task", args=[("taskId", renew_target.get())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      card.show(fn() { names_target && ask.target.get() != "" }, fn(r : view::View) -> Unit {
+        let _ = words_node(r, fn() { msg("sandbox_keepalive_target_task", args=[("taskId", ask.target.get())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
       })
-      card.show(fn() { comma_app_state::iso_ms(renew_until.get()) > 0L }, fn(r : view::View) -> Unit {
+      card.show(fn() { comma_app_state::iso_ms(current_until()) > 0L }, fn(r : view::View) -> Unit {
         let _ = words_node(r, fn() {
-          let ms = comma_app_state::iso_ms(renew_until.get())
+          let ms = comma_app_state::iso_ms(current_until())
           if ms > 0L { msg("sandbox_keepalive_current_until", args=[("date", comma_app_state::keepalive_stamp(ms, is_zh()))]) } else { "" }
         }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
       })
       let _ = words_node(card, fn() {
-        let est = m.clock.get() + days.get().to_int64() * 86400000L
+        let est = m.clock.get() + ask.days.get().to_int64() * 86400000L
         msg("sandbox_keepalive_estimated_until", args=[("date", comma_app_state::keepalive_stamp(est, is_zh()))])
       }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
-      card.show(fn() { match m.more.keepalive.get() { Some(x) => x.quota is Some(_); None => false } }, fn(r : view::View) -> Unit {
+      card.show(fn() { match read() { Some(x) => x.quota is Some(_); None => false } }, fn(r : view::View) -> Unit {
         let _ = words_node(r, fn() {
-          match m.more.keepalive.get() {
+          match read() {
             Some(x) =>
               match x.quota {
                 Some((limit, occupied)) => msg("sandbox_keepalive_seats_usage", args=[("occupied", "\{occupied}"), ("limit", "\{limit}")])
@@ -3788,12 +3665,12 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
         }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
       })
       let _ = words_node(card, fn() {
-        let d = days.get()
+        let d = ask.days.get()
         msg("sandbox_keepalive_cost_estimate", args=[("days", "\{d}"), ("cost", keepalive_cost_usd(d))])
       }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
-      card.show(fn() { match m.more.keepalive.get() { Some(x) => x.remaining_credits is Some(_); None => false } }, fn(r : view::View) -> Unit {
+      card.show(fn() { match read() { Some(x) => x.remaining_credits is Some(_); None => false } }, fn(r : view::View) -> Unit {
         let _ = words_node(r, fn() {
-          match m.more.keepalive.get() {
+          match read() {
             Some(x) =>
               match x.remaining_credits {
                 Some(rem) => msg("sandbox_keepalive_member_remaining", args=[("remaining", keepalive_credits_usd(rem))])
@@ -3803,30 +3680,32 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
           }
         }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
       })
-      let _ = words_node(card, fn() { msg("sandbox_keepalive_non_persistent_shared") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      // (the Task's own sandbox as its latest read says, not as it was when the dialog opened; the notice's, shared)
+      let isolated = fn() { if names_target { ask.isolated.get() } else { match read() { Some(x) => x.sandbox_kind != "member_coding_sandbox"; None => ask.isolated.get() } } }
+      let _ = words_node(card, fn() { msg(if isolated() { "sandbox_keepalive_non_persistent_isolated" } else { "sandbox_keepalive_non_persistent_shared" }) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
     })
     // (Warning if chosen days would shorten the pinned current expiry)
     let will_shorten = fn() -> Bool {
-      let cur_ms = comma_app_state::iso_ms(renew_until.get())
-      let est_ms = m.clock.get() + days.get().to_int64() * 86400000L
+      let cur_ms = comma_app_state::iso_ms(current_until())
+      let est_ms = m.clock.get() + ask.days.get().to_int64() * 86400000L
       cur_ms > 0L && est_ms < cur_ms
     }
     b.show(will_shorten, fn(warn : view::View) -> Unit {
       let _ = warn.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
-      .says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=msg("sandbox_keepalive_shorten_warning", args=[("days", "\{days.get()}")]))) }))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=msg("sandbox_keepalive_shorten_warning", args=[("days", "\{ask.days.get()}")]))) }))
       comma_ui::face(warn, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().utility_warning_50 }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().utility_warning_200) })
-      let _ = words_node(warn, fn() { msg("sandbox_keepalive_shorten_warning", args=[("days", "\{days.get()}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().utility_warning_700 }, wrap=true)
+      let _ = words_node(warn, fn() { msg("sandbox_keepalive_shorten_warning", args=[("days", "\{ask.days.get()}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().utility_warning_700 }, wrap=true)
     })
     // (Warning if member monthly cap is below a full month of Always-On)
     let show_cap_warning = fn() -> Bool {
-      match m.more.keepalive.get() {
+      match read() {
         Some(x) => match x.cap_credits { Some(cap) => keepalive_full_month_credits > cap; None => false }
         None => false
       }
     }
     b.show(show_cap_warning, fn(warn : view::View) -> Unit {
       let cap_words = fn() -> String {
-        match m.more.keepalive.get() {
+        match read() {
           Some(x) => match x.cap_credits {
             Some(cap) => msg("sandbox_keepalive_member_cap_warning", args=[("cap", ((cap + 500000L) / 1000000L).to_string())])
             None => ""
@@ -3841,16 +3720,16 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
     })
     // (Warning if remaining credits are below the selected duration cost)
     let show_remaining_low = fn() -> Bool {
-      match m.more.keepalive.get() {
-        Some(x) => match x.remaining_credits { Some(rem) => keepalive_selected_cost_credits(days.get()) > rem; None => false }
+      match read() {
+        Some(x) => match x.remaining_credits { Some(rem) => keepalive_selected_cost_credits(ask.days.get()) > rem; None => false }
         None => false
       }
     }
     b.show(show_remaining_low, fn(warn : view::View) -> Unit {
       let rem_words = fn() -> String {
-        match m.more.keepalive.get() {
+        match read() {
           Some(x) => match x.remaining_credits {
-            Some(rem) => msg("sandbox_keepalive_remaining_low_warning", args=[("cost", keepalive_cost_usd(days.get())), ("remaining", keepalive_credits_usd(rem))])
+            Some(rem) => msg("sandbox_keepalive_remaining_low_warning", args=[("cost", keepalive_cost_usd(ask.days.get())), ("remaining", keepalive_credits_usd(rem))])
             None => ""
           }
           None => ""
@@ -3862,15 +3741,89 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
       let _ = words_node(warn, rem_words, comma_tokens::type_mini, fn() { comma_ui::colors().utility_warning_700 }, wrap=true)
     })
   }, actions=fn(a : view::View) {
-    let busy = fn() { match m.more.keepalive.get() { Some(x) => x.busy; None => false } }
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("sandbox_keepalive_cancel") }, fn() { comma_ui::cause(fn() { renewing.set(false); renew_target.set("") }) }, disabled=busy)
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("sandbox_keepalive_confirm_renew") }, fn() {
-      let target = signals::untracked(fn() { renew_target.get() })
-      if target != "" {
-        more(comma_app_state::MoreCmd::SetKeepalive(target, signals::untracked(fn() { days.get() })))
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("sandbox_keepalive_cancel") }, fn() { ask.close() }, disabled=busy)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg(if renewal() { "sandbox_keepalive_confirm_renew" } else { "sandbox_keepalive_confirm" }) }, fn() {
+      let target = signals::untracked(fn() { ask.target.get() })
+      // (asked again as it is sent: one who may no longer keep it on, or a change already out, sends nothing)
+      // (never in a guest's session; turning on, not with no seats at all)
+      let renewing = signals::untracked(renewal)
+      let guest = signals::untracked(fn() { m.more.guest_session.get() })
+      let may = signals::untracked(running) && !signals::untracked(busy) && match signals::untracked(read) { Some(x) => x.eligible && !guest && (renewing || !(x.quota is Some((0, _)))); None => false }
+      if target != "" && may {
+        more(comma_app_state::MoreCmd::SetKeepalive(target, signals::untracked(fn() { ask.days.get() })))
       }
     }, hierarchy=comma_ui::Hierarchy::Primary, disabled=busy)
   })
+}
+
+// (CodingKeepaliveSection, in a coding Task's Environment while its sandbox runs (ready or starting), for one who may
+// keep it on (`eligible`, never in a guest's session): kept on, the pill "Kept running until …" (CloudIcon) with Renew
+// and Release (secondary-gray xs, `comma-task-panel-row flex-wrap gap-xs`); not, "Keep sandbox running" as a pill that
+// opens the dialog to turn it on, or, with no seats at all (`quota.limit == 0`), that pill disabled over why
+// (`.comma-task-panel-muted`: text-sm text-tertiary). The Task's keepalive is read as the section is made, which its
+// sandbox's state changing makes again)
+fn keepalive_section(sec : view::View, f : Frame, id : String, s : comma_app_state::SandboxView, ask : KeepaliveAsk) -> Unit {
+  if s.state != "ready" && s.state != "starting" {
+    return
+  }
+  let m = f.model
+  let more = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  // (a guest's session never asks)
+  let _ = sec.at_moment(0.0, fn() { if !signals::untracked(fn() { m.more.guest_session.get() }) { more(comma_app_state::MoreCmd::ReadKeepalive(id)) } })
+  sec.switch_by(fn() { (task_keepalive_of(m, id), m.more.guest_session.get(), locale()) }, fn(v : view::View, k : (Option[comma_app_state::Keepalive], Bool, comma_i18n::Locale)) -> Unit {
+    let x = match k.0 {
+      Some(x) if x.eligible && !k.1 => x
+      _ => return
+    }
+    let busy = fn() { x.busy }
+    let isolated = x.sandbox_kind != "member_coding_sandbox"
+    let _ = v.gap(view::Live::Is(comma_tokens::space_md))
+    if x.active && x.task_ids.contains(id) && comma_app_state::iso_ms(x.until) > 0L {
+      let _ = v.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).wraps(view::Live::Is(Some(comma_tokens::space_xs)))
+        let _ = row.box(fn(p : view::View) -> Unit {
+          let _ = p.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = panel_pill(p, fn(g : view::View) { pill_glyph(g, "CloudIcon") }, fn() { msg("sandbox_keepalive_until_label", args=[("date", keepalive_day(x.until))]) })
+        })
+        let _ = row.box(fn(acts : view::View) -> Unit {
+          let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+          let _ = comma_ui::button_node(acts, fn() { msg("sandbox_keepalive_renew") }, fn() {
+            ask.show(id, x.until, x.renew_seq, true, isolated)
+            more(comma_app_state::MoreCmd::ReadKeepalive(id))
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=busy)
+          let _ = comma_ui::button_node(acts, fn() { msg("sandbox_keepalive_release") }, fn() { more(comma_app_state::MoreCmd::EndKeepalive(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=busy)
+        })
+      })
+    } else if x.quota is Some((0, _)) {
+      let _ = panel_pill(v, fn(g : view::View) { pill_glyph(g, "CloudIcon") }, fn() { msg("sandbox_keepalive_toggle_label") }, press=fn() { () }, disabled=fn() { true })
+      let _ = words_node(v, fn() { msg("sandbox_keepalive_disabled_no_quota") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    } else {
+      let _ = panel_pill(v, fn(g : view::View) { pill_glyph(g, "CloudIcon") }, fn() { msg("sandbox_keepalive_toggle_label") }, press=fn() {
+        // (read again as it opens: the confirm asks the answer whether it may still be kept on, `openDialog`)
+        if !x.busy {
+          ask.show(id, "", x.renew_seq, false, isolated)
+          more(comma_app_state::MoreCmd::ReadKeepalive(id))
+        }
+      }, disabled=busy)
+    }
+  })
+}
+
+// (Task `id`'s own keepalive, once its own read answered: never another Task's lease)
+fn task_keepalive_of(m : comma_app_state::AppModel, id : String) -> Option[comma_app_state::Keepalive] {
+  match m.more.task_keepalive.get() {
+    Some(x) if x.task == id => Some(x)
+    _ => None
+  }
+}
+
+// (the Task's details' keepalive dialog, made with the Environment section that outlives its rows: what remakes them
+// (the sandbox's state, the language) leaves it open with its days)
+fn task_keepalive_dialog(p : view::View, f : Frame, id : String) -> KeepaliveAsk {
+  let ask = KeepaliveAsk::new()
+  let running = fn() { match f.model.coding_task(id) { Some(c) => match c.sandbox { Some(s) => s.state == "ready" || s.state == "starting"; None => false }; None => false } }
+  keepalive_dialog(p, f, ask, fn() { task_keepalive_of(f.model, id) }, names_target=false, running~)
+  ask
 }
 
 // (the board's saved order's bucket names and its arrangement: comma_app_state's, which the Task page's sequence reads
@@ -4911,13 +4864,12 @@ fn end_row(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   })
 }
 
-// (the end of the paged list in a scroll area (ScrollAreaLoadMore): `content` what the area holds, `port` its box.
-// The next page is asked for as the end comes within one viewport of what shows, once per arrival: the end has to
-// leave view, or a page has to settle, before it asks again; after a failure only once it left and came back, or by
-// Retry. `only_when_scrollable`: only where the area scrolls (one column of several over one list).)
-// (`page_end` for a `scrolls_window`: uses `scroll.reach()` (total content height - viewport height) instead of the
-// footer's own laid height, so a long list never asks for its next page until scrolled within one viewport of its end)
-fn page_end_window(foot : view::View, port : view::View, scroll : view::Scroll, m : comma_app_state::AppModel, only_when_scrollable : Bool) -> Unit {
+// (the end of the paged list in a `scrolls_window` (ScrollAreaLoadMore): `foot` its footer, `port` the area's box. The
+// next page is asked for as the end comes within one viewport of what shows, once per arrival: the end has to leave
+// view, or a page has to settle, before it asks again; after a failure only once it left and came back, or by Retry.
+// How near the end is uses `scroll.reach()` (total content height - viewport height) instead of the footer's own laid
+// height, so a long list never asks for its next page until scrolled within one viewport of its end.)
+fn page_end_window(foot : view::View, port : view::View, scroll : view::Scroll, m : comma_app_state::AppModel) -> Unit {
   end_row(foot, m)
   let armed = signals::ref_new(true)
   let was_loading = signals::ref_new(false)
@@ -4943,8 +4895,8 @@ fn page_end_window(foot : view::View, port : view::View, scroll : view::Scroll, 
     }
     match near {
       Some((false, _)) => armed.v = true
-      Some((true, scrolls)) =>
-        if armed.v && (scrolls || !only_when_scrollable) {
+      Some((true, _)) =>
+        if armed.v {
           armed.v = false
           m.act(comma_app_state::AppAction::LoadMoreTasks)
         }
@@ -4998,38 +4950,6 @@ fn board_page_end(host : view::View, scroll : view::Scroll, place : view::ListPl
         m.act(comma_app_state::AppAction::LoadMoreTasks)
       }
       _ => ()
-    }
-  })
-}
-
-fn page_end(content : view::View, port : view::View, scroll : view::Scroll, m : comma_app_state::AppModel, only_when_scrollable : Bool) -> Unit {
-  end_row(content, m)
-  let armed = signals::ref_new(true)
-  let was_loading = signals::ref_new(false)
-  content.reacts(fn() {
-    let p = m.task_paging.get()
-    let near = match (port.laid_size_told(), content.laid_size_told()) {
-      (Some(a), Some(b)) => Some((b.1 - a.1 - scroll.drawn(content.tree) <= a.1, b.1 > a.1 + 0.5))
-      _ => None
-    }
-    (p.has_more, p.loading_more, m.more.tasks_load.get().more_failed, near)
-  }, fn(k : (Bool, Bool, Bool, Option[(Bool, Bool)])) -> Unit {
-    let (more, loading, failed, near) = k
-    if was_loading.v && !loading {
-      armed.v = !failed
-    }
-    was_loading.v = loading
-    if !more || loading {
-      return
-    }
-    match near {
-      Some((false, _)) => armed.v = true
-      Some((true, scrolls)) =>
-        if armed.v && (scrolls || !only_when_scrollable) {
-          armed.v = false
-          m.act(comma_app_state::AppAction::LoadMoreTasks)
-        }
-      None => ()
     }
   })
 }

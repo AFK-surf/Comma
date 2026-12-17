@@ -1,0 +1,926 @@
+// The client control's `in-app-browser` commands on the Chat Sidebar's browser (the Electron app's browser-sidebar
+// `openClientTab`, `closeClientTab`, `listClientTargets`, `captureClientScreenshot` and agent/index.ts `snapshot`,
+// `navigate` and `dialog`), on the render thread: invocations come from the client control (client_control.pion,
+// through `ClientControlCall`), each answered once, within its own limit, whatever happens to its tab.
+//
+// - A tab's stable id is its sidebar tab's number. `open-tab` opens a tab beside the conversation shown and makes its
+//   web view at once (browser_host.pion's `browser_view_at`), so its page loads wherever the person is; it answers once
+//   its first load ended. Only a tab the agent opened delegates its page's JavaScript dialogs (`dialog_ask`): the
+//   person's own tabs keep the web view's dialogs.
+// - One command at a time on a tab, the next queued behind it. A tab closed answers what it still had.
+// - The page side is the agent's page.js (`browser_agent_page.js`, the cloud browser's copy) in every top document's
+//   preload, its state private to the preload (no global of the page's), its words on the bridge it took before any
+//   script of the page ran: each document's start and readiness (its own id: what a load and a ref are judged by),
+//   and each snapshot asked for. The tab's nonce is in its preload alone (never data the page reads) and in what the
+//   app runs there; a word from another frame, without that nonce, for no request waited on, or over 256 KiB is not
+//   heard. The page's scripts can still change what its DOM says, as they could for a person.
+// - Each command has its call's time (`ClientControlCall`'s `deadline`, on the serving thread's clock) and its flag the
+//   serving thread raises as it lets the call go: a call whose time is up or that was let go of never runs (taken,
+//   queued, or before its next step), and every wait ends by it.
+// - The actions, the agent's presence and the person taking a tab back are browser_agent_actions.pion's.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+
+let browser_agent_page_source : String = include_str("browser_agent_page.js")
+
+let BA_SAID_MAX : Int = 262144
+let BA_OPEN_MS : Int64 = 10000L
+let BA_CLOSE_MS : Int64 = 10000L
+let BA_NAVIGATE_MS : Int64 = 15000L
+let BA_PAGE_MS : Int64 = 10000L
+let BA_RECEIPT_CHARS : Int = 6000
+let BA_SNAPSHOT_CHARS : Int = 12000
+
+/// The agent's part of a sidebar web view's preload under the tab's `nonce` (hex): page.js run in the top document
+/// with its state kept here; the document's `{"commaAgent":1,nonce,doc,state}` at its start, once ready and as it
+/// moves within itself (`nav`: a hash or history step); and
+/// `__commaAgentHost.run(nonce, req, op, options)`, frozen, run only under that nonce, answering
+/// `{"commaAgent":1,nonce,doc,req,result}` (browser_agent_host.js, with cursor.js beside page.js); and `takeover` once
+/// a person's own input reaches the page while the agent is present.
+pub fn browser_agent_preload(nonce : String) -> String {
+  "(()=>{const N=\"" + nonce + "\",bridge=globalThis.mbuiHost;if(globalThis.top!==globalThis.self||!bridge||typeof bridge.post!==\"function\")return;" +
+  "const say=bridge.post.bind(bridge),stringify=JSON.stringify,listen=globalThis.addEventListener.bind(globalThis),D=String(performance.timeOrigin)+\":\"+Math.random(),G={};" +
+  "(function(globalThis){" + browser_agent_page_source + "\n" + browser_agent_cursor_source + "\n})(G);const A=G.__commaAgent,C=G.__commaAgentCursor;" +
+  "const assign=Object.assign,tell=(m)=>{try{say(stringify(assign({commaAgent:1,nonce:N,doc:D},m)));}catch(_){}};\n" + browser_agent_host_source + "\n" +
+  "Object.defineProperty(globalThis,\"__commaAgentHost\",{value:Object.freeze({run:run})});tell({state:\"start\"});" +
+  "const ready=()=>tell({state:\"ready\"});if(document.readyState!==\"loading\")ready();else listen(\"DOMContentLoaded\",ready,true);listen(\"pageshow\",ready,true);" +
+  "const moved=()=>tell({state:\"nav\"});listen(\"hashchange\",moved,true);listen(\"popstate\",moved,true);})();\n"
+}
+
+// (each sidebar tab's nonce, made with its web view and let go of with it)
+let browser_agent_nonces : Map[Int, String] = Map::new()
+
+/// Tab `tab`'s nonce (made now where it has none).
+pub fn browser_agent_nonce(tab : Int) -> String {
+  match browser_agent_nonces.get(tab) {
+    Some(n) => n
+    None => {
+      let n = os_random_hex(16)
+      browser_agent_nonces.set(tab, n)
+      n
+    }
+  }
+}
+
+let browser_agent_word : String = "{\"commaAgent\":1,"
+
+// (a JavaScript dialog the page waits on: its ask, kind, words and default text)
+struct AgentDialog {
+  ask : Int
+  kind : String
+  message : String
+  default_text : String
+}
+
+// (one command: its invocation, its input, when its call's time is up and its flag, where it is (0 to start, 1 waiting
+// on the page or the view, 2 waiting on the page's snapshot) and by when, the page's request and answer (and its
+// document), whether a load was seen; the address, document, moves and load error before it, and whether that error was
+// seen cleared; the document asked and the options asked with; what the receipt adds; an action's steps, the one under
+// way and where it is (0 to start, 1 waiting on the page, 2 until `wake`, 3 navigating), the batch's end, the documents
+// before it, its step's target, until when it is looked for or waited on, and why it is looked for again)
+struct AgentOp {
+  id : Int
+  api : String
+  input : json::Json
+  expires : Int64
+  canceled : AtomicInt
+  mut deadline : Int64
+  mut phase : Int
+  mut req : Int
+  mut said : Option[json::Json]
+  mut said_doc : String
+  mut seen : Bool
+  mut from_gen : Int
+  mut from_navs : Int
+  mut from_err : String
+  mut err_cleared : Bool
+  mut ask_doc : String
+  mut ask_gen : Int
+  mut ask_opts : json::Json
+  mut extra : Array[(String, json::Json)]
+  mut steps : Array[json::Json]
+  mut at_step : Int
+  mut sub : Int
+  mut wake : Int64
+  mut batch_end : Int64
+  mut mark : Int
+  mut lookup : json::Json
+  mut until : Int64
+  mut why : String
+}
+
+// (a tab the agent has driven: its nonce, whether the agent opened it, its dialog and the one closed last; its document
+// now, how many it has had, its moves within one and whether it is ready; the next ref and the document the refs given are of; the command
+// under way and those behind it; where the agent's cursor is; whether its presence is shown, on which document, since
+// when and until when it is kept; whether the person has the tab, said they took it in the page, a command ran, and
+// whether it was handed back with no snapshot since; how many times it was handed back, plus one)
+struct AgentTab {
+  tab : Int
+  nonce : String
+  owned : Bool
+  mut dialog : Option[AgentDialog]
+  mut closed : Option[AgentDialog]
+  mut doc : String
+  mut docs : Int
+  mut navs : Int
+  mut ready : Bool
+  mut next_ref : Int
+  mut refs_doc : String
+  mut op : Option[AgentOp]
+  queue : Array[AgentOp]
+  mut cursor : json::Json
+  mut present : Bool
+  mut present_doc : String
+  mut present_at : Int64
+  mut lease : Int64
+  mut human : Bool
+  mut took : Bool
+  // (the control generation the page says it was taken in: -1 none said, 0 one not a generation)
+  mut took_gen : Int
+  mut busy : Bool
+  mut needs_snapshot : Bool
+  mut control_gen : Int
+}
+
+/// The commands' host: the invocations it is handed, how each is answered (its id, status and JSON; a screenshot's
+/// PNG and its tab's JSON) and the tabs it drives.
+pub struct BrowserAgentHost {
+  bridge : comma_bridge::Bridge
+  calls : ui::EventQueue[ClientControlCall]
+  reply : (Int, Int, String) -> Unit
+  shot : (Int, ImmBytes, String) -> Unit
+  tabs : Map[Int, AgentTab]
+  now_ms : () -> Int64
+  mut req : Int
+}
+
+let browser_agent_hosts : Array[BrowserAgentHost] = []
+
+let browser_agent_hook : Array[Int] = []
+
+// (the download host of the browser installed now: a tab the agent opens gets its web view with it)
+let browser_agent_files : Array[BrowserDownloads] = []
+
+///|
+/// The commands for `bridge`'s browser, from `calls`, answered through `reply` and `shot`, their times read on
+/// `now_ms` (the serving thread's clock); the host before it let go.
+pub fn install_browser_agent(bridge : comma_bridge::Bridge, calls : ui::EventQueue[ClientControlCall], reply : (Int, Int, String) -> Unit, shot : (Int, ImmBytes, String) -> Unit, now_ms~ : () -> Int64 = fn() { ui::clock_now().to_int64() }) -> BrowserAgentHost {
+  for hook in browser_agent_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_agent_hook.clear()
+  browser_agent_hosts.clear()
+  let h = BrowserAgentHost::{ bridge, calls, reply, shot, tabs: Map::new(), now_ms, req: 0 }
+  browser_agent_hosts.push(h)
+  browser_agent_hook.push(ui::on_before_frame(fn() { h.frame() }))
+  h
+}
+
+fn ba_host() -> Option[BrowserAgentHost] {
+  for h in browser_agent_hosts {
+    return Some(h)
+  }
+  None
+}
+
+fn ba_tab_of(tab : Int) -> Option[AgentTab] {
+  for h in browser_agent_hosts {
+    return h.tabs.get(tab)
+  }
+  None
+}
+
+/// Whether tab `tab` is one the agent opened (its dialogs delegated).
+pub fn browser_agent_owns(tab : Int) -> Bool {
+  match ba_tab_of(tab) {
+    Some(t) => t.owned
+    None => false
+  }
+}
+
+/// Tab `tab`'s page asks a JavaScript dialog (`dialog_ask`): kept for the agent; one before it still unanswered is
+/// dismissed, as is one of a tab no longer driven.
+pub fn browser_agent_dialog_ask(view : ui::NativeView, tab : Int, ask : Int, kind : String, message : String, default_text : String) -> Unit {
+  match ba_tab_of(tab) {
+    Some(t) => {
+      match t.dialog {
+        Some(d) => view.dialog_answer(d.ask, false)
+        None => ()
+      }
+      t.dialog = Some(AgentDialog::{ ask, kind, message: ba_cut(message, 2000), default_text: ba_cut(default_text, 2000) })
+    }
+    None => view.dialog_answer(ask, false)
+  }
+}
+
+/// Tab `tab`'s dialog `ask` withdrawn by its host (0: all of them): a navigation, the page gone.
+pub fn browser_agent_dialog_gone(tab : Int, ask : Int) -> Unit {
+  match ba_tab_of(tab) {
+    Some(t) =>
+      match t.dialog {
+        Some(d) if ask == 0 || d.ask == ask => {
+          t.closed = t.dialog
+          t.dialog = None
+        }
+        _ => ()
+      }
+    None => ()
+  }
+}
+
+/// Whether `words` its page said are the agent's (the snapshot it was asked for taken, when they hold).
+pub fn browser_agent_heard(tab : Int, words : String, main_frame : Bool) -> Bool {
+  if !words.starts_with(browser_agent_word) {
+    return false
+  }
+  if !main_frame || words.length() > BA_SAID_MAX {
+    return true
+  }
+  let (h, v) = match (ba_host(), json::parse(words)) {
+    (Some(h), Ok(v)) if v.get_str("nonce") == Some(browser_agent_nonce(tab)) => (h, v)
+    _ => return true
+  }
+  let t = h.tab(tab, false)
+  let doc = v.get_str("doc").unwrap_or("")
+  if v.get_bool("takeover") == Some(true) {
+    if doc == t.doc {
+      // (a takeover of this generation already heard is not overwritten by a later word of an earlier one)
+      if !(t.took && t.took_gen == t.control_gen) {
+        t.took = true
+        t.took_gen = match v.get("controlGen") {
+          None => -1
+          Some(json::Json::Int(n)) if n > 0L && n <= 2147483647L => n.to_int()
+          _ => 0
+        }
+      }
+      ui::wake_now()
+    }
+    return true
+  }
+  match v.get_str("state") {
+    Some(state) => {
+      if doc != t.doc {
+        t.doc = doc
+        t.docs = t.docs + 1
+        t.ready = false
+        // (a snapshot or a wait's check of the document before is no one's now; an action's answer still says what it did)
+        match t.op {
+          Some(op) if (op.phase == 2 || (op.phase == 1 && op.at_step < op.steps.length() && op.steps[op.at_step].get_str("op") == Some("wait"))) && op.said_doc != doc => {
+            op.said = None
+            op.said_doc = ""
+          }
+          _ => ()
+        }
+      }
+      if state == "ready" { t.ready = true } else if state == "nav" { t.navs = t.navs + 1 }
+    }
+    // (taken only from the document it was asked of, still the one there)
+    None =>
+      match t.op {
+        Some(op) if (op.phase == 2 || (op.phase == 1 && op.sub == 1)) && v.get_i64("req") == Some(op.req.to_int64()) && doc != "" && doc == t.doc && (op.ask_doc == "" || doc == op.ask_doc) && t.docs == op.ask_gen => {
+          op.said = Some(v.get("result").unwrap_or(json::Json::null()))
+          op.said_doc = doc
+        }
+        // (where the agent's presence put its cursor)
+        _ => if v.get_i64("req") == Some(0L) && doc == t.doc { t.kept(v.get("result").unwrap_or(json::Json::null()), "") }
+      }
+  }
+  true
+}
+
+/// Tab `tab` closed: what it still had answered (a close-tab done, anything else failed) and let go of.
+pub fn browser_agent_forget(tab : Int) -> Unit {
+  let _ = browser_agent_nonces.remove(tab)
+  for h in browser_agent_hosts {
+    match h.tabs.get(tab) {
+      Some(t) => {
+        let _ = h.tabs.remove(tab)
+        let ops : Array[AgentOp] = []
+        match t.op {
+          Some(op) => ops.push(op)
+          None => ()
+        }
+        for op in t.queue {
+          ops.push(op)
+        }
+        t.op = None
+        t.queue.clear()
+        if signals::untracked(fn() { h.bridge.model.browser_control(tab) }) is Some(_) { h.bridge.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(tab, None))) }
+        for op in ops {
+          if op.api == "close-tab" {
+            h.answer(op, 200, json::Json::obj([("closed", json::Json::obj([("tabId", json::Json::str(tab.to_string()))]))]))
+          } else {
+            h.answer(op, 200, ba_fail(tab, "browser_operation_failed", [("message", json::Json::str("The tab closed."))]))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn ba_cut(s : String, n : Int) -> String {
+  if s.length() > n { s.slice(0, n).to_string() } else { s }
+}
+
+fn ba_fail(tab : Int, error : String, more : Array[(String, json::Json)]) -> json::Json {
+  let pairs = [("tabId", json::Json::str(tab.to_string())), ("error", json::Json::str(error))]
+  for p in more {
+    pairs.push(p)
+  }
+  json::Json::obj(pairs)
+}
+
+fn ba_dialog(d : AgentDialog) -> json::Json {
+  let pairs = [("message", json::Json::str(d.message)), ("type", json::Json::str(d.kind))]
+  if d.kind == "prompt" {
+    pairs.push(("defaultPrompt", json::Json::str(d.default_text)))
+  }
+  json::Json::obj(pairs)
+}
+
+// (tab `tab` as `list-targets` says it)
+fn ba_target(v : BrowserView) -> json::Json {
+  let (url, _, _, _, title) = signals::untracked(fn() { v.view.page_at() })
+  json::Json::obj([("tabId", json::Json::str(v.tab.to_string())), ("title", json::Json::str(title)), ("url", json::Json::str(url)), ("visible", json::Json::bool(browser_front[0] == v.tab && browser_agent_shown(v.tab)))])
+}
+
+// (whether tab `tab` is what the sidebar shows now, the sidebar open)
+fn browser_agent_shown(tab : Int) -> Bool {
+  match ba_host() {
+    Some(h) => signals::untracked(fn() { h.bridge.model.right_sidebar_open.get() && h.bridge.model.sidebar_view().active() == "page:\{tab}" })
+    None => false
+  }
+}
+
+/// An address the agent may open: http(s) only, written whole, no user name or password (`comma_host::browser_url`).
+pub fn browser_agent_url(url : String) -> Option[String] {
+  let lower = comma_protocol::ascii_lower(url.trim())
+  if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    return None
+  }
+  match comma_host::browser_url(url) {
+    Ok(u) => Some(u)
+    Err(_) => None
+  }
+}
+
+// (each API's fields: name, kind ("str", "tstr" read trimmed, "bool", "int", "num", "enum:a|b", or "steps"), required,
+// least and most)
+fn ba_fields(api : String) -> Array[(String, String, Bool, Int, Int)] {
+  let tab = ("tabId", "tstr", true, 1, 256)
+  let r = ("ref", "tstr", false, 1, 32)
+  let at = ("target", "tstr", false, 1, 1024)
+  let seen = ("observe", "bool", false, 0, 0)
+  match api {
+    "open-tab" => [("url", "tstr", true, 1, 8192)]
+    "close-tab" | "capture-screenshot" => [tab]
+    "snapshot" => [tab, ("includeLocators", "bool", false, 0, 0), ("interactiveOnly", "bool", false, 0, 0), ("maxChars", "int", false, 500, 40000), r, ("scope", "enum:viewport|full|subtree", false, 0, 0)]
+    "navigate" => [tab, ("url", "str", true, 0, 4096), seen]
+    "dialog" => [tab, ("action", "enum:accept|dismiss", true, 0, 0), ("promptText", "str", false, 0, 4096)]
+    "click" => [tab, r, at, ("x", "num", false, 0, 10000), ("y", "num", false, 0, 10000), seen]
+    "fill" => [tab, r, at, ("text", "str", true, 0, 4096), seen]
+    "press" => [tab, r, at, ("key", "str", true, 0, 128), seen]
+    "scroll" => [tab, r, at, ("x", "num", false, -4000, 4000), ("y", "num", false, -4000, 4000), seen]
+    "select" => [tab, r, at, ("value", "str", true, 0, 1024), seen]
+    "wait" => [tab, ("selector", "str", false, 0, 1024), ("text", "str", false, 0, 256), ("timeoutMs", "int", false, 1, 10000), ("urlContains", "str", false, 0, 4096), seen]
+    "actions" => [tab, ("steps", "steps", true, 1, 10), seen]
+    _ => []
+  }
+}
+
+fn ba_issue(path : String, message : String) -> json::Json {
+  json::Json::obj([("message", json::Json::str(message)), ("path", json::Json::str(path))])
+}
+
+/// What is wrong with `input` for `api` (the Electron app's schemas, strict): none when it holds.
+pub fn browser_agent_issues(api : String, input : json::Json) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  ba_check(api, ba_fields(api), input, "", out)
+  // (the first ten, as the Electron app gives them)
+  while out.length() > 10 {
+    let _ = out.pop()
+  }
+  out
+}
+
+// (`input`'s issues against `fields`, each path under `at`; a batch's steps each by its own op's)
+fn ba_check(api : String, fields : Array[(String, String, Bool, Int, Int)], input : json::Json, at : String, out : Array[json::Json]) -> Unit {
+  let o = match input.as_obj() {
+    Some(o) => o
+    None => return out.push(ba_issue(at, "Expected an object."))
+  }
+  for k in o.keys() {
+    let mut known = false
+    for f in fields {
+      if f.0 == k { known = true }
+    }
+    if !known { out.push(ba_issue(at + k, "Unrecognized key.")) }
+  }
+  for f in fields {
+    let (key, kind, required, lo, hi) = f
+    let name = at + key
+    match o.get(key) {
+      None => if required { out.push(ba_issue(name, "Required.")) }
+      Some(v) =>
+        if kind == "steps" {
+          let steps = v.as_array().unwrap_or([])
+          if v.as_array() is None || steps.length() < lo || steps.length() > hi { out.push(ba_issue(name, "Expected 1 to 10 steps.")) }
+          for i, step in steps {
+            let path = name + "." + i.to_string() + "."
+            match step.get_str("op") {
+              Some(op) if ba_step_ops().contains(op) => {
+                let fields = ba_step_fields(op)
+                fields.push(("op", "str", true, 0, 64))
+                ba_check(op, fields, step, path, out)
+              }
+              _ => out.push(ba_issue(path + "op", "Expected one of " + ba_step_ops().join("|") + "."))
+            }
+          }
+        } else if kind == "num" {
+          match v.as_f64() {
+            Some(x) if v.as_bool() is None && x >= lo.to_double() && x <= hi.to_double() => ()
+            _ => out.push(ba_issue(name, "Expected a number from " + lo.to_string() + " to " + hi.to_string() + "."))
+          }
+        } else if kind == "bool" {
+          if v.as_bool() is None { out.push(ba_issue(name, "Expected a boolean.")) }
+        } else if kind == "int" {
+          match v.as_i64() {
+            Some(n) if n >= lo.to_int64() && n <= hi.to_int64() => ()
+            _ => out.push(ba_issue(name, "Expected an integer from " + lo.to_string() + " to " + hi.to_string() + "."))
+          }
+        } else {
+          let s = v.as_str().unwrap_or("\u{0}")
+          // (a tab id, a ref, a target and an address to open read trimmed, as zod's `trim()`; the rest as given)
+          let t = if kind == "tstr" { s.trim().to_string() } else { s }
+          if kind.starts_with("enum:") {
+            if v.as_str() is None || !kind.slice(5, kind.length()).to_string().split("|").contains(t) { out.push(ba_issue(name, "Expected one of " + kind.slice(5, kind.length()).to_string() + ".")) }
+          } else if v.as_str() is None || t.length() < lo || t.length() > hi {
+            out.push(ba_issue(name, "Expected a string of " + lo.to_string() + " to " + hi.to_string() + " characters."))
+          } else if api == "open-tab" && browser_agent_url(t) is None {
+            out.push(ba_issue(name, "In-app browser URLs must be whole http or https addresses with no user name or password."))
+          }
+        }
+    }
+  }
+}
+
+// (a ref as the agent writes it, `e12`, `@e12`, `[e12]` or `12`: None, a stale one)
+fn ba_ref(r : String) -> Option[String] {
+  let mut n = r.trim().to_string()
+  if n.starts_with("@") { n = n.slice(1, n.length()).to_string() }
+  if n.starts_with("[") { n = n.slice(1, n.length()).to_string() }
+  if n.ends_with("]") { n = n.slice(0, n.length() - 1).to_string() }
+  let digits = if n.starts_with("e") { n.slice(1, n.length()).to_string() } else { n }
+  if digits.length() < 1 || digits.length() > 9 { return None }
+  for i in 0..<digits.length() {
+    let c = digits.code_unit_at(i)
+    if c < 0x30 || c > 0x39 { return None }
+  }
+  Some("e" + digits)
+}
+
+fn BrowserAgentHost::answer(self : BrowserAgentHost, op : AgentOp, status : Int, v : json::Json) -> Unit {
+  (self.reply)(op.id, status, comma_protocol::encode(v))
+}
+
+fn BrowserAgentHost::tab(self : BrowserAgentHost, tab : Int, owned : Bool) -> AgentTab {
+  match self.tabs.get(tab) {
+    Some(t) => t
+    None => {
+      let t = AgentTab::{ tab, nonce: browser_agent_nonce(tab), owned, dialog: None, closed: None, doc: "", docs: 0, navs: 0, ready: false, next_ref: 1, refs_doc: "", op: None, queue: [], cursor: json::Json::null(), present: false, present_doc: "", present_at: 0L, lease: 0L, human: false, took: false, took_gen: 0, busy: false, needs_snapshot: false, control_gen: 1 }
+      self.tabs.set(tab, t)
+      t
+    }
+  }
+}
+
+fn BrowserAgentHost::frame(self : BrowserAgentHost) -> Unit {
+  let _ = self.calls.drain(fn(c : ClientControlCall) { self.take(c) })
+  let mut busy = false
+  let mut lease = 0L
+  for k in self.tabs.keys() {
+    match self.tabs.get(k) {
+      Some(t) => {
+        self.step(t)
+        if t.op is Some(_) || t.queue.length() > 0 { busy = true }
+      }
+      None => ()
+    }
+  }
+  // (a presence still kept: looked at again when the first ends)
+  let now = (self.now_ms)()
+  for k in self.tabs.keys() {
+    match self.tabs.get(k) { Some(t) if t.lease > 0L && (lease == 0L || t.lease < lease) => lease = t.lease; _ => () }
+  }
+  if busy {
+    ui::wake_after(50.0)
+  } else if lease > 0L {
+    ui::wake_after((if lease > now { lease - now + 1L } else { 1L }).to_double())
+  }
+}
+
+fn ba_op(c : ClientControlCall, input : json::Json) -> AgentOp {
+  AgentOp::{ id: c.id, api: c.api, input, expires: c.deadline, canceled: c.canceled, deadline: 0L, phase: 0, req: 0, said: None, said_doc: "", seen: false, from_gen: 0, from_navs: 0, from_err: "", err_cleared: false, ask_doc: "", ask_gen: 0, ask_opts: json::Json::null(), extra: [], steps: [], at_step: 0, sub: 0, wake: 0L, batch_end: 0L, mark: 0, lookup: json::Json::null(), until: 0L, why: "" }
+}
+
+// (an invocation taken: one let go of dropped, one whose time is up answered so, unrun; else checked, then answered at
+// once or queued on its tab)
+fn BrowserAgentHost::take(self : BrowserAgentHost, c : ClientControlCall) -> Unit {
+  if c.canceled.load() != 0 {
+    return
+  }
+  if (self.now_ms)() >= c.deadline {
+    (self.reply)(c.id, 200, comma_protocol::encode(json::Json::obj([("error", json::Json::str("browser_operation_failed")), ("message", json::Json::str(ba_time_up))])))
+    return
+  }
+  let input = json::parse(c.input).unwrap_or(json::Json::null())
+  let issues = browser_agent_issues(c.api, input)
+  let op = ba_op(c, input)
+  if issues.length() > 0 {
+    if ba_agent_api(c.api) {
+      self.answer(op, 200, json::Json::obj([("error", json::Json::str("invalid_input")), ("issues", json::Json::arr(issues))]))
+    } else {
+      self.answer(op, 400, json::Json::obj([("error", json::Json::str("Invalid API input."))]))
+    }
+    return
+  }
+  if c.api == "list-targets" {
+    let targets : Array[json::Json] = []
+    for v in browser_views {
+      if v.view.here() { targets.push(ba_target(v)) }
+    }
+    self.answer(op, 200, json::Json::obj([("targets", json::Json::arr(targets))]))
+    return
+  }
+  if c.api == "open-tab" {
+    self.open(op)
+    return
+  }
+  let id = input.get_str("tabId").unwrap_or("").trim().to_string()
+  let tab = match id.to_int() {
+    Some(n) if n.to_string() == id && browser_view_of(n) is Some(_) => n
+    _ => {
+      self.answer(op, 200, json::Json::obj([("error", json::Json::str("browser_operation_failed")), ("message", json::Json::str("No in-app browser tab " + id + "."))]))
+      return
+    }
+  }
+  self.tab(tab, false).queue.push(op)
+}
+
+// (a tab opened beside the conversation shown, its web view made now: waited on until its first load ended)
+fn BrowserAgentHost::open(self : BrowserAgentHost, op : AgentOp) -> Unit {
+  let failed = fn(message : String) { self.answer(op, 200, json::Json::obj([("error", json::Json::str("browser_operation_failed")), ("message", json::Json::str(message))])) }
+  let url = match browser_agent_url(op.input.get_str("url").unwrap_or("")) {
+    Some(u) => u
+    None => return failed("In-app browser URLs must use http or https, with no user name or password.")
+  }
+  if op.canceled.load() != 0 { return }
+  if (self.now_ms)() >= op.expires { return failed(ba_time_up) }
+  let ui_state = self.bridge.model.ui
+  let before = signals::untracked(fn() { ui_state.browser_at.get() })
+  self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
+  let tab = signals::untracked(fn() { ui_state.browser_at.get() })
+  if tab == before || browser_agent_files.length() == 0 {
+    return failed("Opening an in-app browser tab is unavailable.")
+  }
+  let t = self.tab(tab, true)
+  match browser_view_at(self.bridge, tab, url, browser_agent_files[0]) {
+    Some(_) => {
+      op.phase = 1
+      op.deadline = self.by(op, BA_OPEN_MS)
+      t.op = Some(op)
+    }
+    None => {
+      let _ = self.tabs.remove(tab)
+      failed("Comma's browser has no web view here.")
+    }
+  }
+}
+
+let ba_time_up : String = "The call's time was up before it ran."
+
+// (`ms` from now, never past the call's time)
+fn BrowserAgentHost::by(self : BrowserAgentHost, op : AgentOp, ms : Int64) -> Int64 {
+  let at = (self.now_ms)() + ms
+  if at < op.expires { at } else { op.expires }
+}
+
+// (the page asked for a snapshot with `opts`: waited on in phase 2, by its own time)
+fn BrowserAgentHost::ask(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, opts : json::Json) -> Unit {
+  op.deadline = self.by(op, BA_PAGE_MS)
+  self.ask_again(t, op, v, opts)
+}
+
+// (the page asked again, of the document there now, within the time the first ask had)
+fn BrowserAgentHost::ask_again(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, opts : json::Json) -> Unit {
+  op.ask_opts = opts
+  op.phase = 2
+  self.post(t, op, v, "snapshot", opts)
+}
+
+// (the page's `name` asked with `opts` for `op`, of the document there now: its answer waited on)
+fn BrowserAgentHost::post(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, name : String, opts : json::Json) -> Unit {
+  self.req = self.req + 1
+  op.req = self.req
+  op.said = None
+  op.said_doc = ""
+  op.ask_doc = t.doc
+  op.ask_gen = t.docs
+  // (run only in the document it was asked of: one there since does nothing)
+  let sent = match opts.as_obj() {
+    Some(o) => {
+      let with = o.set("controlGen", json::Json::int(t.control_gen.to_int64()))
+      json::Json::Object(if t.doc != "" { with.set("expectDoc", json::Json::str(t.doc)) } else { with })
+    }
+    None => opts
+  }
+  self.script(t, v, op.req, name, sent)
+}
+
+// (the page's `name` run under the tab's nonce as request `req`: 0, an answer no command waits on)
+fn BrowserAgentHost::script(self : BrowserAgentHost, t : AgentTab, v : BrowserView, req : Int, name : String, opts : json::Json) -> Unit {
+  v.view.script("globalThis.__commaAgentHost&&globalThis.__commaAgentHost.run(\"" + t.nonce + "\"," + req.to_string() + "," + comma_protocol::encode(json::Json::str(name)) + "," + comma_protocol::encode(opts) + ")")
+}
+
+// (the page's receipt after an action: its viewport, or the dialog it waits on)
+fn BrowserAgentHost::receipt(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView) -> Unit {
+  if t.dialog is Some(_) || op.input.get_bool("observe") == Some(false) {
+    self.done(t, op, self.page(t, v, []))
+    return
+  }
+  self.ask(t, op, v, json::Json::obj([("next", json::Json::int(t.next_ref.to_int64())), ("reset", json::Json::bool(t.refs_doc != t.doc)), ("interactiveOnly", json::Json::bool(false)), ("maxChars", json::Json::int(BA_RECEIPT_CHARS.to_int64())), ("scope", json::Json::str("viewport"))]))
+}
+
+// (the tab's address and title, what is given, the dialog it waits on and what the receipt adds)
+fn BrowserAgentHost::page(self : BrowserAgentHost, t : AgentTab, v : BrowserView, more : Array[(String, json::Json)]) -> json::Json {
+  let (url, _, _, _, title) = signals::untracked(fn() { v.view.page_at() })
+  let pairs = [("url", json::Json::str(url)), ("title", json::Json::str(title)), ("tabId", json::Json::str(t.tab.to_string()))]
+  for p in more {
+    pairs.push(p)
+  }
+  match t.dialog {
+    Some(d) => pairs.push(("dialog", ba_dialog(d)))
+    None => ()
+  }
+  json::Json::obj(pairs)
+}
+
+fn BrowserAgentHost::done(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : json::Json) -> Unit {
+  t.op = None
+  let pairs = match v.as_obj() {
+    Some(o) => o.entries()
+    None => []
+  }
+  for p in op.extra {
+    pairs.push(p)
+  }
+  self.answer(op, 200, json::Json::obj(pairs))
+}
+
+// (the page's snapshot as `snapshot` says it, or the reason it has none)
+fn ba_snapshot(tab : Int, scoped : String, r : json::Json) -> Result[json::Json, String] {
+  match r.get_str("error") {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if r.get_str("text") is None {
+    return Err("browser_operation_failed")
+  }
+  let num = fn(k : String) { json::Json::int(r.get_f64(k).unwrap_or(0.0).to_int64()) }
+  let pairs = [("tabId", json::Json::str(tab.to_string())), ("url", json::Json::str(r.get_str("url").unwrap_or(""))), ("title", json::Json::str(r.get_str("title").unwrap_or(""))), ("scope", json::Json::str(scoped)), ("snapshot", json::Json::str(r.get_str("text").unwrap_or(""))), ("truncated", json::Json::bool(r.get_bool("truncated") == Some(true)))]
+  if scoped == "viewport" && r.get_f64("pageHeight").unwrap_or(0.0) > r.get_f64("viewportHeight").unwrap_or(0.0) {
+    pairs.push(("scroll", json::Json::obj([("y", num("scrollY")), ("viewportHeight", num("viewportHeight")), ("pageHeight", num("pageHeight"))])))
+  }
+  Ok(json::Json::obj(pairs))
+}
+
+// (tab `t`'s command under way taken a step, or the next one started: one whose call's time is up before it starts
+// never runs)
+fn BrowserAgentHost::step(self : BrowserAgentHost, t : AgentTab) -> Unit {
+  let now = (self.now_ms)()
+  while t.op is None && t.queue.length() > 0 {
+    let next = t.queue.remove(0)
+    if next.canceled.load() != 0 {
+      ()
+    } else if now >= next.expires {
+      self.answer(next, 200, ba_fail(t.tab, "browser_operation_failed", [("message", json::Json::str(ba_time_up))]))
+    } else {
+      t.op = Some(next)
+    }
+  }
+  self.control(t, now)
+  let op = match t.op {
+    Some(op) => op
+    None => return
+  }
+  let v = match browser_view_of(t.tab) {
+    Some(v) => v
+    None => {
+      browser_agent_forget(t.tab)
+      return
+    }
+  }
+  // (let go of by the serving thread: nothing more done for it, its own grab given up)
+  if op.canceled.load() != 0 {
+    self.abort(t, op)
+    if op.api == "capture-screenshot" && op.phase == 1 {
+      let _ = v.view.grabbed()
+      if v.view.grabbing() { v.view.give_up_grab() }
+    }
+    t.op = None
+    return
+  }
+  let (url, _, _, loading, title) = signals::untracked(fn() { v.view.page_at() })
+  let fail = fn(error : String, more : Array[(String, json::Json)]) {
+    t.op = None
+    self.answer(op, 200, ba_fail(t.tab, error, more))
+  }
+  let late = now >= op.expires || (op.phase > 0 && now >= op.deadline)
+  if op.phase == 2 {
+    let receipt = op.api != "snapshot"
+    let scoped = if receipt { "viewport" } else { op.input.get_str("scope").unwrap_or("viewport") }
+    // (the document asked of went: its answer no one's; a subtree's ref names nothing now; else the new document asked
+    // once it is ready, within the first ask's time)
+    let moved = t.docs != op.ask_gen || (op.ask_doc != "" && t.doc != op.ask_doc)
+    if moved {
+      op.said = None
+      op.said_doc = ""
+    }
+    match (t.dialog, op.said) {
+      (Some(d), _) => if receipt { self.done(t, op, self.page(t, v, [])) } else { fail("dialog_open", [("dialog", ba_dialog(d))]) }
+      (None, Some(r)) if op.said_doc == t.doc => {
+        // (the refs it gave are of its document; the next starts after them)
+        match r.get_i64("next") {
+          Some(n) if op.said_doc != "" => {
+            if n.to_int() > t.next_ref { t.next_ref = n.to_int() }
+            t.refs_doc = op.said_doc
+          }
+          _ => ()
+        }
+        match ba_snapshot(t.tab, scoped, r) {
+          // (a tab handed back acts again once its document is read anew)
+          Ok(sn) => {
+            if op.api == "snapshot" || op.api == "navigate" { t.needs_snapshot = false }
+            self.done(t, op, sn)
+          }
+          Err(e) => if receipt { self.done(t, op, self.page(t, v, [("snapshotError", json::Json::str(e))])) } else { fail(e, []) }
+        }
+      }
+      _ =>
+        if moved && !receipt && scoped == "subtree" {
+          fail("stale_element", [])
+        } else if late {
+          if receipt { self.done(t, op, self.page(t, v, [("snapshotError", json::Json::str("browser_operation_failed"))])) } else { fail("browser_operation_failed", [("message", json::Json::str("The page did not answer in time."))]) }
+        } else if moved && t.ready {
+          let opts = match op.ask_opts.as_obj() {
+            Some(o) => json::Json::Object(o.set("next", json::Json::int(t.next_ref.to_int64())))
+            None => op.ask_opts
+          }
+          self.ask_again(t, op, v, opts)
+        }
+    }
+    return
+  }
+  match op.api {
+    // (ready once its first document says so, or a dialog holds it; failed with its load's error; at its time, a page
+    // that is there and not loading is taken as ready, one still loading or failed is not)
+    "open-tab" =>
+      if !loading && v.view.page_error() != "" {
+        fail("browser_operation_failed", [("message", json::Json::str(v.view.page_error()))])
+      } else if t.dialog is Some(_) || t.ready || (late && !loading && url != "") {
+        t.op = None
+        self.answer(op, 200, json::Json::obj([("target", ba_target(v))]))
+      } else if late {
+        fail("browser_operation_failed", [("message", json::Json::str("Timed out waiting for in-app browser tab " + t.tab.to_string() + " to become ready."))])
+      }
+    "close-tab" =>
+      if op.phase == 0 {
+        op.phase = 1
+        op.deadline = self.by(op, BA_CLOSE_MS)
+        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CloseBrowserTab(t.tab)))
+        if signals::untracked(fn() { self.bridge.model.browser_pages_all() }).contains(t.tab) {
+          fail("browser_operation_failed", [("message", json::Json::str("The tab is open in another conversation's sidebar."))])
+        }
+      } else if late {
+        fail("browser_operation_failed", [("message", json::Json::str("Timed out waiting for in-app browser tab " + t.tab.to_string() + " to close."))])
+      }
+    // (a grab of its own: another's waited for within the call's time; its own given up at its time, so a late answer
+    // is no one's; one taken by another is said so)
+    "capture-screenshot" =>
+      if op.phase == 0 {
+        if late {
+          fail("browser_operation_failed", [("message", json::Json::str("The tab was being captured by another; try again."))])
+        } else if !v.view.grabbing() {
+          v.view.grab_frame(0.0)
+          op.phase = 1
+          op.deadline = self.by(op, BA_PAGE_MS)
+        }
+      } else if late {
+        // (its time up first: a frame come too late taken and dropped, the grab let go)
+        let _ = v.view.grabbed()
+        if v.view.grabbing() { v.view.give_up_grab() }
+        fail("browser_operation_failed", [("message", json::Json::str("The tab could not be captured in time."))])
+      } else {
+        match v.view.grabbed() {
+          Some(png) if png.length() > 0 => {
+            t.op = None
+            (self.shot)(op.id, png.to_imm(), comma_protocol::encode(ba_target(v)))
+          }
+          Some(_) => fail("browser_operation_failed", [("message", json::Json::str("The tab could not be captured."))])
+          None =>
+            if !v.view.grabbing() {
+              fail("browser_operation_failed", [("message", json::Json::str("The capture was taken by another; try again."))])
+            }
+        }
+      }
+    "snapshot" =>
+      match t.dialog {
+        Some(d) => fail("dialog_open", [("dialog", ba_dialog(d))])
+        None => {
+          let scoped = op.input.get_str("scope").unwrap_or("viewport")
+          let pairs = [("next", json::Json::int(t.next_ref.to_int64())), ("reset", json::Json::bool(t.refs_doc != t.doc)), ("interactiveOnly", json::Json::bool(op.input.get_bool("interactiveOnly") == Some(true))), ("maxChars", json::Json::int(op.input.get_i64("maxChars").unwrap_or(BA_SNAPSHOT_CHARS.to_int64()))), ("scope", json::Json::str(scoped))]
+          if op.input.get_bool("includeLocators") == Some(true) { pairs.push(("includeLocators", json::Json::bool(true))) }
+          if scoped == "subtree" {
+            match op.input.get_str("ref") {
+              None => return fail("invalid_input", [])
+              Some(r) =>
+                match ba_ref(r) {
+                  // (a ref of another document than the one there now names nothing)
+                  Some(name) if t.refs_doc != "" && t.refs_doc == t.doc => pairs.push(("root", json::Json::str(name)))
+                  _ => return fail("stale_element", [])
+                }
+            }
+          }
+          self.ask(t, op, v, json::Json::obj(pairs))
+        }
+      }
+    // (ended by a dialog first, as it holds the page; then as its load is (`nav_where`))
+    "navigate" =>
+      if op.phase == 0 {
+        match (t.dialog, browser_agent_url(op.input.get_str("url").unwrap_or(""))) {
+          (Some(d), _) => fail("dialog_open", [("dialog", ba_dialog(d))])
+          (None, None) => fail("invalid_url", [])
+          (None, Some(to)) => {
+            op.phase = 1
+            self.nav_start(t, op, v, to, title, self.by(op, BA_NAVIGATE_MS))
+          }
+        }
+      } else if t.dialog is Some(_) {
+        self.receipt(t, op, v)
+      } else {
+        match self.nav_where(t, op, v, loading, late) {
+          Err(err) => fail("browser_operation_failed", [("message", json::Json::str(err))])
+          Ok(1) => self.receipt(t, op, v)
+          Ok(2) => self.done(t, op, self.page(t, v, [("loading", json::Json::bool(loading))]))
+          _ => ()
+        }
+      }
+    "dialog" =>
+      match t.dialog {
+        None => fail("invalid_input", match t.closed { Some(d) => [("closedDialog", ba_dialog(d)), ("message", json::Json::str("No dialog is open: this one closed before the call."))]; None => [("message", json::Json::str("No dialog is open."))] })
+        Some(d) => {
+          let accept = op.input.get_str("action") == Some("accept")
+          v.view.dialog_answer(d.ask, accept, text=if accept && d.kind == "prompt" { op.input.get_str("promptText").unwrap_or(d.default_text) } else { "" })
+          t.dialog = None
+          t.closed = Some(d)
+          op.extra = [("handledDialog", ba_dialog(d))]
+          self.receipt(t, op, v)
+        }
+      }
+    "click" | "fill" | "press" | "scroll" | "select" | "wait" | "actions" => self.act(t, op, v, url, loading, now)
+    _ => fail("invalid_input", [])
+  }
+}
+
+// (a load of `to` begun, by `until`, from the documents, moves and error there now)
+fn BrowserAgentHost::nav_start(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, to : String, title : String, until : Int64) -> Unit {
+  op.from_gen = t.docs
+  op.from_navs = t.navs
+  op.deadline = until
+  op.seen = false
+  v.title_before = Some(title)
+  v.load_seen = false
+  v.view.load(to)
+  op.from_err = v.view.page_error()
+  op.err_cleared = op.from_err == ""
+}
+
+// (where a load is: 0 under way, 1 ended (its new document ready, a move within the document, or its load seen to
+// end), 2 its time up with no error; Err, a load error that is new: seen cleared or loading since, with a new
+// document, or other words. The address is no sign: `load` puts it at once, and its host may still say the last)
+fn BrowserAgentHost::nav_where(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, loading : Bool, late : Bool) -> Result[Int, String] {
+  let err = v.view.page_error()
+  if loading { op.seen = true }
+  if loading || err == "" { op.err_cleared = true }
+  let gen = t.docs != op.from_gen
+  let moved = (gen && t.ready) || t.navs != op.from_navs || (!loading && op.seen)
+  let new_err = err != "" && (op.err_cleared || op.seen || gen || err != op.from_err)
+  if !loading && new_err { Err(err) } else if moved { Ok(1) } else if late && !loading && err != "" { Err(err) } else if late { Ok(2) } else { Ok(0) }
+}

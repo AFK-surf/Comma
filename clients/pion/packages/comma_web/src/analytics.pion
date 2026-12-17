@@ -125,6 +125,26 @@ pub fn WebAnalyticsHost::stopped(self : WebAnalyticsHost, generation : Int) -> U
 }
 
 ///|
+/// What analytics says of this page's build on `channel`: the version and the commit `build-web.sh` wrote into its
+/// page (`comma-app-version`, `comma-build-sha`, read through the host's `__app_version` and `__build_sha`), `unknown`
+/// where it wrote none or the commit is not 40 lowercase hex, as the desktop's (`analytics_build_of`). A browser build
+/// has no version of its own: one is said only where its build is given one (`COMMA_APP_VERSION`), never made up here.
+pub fn web_build_of(channel : String, version : String, sha : String) -> comma_app_state::AnalyticsCommon {
+  let mut hex = sha.length() == 40
+  for i in 0..<sha.length() {
+    let c = sha.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      hex = false
+    }
+  }
+  comma_app_state::AnalyticsCommon::{
+    channel,
+    app_version: if version != "" { version } else { "unknown" },
+    build_sha: if hex { sha } else { "unknown" },
+  }
+}
+
+///|
 /// Wires `bridge` to browser PostHog capture when `key` (or `ui::env("__posthog_key")`) is non-empty.
 /// Returns `None` with zero side effects when unconfigured.
 pub fn install_web_analytics(
@@ -155,7 +175,7 @@ pub fn install_web_analytics(
   }
   let ah = WebAnalyticsHost::new(k, h_url, fn() { hostapi::wall_ms().to_int64() }, sender)
   bridge.set_analytics(
-    comma_app_state::AnalyticsCommon::{ channel: ch, app_version: "0.1.0-web", build_sha: "web" },
+    web_build_of(ch, ui::env("__app_version"), ui::env("__build_sha")),
     fn() {
       let dt = hostapi::wall_ms().to_int64() - t0
       if dt > 0L { dt } else { 0L }

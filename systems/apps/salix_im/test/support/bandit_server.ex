@@ -4,7 +4,8 @@ defmodule SalixIM.TestSupport.BanditServer do
 
   @first_port 20_000
   @last_port 39_999
-  @port_state_key {__MODULE__, :next_port}
+  @partitions 20
+  @ports_per_partition div(@last_port - @first_port + 1, @partitions)
   @plug_first_port 40_000
   @plug_last_port 59_999
   @plug_port_state_key {__MODULE__, :next_plug_port}
@@ -488,17 +489,36 @@ defmodule SalixIM.TestSupport.BanditServer do
     end
   end
 
+  # Concurrent Mix partitions share the host's TCP namespace, but each BEAM
+  # has its own counter. Standalone runs and custom partition IDs use the
+  # full range and rely on the same bind retry as for unrelated listeners.
+  def port_range(partition) do
+    case Integer.parse(partition || "") do
+      {id, ""} when id in 1..@partitions ->
+        first = @first_port + (id - 1) * @ports_per_partition
+        first..(first + @ports_per_partition - 1)
+
+      _ ->
+        @first_port..@last_port
+    end
+  end
+
   defp next_port! do
-    lock_id = {@port_state_key, SystemsRuntime.Proc.self()}
+    range = port_range(System.get_env("MIX_TEST_PARTITION"))
+    next_port!({__MODULE__, :next_port}, range)
+  end
+
+  def next_port!(key, first..last//1) do
+    lock_id = {key, SystemsRuntime.Proc.self()}
 
     case :global.trans(lock_id, fn ->
-           port = SystemsRuntime.PersistentTerm.get(@port_state_key, @first_port)
+           port = SystemsRuntime.PersistentTerm.get(key, first)
 
-           if port > @last_port do
-             raise "test Bandit port range #{@first_port}..#{@last_port} exhausted"
+           if port > last do
+             raise "test Bandit port range #{first}..#{last} exhausted"
            end
 
-           SystemsRuntime.PersistentTerm.put(@port_state_key, port + 1)
+           SystemsRuntime.PersistentTerm.put(key, port + 1)
            port
          end) do
       :aborted -> raise "test Bandit port allocation lock aborted"

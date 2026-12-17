@@ -5,5 +5,9 @@ import { ensureCompiled, hostCache, viteIsServer } from "./compiled-catalogs.mjs
 // (CI builds the web app and the test pages together) removed files the
 // other's bundler was reading.
 console.log(
-  `Message catalogs: ${await ensureCompiled({ isServer: viteIsServer, cache: hostCache() })}.`
+  `Message catalogs: ${await ensureCompiled({
+    isServer: viteIsServer,
+    cache: hostCache(),
+    backfill: process.env.COMMA_I18N_BACKFILL,
+  })}.`
 );

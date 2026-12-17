@@ -237,14 +237,6 @@ fn is_ascii_ws(c : Int) -> Bool {
   c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C || c == 0x0B
 }
 
-fn is_scheme_lead(c : Int) -> Bool {
-  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
-}
-
-fn is_scheme_char(c : Int) -> Bool {
-  is_scheme_lead(c) || (c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2D || c == 0x2E
-}
-
 // `browser-views.ts:68`: `/^https?:\/\/[^/?#\s]+/i`
 pub fn is_http_url(url : String) -> Bool {
   if url.length() > 4096 {
@@ -272,52 +264,4 @@ pub fn is_http_url(url : String) -> Bool {
     }
   }
   true
-}
-
-// `browserInput.ts` `addressInput(text)`: an http(s) address as typed, `https://` before a bare host (`host:port` is
-// a bare host, not a scheme); None for another scheme or text that is no address.
-pub fn browser_address_url(text : String) -> Option[String] {
-  let typed = text.trim()
-  if typed.length() == 0 || typed.length() > 4096 {
-    return None
-  }
-  for i in 0..<typed.length() {
-    if is_ascii_ws(typed.code_unit_at(i)) {
-      return None
-    }
-  }
-  // Check if `typed` starts with `<scheme>:` where after `:` is `//` or a non-digit (`host:port` is a bare host).
-  let mut has_scheme = false
-  if is_scheme_lead(typed.code_unit_at(0)) {
-    let mut i = 1
-    while i < typed.length() && is_scheme_char(typed.code_unit_at(i)) {
-      i += 1
-    }
-    if i < typed.length() && typed.code_unit_at(i) == 0x3A {
-      let after = i + 1
-      if after + 1 < typed.length() && typed.code_unit_at(after) == 0x2F && typed.code_unit_at(after + 1) == 0x2F {
-        has_scheme = true
-      } else if after < typed.length() {
-        let next = typed.code_unit_at(after)
-        if !(next >= 0x30 && next <= 0x39) {
-          has_scheme = true
-        }
-      } else {
-        has_scheme = true
-      }
-    }
-  }
-  let candidate = if has_scheme { typed } else { "https://" + typed }
-  if !is_http_url(candidate) {
-    return None
-  }
-  // Normalize scheme to lowercase (`HTTP://` -> `http://`, `HTTPS://` -> `https://`)
-  let lower = ascii_lower(candidate)
-  if lower.starts_with("https://") {
-    Some("https://" + candidate.slice(8, candidate.length()))
-  } else if lower.starts_with("http://") {
-    Some("http://" + candidate.slice(7, candidate.length()))
-  } else {
-    None
-  }
 }

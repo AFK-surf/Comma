@@ -27,10 +27,6 @@ import "view"
 pub let catalog_max_width : Double = 700.0
 
 ///|
-/// Plugins.tsx installed grid `minmax(145px, 1fr)`.
-pub let installed_tile_min_width : Double = 145.0
-
-///|
 /// The catalog column in `parent` (Plugins and Apps share it: `px-xl`, then `mx-auto max-w-[700px] flex-col pb-3xl
 /// pt-7xl` with `gap`), scrolling, holding what `body` makes. The column's node.
 pub fn catalog_column(parent : view::View, gap : Double, label : String, body : (view::View) -> Unit) -> Unit {

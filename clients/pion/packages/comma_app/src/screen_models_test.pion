@@ -1,0 +1,354 @@
+// A computer's simulators and emulators to start and its phones (screen_models.pion, the screen menu in
+// screen_device.pion), over asks scripted here: ScreenMenus.tsx's device tab and computer, `useStartScreenDevice`,
+// and ScreenPhones.tsx.
+
+import "comma_app_state"
+import "signals"
+import "view"
+
+// What was asked of the computer's station, and where each answer goes; how many were given up.
+struct SmAsks {
+  lists : Array[(Result[comma_app_state::ScreenListing, (String, String)]) -> Unit]
+  starts : Array[(comma_app_state::ScreenStartable, (Result[String, (String, String)]) -> Unit)]
+  changes : Array[(String, (Result[comma_app_state::ScreenPhones, (String, String)]) -> Unit)]
+  mut gave_up : Int
+}
+
+fn sm_asks() -> SmAsks {
+  SmAsks::{ lists: [], starts: [], changes: [], gave_up: 0 }
+}
+
+fn SmAsks::port(self : SmAsks) -> ScreenAsks {
+  ScreenAsks::{
+    list: fn(_d : String, done : (Result[comma_app_state::ScreenListing, (String, String)]) -> Unit) {
+      self.lists.push(done)
+      fn() { self.gave_up += 1 }
+    },
+    start: fn(_d : String, what : comma_app_state::ScreenStartable, done : (Result[String, (String, String)]) -> Unit) {
+      self.starts.push((what, done))
+      fn() { self.gave_up += 1 }
+    },
+    phones: fn(_d : String, change : comma_app_state::PhoneChange, done : (Result[comma_app_state::ScreenPhones, (String, String)]) -> Unit) {
+      self.changes.push((comma_app_state::phone_change_body(change), done))
+      fn() { self.gave_up += 1 }
+    },
+  }
+}
+
+fn sm_device(id : String, instance : String, title : String, phone~ : Bool = false) -> comma_app_state::ListedDevice {
+  comma_app_state::ListedDevice::{ id, instance, name: comma_app_state::screen_title_part(title, 0), model: "", title, phone, agent: false }
+}
+
+fn sm_listing(screens : Array[comma_app_state::ListedDevice], phones~ : Option[comma_app_state::ScreenPhones] = None) -> comma_app_state::ScreenListing {
+  comma_app_state::ScreenListing::{ screens, avds: ["Pixel_9"], simulators: [("D", "iPhone Air · iOS 27.1", ""), ("E", "iPhone SE · iOS 17.0", "")], phones, unavailable: "" }
+}
+
+// A simulator's tab (`simulator:A`, instance `one`) over `asks`, the model `m`'s.
+fn sm_sim_tab(asks : SmAsks, m : comma_app_state::AppModel) -> (ScriptedScreen, ui::Tester) {
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  let row = comma_app_state::ScreenChoice::{ id: "simulator:A", title: "iPhone 17 · iOS 27.1", instance: "one", buttons: [], poses: [], agent: false, closable: false, phone: false }
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", row.id)))
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row] })
+  sc.now.set(ScreenNow::ScreenLive)
+  (sc, screen_rig(sc, "", screen=row.id, m~, h=720.0))
+}
+
+fn sm_open_menu(t : ui::Tester) -> Unit {
+  t.tap_by_name(msg("remote_screen_devices"))
+  t.run_for(400.0)
+}
+
+test "screen models: a simulator's menu lists its platform's models as it opens, those booted, then those to start" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let (_, t) = sm_sim_tab(asks, m)
+  sm_open_menu(t)
+  debug_assert(asks.lists.length() == 1, "the list read as the menu opens")
+  // (before it answers: what the view's own listing says)
+  debug_assert(t.find("iPhone 17").is_some(), "the one shown, from the view")
+  (asks.lists[0])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone 17 · iOS 27.1"), sm_device("simulator:C", "c1", "iPad · iOS 27.1"), sm_device("android:emu-5554", "e1", "Pixel_9")])))
+  t.run_for(400.0)
+  debug_assert(t.find(msg("remote_screen_devices_booted")).is_some() && t.find(msg("remote_screen_devices_available")).is_some(), "booted, then available")
+  debug_assert(t.find("iPad").is_some() && t.find("iPhone Air").is_some() && t.find("iPhone SE").is_some(), "running and to start, older runtimes among them")
+  debug_assert(t.find("Pixel_9").is_none(), "no emulator in a simulator's menu")
+  let (ay, iy) = match (t.find("iPhone Air"), t.find("iPad")) { (Some(a), Some(i)) => (a.1, i.1); _ => abort("rows") }
+  debug_assert(iy < ay, "booted first")
+  // (a running one chosen: shown in this tab, kept as the latest)
+  t.tap_text("iPad")
+  t.run_for(400.0)
+  let tabs = m.sidebar.tabs.get()
+  debug_assert(tabs.length() == 1 && tabs[0].id() == "screen:dev_1/simulator:C", "the running iPad here")
+  debug_assert(m.screen_recent("dev_1", comma_app_state::ScreenPlatform::ScreenIos) == ["iPad"], "remembered")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen models: a model to start says it starts, reads the list each 2 s and shows its device once up; a failure is said" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let (_, t) = sm_sim_tab(asks, m)
+  sm_open_menu(t)
+  (asks.lists[0])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone 17 · iOS 27.1")])))
+  t.run_for(400.0)
+  t.tap_text("iPhone Air")
+  t.run_for(400.0)
+  debug_assert(asks.starts.length() == 1 && asks.starts[0].0 == comma_app_state::ScreenStartable::StartSimulator("D", "iPhone Air · iOS 27.1"), "POST /screens/start with its UDID")
+  debug_assert(sd_said(m) == "remote_screen_starting_device", "said as it starts")
+  (asks.starts[0].1)(Ok("simulator:D"))
+  debug_assert(asks.lists.length() == 2, "its list read at once")
+  (asks.lists[1])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone 17 · iOS 27.1")])))
+  t.run_for(1900.0)
+  debug_assert(asks.lists.length() == 2, "not before 2 s")
+  t.run_for(200.0)
+  debug_assert(asks.lists.length() == 3, "again after 2 s")
+  (asks.lists[2])(Ok(sm_listing([sm_device("simulator:D", "d1", "iPhone Air · iOS 27.1")])))
+  t.run_for(400.0)
+  let tabs = m.sidebar.tabs.get()
+  debug_assert(tabs.length() == 1 && tabs[0].id() == "screen:dev_1/simulator:D", "up: shown in this tab")
+  t.run_for(4000.0)
+  debug_assert(asks.lists.length() == 3, "read no more")
+  // (refused by the station: said, nothing read)
+  sm_open_menu(t)
+  (asks.lists[3])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone 17 · iOS 27.1")])))
+  t.run_for(400.0)
+  t.tap_text("iPhone SE")
+  t.run_for(400.0)
+  (asks.starts[1].1)(Err(("http_409", "busy")))
+  debug_assert(sd_said(m) == "remote_screen_start_failed" && asks.lists.length() == 4, "refused: said")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen models: a start not up within 180 s fails; another Workspace gives it up unsaid" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let (_, t) = sm_sim_tab(asks, m)
+  sm_open_menu(t)
+  (asks.lists[0])(Ok(sm_listing([])))
+  t.run_for(400.0)
+  t.tap_text("iPhone Air")
+  t.run_for(400.0)
+  (asks.starts[0].1)(Ok("simulator:D"))
+  let mut reads = 0
+  while asks.lists.length() > reads + 1 && reads < 200 {
+    reads = asks.lists.length() - 1
+    (asks.lists[reads])(Ok(sm_listing([])))
+    t.run_for(2000.0)
+  }
+  debug_assert(reads >= 85 && reads <= 91, "read each 2 s for 180 s: \{reads}")
+  debug_assert(sd_said(m) == "remote_screen_start_failed" && m.sidebar.tabs.get()[0].id() == "screen:dev_1/simulator:A", "not up: said, the tab as it was")
+  // (a second start, then another Workspace before it is up)
+  sm_open_menu(t)
+  let at = asks.lists.length() - 1
+  (asks.lists[at])(Ok(sm_listing([])))
+  t.run_for(400.0)
+  t.tap_text("iPhone Air")
+  t.run_for(400.0)
+  (asks.starts[1].1)(Ok("simulator:D"))
+  let lists = asks.lists.length()
+  let gave = asks.gave_up
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_for(400.0)
+  debug_assert(asks.gave_up > gave, "its read given up")
+  (asks.lists[lists - 1])(Ok(sm_listing([sm_device("simulator:D", "d1", "iPhone Air · iOS 27.1")])))
+  t.run_for(4000.0)
+  debug_assert(asks.lists.length() == lists && sd_said(m) == "remote_screen_starting_device", "nothing read or said after")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen models: the computer's menu offers its simulators and emulators to start, older ones under More, and its phones" {
+  let asks = sm_asks()
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  sc.now.set(ScreenNow::ScreenLive)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = screen_rig(sc, "", screen="display", m~, h=720.0)
+  sm_open_menu(t)
+  (asks.lists[0])(Ok(sm_listing([sm_device("android:R5", "r1", "Pixel 9 Pro", phone=true)], phones=Some(comma_app_state::ScreenPhones::{ usb: false, list: [], said: "" }))))
+  t.run_for(400.0)
+  debug_assert(t.find("dev_1").is_some(), "its heading")
+  debug_assert(t.find("Pixel 9 Pro").is_some(), "a phone that runs")
+  debug_assert(t.find(msg("remote_screen_simulators")).is_some() && t.find(msg("remote_screen_emulators")).is_some() && t.find(msg("remote_screen_phones")).is_some(), "Simulators, Emulators, Phones…")
+  t.tap_text(msg("remote_screen_simulators"))
+  t.run_for(600.0)
+  debug_assert(t.find("iPhone Air").is_some() && t.find(msg("remote_screen_more_models")).is_some() && t.find("iPhone SE").is_none(), "the newest beside it, the older behind More")
+  t.tap_text(msg("remote_screen_more_models"))
+  t.run_for(600.0)
+  debug_assert(t.find("iPhone SE").is_some(), "More opens the older")
+  t.dispose()
+  set_screen_view(None)
+}
+
+fn sm_count(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for w in drawn_words(t) { if w == words { n += 1 } }
+  n
+}
+
+test "screen models: booted then available, each heading once, though one chosen lately and not running sits between two that run" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.remember_screen_model("dev_1", comma_app_state::ScreenPlatform::ScreenIos, "iPhone Air")
+  let (_, t) = sm_sim_tab(asks, m)
+  sm_open_menu(t)
+  (asks.lists[0])(Ok(sm_listing([sm_device("simulator:A", "one", "iPhone 17 · iOS 27.1"), sm_device("simulator:C", "c1", "iPad · iOS 27.1")])))
+  t.run_for(400.0)
+  debug_assert(sm_count(t, msg("remote_screen_devices_booted")) == 1 && sm_count(t, msg("remote_screen_devices_available")) == 1, "one Booted, one Available: \{drawn_words(t).join("|")}")
+  let y = fn(w : String) { match t.find(w) { Some(r) => r.1; None => abort(w) } }
+  debug_assert(y("iPhone 17") < y("iPad") && y("iPad") < y(msg("remote_screen_devices_available")) && y(msg("remote_screen_devices_available")) < y("iPhone Air"), "the two booted, then the one to start")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen models: an emulator's tab never lists a person's phone among its booted, as its list is read, refused or not yet answered; a refused read drops the last" {
+  let asks = sm_asks()
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let emu = comma_app_state::ScreenChoice::{ id: "android:emu-5554", title: "Pixel_9 · Android 16", instance: "one", buttons: [], poses: [], agent: false, closable: false, phone: false }
+  let phone = comma_app_state::ScreenChoice::{ ..emu, id: "android:R5", title: "Galaxy S25", instance: "r1", phone: true }
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", emu.id)))
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [emu, phone] })
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", screen=emu.id, m~, h=720.0)
+  sm_open_menu(t)
+  debug_assert(t.find("Pixel_9").is_some() && t.find("Galaxy S25").is_none(), "not yet answered: the emulator, not the phone")
+  (asks.lists[0])(Ok(sm_listing([sm_device("android:emu-5554", "one", "Pixel_9 · Android 16"), sm_device("android:emu-5556", "t1", "Tablet · Android 16"), sm_device("android:R5", "r1", "Galaxy S25", phone=true)])))
+  t.run_for(400.0)
+  debug_assert(t.find("Tablet").is_some() && t.find("Galaxy S25").is_none(), "read: another emulator, still not the phone")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  sm_open_menu(t)
+  (asks.lists[1])(Err(("http_503", "adb is not running")))
+  t.run_for(400.0)
+  debug_assert(t.find("Tablet").is_none() && t.find("Galaxy S25").is_none() && t.find("Pixel_9").is_some(), "refused: the last list dropped, the view's own again, no phone")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen phones: nothing changes while its list is read; closed and opened again, the first read's late answer reaches nothing" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = sm_phones_open(asks, m)
+  debug_assert(asks.lists.length() == 2, "its own read")
+  t.click(view::Role::TextField, label=msg("remote_screen_phones_wifi"))
+  t.type_text("10.0.0.2:5555")
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::Button, label=msg("remote_screen_phones_connect")).disabled, "Connect waits for the list")
+  t.tap_by_name(msg("remote_screen_phones_connect"))
+  t.tap_by_name(msg("remote_screen_phones_usb"))
+  t.run_for(200.0)
+  debug_assert(asks.changes.length() == 0, "nothing asked while it reads")
+  let gave = asks.gave_up
+  t.tap_by_name(msg("remote_screen_phones_done"))
+  t.run_for(600.0)
+  debug_assert(asks.gave_up > gave, "closed: its read given up")
+  sm_open_menu(t)
+  (asks.lists[2])(Ok(sm_listing([], phones=Some(sm_phones()))))
+  t.run_for(400.0)
+  t.tap_text(msg("remote_screen_phones"))
+  t.run_for(600.0)
+  debug_assert(asks.lists.length() == 4, "read again as it opens again")
+  (asks.lists[1])(Ok(sm_listing([], phones=Some(comma_app_state::ScreenPhones::{ ..sm_phones(), list: [] }))))
+  (asks.lists[1])(Err(("http_500", "late")))
+  t.run_for(400.0)
+  debug_assert(t.find(msg("remote_screen_phones_none")).is_none() && sd_said(m) != "remote_screen_phones_failed", "the late answer shows nothing and says nothing")
+  (asks.lists[3])(Ok(sm_listing([], phones=Some(sm_phones()))))
+  t.run_for(400.0)
+  debug_assert(t.find("Pixel 9 Pro").is_some(), "this opening's answer shown")
+  t.tap_by_name(msg("remote_screen_phones_usb"))
+  t.run_for(200.0)
+  debug_assert(asks.changes.length() == 1, "then a change goes")
+  t.dispose()
+  set_screen_view(None)
+}
+
+fn sm_phones() -> comma_app_state::ScreenPhones {
+  comma_app_state::ScreenPhones::{ usb: true, list: [
+    comma_app_state::ListedPhone::{ serial: "R5", state: "device", model: "Pixel 9 Pro", wifi: false, shown: true, agents: false },
+    comma_app_state::ListedPhone::{ serial: "SER2", state: "unauthorized", model: "", wifi: false, shown: false, agents: false },
+    comma_app_state::ListedPhone::{ serial: "10.0.0.2:5555", state: "absent", model: "Galaxy", wifi: true, shown: false, agents: false },
+  ], said: "" }
+}
+
+fn sm_phones_open(asks : SmAsks, m : comma_app_state::AppModel) -> ui::Tester {
+  let sc = scripted_screen()
+  sc.asks = Some(asks.port())
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", screen="display", m~, h=900.0, w=900.0)
+  sm_open_menu(t)
+  (asks.lists[0])(Ok(sm_listing([], phones=Some(sm_phones()))))
+  t.run_for(400.0)
+  t.tap_text(msg("remote_screen_phones"))
+  t.run_for(600.0)
+  t
+}
+
+test "screen phones: USB, Show and Agents, one change at a time; Agents only for a phone shown; each line says what to do" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = sm_phones_open(asks, m)
+  debug_assert(t.find(msg("remote_screen_phones_title", args=[("computer", "dev_1")])).is_some(), "its title")
+  debug_assert(asks.lists.length() == 2, "its own read as it opens")
+  (asks.lists[1])(Ok(sm_listing([], phones=Some(sm_phones()))))
+  t.run_for(400.0)
+  debug_assert(t.find("Pixel 9 Pro").is_some() && t.find("R5").is_some(), "a model over its serial")
+  debug_assert(t.find("SER2").is_some() && t.find(msg("remote_screen_phone_unauthorized")).is_some(), "no model: its serial, and what to do")
+  debug_assert(t.find(msg("remote_screen_phone_absent")).is_some(), "absent")
+  let agents = t.query(view::Role::Switch, label=msg("remote_screen_phone_agents"))
+  debug_assert(agents is Some(_), "Agents")
+  t.tap_by_name(msg("remote_screen_phones_usb"))
+  t.run_for(200.0)
+  debug_assert(asks.changes.length() == 1 && asks.changes[0].0 == "{\"usb\":false}", "USB off asked")
+  t.tap_by_name(msg("remote_screen_phones_usb"))
+  t.run_for(200.0)
+  debug_assert(asks.changes.length() == 1, "one change at a time")
+  let next = comma_app_state::ScreenPhones::{ ..sm_phones(), usb: false }
+  (asks.changes[0].1)(Ok(next))
+  t.run_for(400.0)
+  // (Show of the first phone off: its Agents goes with it)
+  t.tap_by_name(msg("remote_screen_phone_show"))
+  t.run_for(200.0)
+  debug_assert(asks.changes.length() == 2 && asks.changes[1].0 == "{\"serial\":\"R5\",\"shown\":false,\"agents\":false}", "Show off: \{asks.changes[1].0}")
+  (asks.changes[1].1)(Err(("http_500", "no")))
+  t.run_for(400.0)
+  debug_assert(sd_said(m) == "remote_screen_phones_failed", "a failure said")
+  t.tap_by_name(msg("remote_screen_phone_agents"))
+  t.run_for(200.0)
+  debug_assert(asks.changes.length() == 3 && asks.changes[2].0 == "{\"serial\":\"R5\",\"shown\":true,\"agents\":true}", "Agents of one shown")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen phones: one connected over Wi-Fi by its address, the field cleared; another Workspace closes it and a late answer reaches nothing" {
+  let asks = sm_asks()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = sm_phones_open(asks, m)
+  (asks.lists[1])(Ok(sm_listing([], phones=Some(comma_app_state::ScreenPhones::{ ..sm_phones(), list: [] }))))
+  t.run_for(400.0)
+  debug_assert(t.find(msg("remote_screen_phones_none")).is_some(), "none yet")
+  let connect = t.get(view::Role::Button, label=msg("remote_screen_phones_connect"))
+  debug_assert(connect.disabled, "nothing to connect")
+  t.click(view::Role::TextField, label=msg("remote_screen_phones_wifi"))
+  t.type_text("  10.0.0.2:5555 ")
+  t.run_for(200.0)
+  t.tap_by_name(msg("remote_screen_phones_connect"))
+  t.run_for(200.0)
+  debug_assert(asks.changes.length() == 1 && asks.changes[0].0 == "{\"connect\":\"10.0.0.2:5555\"}", "its address, trimmed")
+  (asks.changes[0].1)(Ok(sm_phones()))
+  t.run_for(400.0)
+  debug_assert(t.find("Galaxy").is_some() && t.get(view::Role::Button, label=msg("remote_screen_phones_connect")).disabled, "listed; the field cleared")
+  t.tap_by_name(msg("remote_screen_phones_usb"))
+  t.run_for(200.0)
+  let gave = asks.gave_up
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_for(600.0)
+  debug_assert(t.find(msg("remote_screen_phones_body")).is_none() && asks.gave_up > gave, "closed, its change given up")
+  (asks.changes[1].1)(Ok(sm_phones()))
+  t.run_for(400.0)
+  debug_assert(t.find(msg("remote_screen_phones_body")).is_none(), "a late answer reopens nothing")
+  t.dispose()
+  set_screen_view(None)
+}

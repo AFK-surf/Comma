@@ -107,7 +107,8 @@ pub fn browser_bundle_ids() -> Array[String] {
 }
 
 ///|
-pub fn allowed_composer_bundle_ids() -> Array[String] {
+/// The chat apps whose composers Comma drafts in (what lane F calls chat, `app_category`).
+pub fn chat_bundle_ids() -> Array[String] {
   [
     "com.apple.MobileSMS",
     "com.tinyspeck.slackmacgap",
@@ -124,11 +125,23 @@ pub fn allowed_composer_bundle_ids() -> Array[String] {
     "org.whispersystems.signal-desktop",
     "com.tencent.qq",
     "com.alibaba.DingTalkMac",
-    "com.apple.mail",
-    "com.readdle.SparkDesktop",
-    "com.microsoft.Outlook",
-    "com.linear",
   ]
+}
+
+///|
+/// The mail apps (what lane F calls mail, `app_category`): their composers are web areas.
+pub fn mail_bundle_ids() -> Array[String] {
+  ["com.apple.mail", "com.readdle.SparkDesktop", "com.microsoft.Outlook"]
+}
+
+///|
+pub fn allowed_composer_bundle_ids() -> Array[String] {
+  let ids = chat_bundle_ids()
+  for id in mail_bundle_ids() {
+    ids.push(id)
+  }
+  ids.push("com.linear")
+  ids
 }
 
 ///|
@@ -145,22 +158,10 @@ pub fn allows_fullscreen_bundle_id(bundle_id : String) -> Bool {
 }
 
 ///|
-pub fn mail_bundle_ids() -> Array[String] {
-  [
-    "com.apple.mail",
-    "com.readdle.SparkDesktop",
-    "com.microsoft.Outlook",
-  ]
-}
-
-///|
 pub fn web_area_composer_bundle_ids() -> Array[String] {
-  [
-    "com.apple.mail",
-    "com.readdle.SparkDesktop",
-    "com.microsoft.Outlook",
-    "com.apple.Notes",
-  ]
+  let ids = mail_bundle_ids()
+  ids.push("com.apple.Notes")
+  ids
 }
 
 ///|
@@ -229,11 +230,6 @@ pub fn environment_unreported() -> DeviceEnvironment {
 pub struct VetoSettings {
   pub blocked_app_bundle_ids : Array[String]
   pub blocked_window_patterns : Array[String]
-}
-
-///|
-pub fn empty_veto_settings() -> VetoSettings {
-  VetoSettings::{ blocked_app_bundle_ids: [], blocked_window_patterns: [] }
 }
 
 ///|
@@ -2006,15 +2002,6 @@ pub fn AnchorPresence::idle(self : AnchorPresence, now_ms : Int64) -> Option[Bre
     }
     _ => None
   }
-}
-
-///|
-pub fn AnchorPresence::idle_due_in(self : AnchorPresence, now_ms : Int64) -> Option[Int64] {
-  if self.current_anchor.is_none() || self.idle_fired {
-    return None
-  }
-  let rem = self.visit_started_at + IDLE_PAUSE_MS - now_ms
-  Some(if rem > 0L { rem } else { 0L })
 }
 
 ///|

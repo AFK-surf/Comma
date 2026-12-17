@@ -276,11 +276,23 @@ defmodule SalixStore.StationMembers do
   Products whose workspaces share an organization tenant (such as Comma Team
   Workspaces) implement `c:device_accounts_allowed?/3` to keep org credentials
   off member laptops. Products that do not implement the callback fall back to
-  `enroller?/3`.
+  `enroller?/3`. A product whose answer cannot be read now counts as `false`
+  (`device_accounts/3` tells the two apart).
   """
   @spec device_accounts_allowed?(String.t(), String.t(), String.t()) :: boolean()
-  def device_accounts_allowed?(tenant_id, group_id, @group_enroller)
-      when is_binary(tenant_id) and is_binary(group_id) do
+  def device_accounts_allowed?(tenant_id, group_id, user_id),
+    do: device_accounts(tenant_id, group_id, user_id) == {:ok, true}
+
+  @doc """
+  As `device_accounts_allowed?/3`: `{:ok, allowed}`, or `{:error, reason}`
+  when the product's answer cannot be read now (its store did not answer).
+  """
+  @spec device_accounts(String.t(), String.t(), String.t()) :: {:ok, boolean()} | {:error, term()}
+  def device_accounts(tenant_id, group_id, user_id),
+    do: read_answer(fn -> device_accounts_answer(tenant_id, group_id, user_id) end)
+
+  defp device_accounts_answer(tenant_id, group_id, @group_enroller)
+       when is_binary(tenant_id) and is_binary(group_id) do
     Enum.any?(implementations(), fn module ->
       SystemsRuntime.Proc.ensure_loaded?(module)
 
@@ -295,8 +307,8 @@ defmodule SalixStore.StationMembers do
     end)
   end
 
-  def device_accounts_allowed?(tenant_id, group_id, user_id)
-      when is_binary(tenant_id) and is_binary(group_id) and is_binary(user_id) do
+  defp device_accounts_answer(tenant_id, group_id, user_id)
+       when is_binary(tenant_id) and is_binary(group_id) and is_binary(user_id) do
     case answer(tenant_id, group_id, user_id) do
       {module, role} ->
         SystemsRuntime.Proc.ensure_loaded?(module)
@@ -312,7 +324,7 @@ defmodule SalixStore.StationMembers do
     end
   end
 
-  def device_accounts_allowed?(_tenant_id, _group_id, _user_id), do: false
+  defp device_accounts_answer(_tenant_id, _group_id, _user_id), do: false
 
   @doc """
   Whether a member-owned Agent VMM Host station (`provider: "agent_vmm"`) in
@@ -321,11 +333,23 @@ defmodule SalixStore.StationMembers do
 
   Fails closed (`false`) when no product adapter is registered (e.g. a
   standalone `COMMA_SUBSYSTEMS=salix` node without `:comma_product`) or when
-  no owning product explicitly returns `true`.
+  no owning product explicitly returns `true`, and when a product's answer
+  cannot be read now (`vmm_host_accounts/2` tells that apart).
   """
   @spec vmm_host_accounts_allowed?(String.t(), String.t()) :: boolean()
-  def vmm_host_accounts_allowed?(tenant_id, group_id)
-      when is_binary(tenant_id) and is_binary(group_id) do
+  def vmm_host_accounts_allowed?(tenant_id, group_id),
+    do: vmm_host_accounts(tenant_id, group_id) == {:ok, true}
+
+  @doc """
+  As `vmm_host_accounts_allowed?/2`: `{:ok, allowed}`, or `{:error, reason}`
+  when a product's answer cannot be read now (its store did not answer).
+  """
+  @spec vmm_host_accounts(String.t(), String.t()) :: {:ok, boolean()} | {:error, term()}
+  def vmm_host_accounts(tenant_id, group_id),
+    do: read_answer(fn -> vmm_host_accounts_answer(tenant_id, group_id) end)
+
+  defp vmm_host_accounts_answer(tenant_id, group_id)
+       when is_binary(tenant_id) and is_binary(group_id) do
     responders =
       implementations()
       |> Enum.filter(fn module ->
@@ -348,7 +372,17 @@ defmodule SalixStore.StationMembers do
     end
   end
 
-  def vmm_host_accounts_allowed?(_tenant_id, _group_id), do: false
+  defp vmm_host_accounts_answer(_tenant_id, _group_id), do: false
+
+  # A product raises or exits when its store does not answer: that is no
+  # answer, not a refusal.
+  defp read_answer(fun) do
+    {:ok, fun.() == true}
+  rescue
+    exception -> {:error, {:station_members_unavailable, exception.__struct__}}
+  catch
+    :exit, _reason -> {:error, :station_members_unavailable}
+  end
 
   @doc "Alias for `vmm_host_accounts_allowed?/2`."
   @spec workspace_accounts_allowed?(String.t(), String.t()) :: boolean()

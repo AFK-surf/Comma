@@ -34,7 +34,10 @@ defmodule SalixAgent.Loops.Capabilities do
       (`SalixIM.Provider.Internal`).
     * the provider message reads whose manual marks them `"loop_read" => true`
       (`SalixAgent.Tools.ImRouter.loop_read_tool_names/0`): the Feishu and
-      Lark history, thread, single-message and search reads. A call is
+      Lark history, thread, single-message and search reads, and the Slack
+      channel history and thread replies reads, which serve only a
+      non-archived channel the bot is still a member of (never a DM or group
+      DM). A call is
       disclosed only when the Agent's own provider manual still lists that one
       operation for it (role, Task scope, plugins, purpose), and it runs with
       the Loop's sealed creator origin, so a signed-in `account` is the

@@ -77,11 +77,20 @@ pub fn shortcut_title(s : comma_app_state::Shortcut) -> String {
   msg(s.title_key())
 }
 
+// (a key's English words, the same in every locale: looked up once)
+let english_made : Map[String, String] = Map::new()
+
 fn english_of(key : String) -> String {
-  match comma_i18n::key_named(key) {
+  match english_made.get(key) {
+    Some(w) => return w
+    None => ()
+  }
+  let w = match comma_i18n::key_named(key) {
     Some(k) => comma_i18n::format(comma_i18n::Locale::En, k, [])
     None => ""
   }
+  english_made.set(key, w)
+  w
 }
 
 fn shortcut_english(s : comma_app_state::Shortcut) -> String {
@@ -91,7 +100,11 @@ fn shortcut_english(s : comma_app_state::Shortcut) -> String {
 ///|
 /// The palette's groups for the model now.
 pub fn palette_groups_now(m : comma_app_state::AppModel) -> Array[comma_app_state::PaletteGroup] {
-  let q = match m.palette.get() { Some(p) => p.query; None => "" }
+  palette_groups_for(m, match m.palette.get() { Some(p) => p.query; None => "" })
+}
+
+// (the groups for the words `q`: read apart from the lit row, so moving it never makes them again)
+fn palette_groups_for(m : comma_app_state::AppModel, q : String) -> Array[comma_app_state::PaletteGroup] {
   let menus : Array[(comma_app_state::MenuCommand, String, String)] = []
   for c in m.palette_menus() {
     menus.push((c, msg(c.title_key()), english_of(c.title_key())))
@@ -114,13 +127,17 @@ pub struct PaletteSeen {
 ///|
 /// What the palette `p` shows on the model now.
 pub fn palette_seen(m : comma_app_state::AppModel, p : comma_app_state::Palette) -> PaletteSeen {
-  let groups = palette_groups_now(m)
+  let groups = palette_groups_for(m, p.query)
+  palette_seen_of(m, p, groups, comma_app_state::palette_flat(groups))
+}
+
+fn palette_seen_of(m : comma_app_state::AppModel, p : comma_app_state::Palette, groups : Array[comma_app_state::PaletteGroup], flat : Array[comma_app_state::PaletteEntry]) -> PaletteSeen {
   PaletteSeen::{
     groups,
     shows: comma_app_state::palette_shows(p.query, groups, m.more.palette_found.get()),
     words: p.query.trim(" ").to_string(),
     active: p.active,
-    preview: comma_app_state::palette_preview(comma_app_state::palette_flat(groups), m.more.palette_preview.get()),
+    preview: comma_app_state::palette_preview(flat, m.more.palette_preview.get()),
   }
 }
 
@@ -128,10 +145,18 @@ pub fn palette_seen(m : comma_app_state::AppModel, p : comma_app_state::Palette)
 /// What the palette shows: the open one's, or while it leaves what it last showed (`kept`), as the unmounting React
 /// dialog keeps its last render: closing (Escape, a row chosen) never lists the default rows again or previews another
 /// Task under the fading card, and nothing is made again as it goes. Opened again, the new one's at once.
-pub fn palette_seen_or_kept(m : comma_app_state::AppModel, kept : signals::Ref[Option[PaletteSeen]]) -> PaletteSeen {
+/// `groups` and `flat`, where given, are the open palette's groups and their rows (its words' only).
+pub fn palette_seen_or_kept(
+  m : comma_app_state::AppModel,
+  kept : signals::Ref[Option[PaletteSeen]],
+  groups~ : Option[(() -> Array[comma_app_state::PaletteGroup], () -> Array[comma_app_state::PaletteEntry])] = None,
+) -> PaletteSeen {
   match m.palette.get() {
     Some(p) => {
-      let now = palette_seen(m, p)
+      let now = match groups {
+        Some((g, f)) => palette_seen_of(m, p, g(), f())
+        None => palette_seen(m, p)
+      }
       kept.v = Some(now)
       now
     }
@@ -216,13 +241,15 @@ fn palette_date(ms : Int64) -> String {
 }
 
 fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, words : String) -> RowLook {
+  // (no words, no marks)
+  let marks = fn(t : String) -> Array[(Int, Int)] { if words == "" { [] } else { comma_app_state::find_text_highlights(t, words) } }
   let tasks = signals::untracked(fn() { m.tasks.get() })
   let found = signals::untracked(fn() { m.more.palette_found.get() })
   let plain = RowLook::{ icon: "", status: None, title: "", title_marks: [], sub: "", sub_marks: [], meta: "", keys: [] }
   match e {
     comma_app_state::PaletteEntry::PaletteTask(id) =>
       match comma_app_state::find_task(tasks, id) {
-        Some(t) => RowLook::{ ..plain, status: Some(t.state), title: t.title, title_marks: comma_app_state::find_text_highlights(t.title, words), meta: palette_date(t.updated_ms) }
+        Some(t) => RowLook::{ ..plain, status: Some(t.state), title: t.title, title_marks: marks(t.title), meta: palette_date(t.updated_ms) }
         None => RowLook::{ ..plain, title: id }
       }
     comma_app_state::PaletteEntry::PaletteHit(id) =>
@@ -237,20 +264,20 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
     comma_app_state::PaletteEntry::PaletteAction(s) => {
       let t = shortcut_title(s)
       let keys = comma_app_state::binding_caps(comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), s), m.platform)
-      RowLook::{ ..plain, icon: action_icon(s), title: t, title_marks: comma_app_state::find_text_highlights(t, words), keys }
+      RowLook::{ ..plain, icon: action_icon(s), title: t, title_marks: marks(t), keys }
     }
     comma_app_state::PaletteEntry::PaletteMenu(c) => {
       let t = msg(c.title_key())
-      RowLook::{ ..plain, icon: menu_icon(c), title: t, title_marks: comma_app_state::find_text_highlights(t, words) }
+      RowLook::{ ..plain, icon: menu_icon(c), title: t, title_marks: marks(t) }
     }
     comma_app_state::PaletteEntry::PaletteFile(id) =>
       match comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id) {
-        Some(f) => RowLook::{ ..plain, icon: if f.kind == comma_app_state::FileKind::KindImage { "ImageIcon" } else { "FileIcon" }, title: f.name, title_marks: comma_app_state::find_text_highlights(f.name, words), meta: palette_date(f.modified_ms) }
+        Some(f) => RowLook::{ ..plain, icon: if f.kind == comma_app_state::FileKind::KindImage { "ImageIcon" } else { "FileIcon" }, title: f.name, title_marks: marks(f.name), meta: palette_date(f.modified_ms) }
         None => RowLook::{ ..plain, icon: "FileIcon", title: id }
       }
     comma_app_state::PaletteEntry::PaletteTaskFile(task, message, index) =>
       match comma_app_state::found_file(found, task, message, index) {
-        Some(f) => RowLook::{ ..plain, icon: if f.image { "ImageIcon" } else { "FileIcon" }, title: f.name, title_marks: comma_app_state::find_text_highlights(f.name, words), sub: f.task_title, meta: palette_date(f.created_ms) }
+        Some(f) => RowLook::{ ..plain, icon: if f.image { "ImageIcon" } else { "FileIcon" }, title: f.name, title_marks: marks(f.name), sub: f.task_title, meta: palette_date(f.created_ms) }
         None => RowLook::{ ..plain, icon: "FileIcon", title: message }
       }
   }
@@ -356,8 +383,13 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
         .scale(view::Live::By(fn() { grown.shown(d) }))
         comma_ui::face(d, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_3xl, comma_tokens::shadow_dark_3xl) })
         // (worked out once for each change while it is open, then kept as it was while it leaves)
-        let seen = d.memo(fn() { palette_seen_or_kept(m, kept_seen) })
-        let rows = fn() { comma_app_state::palette_flat(seen().groups) }
+        // (the words typed, then their groups: the lit row moving makes neither again)
+        let query = d.memo(fn() { match m.palette.get() { Some(p) => Some(p.query); None => None } })
+        let groups = d.memo(fn() { match query() { Some(q) => palette_groups_for(m, q); None => [] } })
+        let flat = d.memo(fn() { comma_app_state::palette_flat(groups()) })
+        let seen = d.memo(fn() { palette_seen_or_kept(m, kept_seen, groups=Some((groups, flat))) })
+        // (open, its words' rows; leaving, the last it showed)
+        let rows = fn() { if query() is Some(_) { flat() } else { comma_app_state::palette_flat(seen().groups) } }
         // (the list's scroll, each row's node by its index and each group's first row's group (its heading over it), to
         // bring the lit row into sight as cmdk's `scrollIntoView({ block: "nearest" })` does)
         let list = view::Scroll::new()

@@ -1023,6 +1023,21 @@ defmodule CommaWeb.RecommendationOAuthSource do
         {notification_items, notification_failures} =
           github_notifications(github_list(notifications, "notifications"), login, http)
 
+        warnings = failures ++ mention_failures ++ notification_failures
+
+        # Skip watched-repo PR backfill when a direct read is degraded or
+        # incomplete so a suppressed direct item (such as `notified_you`) is
+        # not replaced by `open_in_your_repo` and flipped in the item pool.
+        {failed_runs, repo_prs} =
+          if direct_github_reads_degraded?(warnings) do
+            {github_failed_runs(source, http), []}
+          else
+            RecommendationMemberRead.both(
+              fn -> github_failed_runs(source, http) end,
+              fn -> github_repo_pull_requests(source, id, http) end
+            )
+          end
+
         data =
           id
           |> github_items(
@@ -1032,13 +1047,12 @@ defmodule CommaWeb.RecommendationOAuthSource do
             github_authored(authored),
             notification_items
           )
-          |> Map.update!("issues", &(&1 ++ github_failed_runs(source, http)))
+          |> Map.update!("issues", fn items ->
+            (items ++ failed_runs ++ repo_prs)
+            |> Enum.uniq_by(&String.downcase(&1["html_url"] || ""))
+          end)
 
-        {:ok,
-         RecommendationMemberRead.warn(
-           data,
-           failures ++ mention_failures ++ notification_failures
-         )}
+        {:ok, RecommendationMemberRead.warn(data, warnings)}
       end
     else
       false -> {:error, :member_source_identity_mismatch}
@@ -1170,6 +1184,112 @@ defmodule CommaWeb.RecommendationOAuthSource do
   end
 
   defp github_failed_runs(_source, _http), do: []
+
+  @repo_prs_max_repos 8
+  @repo_prs_per_repo 3
+  @repo_prs_total 12
+
+  # Recent non-draft open pull requests authored by others (such as bot PRs
+  # without a direct review request) in portrait-watched repositories.
+  # Deduplicated by `html_url` behind direct relationships because GitHub's
+  # pulls endpoint returns pull-request IDs rather than issue IDs.
+  defp github_repo_pull_requests(
+         %{"memberTargets" => %{"repos" => [_ | _] = repos}},
+         owner_id,
+         http
+       ) do
+    cutoff = DateTime.add(SystemsClock.utc_now(), -86_400, :second)
+
+    repos
+    |> Enum.filter(&valid_github_repo_slug?/1)
+    |> Enum.uniq_by(&String.downcase/1)
+    |> Enum.take(@repo_prs_max_repos)
+    |> RecommendationMemberRead.map(
+      fn repo ->
+        http.(
+          "github_pulls",
+          {:get, "https://api.github.com/repos/#{repo}/pulls",
+           [params: [state: "open", sort: "updated", direction: "desc", per_page: 5]]}
+        )
+      end,
+      4
+    )
+    |> Enum.flat_map(fn
+      {:ok, %{"pulls" => pulls}} when is_list(pulls) ->
+        pulls
+        |> Enum.filter(fn
+          %{
+            "state" => "open",
+            "id" => pr_id,
+            "html_url" => html_url,
+            "updated_at" => updated_at,
+            "user" => %{"id" => author_id}
+          } = pr
+          when is_integer(pr_id) and is_binary(html_url) and html_url != "" and
+                 is_integer(author_id) and author_id != owner_id ->
+            pr["draft"] != true and updated_since?(updated_at, cutoff)
+
+          _ ->
+            false
+        end)
+        |> Enum.take(@repo_prs_per_repo)
+        |> Enum.map(fn %{"user" => user} = pr ->
+          author = if is_binary(user["login"]), do: user["login"]
+
+          %{
+            "id" => pr["id"],
+            "number" => pr["number"],
+            "title" => pr["title"],
+            "html_url" => pr["html_url"],
+            "state" => pr["state"],
+            "updated_at" => pr["updated_at"],
+            "pull_request" => %{"url" => pr["url"]},
+            "author" => author,
+            "body" => pr["body"]
+          }
+          |> CommaWeb.RecommendationSourceContext.attach(~w(state author body))
+          |> Map.take(~w(id number title html_url state updated_at pull_request context))
+          |> Map.put("memberRelation", "open_in_your_repo")
+          |> RecommendationSourceQuote.put(
+            title: pr["title"],
+            author: author,
+            body: {:markdown, pr["body"]}
+          )
+        end)
+
+      _ ->
+        []
+    end)
+    |> Enum.sort_by(&(&1["updated_at"] || ""), :desc)
+    |> Enum.take(@repo_prs_total)
+  end
+
+  defp github_repo_pull_requests(_source, _owner_id, _http), do: []
+
+  defp direct_github_reads_degraded?(warnings) do
+    Enum.any?(
+      warnings,
+      &(&1 == :github_search_incomplete or RecommendationMemberRead.transient?(&1))
+    )
+  end
+
+  defp valid_github_repo_slug?(repo) when is_binary(repo) do
+    case String.split(repo, "/") do
+      [owner, name] -> valid_github_repo?(owner, name)
+      _ -> false
+    end
+  end
+
+  defp valid_github_repo_slug?(_repo), do: false
+
+  defp updated_since?(timestamp, cutoff) when is_binary(timestamp) do
+    case DateTime.from_iso8601(timestamp) do
+      {:ok, dt, _offset} -> DateTime.compare(dt, cutoff) != :lt
+      _ -> false
+    end
+  end
+
+  defp updated_since?(_timestamp, _cutoff), do: false
 
   # The member's open pull requests with their checks and review outcome. A
   # new check or review result changes the item, so consumers judge it again.
@@ -1754,6 +1874,8 @@ defmodule CommaWeb.RecommendationOAuthSource do
        when is_integer(number) and is_binary(title), do: {:ok, body}
 
   defp normalize("github_issues", body) when is_list(body), do: {:ok, %{"issues" => body}}
+
+  defp normalize("github_pulls", body) when is_list(body), do: {:ok, %{"pulls" => body}}
 
   defp normalize("github_notifications", body) when is_list(body),
     do: {:ok, %{"notifications" => body}}

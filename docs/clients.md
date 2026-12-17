@@ -46,15 +46,18 @@ Live dictation: `POST /v1/comma/me/dictation/tickets` (full session; guests 403;
 
 macOS, while Quick Chat runs, and iPhone ([iOS](../clients/apps/apple/README.md#quick-control-computer)); off by default: Settings › Debug turns it on
 (`quickControlComputerEnabled`). The rest of this section is the macOS behavior. Turned off, the overlay closes and Quick Control Computer hangs up
-its own call. Trigger: ⌥Space (when free) or the menu-bar item. The `Listening` capsule above the Dock ends each utterance after 0.75 s of silence.
-Salix runs a second transcription pass for all languages to correct mixed-language terms and remove fillers.
-Electron and Pion each keep one persistent microphone and one `utterances=1` multi-segment `DictationSocket` across pauses with explicit `cut` sealing
-and server `utterance_done` completion, and on disconnect clip only unsettled utterance slots. Both keep VAD state and the socket across audio route
+its own call. Trigger: ⌥Space (when free) or the menu-bar item. The `Listening` capsule above the Dock prewarms after 0.20 s of silence. Speech can resume in the same utterance.
+If total voiced time is at most 1.1 s, 0.38 s of silence ends the utterance. Longer utterances need 0.55 s of silence.
+Electron and Pion each keep one persistent microphone and one `fast=1&utterances=1` multi-segment `DictationSocket` across pauses with explicit `cut` sealing
+and server `utterance_done` completion: live segments take the live ASR engine's final text directly (Mandarin/English, no second offline pass), and disconnect or missing live dictation falls back to offline clip transcription per unsettled utterance slot. Both keep VAD state and the socket across audio route
 changes. Electron reconfigures its `AVAudioEngine` tap and stops as `unavailable` if that fails. Pion on macOS makes its `AudioQueue` anew on the
 same handle and buffer when the default input changes (a microphone that follows the default) or when its queue stops (a named microphone is never
 replaced by another); it stops as `denied` when permission is withdrawn and as `unavailable` when no input is left. Each listening source is made anew at 120 s old, once quiet and nothing is
 settling; without live dictation, audio with no speech in it is never sent to transcription. The capsule never shows the words or takes the keyboard.
-What is said up to each pause (or, when the microphone heard no speech, until the words shown stop changing for 2.5 s) goes, once its words settle
+On macOS, Staging defaults to LiveControl. Set `COMMA_LIVE_CONTROL=0` to turn it off on any channel.
+Prod and Dev enable it only with `COMMA_LIVE_CONTROL=1`. Both clients handle standalone app, HTTP(S) URL and system volume commands locally (target <50 ms).
+A miss or a 250 ms lookup timeout sends the command to LiveControl. A continuation of a running remote command stays remote.
+With LiveControl off, what is said up to each pause (or, when the microphone heard no speech, until the words shown stop changing for 2.5 s) goes, once its words settle
 (waiting at most 2.0 s from the pause when live words were shown and live dictation stays active, or extending to an absolute 3.5 s monotonic deadline
 from the pause when no live words were shown or clip fallback becomes active before 2.0 s, sending whatever words are shown at the deadline or
 skipping if empty), as `call.command` (carrying optional `active_app`, the frontmost non-Comma app name ≤ 128 B) on Quick Control Computer's own

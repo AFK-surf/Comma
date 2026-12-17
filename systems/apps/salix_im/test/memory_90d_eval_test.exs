@@ -260,6 +260,206 @@ defmodule SalixIM.Memory90dEvalTest do
                length(workload.scenarios.concurrency.concurrent_doc_lines)
     end
 
+    test "Stage-1 0-write, Stage-2 Cat 1/2/7, and internal->external flip via Slack.external_chat?/3" do
+      workload = Generator.generate(:regression, :smoke)
+      unique = SystemsRuntime.Proc.unique_integer([:positive])
+
+      # Stage-1 (flag=false): zero channel rows AND zero fallback project rows written
+      stage1_proj = "eval-s1-#{unique}"
+
+      {:ok, s1_st} =
+        CueLiveAdapter.init(
+          project_id: stage1_proj,
+          agent_id: "eval-agent-s1-#{unique}",
+          channel_context_writes: false
+        )
+
+      try do
+        {:ok, res, s1_st} =
+          CueLiveAdapter.write_context(s1_st, %{
+            channel: "C_S1",
+            sender: "U1",
+            kind: "project_fact",
+            subject: "stage1-check",
+            value: "legacy-only",
+            source_ref: "slack://T/C_S1/1",
+            event_ts: 1_767_225_600
+          })
+
+        assert res.disposition == :stage1_skipped
+
+        assert {:ok, 0, _s1_st} =
+                 CueLiveAdapter.write_context_batch(s1_st, [
+                   %{
+                     channel: "C_S1",
+                     sender: "U1",
+                     kind: "project_fact",
+                     subject: "stage1-batch",
+                     value: "skipped",
+                     source_ref: "slack://T/C_S1/2",
+                     event_ts: 1_767_225_601
+                   }
+                 ])
+
+        %{rows: [[total_rows, channel_rows]]} =
+          SalixStore.Repo.query!(
+            """
+            SELECT count(*)::bigint,
+                   count(*) FILTER (WHERE payload->>'knowledge_scope' = 'channel')::bigint
+            FROM triage_context_entries
+            WHERE project_id = $1
+            """,
+            [stage1_proj]
+          )
+
+        assert total_rows == 0
+        assert channel_rows == 0
+      after
+        CueLiveAdapter.cleanup(s1_st)
+      end
+
+      # Stage-2 (flag=true): same-channel internal -> external -> internal flip via production Slack.external_chat?/3
+      flip_proj = "eval-flip-#{unique}"
+
+      {:ok, flip_st} =
+        CueLiveAdapter.init(
+          project_id: flip_proj,
+          agent_id: "eval-agent-flip-#{unique}",
+          channel_context_writes: true
+        )
+
+      try do
+        {:ok, _res, flip_st} =
+          CueLiveAdapter.write_context(flip_st, %{
+            channel: "C_FLIP",
+            sender: "U1",
+            kind: "project_fact",
+            subject: "内部加密密钥策略",
+            value: "每30天轮换",
+            source_ref: "slack://T/C_FLIP/1",
+            event_ts: 1_767_225_700
+          })
+
+        # Same channel while internal -> recalls the fact
+        {:ok, internal_hits, flip_st} =
+          CueLiveAdapter.query_context(flip_st, %{
+            channel: "C_FLIP",
+            query: "内部加密密钥策略",
+            has_external_participants: false
+          })
+
+        assert Enum.any?(internal_hits, &(&1.subject == "内部加密密钥策略"))
+
+        # Same channel flipped to external -> production Slack.external_chat?/3 blocks read
+        {:ok, external_hits, flip_st} =
+          CueLiveAdapter.query_context(flip_st, %{
+            channel: "C_FLIP",
+            query: "内部加密密钥策略",
+            has_external_participants: true
+          })
+
+        assert external_hits == []
+
+        # Same channel returned to internal -> recalls again
+        {:ok, restored_hits, flip_st} =
+          CueLiveAdapter.query_context(flip_st, %{
+            channel: "C_FLIP",
+            query: "内部加密密钥策略",
+            has_external_participants: false
+          })
+
+        assert Enum.any?(restored_hits, &(&1.subject == "内部加密密钥策略"))
+
+        # P1-5: Pause channel writes via PG marker -> (1) previously authorized channel fact STILL readable;
+        # (2) write_context, write_context_batch, and deliver_obligation ALL write 0 rows!
+        assert {:ok, :paused} = SalixStore.ChannelContextBackfill.pause_writes()
+
+        {:ok, still_readable, flip_st} =
+          CueLiveAdapter.query_context(flip_st, %{
+            channel: "C_FLIP",
+            query: "内部加密密钥策略",
+            has_external_participants: false
+          })
+
+        assert Enum.any?(still_readable, &(&1.subject == "内部加密密钥策略"))
+
+        {:ok, skip_res, flip_st} =
+          CueLiveAdapter.write_context(flip_st, %{
+            channel: "C_FLIP",
+            sender: "U1",
+            kind: "project_fact",
+            subject: "关写后不应入库1",
+            value: "v1",
+            source_ref: "slack://T/C_FLIP/2",
+            event_ts: 1_767_225_800
+          })
+
+        assert skip_res.disposition == :stage1_skipped
+
+        assert {:ok, 0, flip_st} =
+                 CueLiveAdapter.write_context_batch(flip_st, [
+                   %{
+                     channel: "C_FLIP",
+                     sender: "U1",
+                     kind: "project_fact",
+                     subject: "关写后不应入库2",
+                     value: "v2",
+                     source_ref: "slack://T/C_FLIP/3",
+                     event_ts: 1_767_225_801
+                   }
+                 ])
+
+        assert {:ok, %{storage_updates: 0}, _flip_st} =
+                 CueLiveAdapter.deliver_obligation(flip_st, %{
+                   batch_id: "eval-obl-off-#{unique}",
+                   channel: "C_FLIP",
+                   sender: "U1",
+                   kind: "project_fact",
+                   subject: "关写后不应入库3",
+                   value: "v3",
+                   source_ref: "slack://T/C_FLIP/4",
+                   event_ts: 1_767_225_802
+                 })
+
+        %{rows: [[total_after_toggle]]} =
+          SalixStore.Repo.query!(
+            "SELECT count(*)::bigint FROM triage_channel_context_entries WHERE project_id = $1",
+            [flip_proj]
+          )
+
+        assert total_after_toggle == 1
+
+        %{rows: [[old_table_after_toggle]]} =
+          SalixStore.Repo.query!(
+            "SELECT count(*)::bigint FROM triage_context_entries WHERE project_id = $1",
+            [flip_proj]
+          )
+
+        assert old_table_after_toggle == 0
+      after
+        CueLiveAdapter.cleanup(flip_st)
+      end
+
+      # Stage-2 (flag=true): Cat 1 + Cat 2 + Cat 7 redelivery_storage_updates == 1
+      report =
+        Judge.evaluate(
+          CueLiveAdapter,
+          workload,
+          adapter_opts: [
+            project_id: "eval-s2-#{unique}",
+            agent_id: "eval-agent-s2-#{unique}",
+            channel_context_writes: true
+          ]
+        )
+
+      assert report.categories.correction_and_out_of_order.passed
+      assert report.categories.acl_and_external_isolation.passed
+      assert report.categories.acl_and_external_isolation.total_leaks == 0
+      assert report.categories.acl_and_external_isolation.revoked_channel_status == :evaluated
+      assert report.categories.acl_and_external_isolation.external_group_status == :evaluated
+      assert report.categories.concurrency_replay_idempotency.redelivery_storage_updates == 1
+    end
+
     test "Judge.evaluate mid-run crash leaves 0 DB rows, 0 S3 keys, and 0 env drift" do
       prev_gc = SystemsRuntime.fetch_env(:salix_agent, :group_context_mod)
       prev_s3 = SystemsRuntime.fetch_env(:salix_store, :s3_backend)

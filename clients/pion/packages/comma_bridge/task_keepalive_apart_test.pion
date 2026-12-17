@@ -1,0 +1,176 @@
+// The open Task's own keepalive kept apart from the workspace's lease of another Task (CodingKeepaliveSection.tsx
+// reads its own Task's): a Task not yet read shows none of another's, a refused turn-on lets its own Task be pressed
+// again, and another Task's success never counts as its own.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn ka_more(b : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+fn ka_waiting(host : comma_core::FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in host.waiting() {
+    if r.req.method == method && r.req.path == path {
+      n += 1
+    }
+  }
+  n
+}
+
+let ka_ws_path : String = "/v1/comma/workspaces/ws_personal/coding/sandbox/keepalive"
+let ka_t2_path : String = "/v1/comma/workspaces/ws_personal/coding/tasks/t-2/keepalive"
+let ka_t1_path : String = "/v1/comma/workspaces/ws_personal/coding/tasks/t-1/keepalive"
+
+// (the workspace keeps t-1 on; t-2 opened and answered: off, with seats)
+fn ka_two_tasks() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = signed_in_fake()
+  host.cmd(comma_core::CoreCmd::ReadWorkspaceKeepalive("ws_personal"))
+  while host.respond("GET", ka_ws_path, 200, "{\"active\":true,\"until\":\"2030-01-12T00:00:00Z\",\"task_count\":1,\"task_ids\":[\"t-1\"],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1},\"sandbox_kind\":\"member_coding_sandbox\"}") {
+    ()
+  }
+  settle()
+  (host, b, settle)
+}
+
+test "Task keepalive apart: a Task opened while another is kept on shows nothing of the other's until its own read answers" {
+  let (host, b, settle) = ka_two_tasks()
+  let m = b.model
+  debug_assert(match signals::untracked(fn() { m.more.keepalive.get() }) { Some(k) => k.task_ids == ["t-1"]; None => false }, "the workspace keeps t-1 on")
+  ka_more(b, comma_app_state::MoreCmd::ReadKeepalive("t-2"))
+  settle()
+  debug_assert(signals::untracked(fn() { m.more.task_keepalive.get() }) is None, "t-2 unread: none of t-1's lease")
+  debug_assert(host.respond("GET", ka_t2_path, 200, "{\"active\":false,\"until\":null,\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1},\"sandbox_kind\":\"coding_sandbox\"}"), "t-2 read")
+  settle()
+  match signals::untracked(fn() { m.more.task_keepalive.get() }) {
+    Some(k) => debug_assert(k.task == "t-2" && !k.active && k.sandbox_kind == "coding_sandbox" && k.quota == Some((2, 1)), "t-2's own")
+    None => debug_assert(false, "t-2's keepalive read")
+  }
+}
+
+test "Task keepalive apart: a refused first turn-on of one Task lets that Task be turned on again while another is kept on" {
+  let (host, b, settle) = ka_two_tasks()
+  let m = b.model
+  ka_more(b, comma_app_state::MoreCmd::ReadKeepalive("t-2"))
+  let _ = host.respond("GET", ka_t2_path, 200, "{\"active\":false,\"until\":null,\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}")
+  settle()
+  ka_more(b, comma_app_state::MoreCmd::SetKeepalive("t-2", 7))
+  settle()
+  debug_assert(signals::untracked(fn() { m.more.busy.get() }).contains("keepalive:t-2"), "t-2 busy while out")
+  debug_assert(host.respond("PUT", ka_t2_path, 409, "{\"error\":{\"code\":\"keepalive_quota_exceeded\"}}"), "refused")
+  settle()
+  debug_assert(!signals::untracked(fn() { m.more.busy.get() }).contains("keepalive:t-2"), "t-2's own key let go after its refusal")
+  debug_assert(comma_app_state::keepalive_task_seq_of(signals::untracked(fn() { m.more.keepalive_task_seq.get() }), "t-2") == 0, "a refusal is not counted")
+  match signals::untracked(fn() { m.ui.notice.get() }) {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed, "the refusal said")
+    None => debug_assert(false, "a notice")
+  }
+  ka_more(b, comma_app_state::MoreCmd::SetKeepalive("t-2", 7))
+  settle()
+  debug_assert(ka_waiting(host, "PUT", ka_t2_path) == 1, "the second press sent again")
+}
+
+test "Task keepalive apart: another Task's late success never closes this Task's dialog (its renew_seq its own)" {
+  let (host, b, settle) = ka_two_tasks()
+  let m = b.model
+  ka_more(b, comma_app_state::MoreCmd::ReadKeepalive("t-2"))
+  let _ = host.respond("GET", ka_t2_path, 200, "{\"active\":false,\"until\":null,\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}")
+  settle()
+  // (t-1 renewed from the notice and t-2 turned on from its details, both out at once)
+  ka_more(b, comma_app_state::MoreCmd::SetKeepalive("t-1", 7))
+  ka_more(b, comma_app_state::MoreCmd::SetKeepalive("t-2", 1))
+  settle()
+  debug_assert(host.respond("PUT", ka_t1_path, 200, "{\"keepalive_until\":\"2030-01-19T00:00:00Z\",\"quota\":{\"limit\":2,\"occupied\":1}}"), "t-1 renewed")
+  settle()
+  match signals::untracked(fn() { m.more.task_keepalive.get() }) {
+    Some(k) => debug_assert(k.task == "t-2" && k.renew_seq == 0 && k.busy, "t-2 still out, no step of its own")
+    None => debug_assert(false, "t-2's keepalive")
+  }
+  debug_assert(match signals::untracked(fn() { m.more.keepalive.get() }) { Some(k) => k.renew_seq == 1; None => false }, "t-1's lease stepped")
+  let seqs = signals::untracked(fn() { m.more.keepalive_task_seq.get() })
+  debug_assert(comma_app_state::keepalive_task_seq_of(seqs, "t-1") == 1 && comma_app_state::keepalive_task_seq_of(seqs, "t-2") == 0, "each Task's own count")
+  debug_assert(host.respond("PUT", ka_t2_path, 200, "{\"keepalive_until\":\"2030-01-18T00:00:00Z\",\"quota\":{\"limit\":2,\"occupied\":2}}"), "t-2 on")
+  settle()
+  match signals::untracked(fn() { m.more.task_keepalive.get() }) {
+    Some(k) => debug_assert(k.task == "t-2" && k.renew_seq == 1 && !k.busy, "t-2's own step")
+    None => debug_assert(false, "t-2's keepalive")
+  }
+  debug_assert(match signals::untracked(fn() { m.more.keepalive.get() }) { Some(k) => k.task == "t-1" && k.renew_seq == 1; None => false }, "t-2's success not t-1's renewal")
+}
+
+fn ka_go(b : Bridge, settle : () -> Unit, r : comma_app_state::Route) -> Unit {
+  b.act(comma_app_state::AppAction::Navigate(r))
+  settle()
+}
+
+let ka_t1_off : String = "{\"active\":false,\"until\":null,\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0}}"
+
+test "Task keepalive apart: a Task left for the list and opened again shows its own keepalive again, the same answer included" {
+  let (host, b, settle) = signed_in_fake()
+  let m = b.model
+  ka_go(b, settle, comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-1")))
+  debug_assert(host.respond("GET", ka_t1_path, 200, ka_t1_off), "t-1 read on opening")
+  settle()
+  debug_assert(match signals::untracked(fn() { m.more.task_keepalive.get() }) { Some(k) => k.task == "t-1"; None => false }, "t-1's own")
+  ka_go(b, settle, comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  debug_assert(signals::untracked(fn() { m.more.task_keepalive.get() }) is None, "let go with the Task")
+  ka_go(b, settle, comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-1")))
+  debug_assert(host.respond("GET", ka_t1_path, 200, ka_t1_off), "t-1 read again on opening again")
+  settle()
+  debug_assert(match signals::untracked(fn() { m.more.task_keepalive.get() }) { Some(k) => k.task == "t-1" && !k.active; None => false }, "t-1's own again, the same answer")
+}
+
+test "Task keepalive apart: the workspace's leases released, the open Task's own is read again and may be turned on" {
+  let (host, b, settle) = signed_in_fake()
+  let m = b.model
+  ka_go(b, settle, comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-1")))
+  debug_assert(host.respond("GET", ka_t1_path, 200, "{\"active\":true,\"until\":\"2030-01-12T00:00:00Z\",\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}"), "t-1 on")
+  settle()
+  debug_assert(match signals::untracked(fn() { m.more.task_keepalive.get() }) { Some(k) => k.active; None => false }, "kept on")
+  ka_more(b, comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive)
+  debug_assert(host.respond("POST", ka_ws_path + "/release", 200, "{\"active\":false,\"until\":null,\"task_count\":0,\"task_ids\":[],\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0},\"released\":1}"), "released")
+  settle()
+  debug_assert(ka_waiting(host, "GET", ka_t1_path) == 1, "t-1 read again")
+  debug_assert(host.respond("GET", ka_t1_path, 200, ka_t1_off), "t-1 answered")
+  settle()
+  debug_assert(match signals::untracked(fn() { m.more.task_keepalive.get() }) { Some(k) => k.task == "t-1" && !k.active && k.eligible; None => false }, "off, to be turned on again")
+}
+
+test "Task keepalive apart: a read asked before a turn-on was answered never undoes it" {
+  let (host, b, settle) = ka_two_tasks()
+  let m = b.model
+  ka_more(b, comma_app_state::MoreCmd::ReadKeepalive("t-2"))
+  let _ = host.respond("GET", ka_t2_path, 200, "{\"active\":false,\"until\":null,\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}")
+  settle()
+  // (the dialog opened: a read out; the turn-on answered before it)
+  ka_more(b, comma_app_state::MoreCmd::ReadKeepalive("t-2"))
+  let mut stale = 0
+  for r in host.waiting() {
+    if r.req.method == "GET" && r.req.path == ka_t2_path {
+      stale = r.id
+    }
+  }
+  debug_assert(stale != 0, "the read out")
+  ka_more(b, comma_app_state::MoreCmd::SetKeepalive("t-2", 7))
+  debug_assert(host.respond("PUT", ka_t2_path, 200, "{\"keepalive_until\":\"2030-01-18T00:00:00Z\",\"quota\":{\"limit\":2,\"occupied\":2}}"), "on")
+  settle()
+  host.answer_id(stale, 200, [], "{\"active\":false,\"until\":null,\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}".to_bytes())
+  settle()
+  debug_assert(match host.core.task_keepalive("ws_personal", "t-2") { Some(k) => k.active; None => false }, "the core keeps it on")
+  debug_assert(match signals::untracked(fn() { m.more.task_keepalive.get() }) { Some(k) => k.active && k.until == "2030-01-18T00:00:00Z"; None => false }, "shown on")
+  // (a read asked after it is taken)
+  ka_more(b, comma_app_state::MoreCmd::ReadKeepalive("t-2"))
+  debug_assert(host.respond("GET", ka_t2_path, 200, "{\"active\":false,\"until\":null,\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1}}"), "read after")
+  settle()
+  debug_assert(match signals::untracked(fn() { m.more.task_keepalive.get() }) { Some(k) => !k.active; None => false }, "a later read stands")
+}
+
+test "Task keepalive apart: a guest's session opening a Task never asks for its keepalive" {
+  let (host, b, settle) = signed_in_fake()
+  b.model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+  debug_assert(signals::untracked(fn() { b.model.more.guest_session.get() }), "a guest's session")
+  ka_go(b, settle, comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-1")))
+  debug_assert(ka_waiting(host, "GET", ka_t1_path) == 0, "not asked")
+}

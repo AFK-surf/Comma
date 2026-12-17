@@ -42,19 +42,6 @@ pub fn NotchTaskStatus::as_str(self : NotchTaskStatus) -> String {
 }
 
 ///|
-pub fn notch_task_status_of(s : String) -> Option[NotchTaskStatus] {
-  if s == "in_progress" {
-    Some(NotchTaskStatus::InProgress)
-  } else if s == "failed" {
-    Some(NotchTaskStatus::Failed)
-  } else if s == "sent" {
-    Some(NotchTaskStatus::Sent)
-  } else {
-    None
-  }
-}
-
-///|
 /// A single Task row projected for `NotchHost` (`NotchTaskItem` / `CommaNotchScenePayloadTask`).
 #derive(Eq)
 pub struct NotchTaskItem {

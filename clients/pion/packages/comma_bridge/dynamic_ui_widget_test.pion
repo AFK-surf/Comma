@@ -1,0 +1,101 @@
+// A message's generated UI that the host runs in a web view (DynamicUiWidget.tsx, level.ts), as the bridge gives it to
+// the app: a widget of a kind the cards do not draw becomes its web view's card while this client's runtime shows its
+// version, its summary past it; `options` stay the native card. What the page saves reaches the core and comes back
+// to the model; its proposal goes to the thread's composer; only a safe `https:` link opens.
+
+import "comma_app_state"
+
+let DW_PATH : String = "/v1/comma/groups/g_demo/conversations/r-demo/messages/m-ui/attachments/0"
+let DW_CHART : String = "{\"kind\":\"chart\",\"data\":{\"title\":\"Sales\",\"series\":[1,2,3]}}"
+
+fn dw_message(version : String) -> String {
+  "{\"message_id\":\"m-ui\",\"seq\":5,\"kind\":\"message\",\"actor_type\":\"agent\",\"created_at\":1720000000,\"content\":[{\"type\":\"dynamic_ui\",\"title\":\"Sales\",\"summary\":\"Sales by month\",\"ui_ref\":\"ui_sales\",\"version\":" + version + ",\"origin_task_id\":\"t-9\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10}}],\"agent_id\":\"ag_demo\"}"
+}
+
+// (Home's chat with the one widget of `version`, read as `ui`)
+fn dw_home(version : String, ui : String) -> Run {
+  let r = signed_in()
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + dw_message(version) + "]}\n\n"), "Home's chat is live")
+  r.app.settle()
+  debug_assert(r.app.host.respond("GET", DW_PATH, 200, ui), "read")
+  r.app.settle()
+  r
+}
+
+fn dw_widget(r : Run) -> Option[comma_app_state::UiWidget] {
+  match model_card(r.b.model.chat.get(), "ui:m-ui:0") {
+    Some(comma_app_state::Card::UiWidget(w)) => Some(w)
+    _ => None
+  }
+}
+
+test "Generated UI: a chart of a version this client shows is its web view's card, keyed as the other clients key its state" {
+  let r = dw_home("3", DW_CHART)
+  match dw_widget(r) {
+    Some(w) => {
+      debug_assert(w.summary == "Sales by month" && w.title == "Sales" && w.thread == "home" && w.origin_task_id == "t-9", "its words")
+      debug_assert(w.content_id == "0123456789abcdef0123456789abcdef" && w.payload_json == DW_CHART, "its content and JSON")
+      let ws = r.app.host.core.current_workspace().unwrap_or("")
+      debug_assert(w.state_key == "[\"comma-ui:1\",\"" + r.app.host.core.config().api_base_url + "\",\"" + r.app.host.core.user_id() + "\",\"" + ws + "\",\"0123456789abcdef0123456789abcdef\"]", "its key: \{w.state_key}")
+    }
+    None => debug_assert(false, "a web view card")
+  }
+}
+
+test "Generated UI: a version above this client's level, or none, shows its summary; options stay the native card" {
+  for v in ["4", "0"] {
+    let r = dw_home(v, DW_CHART)
+    debug_assert(dw_widget(r) is None, "no web view at version \{v}")
+    debug_assert(said(r.b.model.chat.get(), "**Sales**\n\nSales by month"), "its summary at version \{v}")
+  }
+  let r = dw_home("1", DEMO_HOTELS)
+  match model_card(r.b.model.chat.get(), "ui:m-ui:0") {
+    Some(comma_app_state::Card::Options(_, _, _)) => ()
+    _ => debug_assert(false, "options drawn natively")
+  }
+}
+
+test "Generated UI: a save reaches the core and comes back to the model; its proposal goes to the composer; only a safe link opens" {
+  let r = dw_home("1", DW_CHART)
+  let w = match dw_widget(r) {
+    Some(w) => w
+    None => return debug_assert(false, "a web view card")
+  }
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSave(w.state_key, "state", "{\"tab\":2}")))
+  r.app.settle()
+  debug_assert(r.app.host.core.dynamic_ui_state(w.state_key).0 == Some("{\"tab\":2}"), "the core keeps it")
+  debug_assert(m.ui_saved_for(w.state_key) == ("{\"tab\":2}", ""), "the model has it back")
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, "Book the cheapest")))
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, "Then the hotel")))
+  let words = "Book the cheapest\n\n[Continue original task](comma:task/t-9)\n\n> Sales by month"
+  debug_assert(m.draft_for("home") == words + "\n\nThen the hotel\n\n[Continue original task](comma:task/t-9)\n\n> Sales by month", "both in the composer, one after the other: \{m.draft_for("home")}")
+  for url in ["http://example.com/", "javascript:alert(1)", "https://u:p@example.com/", "https://u@example.com", "https:///nohost", "https://exa mple.com/"] {
+    r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiOpenLink(url)))
+  }
+  debug_assert(r.opened.length() == 0, "none opened: \{r.opened.length()}")
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiOpenLink("https://example.com/a?b=c#d")))
+  debug_assert(r.opened == ["https://example.com/a?b=c#d"], "the https one opened")
+}
+
+test "Generated UI: a sign-out lets go of what the widgets saved; a proposal is counted in characters, not bytes" {
+  let r = dw_home("2", DW_CHART)
+  let w = match dw_widget(r) {
+    Some(w) => w
+    None => return debug_assert(false, "a web view card")
+  }
+  let m = r.b.model
+  // (1500 Chinese characters: 4500 UTF-8 bytes, within 4000 characters)
+  let b = StringBuilder()
+  for _ in 0..<1500 {
+    b.write_string("订")
+  }
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, b.to_string())))
+  debug_assert(m.draft_for("home").starts_with(b.to_string()), "1500 characters in the composer")
+  r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSave(w.state_key, "cards", "[1]")))
+  r.app.settle()
+  debug_assert(m.ui_saved_for(w.state_key) == ("", "[1]"), "the model has it")
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.app.settle()
+  debug_assert(m.ui_saved.get().length() == 0, "let go at the sign-out: \{m.ui_saved.get().length()}")
+}

@@ -29,6 +29,12 @@ pub struct InboxView {
   pub more_error : Option[String]
   // The list's event stream is open: changes show as they happen.
   pub live : Bool
+  // Where the list shown comes from (`ProductInboxListResult.source`, tasks.ts `#value`): "unavailable" signed out;
+  // a list kept (even empty), "live-sync" once read in this run with no failure since, else "cache"; nothing kept,
+  // "error" when the read failed, else "" still loading (the stream alone reads nothing). And when it was read
+  // (`lastSyncedAt`, 0 not known).
+  pub source : String
+  pub read_at : Int64
 }
 
 let SEEN_KEY : String = "marks:taskReviewSeen"
@@ -91,6 +97,21 @@ pub fn Core::inbox(self : Core) -> InboxView {
     },
     more_error: self.live.inbox_error,
     live: self.tasks.stream_id.is_some(),
+    source: self.inbox_source(),
+    read_at: self.tasks.read_at,
+  }
+}
+
+fn Core::inbox_source(self : Core) -> String {
+  let failed = self.tasks.error is Some(_)
+  if !(self.snapshot.phase is comma_protocol::SessionPhase::SignedIn(_, _)) {
+    "unavailable"
+  } else if self.tasks.kept {
+    if self.tasks.read_at > 0L && !failed { "live-sync" } else { "cache" }
+  } else if failed {
+    "error"
+  } else {
+    ""
   }
 }
 

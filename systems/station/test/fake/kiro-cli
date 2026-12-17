@@ -1,2 +1,19 @@
 #!/bin/sh
-exec node "$(dirname "$0")/kiro-cli.mjs" "$@"
+for arg do
+  if [ "$arg" = --version ]; then
+    printf '%s\n' 'kiro-cli 3.7.1 (fake)'
+    exit 0
+  fi
+done
+if [ "$1" = whoami ]; then
+  if [ "$FAKE_KIRO_SIGNED_OUT" = 1 ]; then
+    printf '%s\n' '{"account":null}'
+    exit 0
+  fi
+  printf '%s\n' '{"accountType":"SocialGoogle","email":"kiro-user@example.com"}'
+  exit 0
+fi
+
+dir=${0%/*}
+[ "$dir" = "$0" ] && dir=.
+exec node "$dir/kiro-cli.mjs" "$@"

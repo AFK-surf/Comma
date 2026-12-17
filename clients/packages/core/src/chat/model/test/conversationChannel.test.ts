@@ -2852,7 +2852,7 @@ describe("ConversationChannel", () => {
     await expect(zhSend).rejects.toThrow("billing_unavailable");
     expect(zhChannel.getSnapshot().pending).toMatchObject([
       {
-        error: "Comma 额度已用完，充值后重新发送。",
+        error: "Comma 额度已用完，补充额度后重新发送。",
         status: "failed",
       },
     ]);
@@ -6577,7 +6577,7 @@ describe("ConversationChannel", () => {
     }
   });
 
-  it("warns that the transcript is stale only after the short reconnect retries fail", async () => {
+  it("warns that the transcript is stale only after the short reconnect retries fail, until a retry reads", async () => {
     vi.useFakeTimers();
     const api = createConversationApi();
     const channel = createChannel(api, { initialKind: "agent_task" });
@@ -6610,6 +6610,8 @@ describe("ConversationChannel", () => {
       });
 
       await vi.advanceTimersByTimeAsync(8_000);
+      expect(api.taskStreams).toHaveLength(5);
+      expect(channel.getSnapshot().syncWarning).toBe("stale");
       api.taskStreams[4]!.resolve();
       await flushMicrotasks();
       expect(channel.getSnapshot()).toMatchObject({
@@ -6618,6 +6620,130 @@ describe("ConversationChannel", () => {
       });
     } finally {
       channel.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps saying out of date through a refusal's reset wait, and stops saying it once the loop stops", async () => {
+    vi.useFakeTimers();
+    const api = createConversationApi();
+    const channel = createChannel(api);
+    try {
+      channel.start();
+      api.emit(
+        0,
+        {
+          type: "snapshot",
+          title: "Open",
+          messages: [message("msg_1", "assistant", "held")],
+        } as CommaConversationEvent,
+        "snapshot"
+      );
+      api.resolveStream(0);
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(3_000);
+      // The network lost: waits of 1, 2, 4 and then 8 s, out of date from the last.
+      for (const [index, waitMs] of [0, 1_000, 2_000, 4_000].entries()) {
+        await vi.advanceTimersByTimeAsync(waitMs);
+        api.rejectStream(index + 1, new TypeError("Failed to fetch"));
+        await flushMicrotasks();
+      }
+      expect(channel.getSnapshot()).toMatchObject({
+        lastBackoffMs: 8_000,
+        syncWarning: "stale",
+      });
+
+      // A refusal asked again once resets the wait to 1 s, and the network fails again at 2 s: still out of date.
+      await vi.advanceTimersByTimeAsync(8_000);
+      api.rejectStream(5, new CommaApiError(403, "forbidden"));
+      await flushMicrotasks();
+      expect(channel.getSnapshot()).toMatchObject({
+        lastBackoffMs: 1_000,
+        syncWarning: "stale",
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      api.rejectStream(6, new TypeError("Failed to fetch"));
+      await flushMicrotasks();
+      expect(channel.getSnapshot()).toMatchObject({
+        connection: "reconnecting",
+        lastBackoffMs: 2_000,
+        syncWarning: "stale",
+      });
+
+      // A second refusal in a row stops the loop: nothing reconnects, so nothing says it does.
+      await vi.advanceTimersByTimeAsync(2_000);
+      api.rejectStream(7, new CommaApiError(403, "forbidden"));
+      await flushMicrotasks();
+      expect(channel.getSnapshot()).toMatchObject({
+        connection: "paused",
+        errorKind: "forbidden",
+      });
+      expect(channel.getSnapshot().syncWarning).toBeUndefined();
+    } finally {
+      channel.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps content in doubt in doubt when its loop stops, and lets out of date go when it is stopped", async () => {
+    vi.useFakeTimers();
+    const api = createConversationApi();
+    const channel = createChannel(api);
+    try {
+      channel.start();
+      api.emit(
+        0,
+        {
+          type: "snapshot",
+          title: "Open",
+          messages: [message("msg_1", "assistant", "held")],
+        } as CommaConversationEvent,
+        "snapshot"
+      );
+      api.emit(0, { type: "snapshot", messages: [] }, "snapshot");
+      expect(channel.getSnapshot().syncWarning).toBe("suspect-empty");
+      api.resolveStream(0);
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(3_000);
+      api.rejectStream(1, new CommaApiError(404, "not_found"));
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(1_000);
+      api.rejectStream(2, new CommaApiError(404, "not_found"));
+      await flushMicrotasks();
+      expect(channel.getSnapshot()).toMatchObject({
+        connection: "paused",
+        syncWarning: "suspect-empty",
+      });
+    } finally {
+      channel.stop();
+    }
+
+    const staleApi = createConversationApi();
+    const stale = createChannel(staleApi);
+    try {
+      stale.start();
+      staleApi.emit(
+        0,
+        {
+          type: "snapshot",
+          title: "Open",
+          messages: [message("msg_1", "assistant", "held")],
+        } as CommaConversationEvent,
+        "snapshot"
+      );
+      staleApi.resolveStream(0);
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(3_000);
+      for (const [index, waitMs] of [0, 1_000, 2_000, 4_000].entries()) {
+        await vi.advanceTimersByTimeAsync(waitMs);
+        staleApi.rejectStream(index + 1, new TypeError("Failed to fetch"));
+        await flushMicrotasks();
+      }
+      expect(stale.getSnapshot().syncWarning).toBe("stale");
+      stale.stop();
+      expect(stale.getSnapshot().syncWarning).toBeUndefined();
+    } finally {
+      stale.stop();
       vi.useRealTimers();
     }
   });

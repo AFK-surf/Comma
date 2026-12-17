@@ -37,6 +37,8 @@ enum StationPurpose {
   // A screen view's list of the station's screens, and a two-way stream (station_duplex.pion): its key.
   ScreenList(String)
   ScreenShutdown(String)
+  // One plain ask of a computer's station about its devices (its list, a start, its phones): its key.
+  ScreenAsk(String)
   Duplex(String)
 }
 
@@ -224,10 +226,6 @@ fn Core::on_mesh_via(self : Core, link : String, via : String, epoch : Int) -> U
 /// How this device reaches station `station` of `ws` now: "direct", "relay", "salix", or "" (not connected).
 pub fn Core::station_via(self : Core, ws : String, station : String) -> String {
   if station == "" { "" } else { self.stations.vias.get(comma_protocol::station_link(ws, station)).unwrap_or("") }
-}
-
-pub fn Core::version_stations(self : Core) -> Int {
-  self.stations.ver
 }
 
 fn profiles_key(ws : String, station : String) -> String {
@@ -612,6 +610,7 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
       _ => ()
     }
     StationPurpose::ScreenList(key) => self.screen_listed(key, r)
+    StationPurpose::ScreenAsk(key) => self.screen_asked(key, r)
     StationPurpose::Duplex(key) =>
     match r {
       Ok(_) => self.duplex_fail(key, "bad_response", "")

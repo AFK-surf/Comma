@@ -9325,6 +9325,8 @@ export interface DriveValue {
   localSyncEnabled: boolean;
   /** The install's own folder on disk. */
   localSyncRoot: string;
+  /** Bytes free on that folder's disk, as the system reads them; absent where unread (the web, a failed read). */
+  localFreeBytes?: number | undefined;
   /** What sync did here, newest first. */
   syncHistory: DriveSyncHistoryEntry[];
   /** This device's uploads and downloads, newest first. */

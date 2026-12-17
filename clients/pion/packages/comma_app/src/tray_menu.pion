@@ -21,16 +21,6 @@ pub let TRAY_MENU_WIDTH : Double = 260.0
 pub let TRAY_MENU_WIDTH_WINDOWS : Double = 288.0
 
 ///|
-/// Platform-appropriate popover card width in logical points.
-pub fn tray_menu_width(platform : comma_app_state::Platform) -> Double {
-  if platform == comma_app_state::Platform::Windows {
-    TRAY_MENU_WIDTH_WINDOWS
-  } else {
-    TRAY_MENU_WIDTH
-  }
-}
-
-///|
 /// Transparent shadow gutter around the 260pt card inside the floating `MBPanel` so `shadow_lg` never clips.
 pub let TRAY_SHADOW_PAD : Double = 12.0
 
@@ -403,25 +393,6 @@ fn tray_collapse_spaces(s : String) -> String {
 }
 
 ///|
-/// Compact credit count (`status-tray-usage.ts` `compactCredits`: `Intl.NumberFormat` compact, max 1 decimal).
-pub fn tray_compact_credits(n : Int64) -> String {
-  let v = if n < 0L { 0L } else { n }
-  if v >= 1_000_000L {
-    let tenths = (v.to_double() / 100_000.0).round().to_int64()
-    let whole = tenths / 10L
-    let frac = tenths % 10L
-    if frac == 0L { whole.to_string() + "M" } else { whole.to_string() + "." + frac.to_string() + "M" }
-  } else if v >= 1_000L {
-    let tenths = (v.to_double() / 100.0).round().to_int64()
-    let whole = tenths / 10L
-    let frac = tenths % 10L
-    if frac == 0L { whole.to_string() + "K" } else { whole.to_string() + "." + frac.to_string() + "K" }
-  } else {
-    v.to_string()
-  }
-}
-
-///|
 /// Compact duration (`status-tray-usage.ts` `remainingDuration` / `compactDuration`): `<1m`, `12m`, `2h 15m`, `4d`.
 pub fn tray_compact_duration(ms : Int64, zh : Bool) -> String {
   if ms <= 0L {
@@ -787,14 +758,14 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
           let detail = tray_meter_detail(used, b.plan_usage_ends_ms, b.plan_usage_ends_kind, now_ms, zh)
           push_row(rows, row_ids, "usage:comma", TrayRowKind::MeterRow(msg("electron_tray_usage_monthly_credits"), detail, frac, !expired && 100 - used < 10))
           if b.plan_usage_other_credits > 0L {
-            let extra_detail = msg("electron_tray_usage_credits_left", args=[("credits", tray_compact_credits(b.plan_usage_other_credits))])
+            let extra_detail = msg("electron_tray_usage_credits_left", args=[("credits", format_display_credits(b.plan_usage_other_credits))])
             push_row(rows, row_ids, "usage:extra", TrayRowKind::MeterRow(msg("electron_tray_usage_extra_credits"), extra_detail, -1.0, false))
           }
         } else {
           let detail = if b.unlimited {
             msg("electron_tray_usage_unlimited")
           } else if b.credits > 0L {
-            msg("electron_tray_usage_credits_left", args=[("credits", tray_compact_credits(b.credits))])
+            msg("electron_tray_usage_credits_left", args=[("credits", format_display_credits(b.credits))])
           } else {
             msg("electron_tray_usage_credits_none")
           }

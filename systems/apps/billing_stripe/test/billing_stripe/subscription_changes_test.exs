@@ -5,8 +5,11 @@ defmodule BillingStripe.SubscriptionChangesTest do
   alias BillingStripe.SubscriptionChanges
 
   setup tags do
-    :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo, sandbox: tags[:sandbox] != false)
+    sandbox = tags[:sandbox] != false
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo, sandbox: sandbox)
     old = SystemsRuntime.get_env(:billing_stripe, :stripe_api)
+
+    on_exit(fn -> SystemsRuntime.put_env(:billing_stripe, :stripe_api, old) end)
     SystemsRuntime.put_env(:billing_stripe, :stripe_api, BillingStripe.TestAPI)
 
     start_supervised!(%{
@@ -14,8 +17,11 @@ defmodule BillingStripe.SubscriptionChangesTest do
       start: {Agent, :start_link, [fn -> [] end, [name: BillingStripe.TestAPI.Recorder]]}
     })
 
-    {:ok, %{provider_prices: prices}} =
-      BillingStripe.sync_prices(Comma.Billing.PricingV1.catalog())
+    catalog = Comma.Billing.PricingV1.catalog()
+    lookup_keys = catalog.versions |> Enum.map(& &1.provider_lookup_key) |> Enum.uniq()
+    unless sandbox, do: register_price_cleanup(lookup_keys)
+
+    {:ok, %{provider_prices: prices}} = BillingStripe.sync_prices(catalog)
 
     for price <- prices do
       {:ok, _} =
@@ -34,7 +40,6 @@ defmodule BillingStripe.SubscriptionChangesTest do
          ]}
     })
 
-    on_exit(fn -> SystemsRuntime.put_env(:billing_stripe, :stripe_api, old) end)
     :ok
   end
 
@@ -175,15 +180,16 @@ defmodule BillingStripe.SubscriptionChangesTest do
   @tag sandbox: false
   test "a stale downgrade recovery cannot overwrite a newer operation after waiting for its owner lock" do
     repo = BillingCore.Repo
-    attrs = subscription("month", "comma_pro_v1")
-    Agent.update(__MODULE__.State, &Map.put(&1, :fail_schedule_update, true))
-
-    assert {:error, :timeout} =
-             SubscriptionChanges.change(command(attrs, "comma_value_v1", "old_downgrade"))
-
-    owner = SystemsRuntime.Proc.self()
 
     try do
+      attrs = subscription("month", "comma_pro_v1")
+      Agent.update(__MODULE__.State, &Map.put(&1, :fail_schedule_update, true))
+
+      assert {:error, :timeout} =
+               SubscriptionChanges.change(command(attrs, "comma_value_v1", "old_downgrade"))
+
+      owner = SystemsRuntime.Proc.self()
+
       {:ok, task} =
         repo.transaction(fn ->
           Ecto.Adapters.SQL.query!(
@@ -300,6 +306,40 @@ defmodule BillingStripe.SubscriptionChangesTest do
 
     assert {:ok, %{effect: "kept_current"}} = change(attrs, "comma_pro_v1")
     assert current()["schedule"]["end_behavior"] == "cancel"
+  end
+
+  defp register_price_cleanup(lookup_keys) do
+    existing_rows =
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "SELECT id, provider_lookup_key, metadata FROM billing_provider_prices WHERE provider = 'stripe' AND provider_lookup_key = ANY($1::text[])",
+        [lookup_keys]
+      ).rows
+
+    existing_keys = MapSet.new(existing_rows, fn [_id, key, _metadata] -> key end)
+    owned_keys = Enum.reject(lookup_keys, &MapSet.member?(existing_keys, &1))
+
+    if owned_keys != [] or existing_rows != [] do
+      on_exit(fn ->
+        Ecto.Adapters.SQL.Sandbox.unboxed_run(BillingCore.Repo, fn ->
+          if owned_keys != [] do
+            Ecto.Adapters.SQL.query!(
+              BillingCore.Repo,
+              "DELETE FROM billing_provider_prices WHERE provider = 'stripe' AND provider_lookup_key = ANY($1::text[])",
+              [owned_keys]
+            )
+          end
+
+          for [id, _key, metadata] <- existing_rows do
+            Ecto.Adapters.SQL.query!(
+              BillingCore.Repo,
+              "UPDATE billing_provider_prices SET metadata = $1::jsonb WHERE id = $2 AND metadata IS DISTINCT FROM $1::jsonb",
+              [metadata, id]
+            )
+          end
+        end)
+      end)
+    end
   end
 
   defp subscription(period, key) do

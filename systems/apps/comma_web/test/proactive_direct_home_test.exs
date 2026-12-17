@@ -792,6 +792,200 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert fallback_jobs() == []
     end
 
+    test "pre-handoff live re-check escalates when a screened PR merges, stays direct when unchanged, and tolerates transient errors",
+         c do
+      Req.Test.set_req_test_to_shared()
+      prev_http = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
+
+      SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
+        plug: {Req.Test, __MODULE__}
+      )
+
+      on_exit(fn ->
+        if is_nil(prev_http),
+          do: SystemsRuntime.delete_env(:comma_web, :recommendation_oauth_http_options),
+          else: SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options, prev_http)
+      end)
+
+      tenant = c.workspace["salix_tenant_id"]
+      group = c.workspace["default_group_id"]
+
+      :ok =
+        SalixStore.OAuth.put("gh-recheck-1", %{
+          "connection_id" => "gh-recheck-1",
+          "tenant" => tenant,
+          "provider" => "github",
+          "status" => "active",
+          "access_token" => "member-token",
+          "scopes" => ["read"],
+          "comma_member" => %{"user_id" => c.user["id"], "workspace_id" => c.workspace["id"]},
+          "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member"}}
+        })
+
+      {:ok, binding, nil} =
+        Salix.Control.OAuthBindings.put(tenant, group, "github", "github", "gh-recheck-1")
+
+      gh_source = %{
+        "appId" => "github",
+        "kind" => "managed_oauth",
+        "connectionId" => binding["binding_id"],
+        "enabled" => true
+      }
+
+      profile = %{c.profile | sources: [gh_source]}
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      pr_url = fn n -> "https://github.com/AFK-surf/zan/pull/#{n}" end
+
+      open_entry = fn n ->
+        %{
+          "kind" => "github_pull_request",
+          "url" => pr_url.(n),
+          "title" => "PR ##{n}",
+          "state" => "open",
+          "merged" => false
+        }
+      end
+
+      make_item = fn n ->
+        insert_pending_item!(c.profile, "github", pr_url.(n), %{
+          "title" => "PR ##{n}",
+          "relationship" => "review_requested",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Review requested",
+          "linked" => [open_entry.(n)],
+          "assessment" => %{"role" => "act", "link" => "review_requested", "reversible" => true}
+        })
+      end
+
+      hits = :atomics.new(3, signed: false)
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        case conn.request_path do
+          "/repos/AFK-surf/zan/pulls/680" ->
+            :atomics.add(hits, 1, 1)
+
+            Req.Test.json(conn, %{
+              "html_url" => pr_url.(680),
+              "title" => "PR #680",
+              "state" => "closed",
+              "merged" => true,
+              "merged_at" => "2026-12-17T10:40:51Z"
+            })
+
+          "/repos/AFK-surf/zan/pulls/681" ->
+            :atomics.add(hits, 2, 1)
+
+            Req.Test.json(conn, %{
+              "html_url" => pr_url.(681),
+              "title" => "PR #681",
+              "state" => "open",
+              "merged" => false,
+              "updated_at" => "2026-12-17T10:41:00Z"
+            })
+
+          "/repos/AFK-surf/zan/pulls/682" ->
+            :atomics.add(hits, 3, 1)
+            Plug.Conn.send_resp(conn, 503, "unavailable")
+        end
+      end)
+
+      # 1. PR merged mid-screening -> escalates to Router with changed entry in linked_after_screening.
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      merged_item = make_item.(680)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 profile,
+                 conv,
+                 [{merged_item, {:ok, {:handoff, merged_item, "请审 PR #680。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+      refute Enum.any?(messages, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
+
+      handoff =
+        Enum.find(
+          messages,
+          &(is_map(&1["agent_input"]) and
+              &1["agent_input"][:no_wake] != true and &1["agent_input"]["no_wake"] != true)
+        )
+
+      [_, json] = String.split(handoff["agent_input"].content, "\n", parts: 2)
+      payload = Jason.decode!(json)
+      assert [%{"state" => "open", "merged" => false}] = payload["linked"]
+      assert [%{"state" => "closed", "merged" => true}] = payload["linked_after_screening"]
+      refute Map.has_key?(payload["execution"] || %{}, "github_repo")
+
+      refute Enum.any?(
+               get_in(payload, ["execution", "suggested_actions"]) || [],
+               &(&1["kind"] == "sandbox_pr")
+             )
+
+      # 2. Unchanged PR (only updated_at bumped) -> stays direct_home.
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      open_item = make_item.(681)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 profile,
+                 conv,
+                 [{open_item, {:ok, {:handoff, open_item, "请审 PR #681。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert Enum.any?(
+               messages,
+               &(&1["kind"] == "message" and &1["actor_type"] == "agent" and
+                   String.contains?(Jason.encode!(&1["content"]), "PR #681"))
+             )
+
+      # 3. Transient 503 during re-check -> stays direct_home without spurious escalation.
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      err_item = make_item.(682)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 profile,
+                 conv,
+                 [{err_item, {:ok, {:handoff, err_item, "请审 PR #682。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert Enum.any?(
+               messages,
+               &(&1["kind"] == "message" and &1["actor_type"] == "agent" and
+                   String.contains?(Jason.encode!(&1["content"]), "PR #682"))
+             )
+
+      assert {:atomics.get(hits, 1), :atomics.get(hits, 2), :atomics.get(hits, 3)} == {1, 1, 1}
+    end
+
     test "HomeMail pending resume of direct_home present finishes delivery and enqueues offline IM fallback",
          c do
       group = c.workspace["default_group_id"]

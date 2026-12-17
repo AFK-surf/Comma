@@ -715,6 +715,15 @@ const nativeBins = new Map();
 let nativeFailed = false;
 export let lastMaker = null;
 
+export function compilerFailure({ error, signal, status, stderr }) {
+  if (status === 0) return null;
+  if (error) return error.message;
+  const reason = signal ? `cc signal=${signal} status=${status}` : `cc status=${status}`;
+  const diagnostic = (stderr ?? "").split("\n").map((line) => line.trim())
+    .find((line) => /(?:^|:\s*)(?:fatal\s+)?error(?:\s+[A-Z]+\d+)?:/i.test(line));
+  return diagnostic ? `${reason}: ${diagnostic}` : reason;
+}
+
 export function ensureNativeDelta(cacheDir) {
   if (process.env.COMMA_DELTA_JS === "1") return null;
   const given = process.env.COMMA_DELTA_FAST_BIN;
@@ -746,7 +755,11 @@ export function ensureNativeDelta(cacheDir) {
       if (r.status !== 0) r = cc(["-lz"]);
       if (r.status !== 0) r = cc(["-DDELTA_DLOPEN_ZLIB", "-ldl"]);
     }
-    if (r.status === 0) {
+    if (isWin && process.env.GITHUB_ACTIONS) {
+      console.error(`delta: compiler status=${r.status} signal=${r.signal ?? "none"}`);
+    }
+    const why = compilerFailure(r);
+    if (why === null) {
       try {
         renameSync(tmp, bin);
       } catch {
@@ -756,8 +769,6 @@ export function ensureNativeDelta(cacheDir) {
       }
     } else {
       rmSync(tmp, { force: true });
-      const lines = (r.stderr ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
-      const why = r.error?.message ?? lines.find((l) => /error/i.test(l)) ?? lines[0] ?? `cc exited ${r.status}`;
       console.error(`delta: delta-fast.c not compiled (${why}): falling back to JS`);
       found = null;
     }

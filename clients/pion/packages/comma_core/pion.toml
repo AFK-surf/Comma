@@ -7,4 +7,5 @@ comma_i18n = { workspace = true }
 comma_protocol = { workspace = true }
 comma_workspace = { workspace = true }
 json = { workspace = true }
+utf16 = { workspace = true }
 signals = { workspace = true }

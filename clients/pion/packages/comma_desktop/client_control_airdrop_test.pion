@@ -1,0 +1,526 @@
+// The client control's `airdrop` module and the Mac apps' MCP (`POST /v1/mcp/mac-apps`) over real loopback sockets,
+// held to the Electron app's client-control index.ts, airdrop/sender.ts, airdrop/index.ts and mac-apps/index.ts: the
+// bearer before anything, each input checked as its schema (400), a scan and a send of files (a `/drive/…` one found
+// in the Drive folder) to a peer of that scan, an operation queried and cancelled, the receiver's files listed, a
+// session's end forgetting its operations; the Mac apps' tools of the apps turned on, a call with its cards, a call
+// the server refused; and a call still waiting when the service stops let go, never answered.
+//
+// The render thread is this test's main thread (a Tester's frames); OpenDropKit is played by it from what the nearby
+// lanes are asked; MacAppsHost is a script answering MCP on its standard input.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+// (what the client thread found wrong)
+fn ad_check(bad : Channel[String], ok : Bool, label : String) -> Unit {
+  if !ok { let _ = bad.send(label) }
+}
+
+fn ad_invoke(w : World, port : Int, api : String, input : String) -> (Int, json::Json) {
+  cc_http(w, port, "POST", "/v1/invoke", "tok", "{\"module\":\"airdrop\",\"api\":\"" + api + "\",\"input\":" + input + "}")
+}
+
+fn ad_mcp(w : World, port : Int, body : String, token~ : String = "tok") -> (Int, json::Json) {
+  cc_http(w, port, "POST", "/v1/mcp/mac-apps", token, body)
+}
+
+// (MacAppsHost played by a script: its `initialize`, the tools of calendar and notes, a calendar call that says whether
+// it was given exactly the Drive folder `drive`, a notes call it refuses)
+fn ad_mac_script(drive : String) -> String {
+  "#!/bin/sh\nwhile IFS= read -r l; do\n  case \"$l\" in\n    *'\"initialize\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"serverInfo\":{\"name\":\"MacAppsHost\",\"version\":\"9\"}}}' ;;\n    *'\"tools/list\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calendar_list_events\"},{\"name\":\"notes_search\"},{\"name\":\"maps_search_places\"}]}}' ;;\n    *'\"calendar_list_events\"'*'\"comma/driveRoot\":\"" + drive + "\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"1 event\"}],\"structuredContent\":{\"events\":[{\"id\":\"e1\",\"title\":\" Offsite \",\"start\":\"2026-12-18T09:00\",\"end\":\"2026-12-18T17:00\",\"calendar_color\":\"#1a2b3c\",\"location\":\"drive\"}]}}}' ;;\n    *'\"calendar_list_events\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[],\"structuredContent\":{\"events\":[]}}}' ;;\n    *'\"notes_search\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Notes refused\"}}' ;;\n    *'\"id\":2'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}' ;;\n  esac\ndone\n"
+}
+
+// (OpenDropKit played from what the Send lane was asked: a scan finds one Comma, a send of a file named `slow…` waits
+// to be stopped, any other is delivered; a send's files checked as the worker checks them)
+fn ad_play(w : World, r : Rig, seen : signals::Ref[Int], slow : Array[(Int, ChildLink)]) -> Unit {
+  while seen.v < r.asked.length() {
+    let a = r.asked[seen.v]
+    seen.v = seen.v + 1
+    match a {
+      (NearbyLane::Send, NearbyCmd::Prepare(tag, paths, root)) => r.host.heard(NearbyLane::Send, NearbyEv::Prepared(tag, send_files(w, paths.to_array(), root)))
+      (NearbyLane::Send, NearbyCmd::Child(tag, argv, link, _, _)) => {
+        let args = argv.to_array()
+        if args[1] == "find" {
+          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"peer\",\"id\":\"peer-ada\",\"name\":\"Ada’s Mac\",\"model\":\"Comma\"}"))
+          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":1}"))
+          r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+        } else if args.join(" ").contains("/slow") {
+          slow.push((tag, link))
+        } else {
+          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"transfer_progress\",\"direction\":\"send\",\"peerId\":\"peer-ada\",\"phase\":\"transferring\",\"transferredBytes\":5,\"totalBytes\":10,\"fraction\":0.5}"))
+          r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"send_completed\",\"peerId\":\"peer-ada\"}"))
+          r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+        }
+      }
+      _ => ()
+    }
+  }
+  // (a stopped send ends as its helper does once stopped)
+  for i, x in slow {
+    if x.1.stop.load() != 0 {
+      let _ = slow.remove(i)
+      r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(x.0, -2, ""))
+      return
+    }
+  }
+}
+
+// (an operation polled till it is no longer running)
+fn ad_settled(w : World, port : Int, id : String) -> json::Json {
+  let mut v = json::Json::null()
+  for _i in 0..<200 {
+    v = ad_invoke(w, port, "operation", "{\"operationId\":\"" + id + "\"}").1
+    if v.get_str("status") != Some("running") { return v }
+    sleep_ms(w, 10)
+  }
+  v
+}
+
+test "client control: airdrop's APIs and the Mac apps' MCP over loopback, as the Electron app serves them" (w : World) {
+  // (POSIX only: a symbolic link, a shell script as MacAppsHost; the parts that need neither run everywhere, below)
+  if desktop_os() == DesktopOs::Windows { return }
+  let root = "/tmp/comma-ad-" + os_random_hex(6)
+  let made = fs_mkdir_p(w, root + "/Drive/sub") && fs_mkdir_p(w, root + "/dir") && fs_mkdir_p(w, root + "/mac-apps") && fs_write(w, root + "/a.txt", "hello") is Ok(_) && fs_write(w, root + "/slow.txt", "slow") is Ok(_) && fs_write(w, root + "/Drive/sub/report.pdf", "%PDF-") is Ok(_) && proc_exec_capture(w, ["/bin/ln", "-s", root + "/a.txt", root + "/Drive/link.txt"]) is Ok(_) && fs_write(w, root + "/MacAppsHost", ad_mac_script(root + "/Drive")) is Ok(_) && fs_chmod(w, root + "/MacAppsHost", 493) && fs_write(w, root + "/mac-apps/switches.json", "{\"enabled\":[\"calendar\",\"notes\"]}\n") is Ok(_)
+  debug_assert(made, "the files the test runs on")
+  // (the render thread's part: nearby over scripted lanes, a signed-in account, Drive ready; the Mac apps on this Mac)
+  let r = rig()
+  r.host.on_mac = true
+  r.host.wall_ms = fn() { 1797480000000L }
+  r.model.ui.drive_local.set(comma_app_state::DriveLocalState::{ ..comma_app_state::drive_local_off(), node: comma_app_state::DriveNodeStatus::NodeReady, local_sync_root: root + "/Drive" })
+  r.listening()
+  r.line(NearbyLane::Receive, offer_line(OFFER_ID))
+  r.host.act("accept", OFFER_ID)
+  let dir = r.host.rx_dir
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_saved\",\"requestId\":\"" + OFFER_ID + "\",\"paths\":[\"" + dir + "/IMG_0001.HEIC\"],\"complete\":true}")
+  r.host.heard(NearbyLane::Browse, NearbyEv::Stated(OFFER_ID + "\n1", "[{\"path\":\"" + dir + "/IMG_0001.HEIC\",\"kind\":\"file\",\"size\":2048,\"empty\":false}]"))
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  b.model.ui.drive_local.set(comma_app_state::DriveLocalState::{ ..comma_app_state::drive_local_off(), node: comma_app_state::DriveNodeStatus::NodeReady, local_sync_root: root + "/Drive" })
+  let gen = AtomicInt::new(0)
+  let mac = MacAppsHost::new(b, ui::Worker::inline(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, gen, emit) }), root, true)
+  mac.program = root + "/MacAppsHost"
+  let t = ui::Tester::tree(fn(v : view::View) { let _ = v.fill() }, w=320.0, h=240.0, platform=3)
+  let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
+  let written : ui::EventQueue[(Int, Bool)] = ui::EventQueue::new()
+  let asks : Channel[BlenderAsk] = Channel::new(64)
+  // (the serials answered, in order; the render thread's clock held at 0: only a call let go is not run)
+  let answered : Array[Int] = []
+  let _ = install_client_control(b, q, written, fn(id, status, body, _then) { answered.push(id); let _ = asks.send(BlenderAsk::BlAnswered(id, status, body)) }, now_ms=fn() { 0L }, airdrop=Some(r.host), mac_apps=Some(mac))
+  let (cfd, cport) = match blender_control_listen(w) { Some(x) => x; None => (-1, 0) }
+  // (the calls handed over, kept to see what stopping does to them)
+  let handed : Mutex[Array[ClientControlCall]] = Mutex::new([])
+  let bad : Channel[String] = Channel::new(256)
+  // (what the client thread asks of the render thread: the account signed out and back, the service stopped)
+  let asked : Channel[String] = Channel::new(8)
+  let acked : Channel[Int] = Channel::new(8)
+  let done = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let place = BlenderPlace::{ os: DesktopOs::Linux, home: root, appdata: "", program_files: [], xdg: "" }
+      blender_serve(w, BlenderServe::new(root, place, root, cfd, "tok", fn(_e : BlenderSaid) { () }, invoke=fn(c : ClientControlCall) { handed.with_lock(fn(xs : Array[ClientControlCall]) -> Unit { xs.push(c) }); q.emit(c) }, blender_enabled=false), asks)
+    })
+    spawn(s, fn() -> Unit {
+      let ck = fn(ok : Bool, label : String) { ad_check(bad, ok, label) }
+      // -- The routes and the bearer.
+      let (st, mods) = cc_http(w, cport, "GET", "/v1/modules", "tok", "")
+      let first = mods.get_array("modules").unwrap_or([])
+      ck(st == 200 && first.length() == 6 && first[0].get_str("id") == Some("airdrop"), "airdrop first of the modules")
+      let (st, m) = cc_http(w, cport, "GET", "/v1/modules/airdrop", "tok", "")
+      let apis = m.get_array("apis").unwrap_or([])
+      let ids : Array[String] = []
+      for a in apis { ids.push(a.get_str("id").unwrap_or("")) }
+      ck(st == 200 && ids.join(",") == "status,find,send,operation,cancel,files", "its APIs: " + ids.join(","))
+      ck(cc_at(apis[2], "inputSchema.properties.requestId").get_str("format") == Some("uuid") && cc_at(apis[5], "inputSchema.properties.limit").get_i64("default") == Some(50L), "their schemas")
+      ck(cc_http(w, cport, "POST", "/v1/invoke", "nope", "{\"module\":\"airdrop\",\"api\":\"status\",\"input\":{}}").0 == 401 && ad_mcp(w, cport, "{}", token="nope").0 == 401, "a wrong bearer refused, on both routes")
+      ck(ad_invoke(w, cport, "nope", "{}").0 == 404, "an API not served")
+      // -- Each input as its schema: refused whole with a 400.
+      for x in [("status", "{\"x\":1}"), ("find", "[]"), ("operation", "{\"operationId\":\"not-a-uuid\"}"), ("operation", "{\"operationId\":\"123e4567-e89b-02d3-a456-426614174000\"}"), ("cancel", "{}"), ("send", "{\"requestId\":\"123e4567-e89b-42d3-a456-426614174000\",\"peerId\":\"\",\"paths\":[\"/a\"]}"), ("send", "{\"requestId\":\"123e4567-e89b-42d3-a456-426614174000\",\"peerId\":\"p\",\"paths\":[]}"), ("send", "{\"requestId\":\"123e4567-e89b-42d3-a456-426614174000\",\"peerId\":\"p\",\"paths\":[\"/a\"],\"x\":1}"), ("files", "{\"receiverId\":\"123e4567-e89b-42d3-a456-426614174000\",\"limit\":101}"), ("files", "{\"receiverId\":\"123e4567-e89b-42d3-a456-426614174000\",\"after\":1.5}")] {
+        let (st, v) = ad_invoke(w, cport, x.0, x.1)
+        ck(st == 400 && v.get_str("error") == Some("Invalid API input."), "refused: " + x.0 + " " + x.1)
+      }
+      // -- The receiver and its files.
+      let (st, status) = ad_invoke(w, cport, "status", "{}")
+      let rid = status.get_str("receiverId").unwrap_or("")
+      ck(st == 200 && status.get_bool("available") == Some(true) && status.get_str("status") == Some("receiving") && status.get_str("name") == Some("Lin’s Comma") && status.get_i64("port") == Some(51234L) && status.get_str("service") == Some("ad-self") && status.get_i64("receivedCount") == Some(1L) && cc_uuid(rid) && status.get("reason") is None, "the receiver: " + comma_protocol::encode(status))
+      ck(cc_at(status, "sender").get_bool("available") == Some(true) && cc_at(status, "sender").get("active") is None, "the sender, idle")
+      let (st, files) = ad_invoke(w, cport, "files", "{\"receiverId\":\"" + rid + "\"}")
+      let f0 = files.get_array("files").unwrap_or([])
+      ck(st == 200 && f0.length() == 1 && f0[0].get_str("name") == Some("IMG_0001.HEIC") && f0[0].get_i64("sequence") == Some(1L) && f0[0].get_str("receivedAt") == Some("2026-12-17T04:00:00.000Z") && files.get_i64("nextCursor") == Some(1L) && files.get_bool("hasMore") == Some(false) && files.get_bool("truncated") == Some(false), "its files: " + comma_protocol::encode(files))
+      ck(ad_invoke(w, cport, "files", "{\"receiverId\":\"" + rid + "\",\"after\":1}").1.get_array("files").unwrap_or([json::Json::null()]).length() == 0, "none after the cursor")
+      let (st5, gone) = ad_invoke(w, cport, "files", "{\"receiverId\":\"123e4567-e89b-42d3-a456-426614174000\"}")
+      ck(st5 == 500 && gone.get_str("error") == Some("Client-control request failed."), "a receiver no longer current: 500")
+      // -- A send before a scan: refused as a failed operation; a scan, its peer, then sends.
+      let req = "123e4567-e89b-42d3-a456-426614174001"
+      ck(ad_invoke(w, cport, "send", "{\"requestId\":\"" + req + "\",\"peerId\":\"peer-ada\",\"paths\":[\"" + root + "/a.txt\"]}").1.get_str("error") == Some("Run AirDrop find again and select a device from the completed scan."), "a send needs a scan")
+      let (st, found) = ad_invoke(w, cport, "find", "{}")
+      let fid = found.get_str("operationId").unwrap_or("")
+      ck(st == 200 && found.get_str("kind") == Some("find") && cc_uuid(fid), "a scan, at once: " + comma_protocol::encode(found))
+      let scan = ad_settled(w, cport, fid)
+      ck(scan.get_str("status") == Some("succeeded") && cc_at(scan, "peers").at(0).unwrap_or(json::Json::null()).get_str("id") == Some("peer-ada") && scan.get_bool("truncated") == Some(false), "the scan: " + comma_protocol::encode(scan))
+      ck(ad_invoke(w, cport, "send", "{\"requestId\":\"" + req + "\",\"peerId\":\"peer-ada\",\"paths\":[\"relative.txt\"]}").1.get_str("error") == Some("AirDrop requires absolute file paths on this Mac."), "an absolute path")
+      let (st, sent) = ad_invoke(w, cport, "send", "{\"requestId\":\"" + req + "\",\"peerId\":\"peer-ada\",\"paths\":[\"" + root + "/a.txt\",\"/drive/sub/report.pdf\"]}")
+      ck(st == 200 && sent.get_str("status") == Some("running") && sent.get_str("operationId") == Some(req), "a send, at once")
+      let ok = ad_settled(w, cport, req)
+      ck(ok.get_str("status") == Some("succeeded") && cc_at(ok, "transfer").get_i64("transferredBytes") == Some(5L), "delivered: " + comma_protocol::encode(ok))
+      ck(ad_invoke(w, cport, "send", "{\"requestId\":\"" + req + "\",\"peerId\":\"peer-ada\",\"paths\":[\"" + root + "/a.txt\",\"/drive/sub/report.pdf\"]}").1.get_str("status") == Some("succeeded"), "the same requestId: the same operation")
+      ck(ad_invoke(w, cport, "send", "{\"requestId\":\"" + req + "\",\"peerId\":\"peer-ada\",\"paths\":[\"" + root + "/a.txt\"]}").1.get_str("error") == Some("This requestId belongs to another AirDrop operation."), "a requestId reused for other files")
+      for x in [(root + "/dir", "is a directory or symbolic link."), ("/drive/link.txt", "without symbolic links."), ("/drive/../a.txt", "Use an absolute /drive/... file path."), ("/drive/missing.pdf", "not available locally.")] {
+        let id = cc_new_uuid()
+        let _ = ad_invoke(w, cport, "send", "{\"requestId\":\"" + id + "\",\"peerId\":\"peer-ada\",\"paths\":[\"" + x.0 + "\"]}")
+        let v = ad_settled(w, cport, id)
+        ck(v.get_str("status") == Some("failed") && v.get_str("error").unwrap_or("").contains(x.1), "refused " + x.0 + ": " + comma_protocol::encode(v))
+      }
+      // -- Cancelled: answered once its helper has ended; one already ended answered as it is.
+      let slow = cc_new_uuid()
+      let _ = ad_invoke(w, cport, "send", "{\"requestId\":\"" + slow + "\",\"peerId\":\"peer-ada\",\"paths\":[\"" + root + "/slow.txt\"]}")
+      sleep_ms(w, 50)
+      ck(ad_invoke(w, cport, "find", "{}").1.get_str("error") == Some("An AirDrop scan or send is already running. Query or cancel it first."), "one at a time")
+      ck(cc_at(ad_invoke(w, cport, "status", "{}").1, "sender.active").get_str("operationId") == Some(slow), "the send running")
+      let (st, c) = ad_invoke(w, cport, "cancel", "{\"operationId\":\"" + slow + "\"}")
+      ck(st == 200 && c.get_str("status") == Some("cancelled") && c.get_str("error") == Some("AirDrop was cancelled. Files already received by the other device cannot be recalled."), "cancelled: " + comma_protocol::encode(c))
+      ck(ad_invoke(w, cport, "cancel", "{\"operationId\":\"" + req + "\"}").1.get_str("status") == Some("succeeded"), "an ended one: as it is")
+      // -- Signed out: refused; signed in again: the operations forgotten.
+      let _ = asked.send("signout")
+      let _ = acked.recv()
+      ck(ad_invoke(w, cport, "operation", "{\"operationId\":\"" + req + "\"}").1.get_str("error") == Some("Native command Session lease is missing or stale."), "signed out")
+      let _ = asked.send("signin")
+      let _ = acked.recv()
+      ck(ad_invoke(w, cport, "operation", "{\"operationId\":\"" + req + "\"}").1.get_str("error") == Some("AirDrop operation is no longer available in this session."), "forgotten with the session")
+      // -- The Mac apps' MCP.
+      ck(cc_http(w, cport, "POST", "/v1/mcp/mac-apps", "tok", "", length=65537).0 == 413 && cc_http(w, cport, "POST", "/v1/mcp/mac%2Dapps", "tok", "", length=65537).0 == 413, "past 64 KiB, its name percent-decoded: 413")
+      ck(cc_http(w, cport, "POST", "/v1/mcp/mac%2Dapps", "tok", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}").0 == 200, "its name percent-decoded: served")
+      let (st6, nj) = ad_mcp(w, cport, "{not json")
+      ck(st6 == 400 && nj.get_str("error") == Some("Invalid JSON body."), "not JSON: 400")
+      ck(ad_mcp(w, cport, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}").1.get("error").unwrap_or(json::Json::null()).get_i64("code") == Some(-32600L), "not JSON-RPC 2.0")
+      ck(ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").0 == 202, "a notification: 202")
+      let (st, init) = ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}")
+      ck(st == 200 && cc_at(init, "result").get_str("protocolVersion") == Some("2025-03-26") && cc_at(init, "result.serverInfo").get_str("name") == Some("MacAppsHost") && init.get_i64("id") == Some(1L), "initialize: the server's own: " + comma_protocol::encode(init))
+      ck(cc_at(ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}").1, "result").get_str("protocolVersion") == Some("2025-11-25"), "initialize: the client's where known")
+      let (_, list) = ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"id\":\"l\",\"method\":\"tools/list\"}")
+      let names : Array[String] = []
+      for x in cc_at(list, "result").get_array("tools").unwrap_or([]) { names.push(x.get_str("name").unwrap_or("")) }
+      ck(names.join(",") == "calendar_list_events,notes_search" && list.get_str("id") == Some("l"), "only the apps turned on: " + names.join(","))
+      let (_, call) = ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"calendar_list_events\",\"arguments\":{}}}")
+      let content = cc_at(call, "result").get_array("content").unwrap_or([])
+      let card = if content.length() == 2 { content[1].get_str("text").unwrap_or("") } else { "" }
+      ck(card.contains("\"type\":\"mac_app_item\",\"app\":\"calendar\",\"title\":\"Offsite\"") && card.contains("\"color\":\"#1A2B3C\"") && card.contains("\"location\":\"drive\""), "a call with its card, the Drive folder given: " + comma_protocol::encode(call))
+      let (_, off) = ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"maps_search_places\"}}")
+      ck(cc_at(off, "result.structuredContent.error").get_str("code") == Some("plugin_off") && cc_at(off, "result").get_bool("isError") == Some(true), "an app turned off: plugin_off")
+      let (_, refused) = ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"notes_search\"}}")
+      ck(cc_at(refused, "error").get_i64("code") == Some(-32000L) && cc_at(refused, "error").get_str("message") == Some("Notes refused"), "a call the server refused: " + comma_protocol::encode(refused))
+      ck(cc_at(ad_mcp(w, cport, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/list\"}").1, "error").get_str("message") == Some("Method not found: resources/list"), "a method not served")
+      // -- Stopping with a call still waiting: its socket closed, its call let go, never answered.
+      let _ = ad_settled(w, cport, ad_invoke(w, cport, "find", "{}").1.get_str("operationId").unwrap_or(""))
+      let hang = cc_new_uuid()
+      let hung = ad_invoke(w, cport, "send", "{\"requestId\":\"" + hang + "\",\"peerId\":\"peer-ada\",\"paths\":[\"" + root + "/slow.txt\"]}")
+      ck(hung.1.get_str("status") == Some("running"), "hang: " + comma_protocol::encode(hung.1))
+      let _ = asked.send("hold-stop")
+      let _ = acked.recv()
+      let _ = asked.send("stop")
+      let (st, _) = ad_invoke(w, cport, "cancel", "{\"operationId\":\"" + hang + "\"}")
+      ck(st == 0, "the waiting call's socket closed by the stop: " + st.to_string())
+      done.store(1)
+    })
+    // (the render thread: frames, OpenDropKit played, the client thread's asks)
+    let seen = signals::ref_new(0)
+    let slow : Array[(Int, ChildLink)] = []
+    let mut hold = false
+    // (bounded: past a minute the service is stopped, so every request the client thread still makes ends at once)
+    let mut turns = 0
+    while done.load() == 0 {
+      t.frame()
+      if !hold { ad_play(w, r, seen, slow) }
+      match asked.recv_timeout(0L) {
+        Ok(Some("signout")) => { r.model.user_id.set(""); r.host.reset(); let _ = acked.send(1) }
+        Ok(Some("signin")) => { r.model.user_id.set("u-lin"); let _ = acked.send(1) }
+        // (the cancel's helper never ends: stopping finds its call waiting)
+        Ok(Some("hold-stop")) => { hold = true; let _ = acked.send(1) }
+        Ok(Some("stop")) => {
+          let mut waiting = false
+          let mut tries = 0
+          while !waiting && tries < 2000 {
+            tries += 1
+            t.frame()
+            waiting = handed.with_lock(fn(xs : Array[ClientControlCall]) -> Bool { xs.length() > 0 && xs[xs.length() - 1].api == "cancel" })
+            sleep_ms(w, 5)
+          }
+          sleep_ms(w, 50)
+          t.frame()
+          let _ = asks.send(BlenderAsk::BlStop)
+        }
+        _ => ()
+      }
+      sleep_ms(w, 2)
+      turns += 1
+      // (out of time: the service stopped, so every request left ends at once; any wait for the render thread answered)
+      if turns == 30000 {
+        let _ = bad.send("the client thread did not finish within its time")
+        let _ = asks.send(BlenderAsk::BlStop)
+        for _i in 0..<8 { let _ = acked.send(1) }
+        break
+      }
+    }
+    if turns >= 30000 { return }
+    // (the stopped call let go (its flag, as the render thread reads it): what its operation's end says later is answered
+    // to no one, within its time)
+    let last = handed.with_lock(fn(xs : Array[ClientControlCall]) -> ClientControlCall { xs[xs.length() - 1] })
+    debug_assert(last.api == "cancel", "the call waiting was the cancel: " + last.api)
+    hold = false
+    ad_play(w, r, seen, slow)
+    t.frame()
+    let after = r.host.cc_operation(json::parse(last.input).unwrap_or(json::Json::null()).get_str("operationId").unwrap_or(""))
+    debug_assert(!answered.contains(last.id) && after.get_str("status") == Some("cancelled"), "its operation ended, never answered once let go: " + answered.contains(last.id).to_string() + " " + comma_protocol::encode(after))
+  })
+  let wrong : Array[String] = []
+  let _ = bad.try_drain(wrong, 256)
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+  let failed : Array[String] = []
+  let _ = remove_tree(w, root, failed)
+}
+
+test "mac apps host: no MCP where this Mac has no Mac apps; airdrop's inputs and UUIDs as zod takes them" (w : World) {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  let gen = AtomicInt::new(0)
+  let off = MacAppsHost::new(b, ui::Worker::inline(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, gen, emit) }), "/nowhere", false)
+  off.program = "/bin/false"
+  let said : Array[(Int, String)] = []
+  off.mcp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", fn(st, body) { said.push((st, body)) })
+  let mac = MacAppsHost::new(b, ui::Worker::inline(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, gen, emit) }), "/nowhere", true)
+  mac.mcp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", fn(st, body) { said.push((st, body)) })
+  debug_assert(said.length() == 2 && said[0].0 == 404 && said[1].0 == 404 && said[1].1 == "{\"error\":\"Unknown MCP server.\"}", "not macOS, or no MacAppsHost found: none")
+  debug_assert(cc_uuid("123E4567-E89B-12D3-A456-426614174000") && cc_uuid("00000000-0000-0000-0000-000000000000") && cc_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"), "upper case, nil, max")
+  debug_assert(!cc_uuid("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF") && !cc_uuid("123e4567-e89b-92d3-a456-426614174000") && !cc_uuid("123e4567-e89b-12d3-c456-426614174000") && !cc_uuid("123e4567e89b12d3a456426614174000"), "zod's refusals")
+  for _i in 0..<32 { debug_assert(cc_uuid(cc_new_uuid()), "a new one is one") }
+  let files = cc_airdrop_input("files", json::parse("{\"receiverId\":\"123e4567-e89b-12d3-a456-426614174000\",\"after\":2.0}").unwrap_or(json::Json::null()))
+  let enc = match files { Some(v) => comma_protocol::encode(v); None => "-" }
+  debug_assert(enc == "{\"receiverId\":\"123e4567-e89b-12d3-a456-426614174000\",\"after\":2,\"limit\":50}", "defaults given; a whole number taken: " + enc)
+  debug_assert(cc_airdrop_input("send", json::parse("{\"requestId\":\"123e4567-e89b-12d3-a456-426614174000\",\"peerId\":\"p\",\"paths\":[\"\"]}").unwrap_or(json::Json::null())) is None, "an empty path")
+}
+
+test "airdrop: the receiver's status off macOS and without OpenDropKit, as AirDropService says it" {
+  let r = rig(odk="")
+  r.host.on_mac = false
+  let s = r.host.cc_status()
+  debug_assert(s.get_bool("available") == Some(false) && s.get_str("reason") == Some("AirDrop requires macOS.") && s.get_str("name") == Some("Comma") && s.get("receiverId") is None && cc_at(s, "sender").get_str("reason") == Some("The AirDrop sender helper is unavailable. Build the native AirDrop helpers on macOS."), "not macOS: " + comma_protocol::encode(s))
+  r.host.on_mac = true
+  debug_assert(r.host.cc_status().get_str("reason") == Some("OpenDropKit helper is not installed. Build the AirDrop native helper."), "no OpenDropKit")
+  debug_assert(r.host.cc_find().get_str("error") == Some("The AirDrop sender helper is unavailable. Build the native AirDrop helpers on macOS."), "a scan: the sender's reason")
+  // (a scan timed out: its helper stopped, the operation says why)
+  let r2 = rig()
+  r2.host.on_mac = true
+  let f = r2.host.cc_find()
+  r2.wind(25000.0)
+  let (_, _, link) = r2.child(NearbyLane::Send)
+  let op = r2.host.cc_operation(f.get_str("operationId").unwrap_or(""))
+  debug_assert(op.get_str("status") == Some("timed_out") && op.get_str("error") == Some("AirDrop timed out. Delivery is unconfirmed. Check the receiving device before retrying.") && link.stop.load() == 1, "timed out after 25 s")
+}
+
+// (a Mac apps' host whose worker holds what it is asked, run when the test says: its program writes `ran` when run)
+fn ad_held_mac(w : World, root : String) -> (MacAppsHost, Array[MacCmd], AtomicInt) {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  let held : Array[MacCmd] = []
+  let gen = AtomicInt::new(0)
+  let mac = MacAppsHost::new(b, ui::Worker::inline(fn(cmd : MacCmd, _emit : (MacEv) -> Unit) { held.push(cmd) }), root, true, reset_gen=gen)
+  mac.program = root + "/MacAppsHost"
+  (mac, held, gen)
+}
+
+test "mac apps host: the MCP's own answers on every platform: ping, a notification, a body not JSON, a method not served" (w : World) {
+  let (mac, held, _) = ad_held_mac(w, "/nowhere")
+  let said : Array[(Int, String)] = []
+  let ask = fn(body : String) { mac.mcp(body, fn(st, b) { said.push((st, b)) }) }
+  ask("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}")
+  ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}")
+  ask("{nope")
+  ask("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"prompts/list\"}")
+  debug_assert(said.length() == 4 && said[0] == (200, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}") && said[1].0 == 202 && said[2] == (400, "{\"error\":\"Invalid JSON body.\"}") && said[3].1.contains("Method not found: prompts/list"), "answered here: " + said.length().to_string())
+  debug_assert(held.length() == 0 && mac.mcp_waits.length() == 0, "no helper asked for any")
+}
+
+test "mac apps host: a queued call let go or out of time runs no helper; an App Reset answers the calls under way and keeps the recent calls empty" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let root = "/tmp/comma-ad-" + os_random_hex(6)
+  let made = fs_mkdir_p(w, root + "/mac-apps") && fs_write(w, root + "/mac-apps/switches.json", "{\"enabled\":[\"calendar\"]}\n") is Ok(_) && fs_write(w, root + "/MacAppsHost", "#!/bin/sh\n: > \"$(dirname \"$0\")/ran\"\nwhile IFS= read -r l; do case \"$l\" in *'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' ;; *'\"id\":2'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[]}}' ;; esac; done\n") is Ok(_) && fs_chmod(w, root + "/MacAppsHost", 493)
+  debug_assert(made, "the files the test runs on")
+  let (mac, held, gen) = ad_held_mac(w, root)
+  let said : Array[(Int, String)] = []
+  let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"calendar_list_events\"}}"
+  let run = fn() {
+    let cmds = held.copy()
+    held.clear()
+    for c in cmds { mac_step(w, c, gen, fn(ev : MacEv) { mac.heard(ev) }) }
+  }
+  // (let go by its caller while queued; then out of time while queued)
+  let flag = AtomicInt::new(0)
+  mac.mcp(call, fn(st, b) { said.push((st, b)) }, canceled=flag)
+  flag.store(1)
+  run()
+  mac.mcp(call, fn(st, b) { said.push((st, b)) }, deadline=0L)
+  run()
+  debug_assert(!fs_exists(w, root + "/ran") && mac.mcp_waits.length() == 0 && said.length() == 2 && said[0].1.contains("\"message\":\"cancelled\"") && said[1].1.contains("\"message\":\"cancelled\""), "no helper run, each answered and forgotten")
+  // (an App Reset with a call under way: answered at once; the call's late end records nothing)
+  mac.mcp(call, fn(st, b) { said.push((st, b)) })
+  let queued = held.copy()
+  mac.begin_reset()
+  debug_assert(said.length() == 3 && said[2].1.contains("\"message\":\"cancelled\"") && mac.mcp_waits.length() == 0, "answered by the reset")
+  run()
+  debug_assert(!fs_exists(w, root + "/ran"), "its helper never run after the reset")
+  for c in queued {
+    match c { MacCmd::MacMcp(_, _, _, _, tag, _, _, _, _) => mac.heard(MacEv::MacMcpDone(tag, true, "{\"ran\":true,\"result\":{\"content\":[]}}")); _ => () }
+  }
+  debug_assert(mac.recent().length() == 0 && said.length() == 3, "a late end after the reset: the recent calls stay empty, nothing answered twice")
+  // (a call in time runs its helper and is recorded)
+  mac.mcp(call, fn(st, b) { said.push((st, b)) })
+  run()
+  debug_assert(fs_exists(w, root + "/ran") && mac.recent().length() == 1 && said.length() == 4 && said[3].0 == 200, "in time: run and recorded")
+  let failed : Array[String] = []
+  let _ = remove_tree(w, root, failed)
+}
+
+// (a scan of one Comma receiver, completed)
+fn ad_scanned(r : Rig) -> Unit {
+  let _ = r.host.cc_find()
+  let (tag, _, _) = r.child(NearbyLane::Send)
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"peer\",\"id\":\"peer-ada\",\"model\":\"Comma\"}"))
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildLine(tag, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":1}"))
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+}
+
+// (the tag of the last send whose files were asked to be checked)
+fn ad_prepare_tag(r : Rig) -> Int {
+  let mut tag = -1
+  for a in r.asked { match a { (NearbyLane::Send, NearbyCmd::Prepare(t, _, _)) => tag = t; _ => () } }
+  tag
+}
+
+test "airdrop: a send whose files are still being checked, cancelled, timed out, signed out or not taken by its lane, frees its slot at once" {
+  let r = rig()
+  r.host.on_mac = true
+  ad_scanned(r)
+  let id = "123e4567-e89b-42d3-a456-426614174010"
+  let _ = r.host.cc_send(id, "peer-ada", ["/tmp/a.txt"])
+  let tag = ad_prepare_tag(r)
+  let got : Array[json::Json] = []
+  r.host.cc_cancel(id, fn(v : json::Json) { got.push(v) })
+  debug_assert(got.length() == 1 && got[0].get_str("status") == Some("cancelled") && r.host.op is None, "cancel: answered at once, its slot free")
+  let asked = r.asked.length()
+  r.host.heard(NearbyLane::Send, NearbyEv::Prepared(tag, "{\"files\":[\"/tmp/a.txt\"]}"))
+  debug_assert(r.asked.length() == asked && r.host.cc_operation(id).get_str("status") == Some("cancelled"), "its late check dropped: no helper run")
+  ad_scanned(r)
+  debug_assert(r.host.op is None && r.host.cc_operation(r.host.history[r.host.history.length() - 1].id).get_str("status") == Some("succeeded"), "a scan runs after it")
+  // (timed out while checked)
+  let late = "123e4567-e89b-42d3-a456-426614174011"
+  let _ = r.host.cc_send(late, "peer-ada", ["/tmp/a.txt"])
+  r.wind(300000.0)
+  debug_assert(r.host.op is None && r.host.cc_operation(late).get_str("status") == Some("timed_out"), "timed out: its slot free")
+  // (signed out while checked: who waits for it told)
+  ad_scanned(r)
+  let _ = r.host.cc_send("123e4567-e89b-42d3-a456-426614174012", "peer-ada", ["/tmp/a.txt"])
+  let mut told = 0
+  match r.host.op { Some(o) => o.ended.push(fn() { told += 1 }); None => () }
+  r.model.user_id.set("")
+  r.host.reset()
+  debug_assert(r.host.op is None && told == 1, "a session's end: its slot free, its waiter told")
+  r.model.user_id.set("u-lin")
+  // (its lane gone: failed, not stuck)
+  ad_scanned(r)
+  r.down.v = true
+  let gone = r.host.cc_send("123e4567-e89b-42d3-a456-426614174013", "peer-ada", ["/tmp/a.txt"])
+  debug_assert(gone.get_str("status") == Some("failed") && gone.get_str("error") == Some("AirDrop could not start.") && r.host.op is None, "a lane that takes nothing: failed at once")
+}
+
+test "airdrop: a running scan ended by a session's end frees its slot at once; what its helper says later is no one's" {
+  let r = rig()
+  r.host.on_mac = true
+  let f = r.host.cc_find()
+  let (tag, _, link) = r.child(NearbyLane::Send)
+  r.model.user_id.set("")
+  r.host.reset()
+  debug_assert(r.host.op is None && link.stop.load() == 1, "stopped, its slot free")
+  r.model.user_id.set("u-lin")
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, -2, ""))
+  debug_assert(r.host.cc_operation(f.get_str("operationId").unwrap_or("")).get_str("error") == Some("AirDrop operation is no longer available in this session.") && r.host.cc_find().get_str("status") == Some("running"), "forgotten; the next scan starts")
+}
+
+test "client control: the Mac apps' MCP handed its call's flag: let go once queued, its helper never run" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let root = "/tmp/comma-ad-" + os_random_hex(6)
+  let made = fs_mkdir_p(w, root + "/mac-apps") && fs_write(w, root + "/mac-apps/switches.json", "{\"enabled\":[\"calendar\"]}\n") is Ok(_) && fs_write(w, root + "/MacAppsHost", "#!/bin/sh\n: > \"$(dirname \"$0\")/ran\"\n") is Ok(_) && fs_chmod(w, root + "/MacAppsHost", 493)
+  debug_assert(made, "the files the test runs on")
+  let (mac, held, gen) = ad_held_mac(w, root)
+  let t = ui::Tester::tree(fn(v : view::View) { let _ = v.fill() }, w=320.0, h=240.0, platform=3)
+  let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
+  let written : ui::EventQueue[(Int, Bool)] = ui::EventQueue::new()
+  let said : Array[(Int, Int)] = []
+  let _ = install_client_control(mac.bridge, q, written, fn(id, status, _body, _then) { said.push((id, status)) }, now_ms=fn() { 0L }, mac_apps=Some(mac))
+  let flag = AtomicInt::new(0)
+  q.emit(ClientControlCall::{ id: 1, module_id: "/v1/mcp", api: "mac-apps", input: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"calendar_list_events\"}}", deadline: 9223372036854775807L, canceled: flag })
+  t.frame()
+  debug_assert(held.length() == 1, "queued for the worker")
+  flag.store(1)
+  for c in held.copy() { mac_step(w, c, gen, fn(ev : MacEv) { mac.heard(ev) }) }
+  debug_assert(!fs_exists(w, root + "/ran") && said.length() == 0 && mac.mcp_waits.length() == 0, "let go: no helper run, nothing answered, nothing kept")
+  let failed : Array[String] = []
+  let _ = remove_tree(w, root, failed)
+}
+
+test "nearby: a page scan or invite its lane does not take ends as one that failed: the scan over, the invite unanswered" {
+  let r = rig(mdns="")
+  r.host.on_mac = true
+  r.down.v = true
+  r.host.find()
+  debug_assert(!r.host.scanning_airdrop && r.host.scan_failed && r.host.op is None && r.nearby().scan != "scanning", "the scan over, failed")
+  r.down.v = false
+  r.host.find()
+  debug_assert(r.host.scanning_airdrop && r.host.op is Some(_), "the next scan starts")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"peer\",\"id\":\"ad-9\",\"name\":\"Ada’s Comma\",\"model\":\"Comma\"}")
+  r.line(NearbyLane::Send, "{\"version\":1,\"type\":\"scan_completed\",\"truncated\":false,\"count\":1}")
+  let (tag, _, _) = r.child(NearbyLane::Send)
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+  r.down.v = true
+  r.host.ask("https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde", "ad-9")
+  debug_assert(comma_app_state::nearby_peer_status(r.nearby(), "ad-9") == "unanswered" && r.host.ask_rows.length() == 0 && r.host.op is None, "the invite unanswered, its row forgotten")
+}
+
+test "nearby: a session's end drops a running scan's follow-up and stops its timer once" {
+  let r = rig(mdns="")
+  r.host.on_mac = true
+  let mut followed = false
+  r.host.scan(false, then=fn() { followed = true })
+  let id = match r.host.op { Some(o) => o.id; None => "" }
+  let (tag, _, _) = r.child(NearbyLane::Send)
+  r.model.user_id.set("")
+  r.host.reset()
+  r.host.heard(NearbyLane::Send, NearbyEv::ChildEnded(tag, 0, ""))
+  debug_assert(scan_then.get(id) is None && !followed && r.host.op is None, "its follow-up dropped, never run")
+  // (a send whose files are being checked: its timer stopped once by the session's end)
+  r.model.user_id.set("u-lin")
+  ad_scanned(r)
+  let _ = r.host.cc_send("123e4567-e89b-42d3-a456-426614174020", "peer-ada", ["/tmp/a.txt"])
+  let mut stopped = 0
+  match r.host.op {
+    Some(o) => {
+      let was = o.cancel_timer
+      o.cancel_timer = fn() { stopped += 1; was() }
+    }
+    None => ()
+  }
+  r.model.user_id.set("")
+  r.host.reset()
+  debug_assert(stopped == 1 && r.host.op is None, "its timer stopped once: " + stopped.to_string())
+}
+
+test "airdrop: a send whose checked files its lane does not take fails at once" {
+  let r = rig()
+  r.host.on_mac = true
+  ad_scanned(r)
+  let id = "123e4567-e89b-42d3-a456-426614174030"
+  let _ = r.host.cc_send(id, "peer-ada", ["/tmp/a.txt"])
+  r.down.v = true
+  r.host.heard(NearbyLane::Send, NearbyEv::Prepared(ad_prepare_tag(r), "{\"files\":[\"/tmp/a.txt\"]}"))
+  let v = r.host.cc_operation(id)
+  debug_assert(v.get_str("status") == Some("failed") && v.get_str("error") == Some("AirDrop could not start.") && r.host.op is None, "failed, its slot free: " + comma_protocol::encode(v))
+}

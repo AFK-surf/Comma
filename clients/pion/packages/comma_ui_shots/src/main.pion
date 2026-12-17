@@ -282,6 +282,10 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     p37_html_shot_page(root, which, w, h)
     return
   }
+  if which == 13501 {
+    b35_dynamic_ui_shot_page(root, w, h)
+    return
+  }
   if which == 900 {
     wave42_dock_shot_page(root, w, h)
     return
@@ -342,7 +346,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     passkey_shot_page(root, which, w, h)
     return
   }
-  if which >= 322 && which <= 329 {
+  if (which >= 322 && which <= 329) || which == 318 || which == 319 {
     peng_shot_page(root, which, w, h)
     return
   }
@@ -686,9 +690,9 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       }
     }
     57 | 58 => {
-      let pro = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20000L, period: "month", package_code: "pro", package_version: "1" }
-      let max = comma_app_state::BillingPlanRow::{ ..pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120000L, package_code: "max" }
-      let pack = comma_app_state::BillingPlanRow::{ ..pro, key: "credits-10", name: "10,000 credits", mode: "payment", amount_minor: 1000L, credits: 10000L, period: "", package_code: "credits10" }
+      let pro = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20_000_000L, period: "month", package_code: "pro", package_version: "1" }
+      let max = comma_app_state::BillingPlanRow::{ ..pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120_000_000L, package_code: "max" }
+      let pack = comma_app_state::BillingPlanRow::{ ..pro, key: "credits-10", name: "10,000 credits", mode: "payment", amount_minor: 1000L, credits: 10_000_000L, period: "", package_code: "credits10" }
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
         ..m.settings_feed.get(),
         billing: Some(comma_app_state::BillingView::{
@@ -700,10 +704,10 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
           package_code: "pro",
           package_version: "1",
           period_end_ms: comma_app_state::fixture_now_ms + 2600000000L,
-          credits: 12840L,
-          non_llm: 500L,
+          credits: 12_840_000L,
+          non_llm: 500_000L,
           non_llm_expires_ms: comma_app_state::fixture_now_ms + 15552000000L,
-          allowance: Some((64, 20000L)),
+          allowance: Some((64, 20_000_000L)),
           sub_expires_ms: comma_app_state::fixture_now_ms + 2600000000L,
           org: "Smoke Workspace",
         }),
@@ -1167,6 +1171,27 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         sso_manage_url: "https://cft.example.test/org/acme/security",
       }))))
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamSecurity))
+    }
+    9983 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        team: true,
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+        ..comma_app_state::team_none,
+        loaded: true,
+        name: "Acme",
+        slug: "acme",
+        role: "owner",
+        can_manage: true,
+        billing_tier: "self_serve",
+        seats_manage: true,
+        console_url: "https://teams.example.test/login",
+        pool_balance: Some(380_000_000L),
+        my_used: Some(12_500_000L),
+        my_cap: Some(50_000_000L),
+      }))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
     }
     // (Settings › Keyboard shortcuts, Go to Settings's keys being recorded: its Clear over the keycaps' corner)
     370 => {
@@ -2381,9 +2406,9 @@ fn tray_menu_shot_page(root : view::View, which : Int, w : Double, h : Double) -
         plan: "Comma Pro",
         status: "active",
         subscribed: true,
-        credits: 7000L,
+        credits: 7_000_000L,
         plan_usage_used_percent: 42,
-        plan_usage_other_credits: 1200L,
+        plan_usage_other_credits: 1_200_000L,
         plan_usage_ends_ms: now + 4L * 86_400_000L,
         plan_usage_ends_kind: "resets",
         read_ms: now - 8L * 60_000L,
@@ -2430,7 +2455,7 @@ fn tray_menu_shot_page(root : view::View, which : Int, w : Double, h : Double) -
         plan: "Comma Pro",
         status: "active",
         subscribed: true,
-        credits: 4800L,
+        credits: 4_800_000L,
         plan_usage_used_percent: 76,
         plan_usage_ends_ms: now + 2L * 86_400_000L,
         plan_usage_ends_kind: "resets",
@@ -2828,6 +2853,10 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     // offline notice over the host's web view (a plain stand-in here: offscreen pictures have no system web view))
     ("97-p37-html-preview-source", 1440.0, 900.0, 970),
     ("97-p37-html-preview-offline-notice", 1440.0, 900.0, 971),
+    // (B35: a message's generated UI in the host's web view (a plain stand-in: offscreen pictures have no system web
+    // view) with its proposal and Add to chat; one whose place a newer page took, with Reload; one whose page failed)
+    ("99-b35-dynamic-ui", 1440.0, 900.0, 13501),
+    ("99-b35-dynamic-ui-narrow", 320.0, 900.0, 13501),
     // (Drive: the list sorted by size from the largest, an empty folder, System Files as a space with a file open, the
     // Transfers panel's Download tab past 12 rows, and a narrow window's selection with the spaces rail folded)
     ("31-drive-sorted-size", 1440.0, 900.0, 90),
@@ -2926,6 +2955,8 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("36-settings-models-secret-key", 1440.0, 900.0, 190),
     ("36-settings-voice-delete-confirm", 1440.0, 900.0, 191),
     ("36-settings-team-sso", 1440.0, 900.0, 172),
+    // (Settings › Team › Usage of a self-serve org: the pool, and Change seats to the Members tab, no CFT billing link)
+    ("36-settings-team-usage-self-serve", 1440.0, 900.0, 9983),
     ("36-settings-about-update-ready", 1440.0, 900.0, 173),
     ("36-settings-shortcut-clear", 1440.0, 900.0, 370),
     ("36-plugins-account-labels", 1440.0, 900.0, 174),
@@ -3056,6 +3087,9 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("42-task-sync-warning-none", 1440.0, 900.0, 327),
     ("42-task-sync-warning-suspect-empty", 1440.0, 900.0, 328),
     ("42-task-sync-warning-stale", 1440.0, 900.0, 329),
+    // (a read long failing said quietly: in Home's row over its chat (318), the circle alone over the right sidebar's Task (319))
+    ("42-home-sync-paused", 1440.0, 900.0, 318),
+    ("42-rail-sync-paused", 1920.0, 900.0, 319),
     // (Home's Connect calendar for meetings, its menu of the calendars to connect open, and the button before it opens
     // (React #7031): home_desk shot)
     ("47-home-calendar-menu", 1440.0, 900.0, 257),
@@ -3264,6 +3298,7 @@ fn shot_pages_fault(pages : Array[(String, Double, Double, Int)]) -> String {
     (61, ["27-task-details-docked", "27-task-details-status-menu", "27-task-details-label-picker", "27-task-details-run-dialog"]),
     (70, ["30-chat-core-home", "30-chat-core-home-files", "30-chat-core-home-image-copy"]),
     (72, ["30-chat-core-task", "30-chat-core-task-hover"]),
+    (13501, ["99-b35-dynamic-ui", "99-b35-dynamic-ui-narrow"]),
     (86, ["11-plugins-skill-detail", "11-plugins-skill-menu"]),
     (130, ["34-e19c-inbox-collab", "34-e19c-inbox-collab-narrow"]),
     (241, ["09-chat-sidebar-new-tab", "09-chat-sidebar-new-tab-hover"]),
@@ -3394,6 +3429,7 @@ fn peng_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Uni
   let route = match which {
     322 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)
     323 => comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)
+    318 | 319 => comma_app_state::Route::Home
     _ => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(video_id))
   }
   let m = comma_app_state::AppModel::new(route~, tasks~, w~, h~, threads=[(video_id, thread)], platform=comma_app_state::Platform::Linux, clock=now, unread=[])
@@ -3480,7 +3516,12 @@ fn peng_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Uni
   }
   match which {
     328 => m.chat_sync_warning(video_id, "suspect-empty")
-    329 => m.chat_sync_warning(video_id, "stale")
+    329 => m.chat_sync_paused_set([video_id])
+    318 => m.chat_sync_paused_set(["home"])
+    319 => {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(video_id)))
+      m.chat_sync_paused_set([video_id])
+    }
     _ => ()
   }
   comma_app::app_root(root, m)
@@ -4075,6 +4116,7 @@ fn p75_computer_use_shot_page(root : view::View, w : Double, h : Double) -> Unit
     shutdown: fn(_d : String, _s : String, _i : String, done : (Bool) -> Unit) { done(false) },
     facts: fn(_d : String) { comma_app::screen_facts_none() },
     debug: None,
+    asks: None,
     look: fn(slot : view::View, _d : String, _x : String, _a : Array[String]) {
       // (a browser window as the Mac paints it: its bar, an address field, a heading and a few lines of a page)
       let _ = slot.box(fn(win : view::View) {
@@ -4159,7 +4201,7 @@ fn p33_screen_shot_page(root : view::View, driven : Bool, debug~ : Bool = false,
     shutdown: fn(_d : String, _s : String, _i : String, done : (Bool) -> Unit) { done(false) },
     facts: fn(_d : String) {
       if devices {
-        let phone = comma_app_state::ScreenChoice::{ id: screen, title: "iPhone 17", instance: "a", buttons: ["home", "lock", "volume", "rotate"], poses: [], agent: false, closable: true }
+        let phone = comma_app_state::ScreenChoice::{ id: screen, title: "iPhone 17", instance: "a", buttons: ["home", "lock", "volume", "rotate"], poses: [], agent: false, closable: true, phone: false }
         if foldable {
           return comma_app::ScreenFacts::{ ..comma_app::screen_facts_none(), pose: "closed", choices: [comma_app_state::ScreenChoice::{ ..phone, title: "Pixel Fold", poses: ["closed", "book", "open"] }] }
         }
@@ -4180,11 +4222,51 @@ fn p33_screen_shot_page(root : view::View, driven : Bool, debug~ : Bool = false,
     } else {
       None
     },
+    asks: None,
     look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
   }))
   let layer = comma_app::own_layer(root, None)
   let _ = root.box(fn(p : view::View) {
     let _ = p.fill()
     comma_app::screen_panel_node(p, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: if screen != "" { screen } else if driven { "android:emulator-5554" } else { "simulator:7F3A9C21" }, apps: [] })
+  })
+}
+
+// (B35: a message's generated UI over a plain stand-in of the host's web view)
+fn b35_dynamic_ui_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let words = ["3 trains to Shanghai, the 08:00 is the cheapest", "3 hotels near the Bund", "Rain on Friday"]
+  let card = fn(n : Int) { comma_app_state::Card::UiWidget(comma_app_state::UiWidget::{ id: "ui:m-ui-\{n}:0", message_id: "m-ui-\{n}", thread: "t-ui", title: "", summary: words[n], content_id: "c-\{n}", state_key: "k-\{n}", payload_json: "{}", origin_task_id: "" }) }
+  let msgs : Array[comma_app_state::Message] = []
+  for n in [0, 1, 2] {
+    msgs.push(comma_app_state::Message::{ id: "m-ui-\{n}", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 60000L + n.to_int64() * 1000L, parts: [comma_app_state::Part::Card(card(n))] })
+  }
+  let task = comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-ui", title: "Shanghai trip" }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-ui")), w~, h~, platform=comma_app_state::Platform::MacOS, tasks=[task], threads=[("t-ui", msgs)])
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(ui) => {
+        let _ = slot.ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).radius(view::Live::Is(comma_tokens::radius_xl))
+        let said = match ui.widget.content_id {
+          "c-0" => [comma_app::DynamicUiTold::UiReady, comma_app::DynamicUiTold::UiHeight(120.0), comma_app::DynamicUiTold::UiRequest("Book the 08:00 G1 to Shanghai, second class, window seat")]
+          "c-1" => [comma_app::DynamicUiTold::UiEvicted]
+          _ => [comma_app::DynamicUiTold::UiError("UI failed")]
+        }
+        let _ = ui::after(slot, 0.0, fn() { for t in said { (ui.told)(t) } })
+        true
+      }
+      _ => false
+    }
+  }))
+  if w > 400.0 {
+    return comma_app::app_root(root, m)
+  }
+  // (a phone's width: the cards alone in a column of the chat's ground, as the phone's chat lays them)
+  let _ = root.box(fn(col : view::View) -> Unit {
+    let _ = col.grow(view::Live::Is(1.0)).gap(view::Live::Is(comma_tokens::space_2xl)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_2xl, comma_tokens::space_xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    for n in [0, 1, 2] {
+      let _ = comma_app::card_node(col, m, card(n))
+    }
   })
 }

@@ -781,6 +781,51 @@ int comma_audio_open(const char *device, int rate, int channels) {
   return h;
 }
 
+/* macOS's answer for "System Audio Recording Only" (TCC kTCCServiceAudioCapture), read without asking: the process
+ * tap needs this grant, Screen Recording does not give it, and a tap without it gives no error, only silence (and the
+ * default microphone's frames). No public call reads it: TCC's `TCCAccessPreflight` answers 0 granted, 1 denied,
+ * 2 it would ask (the Electron app's notification_authorization.mm reads it the same way). */
+typedef int (*comma_tcc_preflight_fn)(CFStringRef, CFDictionaryRef);
+
+/* (set only by audio_mac_access_test.c, which includes this file: the system's answer without the machine's own) */
+static comma_tcc_preflight_fn comma_tcc_preflight_override;
+
+static int comma_system_access_of_preflight(int answer) {
+  switch (answer) {
+    case 0: return COMMA_SYSTEM_ACCESS_GRANTED;
+    case 1: return COMMA_SYSTEM_ACCESS_DENIED;
+    case 2: return COMMA_SYSTEM_ACCESS_UNDECIDED;
+    default: return COMMA_SYSTEM_ACCESS_UNKNOWN;
+  }
+}
+
+static pthread_once_t comma_tcc_once = PTHREAD_ONCE_INIT;
+static comma_tcc_preflight_fn comma_tcc_preflight;
+
+static void comma_tcc_resolve(void) {
+  void *tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_NOW);
+  if (tcc) comma_tcc_preflight = (comma_tcc_preflight_fn)dlsym(tcc, "TCCAccessPreflight");
+}
+
+/* The grant is tracked per bundle: a process without a bundle id (a bare binary from a build) has no answer of its own.
+ * The query waits on tccd, so it is read on the recording's thread, never the window's. */
+int comma_audio_system_access(void) {
+  if (getenv("COMMA_AUDIO_NONE") || getenv("COMMA_SYSTEM_AUDIO_NONE")) return COMMA_SYSTEM_ACCESS_UNKNOWN;
+  comma_tcc_preflight_fn preflight = comma_tcc_preflight_override;
+  if (!preflight) {
+    /* Process taps, and their grant, start with macOS 14.2: before it, or where the tap's call is missing, there is no
+     * grant to read. */
+    if (!__builtin_available(macOS 14.2, *)) return COMMA_SYSTEM_ACCESS_UNKNOWN;
+    if (!dlsym(RTLD_DEFAULT, "AudioHardwareCreateProcessTap")) return COMMA_SYSTEM_ACCESS_UNKNOWN;
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    if (!bundle || !CFBundleGetIdentifier(bundle)) return COMMA_SYSTEM_ACCESS_UNKNOWN;
+    pthread_once(&comma_tcc_once, comma_tcc_resolve);
+    preflight = comma_tcc_preflight;
+  }
+  if (!preflight) return COMMA_SYSTEM_ACCESS_UNKNOWN;
+  return comma_system_access_of_preflight(preflight(CFSTR("kTCCServiceAudioCapture"), NULL));
+}
+
 int comma_audio_open_system(int rate, int channels) {
   if (getenv("COMMA_AUDIO_NONE") || getenv("COMMA_SYSTEM_AUDIO_NONE")) return COMMA_AUDIO_UNAVAILABLE;
   comma_create_tap_fn create_tap = (comma_create_tap_fn)dlsym(RTLD_DEFAULT, "AudioHardwareCreateProcessTap");

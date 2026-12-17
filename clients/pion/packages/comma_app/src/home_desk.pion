@@ -1,9 +1,7 @@
-// Home as the Decision Desk while Router Chat floats (packages/app home/HomeFirstPrinciples.tsx `greeting-desk`,
-// home/HomeDailyReminders.tsx, recommendations/briefingShared.tsx `briefingGreeting`, styles/home-desk.css
-// `.comma-fp-greeting-*` and `.comma-fp-daily-*`): two columns on one set of anchors, the day's briefing on the left
-// (the date, the greeting and what waits to be decided; today's meetings and the Tasks running, from the briefing's
-// cards and the workspace's Tasks; the apps it reads at its foot) and "To decide" on the right; 820 or narrower, one
-// column that scrolls as one, the greeting over the decisions on the deck's 560 measure.
+// Home's greeting rail (packages/app home/HomeFirstPrinciples.tsx `greeting-desk`, home/HomeDailyReminders.tsx,
+// recommendations/briefingShared.tsx `briefingGreeting`, styles/home-desk.css `.comma-fp-greeting-*` and
+// `.comma-fp-daily-*`): the date, the greeting and what waits to be decided (it opens HomeReel); today's meetings and
+// the Tasks running, from the briefing's cards and the workspace's Tasks; the apps it reads at its foot.
 
 import "comma_app_state"
 import "comma_i18n"
@@ -14,26 +12,8 @@ import "signals"
 import "ui"
 import "view"
 
-// (home-desk.css: `@container comma-home (max-width: 820px)` one column; `(min-width: 600px) and (max-width: 820px)`
-// the reminders' groups side by side; `(max-width: 560px)` the narrow sides)
-let desk_one_column_width : Double = 820.0
-
+// (home-desk.css: `(min-width: 600px) and (max-width: 820px)` the reminders' groups side by side)
 let desk_split_groups_width : Double = 600.0
-
-let desk_narrow_sides_width : Double = 560.0
-
-// (`.comma-fp-greeting-shell`: `max-width: 1000px`; `grid-template-columns: minmax(240px, 304px) minmax(0, 560px)`)
-let desk_shell_max_width : Double = 1000.0
-
-let greet_col_min : Double = 240.0
-
-let greet_col_max : Double = 304.0
-
-let desk_deck_max : Double = 560.0
-
-// (`.comma-fp-desk[data-layout="greeting-desk"] .comma-fp-deck-scroll-content { padding-bottom: 88px }`: room under
-// the last card for the floating Router's launcher)
-let desk_feed_foot : Double = 88.0
 
 // (HomeDailyReminders.tsx MEETINGS_LIMIT, TODOS_LIMIT, LOOPS_LIMIT, COLLABS_LIMIT, CONNECTED_LOGOS_LIMIT)
 let meetings_limit : Int = 5
@@ -52,27 +32,6 @@ let daily_glyph : Double = comma_tokens::space_xl
 let daily_gap : Double = 10.0
 
 let daily_bleed : Double = comma_tokens::space_lg
-
-///|
-/// The two columns' widths in a desk `width` wide (the grid's tracks: the greeting's 240 to 304, the deck's up to 560,
-/// the free room shared between them till each is whole; `column-gap: clamp(4xl, 5cqw, 7xl)`), and the gap.
-pub fn desk_columns(width : Double) -> (Double, Double, Double) {
-  let gap = {
-    let g = width * 0.05
-    if g < comma_tokens::space_4xl { comma_tokens::space_4xl } else if g > comma_tokens::space_7xl { comma_tokens::space_7xl } else { g }
-  }
-  let shell = if width < desk_shell_max_width { width } else { desk_shell_max_width }
-  let room = shell - 2.0 * comma_tokens::space_3xl - gap - greet_col_min
-  if room <= 0.0 {
-    return (greet_col_min, 0.0, gap)
-  }
-  let half = room / 2.0
-  if half <= greet_col_max - greet_col_min {
-    return (greet_col_min + half, half, gap)
-  }
-  let deck = room - (greet_col_max - greet_col_min)
-  (greet_col_max, if deck > desk_deck_max { desk_deck_max } else { deck }, gap)
-}
 
 ///|
 /// The greeting's date line (`Intl.DateTimeFormat(locale, { weekday: "short", month: "short", day: "numeric" })`) on
@@ -502,14 +461,6 @@ pub fn daily_meetings_with_upcoming(
   bounded
 }
 
-///|
-/// Today's meetings among the briefing's rows (HomeDailyReminders.tsx `buildHomeDailyReminders` 1): a calendar's row,
-/// a meeting's address, or an invitation; a row dated another day left out; its time from its title, its subject or
-/// when it happened; one per address and title; by their time, at most five.
-pub fn daily_meetings(rows : Array[(String, comma_app_state::RoutineItem)], now : Int64) -> Array[DailyMeeting] {
-  daily_meetings_with_upcoming(rows, [], now)
-}
-
 fn task_is_together(metas : Array[comma_app_state::TaskMeta], id : String) -> Bool {
   match comma_app_state::task_meta(metas, id) {
     Some(x) => x.together.length() > 0
@@ -834,91 +785,10 @@ pub fn daily_source_logos(m : comma_app_state::AppModel) -> Array[String] {
   out
 }
 
-///|
-/// Home as the Decision Desk in `parent` (HomeFirstPrinciples.tsx's `greeting-desk`): the day's briefing beside "To
-/// decide", or one column under 820.
-pub fn home_desk_page(parent : view::View, f : Frame) -> Unit {
-  let m = f.model
-  let _ = parent.box(fn(desk : view::View) -> Unit {
-    let _ = desk.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("home_greet_panel")))))
-    // (the desk's width, read once for all its parts; Home's own content_min_width avoids subscribing to m.route)
-    let rw = desk.memo_by(fn() {
-      let (w, _h) = m.window.get()
-      let rail = m.left_rail_open.get() && comma_app_state::rail_fits_frame(w, comma_app_state::home_content_min_width, chat_sidebar_open=m.right_sidebar_open.get())
-      let side = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap } else { 0.0 }
-      comma_app_state::route_width_for(w, rail, comma_tokens::space_xs) - side
-    }, fn(a, b) { a == b })
-    let _ = desk.lays_anew(view::Live::By(rw))
-    // (each settled note's time, from when it is shown; a newer note does not stop an older one's dismiss)
-    desk.reacts(fn() { m.ui.settled.get() }, fn(rec : Option[comma_app_state::DeckSettled]) -> Unit {
-      match rec {
-        Some(r) => {
-          let serial = r.serial
-          let _ = ui::after(desk, r.lasts_ms(), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DeckExpired(serial))) })
-        }
-        None => ()
-      }
-    })
-    desk.switch_by(fn() { rw() <= desk_one_column_width }, fn(shell : view::View, one : Bool) -> Unit {
-      let _ = shell.fill()
-      if one {
-        desk_one_column(shell, f, rw)
-      } else {
-        desk_two_columns(shell, f, rw)
-      }
-    })
-  })
-}
-
 fn open_task_of(m : comma_app_state::AppModel) -> (String) -> Unit {
   fn(id : String) {
     m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
   }
-}
-
-// (`.comma-fp-greeting-shell` over 820: `padding 4xl 3xl 0`, at most 1000 wide and centred; the greeting's top and
-// connected-apps footer stay pinned while only the middle reminder groups scroll, beside the deck, both the desk's
-// height)
-fn desk_two_columns(shell : view::View, f : Frame, rw : () -> Double) -> Unit {
-  let m = f.model
-  let cols = shell.memo_by(fn() { desk_columns(rw()) }, fn(a, b) { a == b })
-  let _ = shell.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_4xl, comma_tokens::space_3xl, 0.0))).gap(view::Live::By(fn() { cols().2 }))
-  let _ = shell.box(fn(greet : view::View) -> Unit {
-    let _ = greet
-    .width(view::Live::By(fn() { Some(cols().0 + 2.0 * comma_tokens::space_xl) }))
-    .shrink(view::Live::Is(0.0))
-    .min_height(view::Live::Is(Some(0.0)))
-    .margin(view::Live::Is((-comma_tokens::space_xl, 0.0, -comma_tokens::space_xl, 0.0)))
-    .padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_4xl)))
-    .clips(view::Live::Is(true))
-    greeting_node(greet, f, false, rw)
-  })
-  let _ = shell.box(fn(deck : view::View) -> Unit {
-    let _ = deck.width(view::Live::By(fn() { Some(cols().1) })).shrink(view::Live::Is(0.0))
-    let _ = deck_node(deck, f, fn() { cols().1 }, open_task=open_task_of(m), desk=true)
-  })
-}
-
-// (820 or narrower: the page scrolls as one, the greeting then the decisions, each 100% to at most 560, centred;
-// `padding 3xl 3xl 0` (`xl` sides at 560 or narrower); the deck `4xl` under the greeting)
-fn desk_one_column(shell : view::View, f : Frame, rw : () -> Double) -> Unit {
-  let m = f.model
-  let _ = comma_ui::scroll_area_node(shell, fn(s : view::View) {
-    let sides = fn() { if rw() <= desk_narrow_sides_width { comma_tokens::space_xl } else { comma_tokens::space_3xl } }
-    let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::By(fn() { (sides(), comma_tokens::space_3xl, sides(), 0.0) }))
-    let measure = s.memo_by(fn() {
-      let w = rw() - 2.0 * sides()
-      if w > desk_deck_max { desk_deck_max } else if w < 0.0 { 0.0 } else { w }
-    }, fn(a, b) { a == b })
-    let _ = s.box(fn(greet : view::View) -> Unit {
-      let _ = greet.width(view::Live::By(fn() { Some(measure()) }))
-      greeting_node(greet, f, true, rw)
-    })
-    let _ = s.box(fn(deck : view::View) -> Unit {
-      let _ = deck.width(view::Live::By(fn() { Some(measure()) })).margin(view::Live::Is((0.0, comma_tokens::space_4xl, 0.0, 0.0)))
-      let _ = deck_node(deck, f, measure, open_task=open_task_of(m), desk=true, scrolls=false)
-    })
-  }, label=msg("home_greet_panel"), by_hand=true)
 }
 
 // The greeting's column (`.comma-fp-greeting-col`): the date (sm medium quaternary, one 20px line, the deck's title

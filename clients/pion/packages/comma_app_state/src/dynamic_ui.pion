@@ -1,0 +1,129 @@
+// A chat message's generated UI that runs in the host's sandboxed web view (DynamicUiWidget.tsx): the card that carries
+// it, what it saved as the core keeps it, and what the page may ask of the app through it: its state saved, an `https:`
+// link opened, its proposal put in the thread's composer.
+
+import "signals"
+import "utf16"
+
+///|
+/// A message's generated UI (`dynamic-ui` part) shown in a web view: its card's id, the message, the model's thread it
+/// is in ("home" or a Task's), its title and summary, the content's id, the key its state is kept under
+/// (`["comma-ui:1", apiBaseUrl, userId, workspaceId, contentId]`), its JSON as read, and the Task it came from ("" none).
+#derive(Eq)
+pub struct UiWidget {
+  pub id : String
+  pub message_id : String
+  pub thread : String
+  pub title : String
+  pub summary : String
+  pub content_id : String
+  pub state_key : String
+  pub payload_json : String
+  pub origin_task_id : String
+}
+
+///|
+/// What a generated UI's page asked: its `state` or `cards` saved (key, kind, JSON text), a link opened, its proposal
+/// (the words it asked to send) put in its thread's composer; and what the core keeps for those shown.
+#derive(Eq)
+pub enum UiAct {
+  UiSave(String, String, String)
+  UiOpenLink(String)
+  UiAddToChat(UiWidget, String)
+  // (the host's: what the core keeps for the generated UI shown, key, state, cards)
+  UiSavedLoaded(Array[(String, String, String)])
+}
+
+///|
+/// The longest link or proposal a generated UI may hand the app (DynamicUiWidget.tsx: 4000).
+pub let dynamic_ui_text_max : Int = 4000
+
+///|
+/// `s` in characters as JavaScript counts them (UTF-16 units: `String.length`), never its UTF-8 bytes.
+pub fn dynamic_ui_units(s : String) -> Int {
+  utf16::len(s)
+}
+
+///|
+/// `s` cut to at most `max` UTF-16 units, never inside a character (a surrogate pair kept whole or left out).
+pub fn dynamic_ui_clip(s : String, max : Int) -> String {
+  if utf16::len(s) <= max {
+    return s
+  }
+  let hi = utf16::code_unit_at(s, max - 1).to_int()
+  utf16::slice(s, 0, if hi >= 0xD800 && hi <= 0xDBFF { max - 1 } else { max })
+}
+
+///|
+/// Whether a generated UI may open `url` (DynamicUiWidget.tsx `open-link`): at most 4000 characters, `https:`, a host,
+/// no user or password, nothing a URL may not hold (a space or a control character).
+pub fn dynamic_ui_link_ok(url : String) -> Bool {
+  if dynamic_ui_units(url) > dynamic_ui_text_max || url.length() <= 8 {
+    return false
+  }
+  for i in 0..<url.length() {
+    let c = url.code_unit_at(i).to_int()
+    if c <= 0x20 || c == 0x7F || c == 0x5C {
+      return false
+    }
+  }
+  let scheme = "https://"
+  for i in 0..<8 {
+    let c = url.code_unit_at(i).to_int()
+    if (if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c }) != scheme.code_unit_at(i).to_int() {
+      return false
+    }
+  }
+  let rest = url.slice(8, url.length()).to_string()
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+  }
+  let authority = rest.slice(0, end).to_string()
+  authority != "" && authority.index_of("@") < 0
+}
+
+///|
+/// The words a generated UI's proposal puts in the composer (DynamicUiWidget.tsx `chat_ui_add_to_chat`): the proposal,
+/// a link back to the Task it came from, and the widget's summary quoted.
+pub fn dynamic_ui_proposal_words(w : UiWidget, proposal : String) -> String {
+  let back = if w.origin_task_id != "" { "\n\n[Continue original task](comma:task/" + w.origin_task_id + ")" } else { "" }
+  proposal + back + "\n\n> " + w.summary.replace("\n", "\n> ")
+}
+
+///|
+/// What the generated UI `key` saved, as the core keeps it: its state and its cards' progress ("" none).
+pub fn AppModel::ui_saved_for(self : AppModel, key : String) -> (String, String) {
+  for e in self.ui_saved.get() {
+    if e.0 == key {
+      return (e.1, e.2)
+    }
+  }
+  ("", "")
+}
+
+fn AppModel::ui_act(self : AppModel, a : UiAct) -> Array[Effect] {
+  match a {
+    UiAct::UiSave(key, kind, text) =>
+      if key != "" && (kind == "state" || kind == "cards") { [Effect::SaveUiState(key, kind, text)] } else { [] }
+    UiAct::UiOpenLink(url) => if dynamic_ui_link_ok(url) { [Effect::OpenUiLink(url)] } else { [] }
+    UiAct::UiSavedLoaded(saved) => {
+      if signals::untracked(fn() { self.ui_saved.get() }) != saved {
+        self.ui_saved.set(saved)
+      }
+      []
+    }
+    UiAct::UiAddToChat(w, proposal) => {
+      if proposal == "" || dynamic_ui_units(proposal) > dynamic_ui_text_max {
+        return []
+      }
+      let words = dynamic_ui_proposal_words(w, proposal)
+      let now = signals::untracked(fn() { self.draft_for(w.thread) })
+      self.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft(w.thread, if now == "" { words } else { now + "\n\n" + words }))))
+    }
+  }
+}

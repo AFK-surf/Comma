@@ -51,7 +51,15 @@ public final class DaemonCursor {
 
     /// Ownership token claimed by LiveControl while it drives the shared cursor; cleared whenever
     /// another cursor path takes over or tears the cursor down.
-    public var ownerToken: UUID?
+    public var ownerToken: UUID? {
+        didSet {
+            guard (oldValue == nil) != (ownerToken == nil) else { return }
+            panel?.sharingType = overlaySharingType
+            VirtualDesktopClickRipple.shared.updateSharingType(overlaySharingType)
+        }
+    }
+
+    var overlaySharingType: NSWindow.SharingType { ownerToken == nil ? .readOnly : .none }
 
     /// Optional AppKit-space clipping rectangle (e.g. the isolated virtual display).
     /// When set, the cursor panel is clipped strictly inside these bounds so the
@@ -539,9 +547,9 @@ public final class DaemonCursor {
 
     public func tearDown() {
         // Off the screens first, and said so, before anything else changes.
-        ownerToken = nil
         hiddenByCaller = true
         panel?.orderOut(nil)
+        ownerToken = nil
         announcePresence()
         arrivalEffect = nil
         activeCAGlide = false
@@ -929,6 +937,7 @@ public final class DaemonCursor {
             backing: .buffered,
             defer: false
         )
+        newPanel.sharingType = overlaySharingType
         newPanel.isReleasedWhenClosed = false
         newPanel.hidesOnDeactivate = false
         newPanel.backgroundColor = .clear

@@ -1353,7 +1353,8 @@ defmodule SalixAgent.LoopsTest do
     @connects [
       %{"connect_id" => "internal", "provider" => "internal"},
       %{"connect_id" => "fs1", "provider" => "feishu"},
-      %{"connect_id" => "lk1", "provider" => "lark"}
+      %{"connect_id" => "lk1", "provider" => "lark"},
+      %{"connect_id" => "sl1", "provider" => "slack"}
     ]
 
     @impl true
@@ -1461,6 +1462,100 @@ defmodule SalixAgent.LoopsTest do
         assert args["tool_context"]["acting"]["origin"] ==
                  SalixAgent.Principal.loop_origin(ref.loop_id, ref.creator)
       end
+    end
+
+    test "a Loop calls the Slack channel history and thread reads, and no other Slack operation",
+         %{ctx: ctx, sha: sha} do
+      names = Capabilities.allowed_names()
+      assert "im_api.slack.get_channel_history" in names
+      assert "im_api.slack.get_thread_replies" in names
+
+      for name <-
+            ~w(im_api.slack.search im_api.slack.fetch_file im_api.slack.list_channels im_api.slack.post_channel_message im_api.slack.reply_message),
+          do: refute(name in names, "#{name} must not be callable")
+
+      loop = create!(ctx, sha)
+      {:ok, _} = Loops.begin_incarnation(loop["loop_id"], "node@a", "s1")
+      ref = loop_ref(loop)
+
+      for name <- ~w(im_api.slack.search im_api.slack.fetch_file) do
+        assert {:error, "capability not available to loops: " <> ^name} =
+                 Capabilities.call(ref, name, %{"connect_id" => "sl1", "query" => "x"})
+      end
+
+      refute_received {:provider_call, _, _, _, _}
+
+      for {api, params} <- [
+            {"get_channel_history", %{"channel" => "C1", "compact" => true}},
+            {"get_thread_replies", %{"channel" => "C1", "ts" => "1.000100", "compact" => true}}
+          ] do
+        assert {:ok, %{"error" => false, "content" => content}} =
+                 Capabilities.call(
+                   ref,
+                   "im_api.slack.#{api}",
+                   Map.put(params, "connect_id", "sl1")
+                 )
+
+        assert Jason.decode!(content) == %{"messages" => [], "has_more" => false}
+        expected_api = "slack." <> api
+        assert_received {:provider_call, _, "slack", ^expected_api, args}
+        assert args["params"] == params
+
+        # The provider learns the call is a Loop's, and acts for its creator.
+        assert args["tool_context"]["loop_id"] == ref.loop_id
+
+        assert args["tool_context"]["acting"]["origin"] ==
+                 SalixAgent.Principal.loop_origin(ref.loop_id, ref.creator)
+      end
+    end
+
+    test "a Slack read of a Loop without a creator acts for nobody and still names its Loop",
+         %{ctx: ctx, sha: sha} do
+      ref = create!(ctx, sha) |> loop_ref() |> Map.put(:creator, nil)
+
+      assert {:ok, %{"error" => false}} =
+               Capabilities.call(ref, "im_api.slack.get_channel_history", %{
+                 "connect_id" => "sl1",
+                 "channel" => "C1"
+               })
+
+      assert_received {:provider_call, _, "slack", "slack.get_channel_history", args}
+      assert args["tool_context"]["loop_id"] == ref.loop_id
+      assert args["tool_context"]["acting"] == %{"kind" => "none"}
+    end
+
+    test "a Slack read draws on the Loop's im_api read budget", %{ctx: ctx, sha: sha} do
+      loop = create!(ctx, sha)
+      {:ok, _} = Loops.begin_incarnation(loop["loop_id"], "node@a", "s1")
+      ref = loop_ref(loop)
+      exhaust_im_reads!(loop["loop_id"], 1)
+
+      assert {:error, "rate_limited"} =
+               Capabilities.call(ref, "im_api.slack.get_channel_history", %{
+                 "connect_id" => "sl1",
+                 "channel" => "C1"
+               })
+
+      refute_received {:provider_call, _, _, _, _}
+    end
+
+    test "a Slack read revoked while its request is out returns nothing to the guest",
+         %{ctx: ctx, sha: sha} do
+      ref = create!(ctx, sha) |> loop_ref()
+
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :reply}, %{
+        "messages" => [%{"ts" => "1.000100", "text" => "secret"}]
+      })
+
+      SystemsRuntime.PersistentTerm.put({ReadSeam, :revoke_in_flight}, true)
+
+      assert {:error, "tool not available to this loop: im_api.slack.get_channel_history"} =
+               Capabilities.call(ref, "im_api.slack.get_channel_history", %{
+                 "connect_id" => "sl1",
+                 "channel" => "C1"
+               })
+
+      assert_received {:provider_call, _, "slack", "slack.get_channel_history", _}
     end
 
     # `Loops.Host` runs a tool capability inside a `:tool` dependency job that

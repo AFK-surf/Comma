@@ -100,12 +100,22 @@ fn bt_blender(w : World, fd : Int) -> Unit {
         }
         // (a capture that fails after its picture was begun)
         "capture" => { let _ = fs_write(w, args.get_str("path").unwrap_or(""), "x"); let _ = tcp_write(w, fd, blender_frame(json::parse("{\"type\":\"reply\",\"id\":\"" + m.get_str("id").unwrap_or("") + "\",\"ok\":false,\"error\":\"no 3D view\"}").unwrap_or(json::Json::null()))); continue }
+        // (a script whose output is past 1 MiB)
+        "execute" if args.get_str("code").unwrap_or("").index_of("big") >= 0 => "{\"output\":\"" + bt_rep("x", 1200000) + "\",\"error\":\"\"}"
         "execute" => "{\"output\":\"\",\"error\":\"" + (if args.get_str("code").unwrap_or("").index_of("boom") >= 0 { "boom" } else { "" }) + "\"}"
         _ => "{}"
       }
       let _ = tcp_write(w, fd, blender_frame(json::Json::obj([("type", json::Json::str("reply")), ("id", json::Json::str(m.get_str("id").unwrap_or(""))), ("ok", json::Json::bool(true)), ("result", json::parse(result).unwrap_or(json::Json::null()))])))
     }
   }
+}
+
+fn bt_rep(c : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
 }
 
 fn bt_hello(w : World, port : Int, token : String, worker : String) -> Int {
@@ -190,7 +200,7 @@ test "blender: the bridge and the MCP over the client control, a render job, and
       srv.cancel_ms = 0
       blender_serve(w, srv, asks)
     })
-    debug_assert(bt_post(w, cport, "nope", "blender", "{}").0 == 401 && bt_post(w, cport, "tok", "mac-apps", "{}").0 == 404, "a wrong bearer, a server it does not serve")
+    debug_assert(bt_post(w, cport, "nope", "blender", "{}").0 == 401 && bt_post(w, cport, "tok", "photoshop", "{}").0 == 404, "a wrong bearer, a server it does not serve")
     debug_assert(bt_post(w, cport, "tok", "blender", "{not json").0 == 400, "a body that is not JSON")
     debug_assert(bt_post(w, cport, "nope", "blender", "", length=9000000).0 == 401 && bt_post(w, cport, "nope", "nothing", "", length=9000000).0 == 401, "a wrong bearer refused at its head: no body waited for, no route said")
     debug_assert(bt_post(w, cport, "tok", "blender", "", length=9000000).0 == 413, "a body past 8 MiB refused at its head")
@@ -225,6 +235,9 @@ test "blender: the bridge and the MCP over the client control, a render job, and
     debug_assert(scene.get_str("instance_id") == Some(BT_ID) && scene.get_i64("limit") == Some(50L), "the scene, its page clamped: " + comma_protocol::encode(scene))
     let boom = bt_call(w, cport, "execute", "{\"code\":\"boom()\"}")
     debug_assert(boom.get_bool("isError") == Some(true) && bt_said(boom).get_str("undo").unwrap_or("") != "", "a script's error is the call's, with how to undo")
+    // (an answer past the client control's 1 MiB: the MCP's own, never cut)
+    let (bst, bigr) = bt_post(w, cport, "tok", "blender", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"code\":\"big()\"}}}")
+    debug_assert(bst == 200 && bt_said(bigr.get("result").unwrap_or(json::Json::null())).get_str("output").unwrap_or("").length() == 1200000, "a Blender answer past 1 MiB still 200")
     debug_assert(bt_said(bt_call(w, cport, "execute", "{\"code\":\" \"}")).get("error").unwrap_or(json::Json::null()).get_str("code") == Some("bad_arguments"), "no code")
     // (a render: its job at once, running in the background "Blender", then its picture)
     let job = bt_said(bt_call(w, cport, "render", "{\"request_id\":\"r1\"}"))

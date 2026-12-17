@@ -1,0 +1,321 @@
+// A coding Task's Always-On sandbox in its details (CodingKeepaliveSection.tsx over CodingKeepaliveDialog.tsx): turned
+// on from the Task, renewed and released there, disabled where the workspace has no seats, absent for one who may not,
+// and a failed submit keeping the dialog open with the days chosen.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn ka_lease(active : Bool, quota : Option[(Int, Int)], eligible~ : Bool = true, seq~ : Int = 0, kind~ : String = "coding_sandbox") -> comma_app_state::Keepalive {
+  comma_app_state::Keepalive::{ task: "t-q4", task_ids: if active { ["t-q4"] } else { [] }, active, until: if active { "2030-01-08T00:00:00Z" } else { "" }, eligible, quota, cap_credits: None, remaining_credits: None, busy: false, renew_seq: seq, sandbox_kind: kind }
+}
+
+// (the Task's own read)
+fn ka_fed(m : comma_app_state::AppModel, k : Option[comma_app_state::Keepalive]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskKeepaliveRead(k))))
+}
+
+fn ka_more_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn ka_count(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(c) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn ka_asked(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -> Bool {
+  fx.contains(comma_app_state::Effect::More(c))
+}
+
+// (a coding Task open, its sandbox running, its details shown: the section and the Task's keepalive read)
+fn ka_page(k : Option[comma_app_state::Keepalive]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let (m, fx, t) = tcm_page("t-q4")
+  tcm_sandbox_run(m, "t-q4", "ready")
+  ka_fed(m, k)
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn ka_panel(t : ui::Tester) -> ui::SemNode {
+  let groups = t.all(view::Role::Group, label=msg("task_panel_region"))
+  groups[groups.length() - 1]
+}
+
+test "Task keepalive: off with seats, the pill opens the dialog to turn it on, the sandbox's own disk said, and confirm asks for the days" {
+  let (_m, fx, t) = ka_page(Some(ka_lease(false, Some((2, 1)))))
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::ReadKeepalive("t-q4")), "the Task's keepalive read")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is Some(_), "the turn-on dialog")
+  debug_assert(shows(t, msg("sandbox_keepalive_non_persistent_isolated")) && !shows(t, msg("sandbox_keepalive_non_persistent_shared")), "the Task's own sandbox")
+  debug_assert(!shows(t, msg("sandbox_keepalive_target_task", args=[("taskId", "t-q4")])), "no pinned Task line in the Task's own")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_days_other", args=[("days", "30")]))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 30)), "turned on for 30 days")
+  t.dispose()
+}
+
+test "Task keepalive: a failed turn-on keeps the dialog open with its days; a success closes it and shows the lease with Renew and Release" {
+  let (m, fx, t) = ka_page(Some(ka_lease(false, Some((2, 1)))))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_days_one", args=[("days", "1")]))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 1)), "asked for one day")
+  // (the refusal: its key let go, read again, no `renew_seq` step)
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveSettled("t-q4", false))
+  ka_fed(m, Some(ka_lease(false, Some((2, 2)))))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is Some(_), "still open after the failure")
+  // (confirmed again as it stands: the day chosen kept, not set back to 7)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  let mut one_day = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::SetKeepalive("t-q4", 1)) {
+      one_day += 1
+    }
+  }
+  debug_assert(one_day == 2 && !ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 7)), "the day chosen kept: \{one_day}")
+  ka_fed(m, Some(ka_lease(true, Some((2, 2)), seq=1)))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is None, "closed once it took")
+  debug_assert(shows(t, msg("sandbox_keepalive_until_label", args=[("date", keepalive_day("2030-01-08T00:00:00Z"))])), "the lease's end said")
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_release"), within=ka_panel(t)) is Some(_), "Release there")
+  t.dispose()
+}
+
+test "Task keepalive: kept on, Renew opens the renewal with its end and Release ends this Task's lease" {
+  let (m, fx, t) = ka_page(Some(ka_lease(true, Some((2, 1)), kind="member_coding_sandbox")))
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t)) is None, "no turn-on while on")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_renew"), within=ka_panel(t))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_renew_title")) is Some(_), "the renewal")
+  debug_assert(shows(t, msg("sandbox_keepalive_non_persistent_shared")), "the shared sandbox said")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew"))
+  t.run_for(100.0)
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 7)), "renewed for 7 days by default")
+  // (renewed: its key let go, the lease read again, a step on)
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveSettled("t-q4", true))
+  ka_fed(m, Some(ka_lease(true, Some((2, 1)), kind="member_coding_sandbox", seq=1)))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_renew_title")) is None, "closed once renewed")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_release"), within=ka_panel(t))
+  t.run_for(100.0)
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::EndKeepalive("t-q4")), "this Task's lease ended, not the workspace's")
+  debug_assert(!ka_asked(fx, comma_app_state::MoreCmd::ReleaseWorkspaceKeepalive), "not every lease")
+  t.dispose()
+}
+
+test "Task keepalive: no seats at all, the pill is disabled over why; one who may not, or a stopped sandbox, sees none" {
+  let (m, _fx, t) = ka_page(Some(ka_lease(false, Some((0, 0)))))
+  match t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t)) {
+    Some(n) => debug_assert(n.disabled, "disabled")
+    None => debug_assert(false, "the pill there")
+  }
+  debug_assert(shows(t, msg("sandbox_keepalive_disabled_no_quota")), "why")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is None, "opens nothing")
+  ka_fed(m, Some(ka_lease(false, Some((2, 0)), eligible=false)))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label")) is None && !shows(t, msg("sandbox_keepalive_disabled_no_quota")), "not eligible: none")
+  ka_fed(m, Some(ka_lease(false, Some((2, 0)))))
+  tcm_sandbox_run(m, "t-q4", "stopped")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label")) is None, "a stopped sandbox: none")
+  t.dispose()
+}
+
+test "Task keepalive: another Task's lease in the workspace is never this Task's; it shows once its own read answers" {
+  let (m, _fx, t) = ka_page(None)
+  // (the workspace keeps t-other on: its lease, eligible, with seats)
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some({ ..ka_lease(true, Some((2, 1))), task: "t-other", task_ids: ["t-other"] })))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t)) is None && t.query(view::Role::Button, label=msg("sandbox_keepalive_renew"), within=ka_panel(t)) is None, "nothing of t-other's before t-q4's own read")
+  // (another Task's own read, as a late answer: still not this one's)
+  ka_fed(m, Some({ ..ka_lease(true, Some((2, 1))), task: "t-other", task_ids: ["t-other"] }))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_release"), within=ka_panel(t)) is None && t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t)) is None, "t-other's own read is not t-q4's")
+  ka_fed(m, Some(ka_lease(false, Some((2, 1)))))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t)) is Some(_), "t-q4's own: off, may turn on")
+  t.dispose()
+}
+
+test "Task keepalive: the dialog outlives its section being made again, and holds while its change is out" {
+  let (m, fx, t) = ka_page(Some(ka_lease(false, Some((2, 1)))))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_days_other", args=[("days", "30")]))
+  t.run_for(100.0)
+  // (the sandbox's state and the Task's read change: the rows made again)
+  tcm_sandbox_run(m, "t-q4", "starting")
+  ka_fed(m, Some(ka_lease(false, Some((2, 0)))))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is Some(_), "still open after the rows were made again")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 30)), "the 30 days kept")
+  // (out: Escape does not close it, nor does a second confirm send again)
+  ka_fed(m, Some({ ..ka_lease(false, Some((2, 0))), busy: true }))
+  t.run_for(200.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is Some(_), "held while out")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  debug_assert(ka_count(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 30)) == 1, "sent once")
+  // (answered, refused: Escape closes it again)
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveSettled("t-q4", false))
+  ka_fed(m, Some(ka_lease(false, Some((2, 0)))))
+  t.run_for(200.0)
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is None, "Escape closes it once answered")
+  t.dispose()
+}
+
+test "Task keepalive: confirm asks again whether this Task may be kept on, and sends nothing once it may not" {
+  let (m, fx, t) = ka_page(Some(ka_lease(false, Some((2, 1)))))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(400.0)
+  // (read again as it opened: no longer eligible)
+  ka_fed(m, Some(ka_lease(false, Some((2, 1)), eligible=false)))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  debug_assert(!ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 7)), "not sent")
+  t.dispose()
+}
+
+test "Task keepalive: a guest's session never asks for the Task's keepalive" {
+  let (m, fx, t) = tcm_page("t-q4")
+  ka_more_fed(m, comma_app_state::MoreFeed::GuestState(true, true, false))
+  tcm_sandbox_run(m, "t-q4", "ready")
+  t.run_for(400.0)
+  debug_assert(!ka_asked(fx, comma_app_state::MoreCmd::ReadKeepalive("t-q4")), "no read as a guest")
+  ka_fed(m, Some(ka_lease(false, Some((2, 1)))))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_toggle_label")) is None, "nothing shown to a guest")
+  t.dispose()
+}
+
+test "Task keepalive: Renew reads the Task again; the dialog says its sandbox as last read; turning on sends nothing with no seats left or in a guest's session" {
+  let (m, fx, t) = ka_page(Some(ka_lease(true, Some((2, 1)), kind="member_coding_sandbox")))
+  let reads = ka_count(fx, comma_app_state::MoreCmd::ReadKeepalive("t-q4"))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_renew"), within=ka_panel(t))
+  t.run_for(400.0)
+  debug_assert(ka_count(fx, comma_app_state::MoreCmd::ReadKeepalive("t-q4")) == reads + 1, "read again as Renew opens")
+  debug_assert(shows(t, msg("sandbox_keepalive_non_persistent_shared")), "shared as opened")
+  ka_fed(m, Some(ka_lease(true, Some((2, 1)))))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("sandbox_keepalive_non_persistent_isolated")), "its own sandbox, as read since")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  // (turning on: the seats gone as it waited)
+  ka_fed(m, Some(ka_lease(false, Some((2, 1)))))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(400.0)
+  ka_fed(m, Some(ka_lease(false, Some((0, 0)))))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  debug_assert(!ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 7)), "no seats: not sent")
+  // (seats again, but now a guest's session)
+  ka_fed(m, Some(ka_lease(false, Some((2, 1)))))
+  ka_more_fed(m, comma_app_state::MoreFeed::GuestState(true, true, false))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm"))
+  t.run_for(100.0)
+  debug_assert(!ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 7)), "a guest: not sent")
+  t.dispose()
+}
+
+let ka_day1 : String = "2024-07-04T09:46:40Z"
+let ka_day30 : String = "2024-08-02T09:46:40Z"
+
+fn ka_on_until(until : String, seq~ : Int = 0) -> comma_app_state::Keepalive {
+  { ..ka_lease(true, Some((2, 1))), until, renew_seq: seq }
+}
+
+fn ka_shortens(t : ui::Tester) -> Bool {
+  shows(t, msg("sandbox_keepalive_shorten_warning", args=[("days", "7")]))
+}
+
+test "Task keepalive: renewing, a later end read as the dialog opened is the one it shows, and the 7 days chosen now shorten it" {
+  let (m, fx, t) = ka_page(Some(ka_on_until(ka_day1)))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_renew"), within=ka_panel(t))
+  t.run_for(400.0)
+  debug_assert(!ka_shortens(t), "7 days outlast one left")
+  ka_fed(m, Some(ka_on_until(ka_day30)))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_renew_title")) is Some(_), "still open: no step of its own")
+  debug_assert(shows(t, msg("sandbox_keepalive_current_until", args=[("date", comma_app_state::keepalive_stamp(comma_app_state::iso_ms(ka_day30), false))])), "the end read since")
+  debug_assert(ka_shortens(t), "would shorten it now")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew"))
+  t.run_for(100.0)
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 7)), "the 7 days kept")
+  t.dispose()
+}
+
+test "Task keepalive: turning on, a lease read on as the dialog opened turns it into the renewal, with the shortening said" {
+  let (m, _fx, t) = ka_page(Some(ka_lease(false, Some((2, 1)))))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(400.0)
+  ka_fed(m, Some(ka_on_until(ka_day30)))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_renew_title")) is Some(_), "the renewal now, not closed")
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew")) is Some(_), "its confirm")
+  debug_assert(ka_shortens(t), "shortening said")
+  t.dispose()
+}
+
+test "Task keepalive: the sandbox stopping closes the dialog, and nothing is sent" {
+  let (m, fx, t) = ka_page(Some(ka_lease(false, Some((2, 1)))))
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_toggle_label"), within=ka_panel(t))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_days_other", args=[("days", "30")]))
+  tcm_sandbox_run(m, "t-q4", "starting")
+  tcm_sandbox_run(m, "t-q4", "ready")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is Some(_), "starting and ready: kept open")
+  tcm_sandbox_run(m, "t-q4", "stopped")
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_title")) is None, "stopped: closed")
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_confirm")) is None && !ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-q4", 30)), "nothing sent")
+  t.dispose()
+}
+
+test "Task keepalive: the notice's renewal of one Task stays open when the workspace names another first, and closes on its own success" {
+  let (m, fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  let lease = fn(first : String, ids : Array[String], seq : Int) { comma_app_state::Keepalive::{ ..ka_lease(true, Some((2, 2))), task: first, task_ids: ids, until: ka_day30, renew_seq: seq } }
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(lease("t-a", ["t-a", "t-b"], 0))))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_renew"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("sandbox_keepalive_target_task", args=[("taskId", "t-a")])), "renewing t-a")
+  // (t-b renewed elsewhere: the workspace names it first, with its count)
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveSettled("t-b", true))
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(lease("t-b", ["t-b", "t-a"], 1))))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_renew_title")) is Some(_), "t-b's count is not t-a's")
+  t.click(view::Role::Button, label=msg("sandbox_keepalive_confirm_renew"))
+  t.run_for(100.0)
+  debug_assert(ka_asked(fx, comma_app_state::MoreCmd::SetKeepalive("t-a", 7)), "t-a renewed")
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveSettled("t-a", true))
+  ka_more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(lease("t-b", ["t-b", "t-a"], 1))))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("sandbox_keepalive_dialog_renew_title")) is None, "closed on t-a's own")
+  t.dispose()
+}

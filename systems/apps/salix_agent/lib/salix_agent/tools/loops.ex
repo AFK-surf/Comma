@@ -24,6 +24,8 @@ defmodule SalixAgent.Tools.Loops do
   """
 
   alias SalixAgent.{FileBackend, Loops}
+  alias SalixAgent.Loops.TaskOwner
+  alias SalixAgent.Spinfoam.Build
 
   @default_artifact_path "/loops/main.elf"
 
@@ -32,12 +34,9 @@ defmodule SalixAgent.Tools.Loops do
   @write [safety: "write"]
   @read [safety: "read"]
 
-  @max_source_files 32
-  @max_source_bytes 128 * 1024
-
   @sdk_description "Read this before writing a background loop: the exact spinfoam.h header loop.build compiles against, the eBPF target constraints (4 KiB stack, no heap or libc, handle limits), the handle and error model, and the host capability contract with argument and result shapes, plus a minimal example."
 
-  @build_description "Compile C for a background Loop and write the ELF to path (default /loops/main.elf). Pass source or source_path. For timed watches, commands and reports, build /.runtime/skills/loop-tasks/scripts/poll.c with source_path and pass the config to loop.create. For a custom Loop read loop.sdk and pass optional headers in files."
+  @build_description "Compile C for a background Loop and write the ELF to path (default /loops/main.elf). Pass source or source_path. For timed watches, commands and reports, build /.runtime/skills/loop-tasks/scripts/poll.c (poll_slack.c for Slack sources) with source_path and pass the config to loop.create. A skill source_path also builds with the .h files beside it. For a custom Loop read loop.sdk and pass optional headers in files."
 
   @create_description "Create a background loop from an ELF file loop.build wrote into your workspace (`path`) and start it.\n\nThe loop records the file's path and hash; keep the file as long as the loop exists. Give it a name and a JSON config the program reads. The program may call every loop capability by name with no grant step: agent.notify (the only way it wakes this session), the loop.* checkpoint and ack calls, read tools, the external environment tools (env.exec and the other env.*/device.* tools) to act on a connected device, ssh.* tools for remote SSH hosts, decide for typed runtime judgments, composio.execute for connected provider reads and writes, and web.http_request to poll or post to an HTTP JSON API, each under your own tool authorization; never Salix messaging, memory, workspace or schedule writes. It persists across restarts and node moves, resuming from its last loop.state.put checkpoint. Limits: 20 active loops per agent, 100 per group.\n\nOptional trigger: `every_minutes` (5 to 1440), or `cron` (5 fields: minute hour day-of-month month day-of-week) with `timezone` (an IANA name such as Asia/Shanghai; default: the timezone of the request you are serving). The program asks loop.next_run for the time of its next run and waits until then; the host does the clock and timezone math.\n\nInside a Task the loop belongs to that Task: a Task has one loop, and from the Task you manage only that loop. When the Task requested its loop (a Loop Task), the loop already has the requested trigger and limits: pass no trigger, and the server stops the loop at its run limit or end time. Inside a Task, loop.create again replaces the program of the Task's loop and restarts it, keeping its trigger, limits, run count and checkpoint (name and config too when you leave them out): when the loop exits or fails, read loop.get for the reason, fix the program, loop.build and loop.create again in the same Task."
 
@@ -54,6 +53,10 @@ defmodule SalixAgent.Tools.Loops do
   @send_description "Deliver an event to one of this agent's background loops (the program receives it through sf_event_next). Use event_id for idempotent retries."
 
   @subscribe_description "Subscribe one of your background loops to a product event, such as meeting.completed when a meeting of this workspace ends with its notes. The program receives each event through sf_event_next with that topic. Omit event to remove the subscription. A loop has one product event, besides any webhook URL or Composio trigger. A product event carries only ids, times and counts, never meeting text: read the meeting with meeting.get."
+
+  @quiet_description "External runtime Worker only: end this turn without a reply after you verified that your Task's background Loop run wakes changed nothing. Call it as the last step of the turn, and only when you verified that this turn holds only unchanged run wakes. A scheduled report, a Loop lifecycle notice, a reminder or a person's message needs a result Message. The server checks the inputs reported on this call and records only signed wakes. Check all earlier run wakes first; recording a later wake can suppress reminders for earlier run wakes."
+
+  @not_quiet "this turn cannot end quietly: it answers more than your Task's background Loop run wakes (a person, a reminder or a Loop lifecycle notice). Send the result Message in the Task"
 
   @doc "Tool defs in stable registration order."
   def defs do
@@ -80,7 +83,9 @@ defmodule SalixAgent.Tools.Loops do
       {"loop.send", @send_description, send_schema(), &__MODULE__.send_event/2,
        @normal_auto_wait_seconds, @write},
       {"loop.subscribe", @subscribe_description, subscribe_schema(), &__MODULE__.subscribe/2,
-       @normal_auto_wait_seconds, @write}
+       @normal_auto_wait_seconds, @write},
+      {"loop.quiet", @quiet_description, empty_schema(), &__MODULE__.quiet/2,
+       @normal_auto_wait_seconds, [roles: ["worker"], safety: "write"]}
     ]
   end
 
@@ -230,18 +235,24 @@ defmodule SalixAgent.Tools.Loops do
   @doc false
   def build(args, ctx) do
     SalixAgent.CollaborationPolicy.host_command!(ctx)
-    source = build_source(args, ctx)
+    {source, headers} = build_source(args, ctx)
 
     extra = args["files"] || args[:files] || %{}
     unless is_map(extra), do: raise("'files' must be an object of file name to content")
 
+    extra = Map.new(extra, fn {k, v} -> {to_string(k), to_string(v)} end)
+    headers = Map.drop(headers, ["main.c" | Map.keys(extra)])
+
+    if map_size(headers) + map_size(Map.put(extra, "main.c", "")) > Build.max_files(),
+      do: raise("at most #{Build.max_files()} source files")
+
     files =
-      Map.put(Map.new(extra, fn {k, v} -> {to_string(k), to_string(v)} end), "main.c", source)
+      headers
+      |> Map.new(fn {name, file} -> {name, read_header!(ctx, file)} end)
+      |> Map.merge(extra)
+      |> Map.put("main.c", source)
 
-    if map_size(files) > @max_source_files, do: raise("at most #{@max_source_files} source files")
-
-    total = files |> Map.values() |> Enum.map(&byte_size/1) |> Enum.sum()
-    if total > @max_source_bytes, do: raise("sources exceed #{@max_source_bytes} bytes")
+    with {:error, reason} <- Build.validate_sources(files, "main.c"), do: raise(reason)
 
     path = args["path"] || args[:path] || @default_artifact_path
 
@@ -275,7 +286,7 @@ defmodule SalixAgent.Tools.Loops do
         raise "provide source or source_path"
 
       {source, ""} ->
-        source
+        {source, %{}}
 
       {"", path} ->
         unless String.starts_with?(path, "/") and
@@ -285,7 +296,9 @@ defmodule SalixAgent.Tools.Loops do
 
         case FileBackend.read(ctx, path) do
           {:ok, source, false} when is_binary(source) and byte_size(source) > 0 ->
-            if String.valid?(source), do: source, else: raise("source_path must contain UTF-8 C")
+            if String.valid?(source),
+              do: {source, skill_headers(ctx, path)},
+              else: raise("source_path must contain UTF-8 C")
 
           {:error, :not_found} ->
             raise "no file at source_path #{path}"
@@ -296,6 +309,36 @@ defmodule SalixAgent.Tools.Loops do
 
       {_source, _path} ->
         raise "provide only one of source and source_path"
+    end
+  end
+
+  # A skill entry builds with the headers beside it (`#include "name.h"`).
+  defp skill_headers(ctx, path) do
+    dir = Path.dirname(path)
+
+    case FileBackend.skill_path?(path) && FileBackend.list(ctx, dir <> "/") do
+      false ->
+        %{}
+
+      files when is_list(files) ->
+        for file <- files,
+            Path.dirname(file) == dir and Path.extname(file) == ".h" and
+              Path.basename(file) != "spinfoam.h",
+            into: %{},
+            do: {Path.basename(file), file}
+
+      other ->
+        raise "could not list #{dir}: #{inspect(other)}"
+    end
+  end
+
+  defp read_header!(ctx, file) do
+    case FileBackend.read(ctx, file) do
+      {:ok, body, false} when is_binary(body) ->
+        if String.valid?(body), do: body, else: raise("#{file} must contain UTF-8 C")
+
+      _ ->
+        raise "could not read complete header #{file}"
     end
   end
 
@@ -502,7 +545,65 @@ defmodule SalixAgent.Tools.Loops do
     end
   end
 
+  @doc """
+  An external runtime Worker settled its Task's Loop run wakes without a
+  reply: the Task owner records the quiet run (`TaskOwner.quiet/4`), as a
+  Round does for `end_turn(outcome: "done", no_reply: true)`. Only a call
+  bound to a signed wake runs (`requester_source_message_ids`, which a cloud
+  round never sets). Every input of the call must be a run wake of one
+  Task's Loop; only the signed wakes are recorded, so a later wake the
+  token does not sign still owes a result.
+  """
+  def quiet(_args, ctx) do
+    requester = quiet_ids(ctx[:requester_source_message_ids])
+    source_ids = quiet_ids(ctx[:source_message_ids])
+    origins = List.wrap(ctx[:trusted_origins])
+
+    with true <-
+           ctx[:role] == "worker" and present?(ctx[:agent_id]) and present?(ctx[:session_id]),
+         true <- Map.has_key?(ctx, :requester_source_message_ids) and requester != [],
+         true <- ctx[:source_message_ids_truncated] != true,
+         true <- source_ids != [] and requester -- source_ids == [],
+         true <-
+           not Map.has_key?(ctx, :admitted_source_message_ids) or
+             source_ids -- quiet_ids(ctx[:admitted_source_message_ids]) == [],
+         true <- length(origins) == length(source_ids),
+         false <- Enum.any?(source_ids, &lifecycle_notice?/1),
+         %{"conversation_id" => conversation_id} = task_loop <-
+           TaskOwner.task_loop_from_origins(origins) do
+      case TaskOwner.quiet(task_loop, ctx.agent_id, ctx.session_id, requester) do
+        {:ok, seq} ->
+          Jason.encode!(%{
+            "status" => "quiet",
+            "conversation_id" => conversation_id,
+            "seq" => seq
+          })
+
+        {:error, :task_owner_unavailable} ->
+          raise "the Task could not record the quiet run now; retry loop.quiet, or send the result Message"
+
+        {:error, _not_quiet} ->
+          raise @not_quiet
+      end
+    else
+      _ -> raise @not_quiet
+    end
+  end
+
   # ---- helpers ---------------------------------------------------------------
+
+  defp quiet_ids(ids) do
+    ids
+    |> List.wrap()
+    |> Enum.flat_map(&if(is_binary(&1), do: [String.trim(&1)], else: []))
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  defp present?(value), do: is_binary(value) and value != ""
+
+  defp lifecycle_notice?(id),
+    do: match?(["loop", _loop_id, "lifecycle:" <> _], String.split(id, ":", parts: 3))
 
   defp scope!(ctx) do
     case Loops.scope(ctx) do

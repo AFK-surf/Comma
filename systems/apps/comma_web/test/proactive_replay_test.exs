@@ -507,17 +507,23 @@ defmodule CommaWeb.ProactiveReplayTest do
               "kind" => "duty",
               "text" => "duty: owns BillingCLI",
               "evidence" => ["home"]
-            },
-            %{
-              "kind" => "duty",
-              "text" => "duty: duty: ",
-              "evidence" => ["home"]
             }
           ]
         },
         input,
         ~D[2026-12-02]
       )
+
+    assert {:error, :invalid_portrait} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   %{"kind" => "duty", "text" => "duty: duty: ", "evidence" => ["home"]}
+                 ]
+               },
+               input,
+               ~D[2026-12-02]
+             )
 
     # Priority order puts exclusions ahead of duties, newest duties first.
     assert Enum.map(entries, &{&1["kind"], &1["text"], &1["seen"]}) == [
@@ -534,7 +540,7 @@ defmodule CommaWeb.ProactiveReplayTest do
     refute rendered =~ "exclusion: exclusion:"
   end
 
-  test "MemberPortrait enforces evidence-kind typing (personalSignals grounds interest only), word-boundary watch terms, deduplication, and priority capping at 14" do
+  test "MemberPortrait enforces evidence-kind typing (personalSignals grounds interest only), word-boundary watch terms, deduplication, and priority capping at 55" do
     passive_input =
       MemberPortrait.input(
         [],
@@ -600,7 +606,7 @@ defmodule CommaWeb.ProactiveReplayTest do
         }
       ] ++
         for(
-          i <- 1..10,
+          i <- 1..50,
           do: %{"kind" => "place", "text" => "Active in channel ##{i}", "evidence" => ["home"]}
         ) ++
         for(
@@ -619,7 +625,7 @@ defmodule CommaWeb.ProactiveReplayTest do
     assert {:ok, built} =
              MemberPortrait.build(%{"entries" => raw_entries}, passive_input, ~D[2026-12-02])
 
-    assert length(built) == 14
+    assert length(built) == 55
     # Passive inbox signals cannot ground duty, ongoing, or alias entries, only interest.
     refute Enum.any?(built, &String.contains?(&1["text"], "Sentry"))
     refute Enum.any?(built, &String.contains?(&1["text"], "automated newsletter"))
@@ -635,11 +641,11 @@ defmodule CommaWeb.ProactiveReplayTest do
     assert Enum.sort(single["watch"]) == ["term:FluxNote", "term:desktop-shell"]
   end
 
-  test "MemberPortrait caps >14 entries keeping newest duties ahead of older ongoing work" do
+  test "MemberPortrait caps >55 entries keeping newest duties ahead of older ongoing work" do
     alias CommaWeb.MemberPortrait
 
     older_statements =
-      for i <- 1..10 do
+      for i <- 1..40 do
         %{"text" => "关于你 · 进行中: 旧进行中事项 #{i} · 2026-11-2#{rem(i, 9) + 1}"}
       end
 
@@ -660,7 +666,7 @@ defmodule CommaWeb.ProactiveReplayTest do
 
     entries =
       for(
-        i <- 1..10,
+        i <- 1..40,
         do: %{
           "kind" => "ongoing",
           "text" => "旧进行中事项 #{i}",
@@ -668,7 +674,7 @@ defmodule CommaWeb.ProactiveReplayTest do
         }
       ) ++
         for(
-          i <- 1..5,
+          i <- 1..20,
           do: %{"kind" => "place", "text" => "常驻频道 ##{i}", "evidence" => ["home"]}
         ) ++
         [
@@ -676,7 +682,7 @@ defmodule CommaWeb.ProactiveReplayTest do
         ]
 
     assert {:ok, built} = MemberPortrait.build(%{"entries" => entries}, input, ~D[2026-12-02])
-    assert length(built) == 14
+    assert length(built) == 55
     assert hd(built)["text"] == "核心桌面端发版负责人"
   end
 

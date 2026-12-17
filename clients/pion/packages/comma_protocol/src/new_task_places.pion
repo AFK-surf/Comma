@@ -264,17 +264,6 @@ fn station_reach_addrs(s : json::Json) -> Array[String] {
   out
 }
 
-pub fn decode_enrolled_stations(v : json::Json, path : String) -> Result[Array[EnrolledStation], DecodeError] {
-  let _ = obj_of(v, path)?
-  let out : Array[EnrolledStation] = []
-  for i, s in req_array(v, "stations", path)? {
-    let sp = path + ".stations[" + i.to_string() + "]"
-    let _ = obj_of(s, sp)?
-    out.push(EnrolledStation::{ id: req_str(s, "id", sp)?, name: nullish_str(s, "name", sp)?.unwrap_or(""), online: opt_bool(s, "online", sp)?.unwrap_or(false), home_relay: station_reach_relay(s), addrs: station_reach_addrs(s) })
-  }
-  Ok(out)
-}
-
 ///|
 /// A computer of the person's Devices list (`deviceSchema`'s fields the New task window reads): its device id, name
 /// and alias ("" none), status (`connected`, `disconnected`), its station ("" none), its kind (`stillfail` for a

@@ -2,14 +2,19 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import type { QuickCuaCommand } from "../../quick-chat-host/messages";
-import { LiveControlClient, liveControlUrl } from "../live-control-client";
+import {
+  isLiveControlEnabled,
+  LiveControlClient,
+  liveControlUrl,
+} from "../live-control-client";
+import { localApps, type LocalApp } from "../quick-cua-local";
 import { ManualMainClock } from "../test-clock";
 
 const fixture = new URL(
   "../../../../../../systems/station/test/fixtures/live-control-v1.json",
   import.meta.url
 );
-const { client, server } = JSON.parse(readFileSync(fixture, "utf8"));
+const { client, server, step_log } = JSON.parse(readFileSync(fixture, "utf8"));
 const workspace = "example";
 const sessions_url = "wss://example.com/v1/agent-groups/example/voice/sessions";
 const key = "salix_vk_example";
@@ -96,6 +101,39 @@ function setup(
   };
 }
 
+it("logs only the shared step fields for the active command", async () => {
+  log.mockClear();
+  const t = setup();
+  const socket = await t.open();
+  socket.receive(server.started);
+  t.live.warm(workspace, client.prefetch.draft);
+  expect(socket.sent.at(-1)).toEqual(client.prefetch);
+  t.submit();
+  socket.receive({ ...server.step, steps: 9 });
+  socket.receive(server.say);
+  expect(t.status()?.steps.at(-1)?.text).toBe(server.say.text);
+  t.live.cancel(workspace);
+  expect(socket.sent.at(-1)).toEqual(client.cancel);
+  socket.receive(server.step);
+  t.live.submit("c2", "Next command", workspace);
+  socket.receive(server.step);
+  socket.receive({
+    ...server.step,
+    command_id: "c2",
+    receipt: { ...server.step.receipt, outcome: "unknown", reason: "transport_error" },
+  });
+  const prefix = "live_control.step ";
+  const steps = log.mock.calls
+    .map(([line]) => String(line))
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => JSON.parse(line.slice(prefix.length)));
+  expect(steps).toEqual([
+    step_log,
+    { ...step_log, outcome: "unknown", reason: "transport_error" },
+  ]);
+  expect(socket.close).toHaveBeenCalledOnce();
+});
+
 it("logs session timing and outcomes without commands, screen content or credentials", async () => {
   log.mockClear();
   const t = setup();
@@ -104,6 +142,7 @@ it("logs session timing and outcomes without commands, screen content or credent
   t.submit();
   const metrics = {
     step: 1,
+    queue_ms: 0,
     model: "gpt-6.1-terra",
     coord_space: "normalized_1000",
     fallback: true,
@@ -151,7 +190,8 @@ it("logs session timing and outcomes without commands, screen content or credent
   const records = lines.map((line) => JSON.parse(line.slice(line.indexOf(" ") + 1)));
   for (const record of records)
     expect(record.session_id).toBe(server.started.session_id);
-  expect(records[1]).toMatchObject({
+  expect(records[1]).toEqual({
+    session_id: server.started.session_id,
     ...metrics,
     action_type: "type",
     outcome: "posted",
@@ -174,11 +214,18 @@ it("omits unsafe session IDs and logs local steps without a receipt", async () =
   socket.receive({ ...server.started, session_id: key });
   t.submit();
   for (const type of ["wait", "zoom"]) {
-    socket.receive({ ...server.step, action: { type }, receipt: null, act_ms: null });
+    socket.receive({
+      type: "step",
+      step: 1,
+      action: { type },
+      receipt: null,
+      act_ms: null,
+      elapsed_ms: 50,
+    });
     const line = String(log.mock.calls.at(-1)?.[0]);
     expect(line).toContain(`"action_type":"${type}"`);
     expect(line).toContain('"act_ms":null');
-    expect(line).not.toMatch(/mac_act_ms|outcome|reason/);
+    expect(line).not.toMatch(/queue_ms|mac_act_ms|outcome|reason/);
   }
   expect(JSON.stringify(log.mock.calls)).not.toMatch(/session_id|salix_vk_/);
   t.live.close();
@@ -279,10 +326,12 @@ it("replaces pending and running commands and still stops on an old unknown outc
   socket.receive({ ...server.say, command_id: "c2" });
   t.live.submit("c3", "Open Mail", workspace);
   expect(socket.sent.at(-1)).toMatchObject({ type: "user.command", command_id: "c3" });
+  log.mockClear();
   for (const frame of [server.step, server.say, server.done, server.error])
     socket.receive({ ...frame, command_id: "c2" });
   expect(t.status()).toMatchObject({ running: 1, steps: [] });
   socket.receive({ ...server.step, command_id: "c2", receipt: { outcome: "unknown" } });
+  expect(JSON.stringify(log.mock.calls)).not.toContain("live_control.step");
   expect(socket.close).toHaveBeenCalledOnce();
   expect(t.status()).toMatchObject({
     running: 0,
@@ -418,6 +467,8 @@ it("warms up, sends one command after started, and keeps it running across the i
   await t.advance(1);
   expect(socket.close).toHaveBeenCalledOnce();
   expect(t.clock.nextDue()).toBeUndefined();
+  expect(t.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toHaveLength(0);
+  t.live.close();
   expect(t.call).toHaveBeenLastCalledWith("voice.deleteKey", {
     workspace,
     key: created.key_id,
@@ -720,3 +771,410 @@ it("delegates voice preemption and task opening without requiring a capability c
   expect(openTask).toHaveBeenCalledWith("example-task");
   t.live.close();
 });
+
+it("buffers a draft warmed before session.started and flushes it once started", async () => {
+  const t = setup();
+  const socket = await t.open();
+  t.live.warm(workspace, "  open settings  ");
+  expect(socket.sent).toHaveLength(1);
+  socket.receive(server.started);
+  expect(socket.sent.at(-1)).toEqual({
+    type: "frame.prefetch",
+    draft: "open settings",
+  });
+  t.live.close();
+});
+
+it("clears a buffered pre-start draft on submit or dismiss before session.started", async () => {
+  const t1 = setup();
+  const s1 = await t1.open();
+  t1.live.warm(workspace, "stale draft");
+  t1.submit();
+  s1.receive(server.started);
+  expect(s1.sent.slice(1)).toEqual([client.command]);
+  t1.live.close();
+
+  const t2 = setup();
+  const s2 = await t2.open();
+  t2.live.warm(workspace, "stale draft");
+  t2.live.dismiss();
+  // Re-listen before session.started reuses the same socket without flushing the stale pre-dismiss draft.
+  t2.live.listen(8, workspace);
+  s2.receive(server.started);
+  expect(s2.sent).toHaveLength(1);
+  t2.live.close();
+});
+
+it("reuses a cached voiceKey across 15s idle dismiss and remints within 60s of expiry", async () => {
+  const minted = [created, { ...created, key: "salix_vk_fresh", key_id: "key-2" }];
+  const t = setup();
+  t.call.mockImplementation(async (method) =>
+    method === "voice.createKey" ? minted.shift() : null
+  );
+  const s1 = await t.open();
+  s1.receive(server.started);
+  t.live.dismiss();
+  await t.advance(15_000);
+  expect(s1.close).toHaveBeenCalledOnce();
+  expect(t.call.mock.calls.map(([m]) => m)).toEqual(["voice.createKey"]);
+
+  // Re-listening in the same workspace while > 60s remain reuses key-1 without createKey/deleteKey.
+  await t.advance(824_000);
+  const s2 = await t.open();
+  expect(s2).not.toBe(s1);
+  expect(connected.mock.calls.at(-1)?.[3]).toMatchObject({
+    headers: { Authorization: `Bearer ${created.key}` },
+  });
+  expect(t.call.mock.calls.map(([m]) => m)).toEqual(["voice.createKey"]);
+  s2.receive(server.started);
+  t.live.dismiss();
+  await t.advance(15_000);
+  expect(s2.close).toHaveBeenCalledOnce();
+  // At 15s dismiss with <= 60s left (total elapsed 854s >= 840s), key-1 is revoked immediately.
+  expect(t.call.mock.calls).toEqual([
+    ["voice.createKey", expect.objectContaining({ workspace })],
+    ["voice.deleteKey", { workspace, key: "key-1" }],
+  ]);
+
+  // Next listen mints a fresh key-2.
+  const s3 = await t.open();
+  expect(connected.mock.calls.at(-1)?.[3]).toMatchObject({
+    headers: { Authorization: "Bearer salix_vk_fresh" },
+  });
+  expect(t.call.mock.calls).toEqual([
+    ["voice.createKey", expect.objectContaining({ workspace })],
+    ["voice.deleteKey", { workspace, key: "key-1" }],
+    ["voice.createKey", expect.objectContaining({ workspace })],
+  ]);
+  s3.receive(server.started);
+  t.live.dismiss();
+  await t.advance(15_000);
+  // Key-2 kept at dismiss (> 60s left), then expires while idle (<= 60s left): next listen revokes & remints.
+  expect(t.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toHaveLength(1);
+  minted.push({ ...created, key: "salix_vk_third", key_id: "key-3" });
+  await t.advance(825_000);
+  const s4 = await t.open();
+  expect(connected.mock.calls.at(-1)?.[3]).toMatchObject({
+    headers: { Authorization: "Bearer salix_vk_third" },
+  });
+  expect(t.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toEqual([
+    ["voice.deleteKey", { workspace, key: "key-1" }],
+    ["voice.deleteKey", { workspace, key: "key-2" }],
+  ]);
+  s4.receive(server.started);
+  t.live.close();
+  expect(t.call).toHaveBeenLastCalledWith("voice.deleteKey", {
+    workspace,
+    key: "key-3",
+  });
+});
+
+it("revokes cached or in-flight voiceKey immediately on workspaceChanged before next listen", async () => {
+  // 1. After 15s idle dismiss, workspaceChanged() revokes cached key before any next listen().
+  let active: string | undefined = workspace;
+  const t1 = setup({ workspace: () => active });
+  const s1 = await t1.open();
+  s1.receive(server.started);
+  t1.live.dismiss();
+  await t1.advance(15_000);
+  expect(t1.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toHaveLength(0);
+  active = "other";
+  t1.live.workspaceChanged();
+  expect(t1.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toEqual([
+    ["voice.deleteKey", { workspace, key: "key-1" }],
+  ]);
+
+  // 2. In-flight voice.createKey interrupted by workspaceChanged() is revoked on arrival without connecting.
+  let resolveMint!: (v: unknown) => void;
+  const mintPromise = new Promise((r) => {
+    resolveMint = r;
+  });
+  active = workspace;
+  const beforeConnects = connected.mock.calls.length;
+  const t2 = setup({ workspace: () => active });
+  t2.call.mockImplementation(async (method) =>
+    method === "voice.createKey" ? mintPromise : null
+  );
+  t2.live.listen(1, workspace);
+  active = "other";
+  t2.live.workspaceChanged();
+  resolveMint({ ...created, key_id: "key-inflight" });
+  await t2.advance(0);
+  expect(connected.mock.calls.length).toBe(beforeConnects);
+  expect(t2.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toEqual([
+    ["voice.deleteKey", { workspace, key: "key-inflight" }],
+  ]);
+  // Confirm #key was not installed: next listen in old workspace must mint anew.
+  active = workspace;
+  t2.call.mockImplementation(async (method) =>
+    method === "voice.createKey" ? { ...created, key_id: "key-new" } : null
+  );
+  const s2 = await t2.open();
+  expect(s2.sent.at(0)).toMatchObject({ type: "session.start" });
+  expect(t2.call.mock.calls.filter(([m]) => m === "voice.createKey")).toHaveLength(2);
+  t2.live.close();
+});
+
+it("revokes cached voiceKey on workspace switch, close, or pre-start auth/handshake failure", async () => {
+  // 1. Workspace switch after 15s idle dismiss revokes old workspace key immediately.
+  let active = workspace;
+  const wsKeys = [created, { ...created, key_id: "key-ws2" }];
+  const t1 = setup({ workspace: () => active });
+  t1.call.mockImplementation(async (method) =>
+    method === "voice.createKey" ? wsKeys.shift() : null
+  );
+  const s1 = await t1.open();
+  s1.receive(server.started);
+  t1.live.dismiss();
+  await t1.advance(15_000);
+  active = "other";
+  t1.live.listen(8, active);
+  await t1.advance(0);
+  expect(t1.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toEqual([
+    ["voice.deleteKey", { workspace, key: "key-1" }],
+  ]);
+  t1.live.sessionEnded();
+  expect(t1.call).toHaveBeenLastCalledWith("voice.deleteKey", {
+    workspace: active,
+    key: "key-ws2",
+  });
+
+  // 2. Pre-start 4401 / 4403 / handshake error clears & revokes cached key so next listen mints fresh.
+  for (const trigger of [
+    (s: Socket) => s.emit("close", 4401),
+    (s: Socket) => s.emit("close", 4403),
+    (s: Socket) => s.emit("error", new Error("handshake failed")),
+  ]) {
+    const retryKeys = [
+      created,
+      { ...created, key: "salix_vk_retry", key_id: "key-retry" },
+    ];
+    const t2 = setup();
+    t2.call.mockImplementation(async (method) =>
+      method === "voice.createKey" ? retryKeys.shift() : null
+    );
+    const a = await t2.open();
+    a.receive(server.started);
+    t2.live.dismiss();
+    await t2.advance(15_000);
+
+    // Reopen reuses cached key, then server rejects before session.started.
+    t2.live.listen(8, workspace);
+    await t2.advance(0);
+    const b = connected.mock.calls.at(-1)![0];
+    trigger(b);
+    expect(t2.call.mock.calls.filter(([m]) => m === "voice.deleteKey")).toEqual([
+      ["voice.deleteKey", { workspace, key: "key-1" }],
+    ]);
+
+    // Next listen mints a fresh key instead of looping on the rejected one.
+    const c = await t2.open();
+    expect(connected.mock.calls.at(-1)?.[3]).toMatchObject({
+      headers: { Authorization: "Bearer salix_vk_retry" },
+    });
+    c.receive(server.started);
+    t2.live.shutDown();
+    expect(t2.call).toHaveBeenLastCalledWith("voice.deleteKey", {
+      workspace,
+      key: "key-retry",
+    });
+  }
+});
+
+it("uses the channel default unless the operator selects 1 or 0", () => {
+  for (const flavor of ["staging", "prod", "dev"] as const) {
+    for (const value of [undefined, "other", "0", "1"]) {
+      vi.stubEnv("COMMA_LIVE_CONTROL", value);
+      expect(isLiveControlEnabled(flavor)).toBe(
+        value === "1" || (value !== "0" && flavor === "staging")
+      );
+    }
+  }
+});
+
+function localActions() {
+  const run = vi.fn(async () => {});
+  const local = localApps({
+    dirs: [],
+    extra: ["/Applications/Safari.app"],
+    stat: async () => ({ isDirectory: () => true }),
+    run,
+  });
+  return { local, run };
+}
+
+it.each(["open Safari", "open https://example.org/page", "mute"])(
+  "executes %s locally before the socket is ready",
+  async (words) => {
+    const { local, run } = localActions();
+    const t = setup({ local });
+    const socket = await t.open();
+    t.live.submit("local", words, workspace);
+    await t.advance(0);
+    expect(run).toHaveBeenCalledOnce();
+    expect(t.told).toContainEqual({ type: "result", requestId: "local", ok: true });
+    expect(t.status()?.steps.map((s) => s.state)).toEqual(["past", "done"]);
+    socket.receive(server.started);
+    expect(socket.sent).toHaveLength(1);
+    expect(t.call.mock.calls.map(([method]) => method)).toEqual(["voice.createKey"]);
+    t.live.close();
+  }
+);
+
+it("keeps connected clauses remote and cancels the remote before an independent local action", async () => {
+  const { local } = localActions();
+  const t = setup({ local });
+  const socket = await t.open();
+  socket.receive(server.started);
+  t.live.submit("remote", "open Safari and click Settings", workspace);
+  await t.advance(0);
+  t.live.submit("next", "然后打开 Safari", workspace);
+  expect(socket.sent.slice(1)).toMatchObject([
+    { type: "user.command", command_id: "remote" },
+    { type: "user.command", command_id: "next" },
+  ]);
+  const open = vi.spyOn(local, "open").mockImplementation(async () => {
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel" });
+  });
+  t.live.submit("independent", "open Safari", workspace);
+  await t.advance(0);
+  expect(open).toHaveBeenCalledOnce();
+  expect(socket.sent).toHaveLength(4);
+  t.live.close();
+});
+
+it("sends a slow lookup remotely at 250 ms and ignores its late match", async () => {
+  const match = Promise.withResolvers<LocalApp | null>();
+  const local = { match: () => match.promise, open: vi.fn(async () => {}) };
+  const t = setup({ local });
+  const socket = await t.open();
+  socket.receive(server.started);
+  t.live.submit("slow", "open Safari", workspace);
+  await t.advance(249);
+  expect(socket.sent).toHaveLength(1);
+  await t.advance(1);
+  expect(socket.sent.at(-1)).toMatchObject({
+    type: "user.command",
+    command_id: "slow",
+  });
+  match.resolve({ name: "Safari", path: "/Applications/Safari.app" });
+  await t.advance(0);
+  expect(local.open).not.toHaveBeenCalled();
+  t.live.close();
+});
+
+it.each(["stop", "move", "dismiss", "replace"] as const)(
+  "discards a lookup after %s",
+  async (action) => {
+    const match = Promise.withResolvers<LocalApp | null>();
+    const local = {
+      match: vi.fn().mockReturnValueOnce(match.promise).mockResolvedValue(null),
+      open: vi.fn(),
+    };
+    let active = workspace;
+    const t = setup({ local, workspace: () => active });
+    const socket = await t.open();
+    socket.receive(server.started);
+    t.live.submit("old", "open Safari", workspace);
+    if (action === "stop") await t.live.stop();
+    if (action === "move") {
+      active = "other";
+      t.live.workspaceChanged();
+    }
+    if (action === "dismiss") t.live.dismiss();
+    if (action === "replace") t.live.submit("new", "click Settings", workspace);
+    match.resolve({ name: "Safari", path: "/Applications/Safari.app" });
+    await t.advance(0);
+    expect(local.open).not.toHaveBeenCalled();
+    expect(socket.sent).not.toContainEqual(
+      expect.objectContaining({ command_id: "old" })
+    );
+    t.live.close();
+  }
+);
+
+it.each(["stop", "move"])("ignores a late open completion after %s", async (action) => {
+  const opened = Promise.withResolvers<void>();
+  let active = workspace;
+  const { local } = localActions();
+  local.open = () => opened.promise;
+  const t = setup({ local, workspace: () => active });
+  await t.open();
+  t.live.submit("app", "open Safari", workspace);
+  await t.advance(0);
+  expect(t.status()).toMatchObject({ running: 1, steps: [{ state: "working" }] });
+  if (action === "stop") await t.live.stop();
+  else {
+    active = "other";
+    t.live.workspaceChanged();
+  }
+  const before = t.told.length;
+  opened.resolve();
+  await t.advance(0);
+  expect(t.told.length).toBe(before);
+  t.live.close();
+});
+
+it("reports a local open failure with no remote device or connection", async () => {
+  const { local, run } = localActions();
+  run.mockRejectedValueOnce(new Error("launch failed"));
+  const t = setup({ local, deviceId: () => undefined });
+  t.live.listen(1, workspace);
+  t.live.submit("app", "open Safari", workspace);
+  await t.advance(0);
+  expect(t.status()).toMatchObject({
+    running: 0,
+    steps: [{ state: "past" }, { state: "failed" }],
+  });
+  t.live.submit("remote", "click Settings", workspace);
+  await t.advance(0);
+  expect(t.told).toContainEqual(
+    expect.objectContaining({ requestId: "remote", ok: false })
+  );
+  expect(t.call).not.toHaveBeenCalled();
+  t.live.close();
+});
+
+it("replaces a pending remote command locally without sending it on startup", async () => {
+  const { local } = localActions();
+  const t = setup({ local });
+  const socket = await t.open();
+  t.live.submit("old", "click Settings", workspace);
+  await t.advance(0);
+  t.live.submit("app", "open Safari", workspace);
+  socket.receive(server.started);
+  await t.advance(0);
+  expect(t.told).toContainEqual({
+    type: "result",
+    requestId: "old",
+    ok: false,
+    message: "Stopped",
+  });
+  expect(t.status()?.steps.at(-1)?.state).toBe("done");
+  expect(socket.sent).toHaveLength(1);
+  expect(t.call.mock.calls.map(([method]) => method)).toEqual(["voice.createKey"]);
+  t.live.close();
+});
+
+it.each(["prewarm failure", "socket loss", "stop"])(
+  "shows only the local outcome on %s before session.started",
+  async (event) => {
+    const opened = Promise.withResolvers<void>();
+    const { local } = localActions();
+    local.open = () => opened.promise;
+    const t = setup({ local });
+    const socket = await t.open();
+    t.live.submit("app", "open Safari", workspace);
+    await t.advance(0);
+    if (event === "stop") await t.live.stop();
+    else if (event === "socket loss") socket.emit("close");
+    else socket.receive({ type: "error", code: "permission_denied" });
+    opened.resolve();
+    await t.advance(0);
+    expect(t.status()?.steps.map((step) => step.state)).toEqual([
+      "past",
+      event === "stop" ? "stopped" : "done",
+    ]);
+    t.live.close();
+  }
+);

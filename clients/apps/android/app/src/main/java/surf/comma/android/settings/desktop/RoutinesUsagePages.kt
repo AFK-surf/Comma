@@ -23,6 +23,7 @@ import surf.comma.android.ui.theme.DesignFonts
 import surf.comma.android.ui.theme.DesignTypography.Level
 import java.text.NumberFormat
 import java.util.Calendar
+import java.util.Locale
 
 /** Settings > Routines: the daily briefing, its sources, and the owner's proactive messages. */
 internal class RoutinesSettingsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_routines, KEY) {
@@ -106,6 +107,18 @@ internal class RoutinesSettingsPage(ctx: SettingsContext) : WorkspacePage(ctx, R
     companion object { const val KEY = "routines" }
 }
 
+/**
+ * Raw micro-credits as the display credits a person reads (`formatDisplayCredits` in `@comma/core/billing-display`):
+ * stored and API amounts stay raw (US$1 = 1,000,000), a person reads US$1 = 1,000. Nothing or less is "0", above
+ * nothing but under one display credit "<1", else the whole display credits rounded down, grouped in full ("80,000",
+ * never "80K"). Add raw amounts before converting a total.
+ */
+internal fun formatDisplayCredits(raw: Long, locale: Locale = Locale.getDefault()): String = when {
+    raw <= 0L -> "0"
+    raw < 1_000L -> "<1"
+    else -> NumberFormat.getIntegerInstance(locale).apply { isGroupingUsed = true }.format(raw / 1_000L)
+}
+
 /** Settings > Usage: credits, the plan and its cycle, and credit balances. It refreshes on entry and on return. */
 internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_usage, KEY) {
     private val model = scope?.let(::UsageModel)
@@ -144,7 +157,7 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
         plan.isVisible = ready && !model.unlimited
         balances.isVisible = ready && !model.unlimited && model.grants.isNotEmpty()
         if (!ready) return
-        credits.text = if (model.unlimited) activity.getString(R.string.ds_usage_unlimited) else NumberFormat.getIntegerInstance().format(model.credits)
+        credits.text = if (model.unlimited) activity.getString(R.string.ds_usage_unlimited) else formatDisplayCredits(model.credits)
         val percent = model.allowance?.int("percent")
         creditsNote.text = when {
             model.unlimited -> null
@@ -217,7 +230,7 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
                     DateUtils.formatDateTime(activity, date.toEpochMilli(), DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_YEAR))
             }
             usage.optLong("otherCredits", 0L).takeIf { it > 0L }?.let {
-                rows += activity.infoRow(activity.getString(R.string.ds_usage_other), NumberFormat.getIntegerInstance().format(it))
+                rows += activity.infoRow(activity.getString(R.string.ds_usage_other), formatDisplayCredits(it))
             }
         }
         plan.fill(rows)
@@ -227,7 +240,7 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
                     DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_SHOW_YEAR))
             }
             SettingsRow(activity, null, grantTitle(grant.string("source_type"))).detail(expiry)
-                .value(NumberFormat.getIntegerInstance().format(grant.optLong("remaining_credits", 0L)))
+                .value(formatDisplayCredits(grant.optLong("remaining_credits", 0L)))
         })
     }
 

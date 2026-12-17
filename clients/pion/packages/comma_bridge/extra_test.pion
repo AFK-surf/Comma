@@ -45,7 +45,7 @@ test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API
   debug_assert(m.settings_feed.get().sessions.unwrap_or([]).length() == 1, "the others signed out")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
   let bill = m.settings_feed.get().billing.unwrap_or(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, credits: -1L, non_llm: -1L })
-  debug_assert(bill.plan == "Pro" && bill.credits == 12840L && bill.non_llm == 500L && m.settings_feed.get().plans.length() == 3, "billing")
+  debug_assert(bill.plan == "Pro" && bill.credits == 12_840_000L && bill.non_llm == 500_000L && m.settings_feed.get().plans.length() == 3, "billing")
   settle_do(r, comma_app_state::SettingsCmd::OpenBillingPortal)
   r.b.sync()
   debug_assert(r.opened == ["https://billing.example.com/portal"], "opened once")

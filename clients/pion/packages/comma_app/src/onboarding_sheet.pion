@@ -503,9 +503,3 @@ pub fn onboarding_sound_control(parent : view::View, layer : comma_ui::Layer, so
 pub fn is_media_mute_key(k : view::Key) -> Bool {
   (k.code == 1000 + 109 || k.code == 109) && (k.mods & (ui::mod_cmd + ui::mod_ctrl + ui::mod_alt)) == 0
 }
-
-///|
-/// Whether the host plays the onboarding's sound here.
-pub fn onboarding_sound_here() -> Bool {
-  sound_port.v is Some(_)
-}

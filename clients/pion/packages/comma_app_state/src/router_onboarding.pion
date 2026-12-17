@@ -112,19 +112,6 @@ pub struct ConnectedPlatform {
   brand : String
 }
 
-fn lower_ascii_ro(s : String) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<s.length() {
-    let c = s.code_unit_at(i)
-    if c >= 65 && c <= 90 {
-      sb.write_byte((c + 32).to_byte())
-    } else {
-      sb.write_byte(c.to_byte())
-    }
-  }
-  sb.to_string()
-}
-
 fn squash_ro(s : String) -> String {
   // (`.replace(/\s+/g, " ").trim()`)
   let sb = StringBuilder::new()
@@ -176,7 +163,7 @@ pub fn recommended_tasks(feed : RoutinesFeed) -> Array[RecommendedTask] {
           title = (if it.title != "" { it.title } else { d.link_label }).trim(" \t\r\n").to_string()
           let o = d.origin
           let origin_sub = if o.channel != "" { o.channel } else if o.subject != "" { o.subject } else { o.author }
-          if origin_sub != "" && lower_ascii_ro(origin_sub) != lower_ascii_ro(title) {
+          if origin_sub != "" && ascii_lower(origin_sub) != ascii_lower(title) {
             context = origin_sub
           }
         }

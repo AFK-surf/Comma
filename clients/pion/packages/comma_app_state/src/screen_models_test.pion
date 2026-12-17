@@ -1,0 +1,137 @@
+// A computer's devices to start and its phones (screen_models.pion), as screen-views.ts reads the station and
+// screenModels.test.ts orders its models.
+
+fn sm_json(src : String) -> json::Json {
+  match json::parse(src) { Ok(v) => v; Err(_) => abort("json") }
+}
+
+fn sm_listing(src : String) -> ScreenListing {
+  match screen_listing_of(sm_json(src)) { Some(l) => l; None => abort("listing") }
+}
+
+fn sm_eq[T : Eq](a : T, b : T) -> Unit {
+  debug_assert(a == b, "not as it should be")
+}
+
+fn sm_inst(m : ScreenModel) -> String {
+  match m.running { Some(r) => r.instance; None => "" }
+}
+
+fn sm_names(models : Array[ScreenModel]) -> Array[String] {
+  let out : Array[String] = []
+  for m in models { out.push(m.name) }
+  out
+}
+
+fn sm_running(id : String, instance : String, name : String, model : String, title : String) -> String {
+  "{\"id\":\"\{id}\",\"kind\":\"\{if id.starts_with("simulator:") { "simulator" } else { "android" }}\",\"instance\":\"\{instance}\",\"name\":\"\{name}\",\"model\":\"\{model}\",\"title\":\"\{title}\",\"capabilities\":{\"input\":\"touch\",\"buttons\":[],\"panels\":[]}}"
+}
+
+test "screen listing: devices only with their capabilities, instance and name; AVDs, simulators and phones as said" {
+  let l = sm_listing("{\"screens\":[{\"id\":\"display\",\"kind\":\"display\"}," + sm_running("simulator:A", "i1", "iPhone 17", "iPhone17,1", "iPhone 17 · iOS 27.1") + ",{\"id\":\"android:emu-5554\",\"kind\":\"android\",\"instance\":\"i2\",\"name\":\"Pixel_9\"},{\"id\":\"android:R5\",\"kind\":\"android\",\"instance\":\"i3\",\"name\":\"R5\",\"phone\":true,\"agent\":true,\"capabilities\":{\"input\":\"touch\",\"buttons\":[\"home\"],\"panels\":[{\"width\":1080,\"height\":2400,\"corners\":[40,40,40,40]}],\"poses\":[\"closed\"],\"chrome\":\"a case it cannot read\"}}],\"avds\":[\"Pixel_9\",\"Tablet\"],\"simulators\":[{\"udid\":\"B\",\"title\":\"iPad · iOS 27.1\",\"model\":\"iPad16,1\"}],\"phones\":{\"usb\":true,\"list\":[{\"serial\":\"R5\",\"state\":\"device\",\"model\":null,\"transport\":\"usb\",\"shown\":true,\"agents\":false}]},\"devicesUnavailable\":\"adb missing\"}")
+  sm_eq(l.screens.length(), 2)
+  sm_eq(l.screens[0], ListedDevice::{ id: "simulator:A", instance: "i1", name: "iPhone 17", model: "iPhone17,1", title: "iPhone 17 · iOS 27.1", phone: false, agent: false })
+  debug_assert(l.screens[1].phone && l.screens[1].agent && l.screens[1].title == "android:R5", "a phone, its title its id where it says none")
+  sm_eq(l.avds, ["Pixel_9", "Tablet"])
+  sm_eq(l.simulators, [("B", "iPad · iOS 27.1", "iPad16,1")])
+  sm_eq(l.phones, Some(ScreenPhones::{ usb: true, list: [ListedPhone::{ serial: "R5", state: "device", model: "", wifi: false, shown: true, agents: false }], said: "" }))
+  sm_eq(l.unavailable, "adb missing")
+  // (a station from before lists no devices and no phones)
+  let old = sm_listing("{\"screens\":[]}")
+  debug_assert(old.avds.length() == 0 && old.phones is None && old.unavailable == "", "nothing more")
+}
+
+test "screen listing: what is not one is none, as the schema fails it" {
+  debug_assert(screen_listing_of(sm_json("{\"avds\":[]}")) is None, "no screens")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"phones\":{\"usb\":\"yes\",\"list\":[]}}")) is None, "phones not phones")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"phones\":{\"usb\":true,\"list\":[{\"serial\":\"x\",\"state\":\"device\",\"model\":null,\"transport\":\"bluetooth\",\"shown\":true,\"agents\":true}]}}")) is None, "a transport not known")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"simulators\":[{\"udid\":\"B\"}]}")) is None, "a simulator with no title")
+  debug_assert(screen_phones_of(sm_json("{\"list\":[]}")) is None, "a change answered with no usb")
+  // (a field of the wrong type, or one it needs left out, fails the list: not only the device)
+  let dev = fn(extra : String) { "{\"screens\":[{\"id\":\"simulator:A\",\"kind\":\"simulator\",\"instance\":\"i\",\"name\":\"n\"" + extra + "}]}" }
+  let touch = "\"input\":\"touch\",\"buttons\":[],\"panels\":[]"
+  debug_assert(screen_listing_of(sm_json(dev(",\"capabilities\":{" + touch + "}"))) is Some(_), "a device as it should be")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[{\"kind\":\"simulator\"}]}")) is None, "a screen with no id")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[{\"id\":\"display\"}]}")) is None, "a screen with no kind")
+  debug_assert(screen_listing_of(sm_json(dev(",\"capabilities\":{}"))) is None, "capabilities with nothing in them")
+  debug_assert(screen_listing_of(sm_json(dev(",\"capabilities\":{\"input\":\"mouse\",\"buttons\":[],\"panels\":[]}"))) is None, "not touch")
+  debug_assert(screen_listing_of(sm_json(dev(",\"capabilities\":{" + "\"input\":\"touch\",\"buttons\":[],\"panels\":[{\"width\":1,\"height\":1,\"corners\":[1,1,1]}]}"))) is None, "a panel with three corners")
+  debug_assert(screen_listing_of(sm_json(dev(",\"capabilities\":{" + touch + ",\"poses\":[\"flat\"]}"))) is None, "a pose not known")
+  debug_assert(screen_listing_of(sm_json(dev(",\"phone\":\"yes\",\"capabilities\":{" + touch + "}"))) is None, "phone not a Bool")
+  debug_assert(screen_listing_of(sm_json(dev(",\"width\":\"wide\""))) is None, "width not a number")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"avds\":\"Pixel_9\"}")) is None, "AVDs not an array")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"avds\":[1]}")) is None, "an AVD not a string")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"simulators\":{}}")) is None, "simulators not an array")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"simulators\":[{\"udid\":\"B\",\"title\":\"t\",\"model\":7}]}")) is None, "a simulator's model not a string")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"devicesUnavailable\":false}")) is None, "devicesUnavailable not a string")
+  debug_assert(screen_phones_of(sm_json("{\"usb\":true,\"list\":[],\"said\":1}")) is None, "said not a string")
+  debug_assert(screen_listing_of(sm_json("{\"screens\":[],\"phones\":{\"usb\":true,\"list\":[],\"said\":1}}")) is Some(_), "a list's phones say nothing: left out, as the schema strips it")
+  sm_eq(screen_phones_of(sm_json("{\"usb\":false,\"list\":[{\"serial\":\"10.0.0.2:5555\",\"state\":\"unauthorized\",\"model\":\"Pixel 9\",\"transport\":\"wifi\",\"shown\":false,\"agents\":false}],\"said\":\"connected\"}")), Some(ScreenPhones::{ usb: false, list: [ListedPhone::{ serial: "10.0.0.2:5555", state: "unauthorized", model: "Pixel 9", wifi: true, shown: false, agents: false }], said: "connected" }))
+  sm_eq(screen_started_of(sm_json("{\"id\":\"android:emu-5556\"}")), Some("android:emu-5556"))
+  sm_eq(screen_started_of(sm_json("{}")), None)
+}
+
+test "screen asks: what is sent to start a device and to change the phones" {
+  sm_eq(screen_start_body(ScreenStartable::StartAvd("Pixel_9")), "{\"avd\":\"Pixel_9\"}")
+  sm_eq(screen_start_body(ScreenStartable::StartSimulator("B", "iPad · iOS 27.1")), "{\"simulator\":\"B\"}")
+  sm_eq(phone_change_body(PhoneChange::PhoneUsb(true)), "{\"usb\":true}")
+  sm_eq(phone_change_body(PhoneChange::PhoneShown("R5", true, false)), "{\"serial\":\"R5\",\"shown\":true,\"agents\":false}")
+  sm_eq(phone_change_body(PhoneChange::PhoneConnect("10.0.0.2:5555")), "{\"connect\":\"10.0.0.2:5555\"}")
+  sm_eq(phone_change_body(PhoneChange::PhoneDisconnect("10.0.0.2:5555")), "{\"disconnect\":\"10.0.0.2:5555\"}")
+  sm_eq(screen_startable_name(ScreenStartable::StartSimulator("B", "iPad · iOS 27.1")), "iPad")
+  // (an AVD's place may hold another AVD by now: its name must be the one started)
+  let d = ListedDevice::{ id: "android:emu-5554", instance: "i", name: "Tablet", model: "", title: "", phone: false, agent: false }
+  debug_assert(!screen_started_is(d, "android:emu-5554", ScreenStartable::StartAvd("Pixel_9")), "another AVD")
+  debug_assert(screen_started_is(d, "android:emu-5554", ScreenStartable::StartAvd("Tablet")), "this AVD")
+}
+
+test "screen models: one row a model, the device shown, else a running one, else the newest runtime" {
+  let l = sm_listing("{\"screens\":[" + sm_running("simulator:A", "a1", "iPhone 17 Pro", "iPhone17,1", "iPhone 17 Pro · iOS 26.0") + "," + sm_running("simulator:C", "c1", "iPhone 17 Pro (2)", "iPhone17,1", "iPhone 17 Pro · iOS 27.1") + "],\"simulators\":[{\"udid\":\"D\",\"title\":\"iPhone 17 Pro · iOS 27.1\",\"model\":\"iPhone17,1\"},{\"udid\":\"E\",\"title\":\"iPad · iOS 26.0\",\"model\":\"iPad\"},{\"udid\":\"F\",\"title\":\"iPad · iOS 27.1\",\"model\":\"iPad\"}],\"avds\":[\"Pixel_9\"]}")
+  let (shown, more) = screen_models(l, ScreenPlatform::ScreenIos, "c1", [])
+  sm_eq(sm_names(shown), ["iPhone17,1", "iPad"])
+  sm_eq(more.length(), 0)
+  debug_assert(sm_inst(shown[0]) == "c1", "the one the tab shows")
+  sm_eq(shown[1].start, Some(ScreenStartable::StartSimulator("F", "iPad · iOS 27.1")))
+  let (none_shown, _) = screen_models(l, ScreenPlatform::ScreenIos, "", [])
+  // (no tab: the first running, which runs an older runtime than the iPad that could start)
+  sm_eq(sm_names(none_shown), ["iPad", "iPhone17,1"])
+  debug_assert(sm_inst(none_shown[1]) == "a1", "no tab: the first running")
+  let (android, _) = screen_models(l, ScreenPlatform::ScreenAndroid, "", [])
+  sm_eq(android, [ScreenModel::{ name: "Pixel_9", runtime: "", running: None, start: Some(ScreenStartable::StartAvd("Pixel_9")) }])
+}
+
+test "screen models: the current first, then those chosen lately, then the newest runtime and by name; the rest under More" {
+  let sims : Array[String] = []
+  for i in 1..=12 { sims.push("{\"udid\":\"u\{i}\",\"title\":\"Phone \{i} · iOS 27.1\"}") }
+  sims.push("{\"udid\":\"old\",\"title\":\"Phone Old · iOS 17.0\"}")
+  let l = sm_listing("{\"screens\":[" + sm_running("simulator:r", "r1", "Phone Run", "", "Phone Run · iOS 18.0") + "],\"simulators\":[" + sims.join(",") + "]}")
+  let (shown, more) = screen_models(l, ScreenPlatform::ScreenIos, "", ["Phone 12", "Phone Old"])
+  // (chosen lately first, even on an older runtime; then 27.1 by name, numbers by their value; the running one is
+  // never behind More, and makes the room 9)
+  sm_eq(sm_names(shown), ["Phone 12", "Phone Old", "Phone 1", "Phone 2", "Phone 3", "Phone 4", "Phone 5", "Phone 6", "Phone 7", "Phone Run"])
+  sm_eq(sm_names(more), ["Phone 8", "Phone 9", "Phone 10", "Phone 11"])
+  let (cur, _) = screen_models(l, ScreenPlatform::ScreenIos, "r1", ["Phone 12"])
+  sm_eq(cur[0].name, "Phone Run")
+  // (not chosen lately, an older runtime than the newest is behind More however much room there is)
+  let (few, few_more) = screen_models(sm_listing("{\"screens\":[],\"simulators\":[{\"udid\":\"a\",\"title\":\"A · iOS 27.1\"},{\"udid\":\"b\",\"title\":\"B · iOS 17.0\"}]}"), ScreenPlatform::ScreenIos, "", [])
+  sm_eq(sm_names(few), ["A"])
+  sm_eq(sm_names(few_more), ["B"])
+  debug_assert(screen_newer_first("iOS 27.1", "iOS 27.0") < 0 && screen_newer_first("", "iOS 1") > 0 && screen_newer_first("iOS 27", "iOS 27.0") == 0, "versions")
+}
+
+test "screen models: the five chosen last are kept by Workspace, computer and platform, and forgotten as the account signs out" {
+  let m = AppModel::new()
+  m.ui.workspace_id.set("ws-1")
+  for name in ["a", "b", "c", "d", "e", "f", "c"] {
+    m.remember_screen_model("dev", ScreenPlatform::ScreenIos, name)
+  }
+  sm_eq(m.screen_recent("dev", ScreenPlatform::ScreenIos), ["c", "f", "e", "d", "b"])
+  sm_eq(m.screen_recent("dev", ScreenPlatform::ScreenAndroid), [])
+  sm_eq(m.screen_recent("other", ScreenPlatform::ScreenIos), [])
+  m.ui.workspace_id.set("ws-2")
+  sm_eq(m.screen_recent("dev", ScreenPlatform::ScreenIos), [])
+  m.ui.workspace_id.set("ws-1")
+  let _ = m.dispatch(AppAction::SignedOut)
+  m.ui.workspace_id.set("ws-1")
+  sm_eq(m.screen_recent("dev", ScreenPlatform::ScreenIos), [])
+}

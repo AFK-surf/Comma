@@ -29,6 +29,16 @@ export type LocationAuthorizationStatus =
   | "servicesOff"
   | "unavailable";
 
+/**
+ * macOS's "System Audio Recording Only" grant by name: `notDetermined` while
+ * macOS has not asked about Comma, and `unavailable` as above or before macOS 14.2.
+ */
+export type SystemAudioAuthorizationStatus =
+  | "notDetermined"
+  | "denied"
+  | "authorized"
+  | "unavailable";
+
 /** What the app icon shows after a badge update; `unavailable` as above. */
 export type NotificationBadgeResult = "shown" | "cleared" | "unavailable";
 
@@ -38,6 +48,7 @@ type NativeNotificationAuthorizationAddon = {
   setBadgeCount(count: number): Promise<NotificationBadgeResult>;
   locationAuthorizationStatus(): Promise<LocationAuthorizationStatus>;
   requestLocationAuthorization(): Promise<LocationAuthorizationStatus>;
+  systemAudioAuthorizationStatus(): Promise<SystemAudioAuthorizationStatus>;
 };
 
 export type NotificationAuthorizationAddon = {
@@ -67,6 +78,12 @@ export type NotificationAuthorizationAddon = {
    * turned on in System Settings.
    */
   requestLocationAuthorization(): Promise<LocationAuthorizationStatus>;
+  /**
+   * Whether Comma may record the system's audio, read without asking the user
+   * anything. Screen Recording does not give this grant, and a tap without it
+   * reports no error.
+   */
+  systemAudioAuthorizationStatus(): Promise<SystemAudioAuthorizationStatus>;
 };
 
 type LoadNotificationAuthorizationAddonOptions = {
@@ -88,7 +105,8 @@ function isNativeAddon(value: unknown): value is NativeNotificationAuthorization
     typeof addon.requestAuthorization === "function" &&
     typeof addon.setBadgeCount === "function" &&
     typeof addon.locationAuthorizationStatus === "function" &&
-    typeof addon.requestLocationAuthorization === "function"
+    typeof addon.requestLocationAuthorization === "function" &&
+    typeof addon.systemAudioAuthorizationStatus === "function"
   );
 }
 
@@ -158,6 +176,7 @@ function makeUnavailableAddon(error: Error): NotificationAuthorizationAddon {
     setBadgeCount: () => Promise.resolve("unavailable"),
     locationAuthorizationStatus: () => Promise.resolve("unavailable"),
     requestLocationAuthorization: () => Promise.resolve("unavailable"),
+    systemAudioAuthorizationStatus: () => Promise.resolve("unavailable"),
   };
 }
 
@@ -228,6 +247,17 @@ export function loadNotificationAuthorizationAddon(
         loaded: true,
         locationAuthorizationStatus: guardedLocation("locationAuthorizationStatus"),
         requestLocationAuthorization: guardedLocation("requestLocationAuthorization"),
+        systemAudioAuthorizationStatus: async () => {
+          try {
+            return await nativeAddon.systemAudioAuthorizationStatus();
+          } catch (error) {
+            options.logger?.warn(
+              "[notification-authorization] systemAudioAuthorizationStatus failed",
+              asError(error)
+            );
+            return "unavailable";
+          }
+        },
         binaryPath,
         authorizationStatus: guarded("authorizationStatus"),
         requestAuthorization: guarded("requestAuthorization"),

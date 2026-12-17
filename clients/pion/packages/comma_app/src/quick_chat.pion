@@ -935,7 +935,8 @@ fn quick_chat_resume_trigger(model : comma_app_state::AppModel) -> QuickChatResu
 /// far its words rise as they are sent. `focused` says whether the window it is in holds the keyboard: a window beside
 /// the main one reads its own by its id (`ui::window_focused_of`). `on_hit_rects` is told where a click is taken; the
 /// rest of the window lets it through to what is under it. `left_elsewhere` says that the transcript and hint are drawn by
-/// `quick_chat_words_left_node` in another window, the two sharing `scroll`.
+/// `quick_chat_words_left_node` in another window, the two sharing `scroll` and `controls` (the round buttons as they are
+/// taken here, drawn there).
 pub fn quick_chat_panel_node(
   parent : view::View,
   model : comma_app_state::AppModel,
@@ -946,6 +947,7 @@ pub fn quick_chat_panel_node(
   on_hit_rects~ : (Array[(Double, Double, Double, Double)]) -> Unit = fn(_) { () },
   left_elsewhere~ : () -> Bool = fn() { false },
   scroll~ : Option[signals::Signal[Double]] = None,
+  controls~ : Option[QuickChatControls] = None,
 ) -> Unit {
   // (while listening, a key held with these types nothing and keeps listening: Ctrl or Alt on Windows (main.rs:1313),
   // ⌘ or Ctrl on the Mac (QuickChatController.swift key))
@@ -1308,21 +1310,23 @@ pub fn quick_chat_panel_node(
       on_hit_rects~,
       left_here=fn() { !left_elsewhere() },
       scroll~,
+      controls~,
     )
   })
 }
 
 ///|
-/// Quick Chat’s transcript and hint, including their exit, over all of `parent` (a box the panel's size at its place in the effect's
+/// Quick Chat’s transcript, hint and round buttons, including their exit, over all of `parent` (a box the panel's size at its place in the effect's
 /// window): the lines of a send rising with the wave, the words and the hint fading at a close, a failed send's
 /// message, while `here` (the Mac, whose host drew its words in the overlay: the panel and the keyboard go at once,
-/// `QuickChatController.swift` end). It takes no key and no click. `scroll` is the panel's.
+/// `QuickChatController.swift` end). It takes no key and no click. `scroll` and `controls` are the panel's.
 pub fn quick_chat_words_left_node(
   parent : view::View,
   model : comma_app_state::AppModel,
   here : () -> Bool,
   rise~ : () -> Double = fn() { quick_chat_words_rise(1080.0) },
   scroll~ : Option[signals::Signal[Double]] = None,
+  controls~ : Option[QuickChatControls] = None,
 ) -> Unit {
   let _ = parent.box(fn(stage : view::View) -> Unit {
     let _ = stage.over(view::Live::Is(true)).points(view::Live::Is(false))
@@ -1339,6 +1343,7 @@ pub fn quick_chat_words_left_node(
       twin=true,
       left_here=here,
       scroll~,
+      controls~,
     )
   })
 }

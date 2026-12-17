@@ -13,9 +13,8 @@
 // (`ui::capture_node_snapshot`, nothing read back) or the screenshot's PNG; read back and cut only as it is asked, let
 // go as it is put away. Shown, hit and cut on one picture's place (`placed`), whatever size the panel comes to.
 //
-// Deviations: the screen's corners are square (the Pion stage draws no device's case); the corner's screenshot is not
-// dragged out as a file (Invar has no drag of a file out to the system); a live frame is held at its own size only up
-// to 4 times as it shows (1 at least).
+// Deviations: the screen's corners are square (the Pion stage draws no device's case); a live frame is held at its own
+// size only up to 4 times as it shows (1 at least).
 
 import "comma_app_state"
 import "comma_tokens"
@@ -414,7 +413,11 @@ pub fn screen_mark_node(ov : view::View, f : Frame, held : ScreenHeld, about : (
 /// (`ScreenShotThumb`): it lands there from where the screen's picture shows (`pad` under it the choice's room), stays
 /// `screen_shot_stays_ms` (held while the pointer is on it or it has the focus) and goes, taking no press as it goes;
 /// pressed, it is asked about (`ask`). Named for what it is (`label`). `gone`: it has gone (at once for no picture).
-pub fn screen_shot_thumb(slot : view::View, sw : Double, sh : Double, label : String, png : Bytes, pad : Double, ask : () -> Unit, gone : () -> Unit) -> Unit {
+/// Where the host keeps screenshots as files (`screen_shot_file_port`), its file `file_name` is written as it shows; a
+/// pointer's drag past the touch slop offers that file to the desktop (`onDragStart`, nothing offered while it is still
+/// written): held meanwhile, gone once taken, staying its while again if not (its file written again for the next).
+/// The pointer's press asks only let go on it within the slop, never after a drag; the keys' press always asks.
+pub fn screen_shot_thumb(slot : view::View, sw : Double, sh : Double, label : String, png : Bytes, pad : Double, ask : () -> Unit, gone : () -> Unit, file_name~ : String = "") -> Unit {
   let (iw, ih) = match pixels::image_size(png) {
     Some(s) if s.0 > 0 && s.1 > 0 => s
     _ => {
@@ -459,7 +462,8 @@ pub fn screen_shot_thumb(slot : view::View, sw : Double, sh : Double, label : St
   .offset(view::Live::By(fn() { let e = land.shown(slot); (dx * (1.0 - e) + comma_tokens::space_md * leave.shown(slot), dy * (1.0 - e)) }))
   .scale(view::Live::By(fn() { from + (1.0 - from) * land.shown(slot) }), about=view::Pivot::At(0.0, 0.0))
   .points(view::Live::By(fn() { !leaving.get() }))
-  let b = plain_button(slot, fn() { label }, fn() { if !leaving.untracked() { (cancel.v)(); ask() } }, fn(b : view::View) {
+  let press = fn() { if !leaving.untracked() { (cancel.v)(); ask() } }
+  let b = plain_button(slot, fn() { label }, press, fn(b : view::View) {
     let _ = b.fill().clips(view::Live::Is(true))
     let _ = b.box(fn(img : view::View) -> Unit {
       let _ = img.fill().radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
@@ -473,4 +477,74 @@ pub fn screen_shot_thumb(slot : view::View, sw : Double, sh : Double, label : St
     }
     if on { (cancel.v)() } else { stay() }
   }, at_start=false)
+  match screen_shot_file_port.v {
+    Some(files) => {
+      let id = held_serial.v
+      (files.keep)(id, file_name, png)
+      // (its file let go of as it goes, unless a drop took it)
+      let taken = signals::ref_new(false)
+      let _ = slot.owns(fn() { if !taken.v { (files.done)(id, false) } })
+      // (the pointer's press under way: put down on it, dragged out)
+      let held = signals::ref_new(false)
+      let dragged = signals::ref_new(false)
+      let down_at : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+      let slop = ui::touch_slop()
+      let _ = b.on_drag(fn(d : view::Drag) {
+        let beyond = (d.wx - down_at.v.0).abs() > slop || (d.wy - down_at.v.1).abs() > slop
+        match d.kind {
+          view::DragIs::Down => {
+            held.v = true
+            dragged.v = false
+            down_at.v = (d.wx, d.wy)
+          }
+          view::DragIs::Moved if held.v && !dragged.v && !leaving.untracked() && beyond => {
+            dragged.v = true
+            (cancel.v)()
+            let ready = (files.ready)(id)
+            let out = match ready { Some(path) => ui::start_file_drag([path], icon_png=png); None => false }
+            if out {
+              taken.v = true
+              (files.done)(id, true)
+              gone()
+            } else {
+              // (refused: its file let go of and written again for the next drag)
+              if ready is Some(_) {
+                (files.done)(id, false)
+                (files.keep)(id, file_name, png)
+              }
+              stay()
+            }
+          }
+          // (the pointer's press: let go on it within the slop, never after a drag)
+          view::DragIs::Up => {
+            let asks = held.v && !dragged.v && !beyond && d.x >= 0.0 && d.y >= 0.0 && d.x <= d.w && d.y <= d.h
+            held.v = false
+            dragged.v = false
+            if asks { press() }
+          }
+          view::DragIs::Off => {
+            held.v = false
+            dragged.v = false
+          }
+          _ => ()
+        }
+      })
+    }
+    None => ()
+  }
 }
+
+///|
+/// Where the host keeps a screenshot as a file to be dragged out (comma_desktop screen_shot_drag.pion), each thumbnail's
+/// by its number: `keep` writes it (`name`, its PNG) away from the frame as it shows, `ready` is its absolute path once
+/// written (None while it is not: never waited on), `done` once it is dragged out and taken (true: kept a while for
+/// what took it to copy) or let go of (false: its thumbnail gone, its drag refused).
+pub struct ScreenShotFiles {
+  pub keep : (Int, String, Bytes) -> Unit
+  pub ready : (Int) -> Option[String]
+  pub done : (Int, Bool) -> Unit
+}
+
+///|
+/// The host's screenshot files: None where no host keeps them (the browser, the phone).
+pub let screen_shot_file_port : signals::Ref[Option[ScreenShotFiles]] = signals::ref_new(None)

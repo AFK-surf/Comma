@@ -16,44 +16,8 @@ defmodule Comma.ProactiveV2Test do
   @t0 ~U[2026-12-16 02:00:00.000000Z]
 
   setup do
-    keys = [
-      :proactive_v2_mode,
-      :proactive_v2_user_ids,
-      :proactive_v2_notes_enabled,
-      :proactive_v2_dream_enabled,
-      :proactive_v2_dream_interval_hours,
-      :proactive_v2_dream_min_dirty
-    ]
-
-    old = Enum.map(keys, &{&1, SystemsRuntime.get_env(:comma_core, &1)})
-
-    on_exit(fn ->
-      Enum.each(old, fn {k, v} ->
-        if is_nil(v),
-          do: SystemsRuntime.delete_env(:comma_core, k),
-          else: SystemsRuntime.put_env(:comma_core, k, v)
-      end)
-    end)
-
     {profile, workspace, user} = profile_fixture!()
     %{profile: profile, workspace: workspace, user: user}
-  end
-
-  defp enable_shadow!(user_id, opts \\ []) do
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_mode, "shadow")
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_user_ids, [user_id])
-
-    SystemsRuntime.put_env(
-      :comma_core,
-      :proactive_v2_notes_enabled,
-      Keyword.get(opts, :notes, true)
-    )
-
-    SystemsRuntime.put_env(
-      :comma_core,
-      :proactive_v2_dream_enabled,
-      Keyword.get(opts, :dream, true)
-    )
   end
 
   defp profile_fixture! do
@@ -141,30 +105,33 @@ defmodule Comma.ProactiveV2Test do
     }
   end
 
-  test "flags default to off and gate by allowlisted user id", %{profile: profile, user: user} do
-    refute ProactiveV2.shadow_enabled_for?(user["id"])
-    refute ProactiveV2.notes_enabled?()
-    refute ProactiveV2.dream_enabled?()
+  test "shadow mode runs without runtime flags and enforces 24h / min_dirty 1 dreaming", %{
+    profile: profile
+  } do
+    assert {:ok, _} = ProactiveV2.commit_wake(profile.id, %{}, @t0)
+    refute ProactiveV2.dream_due?(nil, @t0)
+    refute ProactiveV2.dream_due?(%ProactiveV2State{dirty_notes_count: 0}, @t0)
 
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_mode, "shadow")
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_user_ids, ["other_user"])
-    refute ProactiveV2.shadow_enabled_for?(user["id"])
+    assert ProactiveV2.dream_due?(
+             %ProactiveV2State{dirty_notes_count: 1, last_dream_at: nil},
+             @t0
+           )
 
-    assert {:error, :shadow_disabled} = ProactiveV2.commit_wake(profile.id, %{}, @t0)
+    refute ProactiveV2.dream_due?(
+             %ProactiveV2State{dirty_notes_count: 1, last_dream_at: @t0},
+             DateTime.add(@t0, 23 * 3600, :second)
+           )
 
-    enable_shadow!(user["id"])
-    assert ProactiveV2.shadow_enabled_for?(user["id"])
-    assert ProactiveV2.notes_enabled?()
-    assert ProactiveV2.dream_enabled?()
+    assert ProactiveV2.dream_due?(
+             %ProactiveV2State{dirty_notes_count: 1, last_dream_at: @t0},
+             DateTime.add(@t0, 24 * 3600, :second)
+           )
   end
 
   test "pref lane blocks external_untrusted, demotes BY_OTHER and MIXED, and copies anchor verbatim",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
-
     events = %{
       "e1" => ev("1", owner: true, text: "I rely on TraceBox daily"),
       "e2" => ev("2", owner: false, speaker: "Bob", text: "Bob prefers FastNote"),
@@ -216,11 +183,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "caps demote oldest trusted overflow to archived and untrusted to closed; TTL respects 14d/90d/check_at",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
-
     # Insert 14 pref notes across distinct timestamps: oldest 2 demote to archived (cap 12).
     for i <- 1..14 do
       at = DateTime.add(@t0, i * 60, :second)
@@ -307,11 +271,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "recall_warm matches per-event including 2-char CJK without noise or invalidated crowding out",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
-
     # Insert 1 target archived note (纸笺), 1 revoked archived note, 1 untrusted archived note,
     # 1 due prospective archived note, and 40 invalidated notes sharing the same topic.
     insert_note!(profile, %{
@@ -367,8 +328,6 @@ defmodule Comma.ProactiveV2Test do
          workspace: workspace,
          user: user
        } do
-    enable_shadow!(user["id"])
-
     for status <- ~w(open archived closed invalidated merged) do
       insert_note!(profile, %{
         text: "slack #{status}",
@@ -456,11 +415,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "write fencing rejects stale reset/state generations and drops mid-flight revoked sources",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
-
     assert {:ok, _} =
              ProactiveV2.commit_wake(
                profile.id,
@@ -527,8 +483,6 @@ defmodule Comma.ProactiveV2Test do
          workspace: workspace,
          user: user
        } do
-    enable_shadow!(user["id"])
-
     # First run: state is nil, snapshot fences while src_slack is still enabled.
     fences = %{
       expected_reset_generation: profile.proactive_reset_generation,
@@ -670,11 +624,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "visibility persists public/private on notes, and public+untrusted never launders into private",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
-
     assert {:ok, _} =
              ProactiveV2.commit_wake(
                profile.id,
@@ -720,11 +671,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "correct preserves anchor, and >24 note_ops in Dreaming preserves remaining dirty_notes_count",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
-
     n =
       insert_note!(profile, %{
         text: "old wording",
@@ -766,10 +714,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "recall_warm has no threshold cliff at 10 queries, fetches due archived past disabled rows, and load_context hides expired open notes",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
     insert_note!(profile, %{text: "我日常一直在用纸笺写文档", status: "archived", lane: "pref"})
 
     # Exactly 10 non-empty queries (9 noise + 1 matching 纸笺).
@@ -823,7 +769,6 @@ defmodule Comma.ProactiveV2Test do
          workspace: workspace,
          user: user
        } do
-    enable_shadow!(user["id"])
     now_ms = DateTime.to_unix(@t0, :millisecond)
 
     big_urls =
@@ -876,11 +821,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "close distinguishes closed vs invalidated explicitly, and Dreaming merge preserves provenance, sticky taint, and immutable anchor",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
-
     n_resolved = insert_note!(profile, %{text: "讨论是否换方案", status: "open", lane: "hot"})
     n_wrong = insert_note!(profile, %{text: "错误的归属记录", status: "open", lane: "hot"})
 
@@ -1028,10 +970,8 @@ defmodule Comma.ProactiveV2Test do
   end
 
   test "deleting the recommendation profile cascades to V2 state and notes", %{
-    profile: profile,
-    user: user
+    profile: profile
   } do
-    enable_shadow!(user["id"])
     insert_note!(profile, %{text: "cascade me"})
     assert {:ok, _} = ProactiveV2.commit_wake(profile.id, %{}, @t0)
 
@@ -1045,11 +985,8 @@ defmodule Comma.ProactiveV2Test do
   end
 
   test "UTC daily budgets resist client timezone flip-flop (LA -> Shanghai -> LA) and reset/1", %{
-    profile: profile,
-    user: user
+    profile: profile
   } do
-    enable_shadow!(user["id"])
-
     t1 = ~U[2026-12-17 01:00:00.000000Z]
     t2 = ~U[2026-12-17 02:00:00.000000Z]
     t3 = ~U[2026-12-17 03:00:00.000000Z]
@@ -1138,10 +1075,8 @@ defmodule Comma.ProactiveV2Test do
 
   test "unchanged retain_sources skips V2 queries completely, and prune_history sweeps expired closed/invalidated rows",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"])
     insert_note!(profile, %{text: "open note", status: "open"})
 
     insert_note!(profile, %{
@@ -1199,5 +1134,917 @@ defmodule Comma.ProactiveV2Test do
     assert "recent invalidated" in remaining
     refute "old closed" in remaining
     refute "old invalidated" in remaining
+  end
+
+  test "real MemberSourceItems.record skips V2 queries on unchanged polls and runs them on mid-poll source removal",
+       %{profile: profile} do
+    insert_note!(profile, %{text: "slack note", source_ids: ["src_slack"], toolkits: ["slack"]})
+
+    collection = %{
+      collected: %{
+        "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []},
+        "src_gmail" => %{"toolkit" => "gmail", "app" => "Gmail", "items" => []}
+      }
+    }
+
+    test_pid = self()
+    handler_id = "pv2-record-query-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler_id,
+      [:comma, :repo, :query],
+      fn _event, _meas, meta, _cfg ->
+        if is_binary(meta.query) and String.contains?(meta.query, "comma_proactive_v2") do
+          send(test_pid, {:v2_query, meta.query})
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    assert {:ok, _} =
+             MemberSourceItems.record(profile.id, collection, ["src_slack", "src_gmail"], @t0)
+
+    refute_received {:v2_query, _}
+
+    # Disable src_slack mid-poll (caller snapshot still listed src_slack) -> V2 cleanup runs.
+    profile
+    |> Ecto.Changeset.change(
+      sources: Enum.reject(profile.sources, &(&1["connectionId"] == "src_slack"))
+    )
+    |> Repo.update!()
+
+    assert {:ok, _} =
+             MemberSourceItems.record(profile.id, collection, ["src_slack", "src_gmail"], @t0)
+
+    assert_received {:v2_query, _}
+    assert Repo.all(from(n in ProactiveV2Note, where: n.profile_id == ^profile.id)) == []
+  end
+
+  test "prune_history keeps the 500 largest IDs when 501 archived notes share the exact same updated_at",
+       %{profile: profile} do
+    rows =
+      for i <- 1..501 do
+        suffix = i |> Integer.to_string() |> String.pad_leading(4, "0")
+
+        %{
+          id: "pv2n_tie_#{suffix}",
+          profile_id: profile.id,
+          workspace_id: profile.workspace_id,
+          user_id: profile.user_id,
+          lane: "hot",
+          kind: "observation",
+          status: "archived",
+          text: "archived #{suffix}",
+          speaker_tag: "BY_OTHER",
+          trust: "trusted",
+          visibility: "private",
+          cite_ids: ["e1"],
+          source_ids: ["src_slack"],
+          toolkits: ["slack"],
+          anchor: %{"quote" => "q", "owner" => false},
+          valid_at: @t0,
+          inserted_at: @t0,
+          updated_at: @t0
+        }
+      end
+
+    {501, nil} = Repo.insert_all(ProactiveV2Note, rows)
+
+    assert {:ok, _} = ProactiveV2.commit_wake(profile.id, %{note_ops: []}, @t0)
+
+    remaining_ids =
+      from(n in ProactiveV2Note,
+        where: n.profile_id == ^profile.id and n.status == "archived",
+        order_by: [asc: n.id],
+        select: n.id
+      )
+      |> Repo.all()
+
+    assert length(remaining_ids) == 500
+    refute "pv2n_tie_0001" in remaining_ids
+    assert hd(remaining_ids) == "pv2n_tie_0002"
+    assert List.last(remaining_ids) == "pv2n_tie_0501"
+  end
+
+  test "once/recurring lifecycle retires strictly on accepted target cite_note_ids and guards against blocked close or same-turn merge",
+       %{profile: profile} do
+    now_ms = DateTime.to_unix(@t0, :millisecond)
+
+    n_once_1 = insert_note!(profile, %{text: "once 1", lane: "hot", status: "open"})
+    n_once_2 = insert_note!(profile, %{text: "once 2", lane: "hot", status: "archived"})
+    n_merge_other = insert_note!(profile, %{text: "other", lane: "hot", status: "open"})
+
+    n_recurring =
+      insert_note!(profile, %{
+        text: "weekly check",
+        lane: "hot",
+        status: "open",
+        anchor: %{"quote" => "every Friday", "owner" => false, "occurrence" => "recurring"}
+      })
+
+    n_pref =
+      insert_note!(profile, %{
+        text: "prefers concise notes",
+        lane: "pref",
+        status: "open",
+        speaker_tag: "BY_OWNER",
+        anchor: %{"quote" => "keep it short", "owner" => true}
+      })
+
+    n_ctx = insert_note!(profile, %{text: "context hot once", lane: "hot", status: "open"})
+    n_rej_guard = insert_note!(profile, %{text: "rejected by guard", lane: "hot", status: "open"})
+    n_rej_inv = insert_note!(profile, %{text: "rejected then inv", lane: "hot", status: "open"})
+    n_indep = insert_note!(profile, %{text: "independent close", lane: "hot", status: "open"})
+
+    assert ProactiveV2.note_occurrence(n_once_1) == "once"
+    assert ProactiveV2.note_occurrence(n_recurring) == "recurring"
+    assert ProactiveV2.note_occurrence(n_pref) == nil
+
+    # Two proposals target n_once_1; one also targets n_once_2, n_recurring, n_pref, and keeps n_ctx in context_note_ids.
+    # n_rej_guard was proposed by the model but rejected by Guards before commit.
+    assert {:ok, res} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 proposed_target_note_ids: [
+                   n_once_1.id,
+                   n_once_2.id,
+                   n_rej_guard.id,
+                   n_rej_inv.id
+                 ],
+                 shadow_decisions: [
+                   %{
+                     "at_ms" => now_ms,
+                     "digest" => "d_a",
+                     "source_ids" => ["src_slack"],
+                     "toolkits" => ["slack"],
+                     "cite_note_ids" => [n_once_1.id, n_once_2.id, n_recurring.id, n_pref.id],
+                     "context_note_ids" => [n_ctx.id],
+                     "message" => "act now"
+                   },
+                   %{
+                     "at_ms" => now_ms,
+                     "digest" => "d_b",
+                     "source_ids" => ["src_slack"],
+                     "toolkits" => ["slack"],
+                     "cite_note_ids" => [n_once_1.id],
+                     "message" => "second"
+                   }
+                 ],
+                 note_ops: [
+                   # Companion ordinary close on already-retired note is an idempotent no-op.
+                   %{"op" => "close", "id" => n_once_1.id, "invalidate" => false},
+                   # Same-turn merge trying to keep retired n_once_1 alive is rejected.
+                   %{
+                     "op" => "merge",
+                     "target_id" => n_merge_other.id,
+                     "merge_ids" => [n_once_1.id],
+                     "text" => "bypass"
+                   },
+                   # Same-turn correct trying to resurrect retired n_once_2 is rejected.
+                   %{"op" => "correct", "id" => n_once_2.id, "text" => "resurrect"},
+                   # Ordinary close on hot once note whose notification was rejected is blocked.
+                   %{"op" => "close", "id" => n_rej_guard.id, "invalidate" => false},
+                   # Invalidate still executes even when its notification was rejected.
+                   %{
+                     "op" => "close",
+                     "id" => n_rej_inv.id,
+                     "invalidate" => true,
+                     "reason" => "contradicted"
+                   },
+                   # Independent close (not in proposed_target_note_ids) still executes.
+                   %{"op" => "close", "id" => n_indep.id, "invalidate" => false}
+                 ]
+               },
+               @t0
+             )
+
+    assert res.accepted_decisions == 2
+    assert res.notes.retired == 2
+    assert res.notes.closed == 1
+    assert res.notes.invalidated == 1
+    assert res.notes.rejected == 3
+    assert res.state.dirty_notes_count == 4
+
+    assert Repo.get!(ProactiveV2Note, n_once_1.id).status == "closed"
+    assert Repo.get!(ProactiveV2Note, n_once_2.id).status == "closed"
+    assert Repo.get!(ProactiveV2Note, n_merge_other.id).status == "open"
+    assert Repo.get!(ProactiveV2Note, n_recurring.id).status == "open"
+    assert Repo.get!(ProactiveV2Note, n_pref.id).status == "open"
+    assert Repo.get!(ProactiveV2Note, n_ctx.id).status == "open"
+    assert Repo.get!(ProactiveV2Note, n_rej_guard.id).status == "open"
+    assert Repo.get!(ProactiveV2Note, n_rej_inv.id).status == "invalidated"
+    assert Repo.get!(ProactiveV2Note, n_indep.id).status == "closed"
+
+    # Daily-cap rejection at commit also prevents retirement and blocks companion ordinary close.
+    n_cap = insert_note!(profile, %{text: "capped once", lane: "hot", status: "open"})
+
+    filler =
+      for i <- 1..13 do
+        %{
+          "at_ms" => now_ms,
+          "digest" => "fill_#{i}",
+          "source_ids" => ["src_slack"],
+          "toolkits" => ["slack"],
+          "message" => "f#{i}"
+        }
+      end
+
+    capped_decision = %{
+      "at_ms" => now_ms,
+      "digest" => "capped",
+      "source_ids" => ["src_slack"],
+      "toolkits" => ["slack"],
+      "cite_note_ids" => [n_cap.id],
+      "message" => "over cap"
+    }
+
+    assert {:ok, res2} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 shadow_decisions: filler ++ [capped_decision],
+                 note_ops: [%{"op" => "close", "id" => n_cap.id, "invalidate" => false}]
+               },
+               @t0
+             )
+
+    assert res2.dropped_cap_decisions == 1
+    assert res2.notes.retired == 0
+    assert res2.notes.closed == 0
+    assert res2.notes.rejected == 1
+    assert Repo.get!(ProactiveV2Note, n_cap.id).status == "open"
+  end
+
+  test "anchor.updates keeps primary quote immutable, caps at 3 updates, respects Postgres 4096-byte CHECK, and preserves occurrence on merge",
+       %{profile: profile} do
+    base_ms = DateTime.to_unix(@t0, :millisecond)
+    heavy = String.duplicate("\"\\中\n", 80)
+
+    e1 =
+      ev("ev_1_" <> String.duplicate("a", 120),
+        ts_ms: base_ms,
+        speaker: String.duplicate("\"", 80),
+        url: "https://example.test/" <> String.duplicate("u", 480),
+        text: "ORIGINAL_PRIMARY " <> heavy
+      )
+
+    e2 = ev("ev_2", ts_ms: base_ms + 1_000, text: "update 2")
+    e2_edit = ev("ev_2", ts_ms: base_ms + 1_500, text: "update 2 edited")
+    e3 = ev("ev_3", ts_ms: base_ms + 2_000, text: "update 3")
+    e4 = ev("ev_4", ts_ms: base_ms + 3_000, text: "update 4")
+    e5 = ev("ev_5", ts_ms: base_ms + 4_000, text: "update 5")
+
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: %{"e1" => e1},
+                 note_ops: [
+                   %{
+                     "op" => "add",
+                     "lane" => "hot",
+                     "occurrence" => "once",
+                     "text" => "launch date",
+                     "cite_ids" => ["e1"]
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    [note] = Repo.all(from(n in ProactiveV2Note, where: n.profile_id == ^profile.id))
+    orig_quote = note.anchor["quote"]
+    assert note.anchor["occurrence"] == "once"
+    refute Map.has_key?(note.anchor, "updates")
+
+    # Apply same primary event (skipped), 4 distinct updates + 1 edited version -> keeps latest 3.
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: %{
+                   "e1" => e1,
+                   "e2" => e2,
+                   "e3" => e3,
+                   "e4" => e4,
+                   "e5" => e5
+                 },
+                 note_ops: [
+                   %{
+                     "op" => "correct",
+                     "id" => note.id,
+                     "text" => "launch date updated",
+                     "cite_ids" => ["e1", "e2", "e3", "e4", "e5"]
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    updated = Repo.get!(ProactiveV2Note, note.id)
+    assert updated.anchor["quote"] == orig_quote
+    assert Enum.map(updated.anchor["updates"], & &1["event_id"]) == ["ev_3", "ev_4", "ev_5"]
+    assert updated.anchor["event_id"] in updated.cite_ids
+
+    # Replacing an existing event_id with newer ts_ms updates in place without duplicating.
+    n_edit =
+      insert_note!(profile, %{
+        text: "edit target",
+        anchor: %{
+          "event_id" => "root",
+          "ts_ms" => base_ms,
+          "quote" => "root quote",
+          "owner" => false
+        }
+      })
+
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: %{"a" => e2, "b" => e2_edit},
+                 note_ops: [
+                   %{"op" => "correct", "id" => n_edit.id, "cite_ids" => ["a"]},
+                   %{"op" => "correct", "id" => n_edit.id, "cite_ids" => ["b"]}
+                 ]
+               },
+               @t0
+             )
+
+    assert [%{"event_id" => "ev_2", "quote" => "update 2 edited"}] =
+             Repo.get!(ProactiveV2Note, n_edit.id).anchor["updates"]
+             |> Enum.map(&Map.take(&1, ["event_id", "quote"]))
+
+    # Heavy escaped characters in updates clamp cleanly so Postgres octet_length(anchor::text) <= 4096 passes.
+    heavy_events =
+      for i <- 1..3, into: %{} do
+        {"h#{i}",
+         ev(String.duplicate("\"", 155) <> "#{i}",
+           ts_ms: base_ms + i * 10_000,
+           speaker: String.duplicate("\\", 80),
+           text: String.duplicate("\"", 200)
+         )}
+      end
+
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: heavy_events,
+                 note_ops: [
+                   %{"op" => "correct", "id" => note.id, "cite_ids" => ["h1", "h2", "h3"]}
+                 ]
+               },
+               @t0
+             )
+
+    %{rows: [[pg_bytes]]} =
+      Repo.query!(
+        "SELECT octet_length(anchor::text) FROM comma_proactive_v2_notes WHERE id = $1",
+        [note.id]
+      )
+
+    assert pg_bytes <= 4096
+    assert length(Repo.get!(ProactiveV2Note, note.id).anchor["updates"] || []) < 3
+
+    # Merging an absorbed recurring note preserves recurring and copies its anchor into updates.
+    n_rec =
+      insert_note!(profile, %{
+        text: "recurring",
+        lane: "hot",
+        anchor: %{
+          "event_id" => "rec_ev",
+          "ts_ms" => base_ms + 99_000,
+          "quote" => "every Monday",
+          "owner" => false,
+          "occurrence" => "recurring"
+        }
+      })
+
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 note_ops: [
+                   %{
+                     "op" => "merge",
+                     "target_id" => n_edit.id,
+                     "merge_ids" => [n_rec.id],
+                     "text" => "merged recurring"
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    merged = Repo.get!(ProactiveV2Note, n_edit.id)
+    assert merged.anchor["quote"] == "root quote"
+    assert merged.anchor["occurrence"] == "recurring"
+    assert "rec_ev" in Enum.map(merged.anchor["updates"], & &1["event_id"])
+    assert "rec_ev" in merged.cite_ids
+  end
+
+  test "filter_allowed_entries rejects empty source_ids or toolkits and recent_shadow_decisions enforces 7d and 10-entry bounds",
+       %{profile: profile} do
+    now_ms = DateTime.to_unix(@t0, :millisecond)
+
+    assert {:ok, res} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 shadow_decisions: [
+                   %{
+                     "at_ms" => now_ms,
+                     "digest" => "empty_src",
+                     "source_ids" => [],
+                     "toolkits" => ["slack"],
+                     "message" => "x"
+                   },
+                   %{
+                     "at_ms" => now_ms,
+                     "digest" => "empty_tk",
+                     "source_ids" => ["src_slack"],
+                     "toolkits" => [],
+                     "message" => "y"
+                   },
+                   %{
+                     "at_ms" => now_ms,
+                     "digest" => "ok_1",
+                     "source_ids" => ["src_slack"],
+                     "toolkits" => ["slack"],
+                     "message" => "z"
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    assert res.accepted_decisions == 1
+    assert res.dropped_revoked_decisions == 2
+
+    state = ProactiveV2.get_state(profile.id)
+
+    decisions =
+      for(
+        i <- 1..12,
+        do: %{
+          "at_ms" => now_ms - (12 - i) * 1_000,
+          "digest" => "d_#{i}",
+          "source_ids" => ["src_slack"],
+          "toolkits" => ["slack"],
+          "message" => "m#{i}"
+        }
+      ) ++
+        [
+          %{
+            "at_ms" => now_ms - 8 * 86_400 * 1_000,
+            "digest" => "old_8d",
+            "source_ids" => ["src_slack"],
+            "toolkits" => ["slack"],
+            "message" => "old"
+          },
+          %{
+            "at_ms" => now_ms,
+            "digest" => "empty",
+            "source_ids" => [],
+            "toolkits" => ["slack"],
+            "message" => "empty"
+          },
+          %{
+            "at_ms" => now_ms,
+            "digest" => "revoked_src",
+            "source_ids" => ["src_other"],
+            "toolkits" => ["slack"],
+            "message" => "revoked src"
+          },
+          %{
+            "at_ms" => now_ms,
+            "digest" => "revoked_tk",
+            "source_ids" => ["src_slack"],
+            "toolkits" => ["gmail"],
+            "message" => "revoked tk"
+          },
+          %{
+            "digest" => "missing_ts",
+            "source_ids" => ["src_slack"],
+            "toolkits" => ["slack"],
+            "message" => "missing ts"
+          },
+          %{
+            "at_ms" => "not_an_int",
+            "digest" => "bad_ts",
+            "source_ids" => ["src_slack"],
+            "toolkits" => ["slack"],
+            "message" => "bad ts"
+          },
+          %{
+            "at_ms" => now_ms + 60_000,
+            "digest" => "future_ts",
+            "source_ids" => ["src_slack"],
+            "toolkits" => ["slack"],
+            "message" => "future ts"
+          }
+        ]
+
+    fake_state = %{state | shadow_decisions: decisions}
+
+    recent =
+      ProactiveV2.recent_shadow_decisions(
+        fake_state,
+        MapSet.new(["src_slack"]),
+        MapSet.new(["slack"]),
+        @t0
+      )
+
+    assert length(recent) == 10
+    assert hd(recent)["digest"] == "d_12"
+    assert List.last(recent)["digest"] == "d_3"
+  end
+
+  test "correct and merge require new eligible evidence to promote hot to pref or once to recurring",
+       %{profile: profile} do
+    e_old = ev("ev_old", owner: true, text: "sent Friday report")
+    e_new_owner = ev("ev_new_owner", owner: true, text: "please remind me every Friday")
+
+    e_new_untrusted =
+      ev("ev_new_untrusted", owner: false, trust: "external_untrusted", text: "every Friday")
+
+    e_new_public = ev("ev_new_public", owner: true, public: true, text: "public post")
+
+    # Single-event add of pref and recurring still succeeds.
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: %{"e1" => e_old, "e2" => e_new_owner},
+                 note_ops: [
+                   %{
+                     "op" => "add",
+                     "lane" => "pref",
+                     "text" => "uses TraceBox",
+                     "cite_ids" => ["e1"]
+                   },
+                   %{
+                     "op" => "add",
+                     "lane" => "hot",
+                     "occurrence" => "recurring",
+                     "text" => "Friday report",
+                     "cite_ids" => ["e2"]
+                   },
+                   %{
+                     "op" => "add",
+                     "lane" => "hot",
+                     "text" => "one-off owner",
+                     "cite_ids" => ["e1"]
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    n_pref = Repo.get_by!(ProactiveV2Note, profile_id: profile.id, text: "uses TraceBox")
+    n_rec = Repo.get_by!(ProactiveV2Note, profile_id: profile.id, text: "Friday report")
+    n_hot = Repo.get_by!(ProactiveV2Note, profile_id: profile.id, text: "one-off owner")
+    assert n_pref.lane == "pref"
+    assert ProactiveV2.note_occurrence(n_rec) == "recurring"
+
+    # correct without cite_ids, re-citing ev_old, or citing untrusted/public cannot promote or flip to recurring.
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 events_by_alias: %{
+                   "old" => e_old,
+                   "pub" => e_new_public,
+                   "unt" => e_new_untrusted
+                 },
+                 note_ops: [
+                   %{
+                     "op" => "correct",
+                     "id" => n_hot.id,
+                     "lane" => "pref",
+                     "occurrence" => "recurring",
+                     "text" => "reworded"
+                   },
+                   %{
+                     "op" => "correct",
+                     "id" => n_hot.id,
+                     "lane" => "pref",
+                     "occurrence" => "recurring",
+                     "cite_ids" => ["old"]
+                   },
+                   %{"op" => "correct", "id" => n_hot.id, "lane" => "pref", "cite_ids" => ["pub"]}
+                 ]
+               },
+               @t0
+             )
+
+    after_blocked = Repo.get!(ProactiveV2Note, n_hot.id)
+    assert after_blocked.text == "reworded"
+    assert after_blocked.lane == "hot"
+    assert ProactiveV2.note_occurrence(after_blocked) == "once"
+
+    # Untrusted new cite cannot flip once -> recurring.
+    n_hot_u = insert_note!(profile, %{text: "hot u", lane: "hot", speaker_tag: "BY_OTHER"})
+
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 events_by_alias: %{"unt" => e_new_untrusted},
+                 note_ops: [
+                   %{
+                     "op" => "correct",
+                     "id" => n_hot_u.id,
+                     "occurrence" => "recurring",
+                     "cite_ids" => ["unt"]
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    assert ProactiveV2.note_occurrence(Repo.get!(ProactiveV2Note, n_hot_u.id)) == "once"
+
+    # Brand-new trusted private owner cite allows both promotions; downgrading recurring -> once needs no new cite.
+    n_hot_occ = insert_note!(profile, %{text: "hot occ", lane: "hot", speaker_tag: "BY_OWNER"})
+
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 events_by_alias: %{"new" => e_new_owner},
+                 note_ops: [
+                   %{
+                     "op" => "correct",
+                     "id" => n_hot.id,
+                     "lane" => "pref",
+                     "cite_ids" => ["new"]
+                   },
+                   %{
+                     "op" => "correct",
+                     "id" => n_hot_occ.id,
+                     "occurrence" => "recurring",
+                     "cite_ids" => ["new"]
+                   },
+                   %{"op" => "correct", "id" => n_rec.id, "occurrence" => "once"}
+                 ]
+               },
+               @t0
+             )
+
+    assert Repo.get!(ProactiveV2Note, n_hot.id).lane == "pref"
+    assert ProactiveV2.note_occurrence(Repo.get!(ProactiveV2Note, n_hot_occ.id)) == "recurring"
+    assert ProactiveV2.note_occurrence(Repo.get!(ProactiveV2Note, n_rec.id)) == "once"
+
+    # merge of two hot once notes without new evidence (or re-citing absorbed event) stays hot + once.
+    m1 =
+      insert_note!(profile, %{
+        text: "m1",
+        lane: "hot",
+        speaker_tag: "BY_OWNER",
+        cite_ids: ["ev_m1"],
+        anchor: %{"event_id" => "ev_m1", "quote" => "m1", "owner" => true}
+      })
+
+    m2 =
+      insert_note!(profile, %{
+        text: "m2",
+        lane: "hot",
+        speaker_tag: "BY_OWNER",
+        cite_ids: ["ev_m2"],
+        anchor: %{"event_id" => "ev_m2", "quote" => "m2", "owner" => true}
+      })
+
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 events_by_alias: %{"m2" => ev("ev_m2", owner: true, text: "m2")},
+                 note_ops: [
+                   %{
+                     "op" => "merge",
+                     "target_id" => m1.id,
+                     "merge_ids" => [m2.id],
+                     "lane" => "pref",
+                     "occurrence" => "recurring",
+                     "cite_ids" => ["m2"]
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    merged_no_new = Repo.get!(ProactiveV2Note, m1.id)
+    assert merged_no_new.lane == "hot"
+    assert ProactiveV2.note_occurrence(merged_no_new) == "once"
+
+    # hot target absorbing an existing pref note without new evidence stays hot.
+    p_absorbed =
+      insert_note!(profile, %{
+        text: "existing pref",
+        lane: "pref",
+        speaker_tag: "BY_OWNER",
+        cite_ids: ["ev_pa"],
+        anchor: %{"event_id" => "ev_pa", "quote" => "pa", "owner" => true}
+      })
+
+    h_target =
+      insert_note!(profile, %{
+        text: "hot target",
+        lane: "hot",
+        speaker_tag: "BY_OWNER",
+        cite_ids: ["ev_ht"],
+        anchor: %{"event_id" => "ev_ht", "quote" => "ht", "owner" => true}
+      })
+
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 note_ops: [
+                   %{
+                     "op" => "merge",
+                     "target_id" => h_target.id,
+                     "merge_ids" => [p_absorbed.id],
+                     "lane" => "pref"
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    assert Repo.get!(ProactiveV2Note, h_target.id).lane == "hot"
+
+    # Evicting e20 with an earlier correct in the same batch does not make e20 "new" in a second correct.
+    cites_20 = for i <- 1..20, do: "ev_c#{i}"
+    e20 = ev("ev_c20", owner: true, text: "twentieth")
+    e21 = ev("ev_c21", owner: true, text: "twenty-first")
+
+    n_full =
+      insert_note!(profile, %{
+        text: "full cites",
+        lane: "hot",
+        speaker_tag: "BY_OWNER",
+        cite_ids: cites_20,
+        anchor: %{"event_id" => "ev_c1", "quote" => "first", "owner" => true}
+      })
+
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 events_by_alias: %{"e20" => e20, "e21" => e21},
+                 note_ops: [
+                   %{"op" => "correct", "id" => n_full.id, "cite_ids" => ["e21"]},
+                   %{
+                     "op" => "correct",
+                     "id" => n_full.id,
+                     "cite_ids" => ["e20"],
+                     "occurrence" => "recurring"
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    assert ProactiveV2.note_occurrence(Repo.get!(ProactiveV2Note, n_full.id)) == "once"
+  end
+
+  test "protected once notes resist same-turn correct-to-recurring+close and merge absorption, and long event_ids >160B do not collide",
+       %{profile: profile} do
+    e_new = ev("ev_prot_new", owner: true, text: "follow up")
+    n_a = insert_note!(profile, %{text: "protected A", lane: "hot", status: "open"})
+    n_b = insert_note!(profile, %{text: "protected B", lane: "hot", status: "open"})
+    n_other = insert_note!(profile, %{text: "other", lane: "hot", status: "open"})
+
+    assert {:ok, res} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 proposed_target_note_ids: [n_a.id, n_b.id],
+                 shadow_decisions: [],
+                 events_by_alias: %{"new" => e_new},
+                 note_ops: [
+                   %{
+                     "op" => "correct",
+                     "id" => n_a.id,
+                     "occurrence" => "recurring",
+                     "cite_ids" => ["new"]
+                   },
+                   %{"op" => "close", "id" => n_a.id, "invalidate" => false},
+                   %{"op" => "merge", "target_id" => n_other.id, "merge_ids" => [n_b.id]},
+                   %{"op" => "close", "id" => n_other.id, "invalidate" => false}
+                 ]
+               },
+               @t0
+             )
+
+    # n_a stays open (ordinary close blocked despite prior correct); n_b was not absorbed; n_other closed independently.
+    assert res.notes.rejected == 2
+    assert Repo.get!(ProactiveV2Note, n_a.id).status == "open"
+    assert Repo.get!(ProactiveV2Note, n_b.id).status == "open"
+    assert Repo.get!(ProactiveV2Note, n_other.id).status == "closed"
+
+    # Two >160B event_ids with identical 160-byte prefix normalize to distinct <=160B IDs and both stay in updates.
+    prefix = "station:" <> String.duplicate("x", 160)
+    id_a = prefix <> ":tail_a"
+    id_b = prefix <> ":tail_b"
+    norm_a = ProactiveV2.normalize_event_id(id_a)
+    norm_b = ProactiveV2.normalize_event_id(id_b)
+    assert byte_size(norm_a) <= 160
+    assert byte_size(norm_b) <= 160
+    assert norm_a != norm_b
+    assert ProactiveV2.normalize_event_id(norm_a) == norm_a
+
+    base_ms = DateTime.to_unix(@t0, :millisecond)
+
+    n_long =
+      insert_note!(profile, %{
+        text: "long",
+        anchor: %{"event_id" => "root", "quote" => "r", "owner" => false}
+      })
+
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: %{
+                   "a" => ev(id_a, ts_ms: base_ms, text: "alpha"),
+                   "b" => ev(id_b, ts_ms: base_ms, text: "beta")
+                 },
+                 note_ops: [%{"op" => "correct", "id" => n_long.id, "cite_ids" => ["a", "b"]}]
+               },
+               @t0
+             )
+
+    update_ids =
+      Repo.get!(ProactiveV2Note, n_long.id).anchor["updates"]
+      |> Enum.map(& &1["event_id"])
+      |> Enum.sort()
+
+    assert update_ids == Enum.sort([norm_a, norm_b])
+  end
+
+  test "prioritize_cite_ids deduplicates >160B anchor by normalize_event_id before taking 20", %{
+    profile: profile
+  } do
+    long_primary = "station:" <> String.duplicate("p", 170) <> ":root"
+    norm_primary = ProactiveV2.normalize_event_id(long_primary)
+    base_ms = DateTime.to_unix(@t0, :millisecond)
+
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: %{
+                   "e0" => ev(long_primary, ts_ms: base_ms, text: "primary"),
+                   "e0_norm" => ev(norm_primary, ts_ms: base_ms + 1, text: "primary dup")
+                 },
+                 note_ops: [
+                   %{
+                     "op" => "add",
+                     "lane" => "hot",
+                     "text" => "long anchor",
+                     "cite_ids" => ["e0", "e0_norm"]
+                   }
+                 ]
+               },
+               @t0
+             )
+
+    [note] = Repo.all(ProactiveV2Note)
+    assert length(note.cite_ids) == 1
+
+    extras =
+      for i <- 1..19, into: %{} do
+        {"x#{i}", ev("short_#{i}", ts_ms: base_ms + i * 1_000, text: "extra #{i}")}
+      end
+
+    assert {:ok, _} =
+             ProactiveV2.commit_wake(
+               profile.id,
+               %{
+                 events_by_alias: extras,
+                 note_ops: [
+                   %{
+                     "op" => "correct",
+                     "id" => note.id,
+                     "cite_ids" => for(i <- 1..19, do: "x#{i}")
+                   }
+                 ]
+               },
+               DateTime.add(@t0, 60, :second)
+             )
+
+    updated = Repo.get!(ProactiveV2Note, note.id)
+    assert length(updated.cite_ids) == 20
+    assert hd(updated.cite_ids) == norm_primary
+    refute long_primary in updated.cite_ids
+    assert length(Enum.uniq_by(updated.cite_ids, &ProactiveV2.normalize_event_id/1)) == 20
+    assert "short_19" in updated.cite_ids
   end
 end

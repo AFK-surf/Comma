@@ -2,19 +2,19 @@
 
 test "audit6872 request and invite identity survive browser deep link" {
   let b = start_app("home", Some(false), false)
-  debug_assert(apply_web_location(b, "/", "#/inbox/request/req-demo"), "URL accepted")
+  let _ = WebRouter::new(b, "/", "#/inbox/request/req-demo")
   debug_assert(b.model.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_request_id("req-demo")), "REQUEST_ID_LOST")
 }
 
 test "audit6872 invitation identity survives browser deep link" {
   let b = start_app("home", Some(false), false)
-  debug_assert(apply_web_location(b, "/", "#/inbox/invitation/invite-demo"), "URL accepted")
+  let _ = WebRouter::new(b, "/", "#/inbox/invitation/invite-demo")
   debug_assert(b.model.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_collab_id("invite-demo")), "INVITATION_ID_LOST")
 }
 
 test "audit6872 positive normal inbox detail link retains conversation" {
   let b = start_app("home", Some(false), false)
-  debug_assert(apply_web_location(b, "/", "#/inbox/ws_demo/g_demo/t-smoke"), "URL accepted")
+  let _ = WebRouter::new(b, "/", "#/inbox/ws_demo/g_demo/t-smoke")
   debug_assert(b.model.route.get() == comma_app_state::Route::InboxOpen("t-smoke"), "ordinary conversation retained")
 }
 
@@ -48,7 +48,7 @@ test "detailB reload preserves sent request detail" {
   let hash = format_web_hash(b).unwrap_or("")
   debug_assert(hash == "#/inbox/request/req-demo", "canonical sent link")
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  debug_assert(apply_web_location(b, "/", hash), "applied link")
+  let _ = WebRouter::new(b, "/", hash)
   let actual = b.model.route.get()
   debug_assert(actual == comma_app_state::Route::InboxOpen(id), "SENT_DETAIL_RELOADED_AS_INCOMING")
 }

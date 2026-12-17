@@ -43,6 +43,9 @@ export function localDriveState(state: SynchronicityState): LocalDriveState {
     deviceName: state.deviceName,
     domain: state.domain,
     localRoot: state.localRoot,
+    ...(state.localFreeBytes === undefined
+      ? {}
+      : { localFreeBytes: state.localFreeBytes }),
     pins: state.pins,
   };
 }

@@ -327,26 +327,27 @@ fn ls_global_shortcut(v : json::Json) -> Bool {
   }
 }
 
-// (`commaClientAppearancePreferencesSchema`, strict)
-fn ls_appearance(v : Option[json::Json]) -> Bool {
+// (`commaClientAppearancePreferencesSchema`, strict; `partial`: its patch, every field optional)
+fn ls_appearance(v : Option[json::Json], partial~ : Bool = false) -> Bool {
   let a = match v {
     Some(a) if ls_obj(a) => a
     _ => return false
   }
+  let required = !partial
   ls_strict(a, ["customChroma", "customHue", "customLightness", "customScheme", "fontFamily", "fontSize", "pointerCursors", "reducedMotion", "theme", "windowTranslucency", "windowTransparency"]) &&
-  ls_range(a.get("customChroma"), 0.0, 0.16, required=true) &&
-  ls_range(a.get("customHue"), 0.0, 360.0, required=true) &&
-  ls_range(a.get("customLightness"), 0.36, 0.64, required=true) &&
-  ls_enum(a.get("customScheme"), ["system", "light", "dark"], required=true) &&
+  ls_range(a.get("customChroma"), 0.0, 0.16, required~) &&
+  ls_range(a.get("customHue"), 0.0, 360.0, required~) &&
+  ls_range(a.get("customLightness"), 0.36, 0.64, required~) &&
+  ls_enum(a.get("customScheme"), ["system", "light", "dark"], required~) &&
   (match a.get("fontFamily") {
     None | Some(json::Json::Null) => true
     Some(json::Json::Str(s)) => ls_js_length(s) >= 1 && ls_js_length(s) <= 256
     _ => false
   }) &&
-  ls_enum(a.get("fontSize"), ["small", "default", "large"], required=true) &&
-  ls_bool(a.get("pointerCursors"), required=true) &&
-  ls_bool(a.get("reducedMotion"), required=true) &&
-  ls_enum(a.get("theme"), ["default", "light", "dark", "signal-light", "signal-dark", "custom"], required=true) &&
+  ls_enum(a.get("fontSize"), ["small", "default", "large"], required~) &&
+  ls_bool(a.get("pointerCursors"), required~) &&
+  ls_bool(a.get("reducedMotion"), required~) &&
+  ls_enum(a.get("theme"), ["default", "light", "dark", "signal-light", "signal-dark", "custom"], required~) &&
   ls_bool(a.get("windowTranslucency")) &&
   ls_range(a.get("windowTransparency"), 0.0, 100.0, int=true)
 }
@@ -367,6 +368,37 @@ fn ls_proactivity(v : Option[json::Json]) -> Bool {
   }
 }
 
+// (`commaClientAppShortcutOverridesSchema`: strict, each id a binding or null)
+fn ls_app_overrides(v : Option[json::Json]) -> Bool {
+  let o = match v {
+    Some(o) if ls_obj(o) && ls_strict(o, ls_app_shortcut_ids) => o
+    _ => return false
+  }
+  for k in ls_keys(o) {
+    match o.get(k) {
+      Some(json::Json::Null) | None => ()
+      Some(b) => if !ls_app_binding(b) { return false }
+    }
+  }
+  true
+}
+
+// (`globalShortcutBindingSchema`, absent or null too)
+fn ls_global_binding(v : Option[json::Json]) -> Bool {
+  match v {
+    None | Some(json::Json::Null) => true
+    Some(s) => ls_global_shortcut(s)
+  }
+}
+
+// (`quickChatShortcutSchema`, nullable: a double tap of one modifier or a global shortcut)
+fn ls_quick_chat(v : Option[json::Json]) -> Bool {
+  match v {
+    None | Some(json::Json::Null) => true
+    Some(s) => (ls_strict(s, ["tap"]) && ls_enum(s.get("tap"), ["alt", "control", "meta", "shift"], required=true)) || ls_global_shortcut(s)
+  }
+}
+
 // (`commaClientSettingsSchema`, strict, after `withoutRetiredCommaClientSettings`)
 fn ls_client_settings(c : json::Json) -> Bool {
   match c {
@@ -383,21 +415,8 @@ fn ls_client_settings(c : json::Json) -> Bool {
   if !ls_strict(c, allowed) {
     return false
   }
-  // (`commaClientAppShortcutOverridesSchema`: strict, each id a binding or null)
-  match c.get("appShortcutOverrides") {
-    Some(o) if ls_obj(o) => {
-      if !ls_strict(o, ls_app_shortcut_ids) {
-        return false
-      }
-      for k in ls_keys(o) {
-        match o.get(k) {
-          Some(json::Json::Null) => ()
-          Some(b) => if !ls_app_binding(b) { return false }
-          None => ()
-        }
-      }
-    }
-    _ => return false
+  if !ls_app_overrides(c.get("appShortcutOverrides")) {
+    return false
   }
   for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "routerProfileNoticeSeen", "usageAnalyticsEnabled"] {
     if !ls_bool(c.get(k)) {
@@ -409,20 +428,9 @@ fn ls_client_settings(c : json::Json) -> Bool {
   ls_enum(c.get("defaultHomeView"), ["home", "inbox", "people", "tasks", "drive", "apps", "plugins"]) &&
   ls_enum(c.get("computerMesh"), ["off", "on", "salix"]) &&
   ls_enum(c.get("meetingStartRecording"), ["reminder", "auto"]) &&
-  (match c.get("openCommaShortcut") {
-    None | Some(json::Json::Null) => true
-    Some(s) => ls_global_shortcut(s)
-  }) &&
-  (match c.get("pointToAskShortcut") {
-    None | Some(json::Json::Null) => true
-    Some(s) => ls_global_shortcut(s)
-  }) &&
-  (match c.get("quickChatShortcut") {
-    None | Some(json::Json::Null) => true
-    Some(s) =>
-      (ls_strict(s, ["tap"]) && ls_enum(s.get("tap"), ["alt", "control", "meta", "shift"], required=true)) ||
-      ls_global_shortcut(s)
-  }) &&
+  ls_global_binding(c.get("openCommaShortcut")) &&
+  ls_global_binding(c.get("pointToAskShortcut")) &&
+  ls_quick_chat(c.get("quickChatShortcut")) &&
   ls_strings(c.get("sidebarNavOrder")) &&
   ls_strings(c.get("onboardingCompletedUserIds")) &&
   ls_proactivity(c.get("proactivity"))
@@ -558,8 +566,7 @@ fn ls_accelerator(s : json::Json) -> String {
   parts.join("+")
 }
 
-// (an app shortcut as `appShortcuts` writes one: `-` unbound, `chord:<mods>:<code>`, `seq:<a> <b>`; None for one this
-// app cannot hold: a sequence of three keys)
+// (an app shortcut as `appShortcuts` writes one: `-` unbound, `chord:<mods>:<code>`, `seq:<a> <b>[ <c>]`)
 fn ls_app_binding_text(v : json::Json) -> Option[String] {
   match v {
     json::Json::Null => Some("-")
@@ -580,11 +587,16 @@ fn ls_app_binding_text(v : json::Json) -> Option[String] {
         }
         Some(json::Json::Str("sequence")) =>
           match v.get("codes") {
-            Some(json::Json::Array(cs)) if cs.length() == 2 =>
-              match (cs[0], cs[1]) {
-                (json::Json::Str(a), json::Json::Str(b)) => Some("seq:" + a + " " + b)
-                _ => None
+            Some(json::Json::Array(cs)) if cs.length() == 2 || cs.length() == 3 => {
+              let codes : Array[String] = []
+              for c in cs {
+                match c {
+                  json::Json::Str(x) => codes.push(x)
+                  _ => return None
+                }
               }
+              Some("seq:" + codes.join(" "))
+            }
             _ => None
           }
         _ => None
@@ -714,8 +726,9 @@ pub fn legacy_settings(text : String) -> LegacySettings {
       match c.get("quickChatShortcut") {
         Some(json::Json::Null) => prefs.push(("quickChatShortcut", ""))
         Some(s) =>
+          // (a double tap only as `{tap}` alone: a chord that carries `tap` too is a chord)
           match s.get("tap") {
-            Some(json::Json::Str(t)) => prefs.push(("quickChatShortcut", "tap:" + t))
+            Some(json::Json::Str(t)) if ls_keys(s).length() == 1 => prefs.push(("quickChatShortcut", "tap:" + t))
             _ => prefs.push(("quickChatShortcut", ls_accelerator(s)))
           }
         None => ()
@@ -829,4 +842,115 @@ pub fn legacy_settings_staged(s : LegacySettings) -> String {
     Ok(t) => t
     Err(_) => "{\"valid\":false,\"prefs\":[],\"locale\":null}"
   }
+}
+
+// --- What an agent may change (the Electron app's client-control/index.ts) -------------------------------------------
+
+///|
+/// `airDropNameSchema`'s output for `s`: trimmed; None where the schema refuses it.
+pub fn airdrop_name_checked(s : String) -> Option[String] {
+  ls_airdrop_name(s)
+}
+
+///|
+/// A global shortcut as the accelerator this app keeps it as (`Ctrl+Alt+Shift+Cmd+<key>`), "" for none.
+pub fn global_shortcut_accelerator(s : json::Json) -> String {
+  ls_accelerator(s)
+}
+
+///|
+/// An app shortcut's binding (or null) as `appShortcuts` keeps it; None for one that is not a binding.
+pub fn app_binding_kept(v : json::Json) -> Option[String] {
+  ls_app_binding_text(v)
+}
+
+// (a patch: an object of at least one key, none past `allowed`, every one of `bools` absent or a boolean)
+fn ls_patch(v : json::Json, allowed : Array[String], bools : Array[String]) -> Bool {
+  if !ls_obj(v) || ls_keys(v).length() == 0 || !ls_strict(v, allowed) {
+    return false
+  }
+  for k in bools {
+    if !ls_bool(v.get(k)) {
+      return false
+    }
+  }
+  true
+}
+
+// (absent, or at most `items` strings of at most `chars` UTF-16 units each)
+fn ls_short_strings(v : Option[json::Json], items : Int, chars : Int) -> Bool {
+  if !ls_strings(v, max_items=items) {
+    return false
+  }
+  match v {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(s) => if ls_js_length(s) > chars { return false }
+          _ => return false
+        }
+      }
+    }
+    _ => ()
+  }
+  true
+}
+
+///|
+/// Whether `v` is a patch of the global settings an agent may change (`globalSettingsPatchSchema`: strict, at least one
+/// key; `systemNotifications` stays the person's, it needs a grant only they give).
+pub fn global_settings_patch_ok(v : json::Json) -> Bool {
+  let bools = ["keepAwakeWhenLidClosed", "launchAtLogin", "notificationSound", "notifyRouterMessages", "quickChatEnabled", "showInAirDrop", "showInDock", "showInMenuBar", "showComputerUseInNotch", "showInNotch"]
+  let allowed = ["airDropName", "notchSideWidth"]
+  for k in bools {
+    allowed.push(k)
+  }
+  ls_patch(v, allowed, bools) &&
+  ls_range(v.get("notchSideWidth"), 32.0, 240.0, int=true) &&
+  (match v.get("airDropName") {
+    None | Some(json::Json::Null) => true
+    Some(json::Json::Str(s)) => ls_airdrop_name(s) is Some(_)
+    _ => false
+  })
+}
+
+///|
+/// Whether `v` is a patch of the client settings an agent may change (`clientSettingsPatchSchema`: strict, at least one
+/// key; what the person has already seen (`onboardingCompletedUserIds`, `routerProfileNoticeSeen`) and their analytics
+/// consent (`usageAnalyticsEnabled`) are not among them). `appearance` and `proactivity` name only what they change.
+pub fn client_settings_patch_ok(v : json::Json) -> Bool {
+  let bools = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"]
+  let allowed = ["appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "computerMesh", "meetingStartRecording", "openCommaShortcut", "pointToAskShortcut", "quickChatShortcut", "sidebarNavOrder", "proactivity"]
+  for k in bools {
+    allowed.push(k)
+  }
+  ls_patch(v, allowed, bools) &&
+  (v.get("appShortcutOverrides") is None || ls_app_overrides(v.get("appShortcutOverrides"))) &&
+  (v.get("appearance") is None || ls_appearance(v.get("appearance"), partial=true)) &&
+  ls_enum(v.get("localePreference"), ["system", "en", "zh-CN"]) &&
+  ls_enum(v.get("defaultHomeView"), ls_rail_ids) &&
+  ls_enum(v.get("computerMesh"), ["off", "on", "salix"]) &&
+  ls_enum(v.get("meetingStartRecording"), ["reminder", "auto"]) &&
+  ls_global_binding(v.get("openCommaShortcut")) &&
+  ls_global_binding(v.get("pointToAskShortcut")) &&
+  ls_quick_chat(v.get("quickChatShortcut")) &&
+  ls_strings(v.get("sidebarNavOrder")) &&
+  (match v.get("proactivity") {
+    None => true
+    Some(p) =>
+      ls_obj(p) &&
+      ls_strict(p, ["sensorEnabled", "fileLocalMatchEnabled", "fileCloudRankEnabled", "authorizedDocRoots", "blockedAppBundleIds", "blockedWindowPatterns"]) &&
+      ls_bool(p.get("sensorEnabled")) &&
+      ls_bool(p.get("fileLocalMatchEnabled")) &&
+      ls_bool(p.get("fileCloudRankEnabled")) &&
+      ls_short_strings(p.get("authorizedDocRoots"), 16, 1024) &&
+      ls_short_strings(p.get("blockedAppBundleIds"), 256, 255) &&
+      ls_short_strings(p.get("blockedWindowPatterns"), 128, 255)
+  })
+}
+
+///|
+/// A string's length as JavaScript counts it (UTF-16 code units), as zod's `min` and `max` read it.
+pub fn js_string_length(s : String) -> Int {
+  ls_js_length(s)
 }

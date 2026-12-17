@@ -106,7 +106,7 @@ test.describe("billing return", () => {
 
         // The catalog already lists the plan; the plan row and balance must change.
         await expect(mainWindow.getByText("No subscription")).toBeHidden();
-        await expect(mainWindow.getByText("80,000,000", { exact: true })).toBeVisible();
+        await expect(mainWindow.getByText("80,000", { exact: true })).toBeVisible();
         expect(
           await mainWindow.evaluate(
             () =>

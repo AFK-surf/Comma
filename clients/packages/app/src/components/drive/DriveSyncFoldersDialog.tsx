@@ -5,20 +5,20 @@ import { Folder1Icon } from "@comma/ui/components/icons";
 import { useState } from "react";
 import { formatDriveFileSize, type DriveSpace } from "./driveStore";
 
-/** Free space this Mac reports for the sync root; a fixed figure until the daemon reports one. */
-const localFreeBytes = 324 * 1024 ** 3;
-
 /**
  * Turning local sync on starts with choosing what to mirror: every space,
  * with what it would occupy, all checked by default so the common case is
  * one click. The header checkbox is the whole list's switch.
  */
 export function DriveSyncFoldersDialog({
+  localFreeBytes,
   onClose,
   onConfirm,
   sizeOf,
   spaces,
 }: {
+  /** Bytes free on the sync root's disk as the system read them; none read, only the estimate is said. */
+  localFreeBytes?: number | undefined;
   onClose: () => void;
   onConfirm: (spaceIds: ReadonlySet<string>) => void | Promise<void>;
   sizeOf: (spaceId: string) => number;
@@ -67,10 +67,16 @@ export function DriveSyncFoldersDialog({
           },
         },
       ]}
-      description={messages.drive_sync_pick_estimate({
-        free: formatDriveFileSize(localFreeBytes),
-        size: formatDriveFileSize(estimate),
-      })}
+      description={
+        localFreeBytes !== undefined && localFreeBytes >= 0
+          ? messages.drive_sync_pick_estimate({
+              free: formatDriveFileSize(localFreeBytes),
+              size: formatDriveFileSize(estimate),
+            })
+          : messages.drive_sync_pick_estimate_only({
+              size: formatDriveFileSize(estimate),
+            })
+      }
       isOpen
       onOpenChange={(open) => {
         if (!open && !pending) onClose();

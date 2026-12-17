@@ -3405,23 +3405,6 @@ pub struct RequestInvite {
   pub expires_at : Option[Double]
 }
 
-// The grants' list read for its open invites (a bare array, as `decode_request_grants` reads it).
-pub fn decode_request_invites(v : json::Json, path : String) -> Result[Array[RequestInvite], DecodeError] {
-  let rows = match v {
-    json::Json::Array(xs) => xs
-    _ => return Err(DecodeError::new(path, "expected array"))
-  }
-  let out : Array[RequestInvite] = []
-  for i, r in rows {
-    let p = path + "[" + i.to_string() + "]"
-    let _ = obj_of(r, p)?
-    if req_enum(r, "status", p, ["invited", "active", "revoked"])? == "invited" {
-      out.push(RequestInvite::{ id: req_str(r, "id", p)?, url: opt_str(r, "invite_url", p)?.unwrap_or(""), expires_at: nullish_num(r, "invite_expires_at", p)? })
-    }
-  }
-  Ok(out)
-}
-
 ///|
 /// An invite created (`taskRequests.createInvite`: POST …/task-request-grants `{mode: "review"}`), as the grant answered.
 pub fn create_invite_body() -> json::Json {

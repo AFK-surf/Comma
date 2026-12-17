@@ -445,6 +445,8 @@ export interface LocalDriveState {
   domain: string;
   /** The folder this install publishes its default space from. */
   localRoot: string;
+  /** Bytes free to this account on the disk holding `localRoot`, as the system reads them; absent where unread. */
+  localFreeBytes?: number | undefined;
   /** Paths kept on this device whatever retention says, as `<space>/<path>`. */
   pins: string[];
 }

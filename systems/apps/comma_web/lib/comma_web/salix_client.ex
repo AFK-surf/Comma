@@ -1754,10 +1754,20 @@ defmodule CommaWeb.SalixClient do
   def list_station_tasks(workspace) when is_map(workspace) do
     observe_salix(:salix_boundary, fn ->
       with {:ok, resolved} <- resolve_workspace_scope(workspace) do
-        owned = owned_computer_device_ids(resolved, workspace["viewer_user_id"])
-        {:ok, SalixWeb.StationTaskIndex.list(resolved["default_group_id"], owned)}
+        read_station_tasks(resolved, workspace["viewer_user_id"])
       end
     end)
+  end
+
+  # A database outage is a bounded `:salix_unavailable` (HTTP 503), not a crash.
+  defp read_station_tasks(resolved, viewer_user_id) do
+    owned = owned_computer_device_ids(resolved, viewer_user_id)
+    {:ok, SalixWeb.StationTaskIndex.list(resolved["default_group_id"], owned)}
+  rescue
+    _error in [DBConnection.ConnectionError, Postgrex.Error, Ecto.QueryError] ->
+      {:error, :salix_unavailable}
+  catch
+    :exit, _reason -> {:error, :salix_unavailable}
   end
 
   defp owned_computer_device_ids(workspace, viewer_user_id)
@@ -2212,43 +2222,89 @@ defmodule CommaWeb.SalixClient do
     if not has_station_run? do
       conversations
     else
-      stations_by_id = stillfail_stations_by_device(group_id)
+      case stillfail_stations_by_device(group_id) do
+        # The directory database already failed: a second directory query would
+        # only wait on the same pool again. The list keeps its unlabeled runs.
+        :directory_unavailable ->
+          conversations
 
-      Enum.map(conversations, fn
-        %{"runs_on" => %{"kind" => "station", "device_id" => device_id} = runs_on} = conversation
-        when is_binary(device_id) and device_id != "" ->
-          case Map.get(stations_by_id, device_id) do
-            %{} = station ->
-              annotated =
-                runs_on
-                |> Map.put("device_kind", "stillfail")
-                |> maybe_put("workspace", stillfail_workspace_label(station))
-
-              Map.put(conversation, "runs_on", annotated)
-
-            nil ->
-              if SalixStore.StillfailStations.stillfail_device?(group_id, device_id) do
-                Map.put(conversation, "runs_on", Map.put(runs_on, "device_kind", "stillfail"))
-              else
-                conversation
-              end
-          end
-
-        conversation ->
-          conversation
-      end)
+        {:ok, stations_by_id} ->
+          annotate_stillfail_runs_on(group_id, conversations, stations_by_id)
+      end
     end
   end
 
   defp annotate_stillfail_runs_on(_group_id, conversations), do: conversations
 
+  defp annotate_stillfail_runs_on(group_id, conversations, stations_by_id) do
+    offline_stillfail_ids =
+      offline_stillfail_device_ids(group_id, conversations, stations_by_id)
+
+    Enum.map(conversations, fn
+      %{"runs_on" => %{"kind" => "station", "device_id" => device_id} = runs_on} = conversation
+      when is_binary(device_id) and device_id != "" ->
+        case Map.get(stations_by_id, device_id) do
+          %{} = station ->
+            annotated =
+              runs_on
+              |> Map.put("device_kind", "stillfail")
+              |> maybe_put("workspace", stillfail_workspace_label(station))
+
+            Map.put(conversation, "runs_on", annotated)
+
+          nil ->
+            if MapSet.member?(offline_stillfail_ids, device_id) do
+              Map.put(conversation, "runs_on", Map.put(runs_on, "device_kind", "stillfail"))
+            else
+              conversation
+            end
+        end
+
+      conversation ->
+        conversation
+    end)
+  end
+
+  # Station runs on devices the live registry does not list (offline still.fail
+  # stations) are looked up in the Group directory with one query. A directory
+  # read failure only drops the label; the list read already succeeded.
+  defp offline_stillfail_device_ids(group_id, conversations, stations_by_id) do
+    missing =
+      conversations
+      |> Enum.flat_map(fn
+        %{"runs_on" => %{"kind" => "station", "device_id" => device_id}}
+        when is_binary(device_id) and device_id != "" ->
+          if Map.has_key?(stations_by_id, device_id), do: [], else: [device_id]
+
+        _ ->
+          []
+      end)
+      |> Enum.uniq()
+
+    case missing do
+      [] ->
+        MapSet.new()
+
+      ids ->
+        case SalixStore.StillfailStations.stillfail_device_ids(group_id, ids) do
+          {:ok, set} -> set
+          {:error, _reason} -> MapSet.new()
+        end
+    end
+  end
+
   defp stillfail_stations_by_device(group_id) do
     case SalixEnv.StillfailDevices.list(group_id) do
       {:ok, stations} when is_list(stations) ->
-        Map.new(stations, &{&1["id"], &1})
+        {:ok, Map.new(stations, &{&1["id"], &1})}
 
+      {:error, {:stillfail_directory_unavailable, _reason}} ->
+        :directory_unavailable
+
+      # A Device read failure (not the directory database) keeps the offline
+      # directory lookup below.
       _ ->
-        %{}
+        {:ok, %{}}
     end
   end
 

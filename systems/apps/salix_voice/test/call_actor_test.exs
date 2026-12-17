@@ -2612,6 +2612,7 @@ defmodule SalixVoice.CallActorTest do
     end
 
     test "a text-only call needs neither the voice model key nor voice-seconds admission" do
+      enable_router_persona()
       {:ok, _} = Settings.update(%{"clear_secrets" => ["openai_api_key"]})
 
       SystemsRuntime.put_env(
@@ -2629,7 +2630,9 @@ defmodule SalixVoice.CallActorTest do
 
       assert {:error, :not_configured} = admit(%{})
       assert {:ok, %{call_id: call_id}} = admit(%{text_only?: true})
-      assert SystemsRuntime.Proc.is_process(SalixVoice.whereis(call_id))
+      call = SalixVoice.whereis(call_id)
+      assert SystemsRuntime.Proc.is_process(call)
+      assert settle_until(fn -> :sys.get_state(call, :infinity).router_call? end)
       settle_refute_receive({:fake_model, _, {:started, _}}, 20)
     end
 

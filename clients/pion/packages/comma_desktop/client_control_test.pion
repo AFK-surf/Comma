@@ -1,0 +1,246 @@
+// The client control's modules (client_control.pion) on the Blender thread's loopback port, held to the Electron app's
+// client-control tests: the bearer before anything, the routes, an invocation's 64 KiB and an answer's 1 MiB, the
+// envelope, an invocation run by the render thread (here a thread answering in its place), a screenshot written and
+// the last 8 kept; the blender MCP beside them as before. Over real loopback sockets.
+
+import "comma_protocol"
+import "json"
+
+fn cc_rep(c : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+fn cc_http(w : World, port : Int, method : String, path : String, token : String, body : String, length~ : Int = -1) -> (Int, json::Json) {
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  let _ = tcp_write(w, fd, method + " " + path + " HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer " + token + "\r\ncontent-length: " + (if length >= 0 { length } else { body.length() }).to_string() + "\r\n\r\n" + body)
+  let mut raw = ""
+  while true {
+    let got = tcp_read(w, fd, 65536)
+    if got == "" {
+      break
+    }
+    raw = raw + got
+  }
+  tcp_close(w, fd)
+  let at = raw.index_of("\r\n\r\n")
+  (if raw.length() > 12 { raw.slice(9, 12).to_string().to_int().unwrap_or(0) } else { 0 }, if at < 0 { json::Json::null() } else { json::parse(raw.slice(at + 4, raw.length()).to_string()).unwrap_or(json::Json::null()) })
+}
+
+// (a request's raw answer: its status line)
+fn cc_status_line(w : World, port : Int, method : String, path : String, body : String) -> String {
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  let _ = tcp_write(w, fd, method + " " + path + " HTTP/1.1\r\nauthorization: Bearer tok\r\ncontent-length: " + body.length().to_string() + "\r\n\r\n" + body)
+  let mut raw = ""
+  while true {
+    let got = tcp_read(w, fd, 65536)
+    if got == "" { break }
+    raw = raw + got
+  }
+  tcp_close(w, fd)
+  let at = raw.index_of("\r\n")
+  if at < 0 { raw } else { raw.slice(0, at).to_string() }
+}
+
+// (a PNG's first bytes, a NUL among them, then `n` more)
+fn cc_png(n : Int) -> Bytes {
+  let head = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0xFF]
+  let b = Bytes::new(head.length() + n)
+  for i, v in head {
+    b[i] = v.to_byte()
+  }
+  for i in 0..<n {
+    b[head.length() + i] = (i % 256).to_byte()
+  }
+  b
+}
+
+fn cc_invoke(w : World, port : Int, api : String, input : String) -> (Int, json::Json) {
+  cc_http(w, port, "POST", "/v1/invoke", "tok", "{\"module\":\"in-app-browser\",\"api\":\"" + api + "\",\"input\":" + input + "}")
+}
+
+test "client control: modules and invocations beside the blender MCP; the bearer first, the routes, both limits" (w : World) {
+  let root = "/tmp/comma-cc-" + os_random_hex(6)
+  let _ = fs_mkdir_p(w, root)
+  let (cfd, cport) = match blender_control_listen(w) { Some(x) => x; None => (-1, 0) }
+  let asks : Channel[BlenderAsk] = Channel::new(0)
+  let calls : Channel[ClientControlCall] = Channel::new(8)
+  let png = cc_png(300)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let place = BlenderPlace::{ os: DesktopOs::Linux, home: root, appdata: "", program_files: [], xdg: "" }
+      blender_serve(w, BlenderServe::new(root, place, root, cfd, "tok", fn(_e : BlenderSaid) { () }, invoke=fn(c : ClientControlCall) { let _ = calls.send(c) }, artifacts=root + "/cc"), asks)
+    })
+    // (the render thread's part: each invocation said back, a screenshot's PNG handed over, one answer too big)
+    spawn(s, fn() -> Unit {
+      while true {
+        match calls.recv() {
+          Some(c) =>
+            if c.api == "capture-screenshot" {
+              let _ = asks.send(BlenderAsk::BlShot(c.id, cc_png(300).to_imm(), "{\"tabId\":\"3\"}"))
+            } else if c.input.contains("huge") {
+              let _ = asks.send(BlenderAsk::BlAnswered(c.id, 200, "\"" + cc_rep("x", 1048577) + "\""))
+            } else {
+              let _ = asks.send(BlenderAsk::BlAnswered(c.id, 200, comma_protocol::encode(json::Json::obj([("api", json::Json::str(c.api)), ("input", json::parse(c.input).unwrap_or(json::Json::null()))]))))
+            }
+          None => break
+        }
+      }
+    })
+    debug_assert(cc_http(w, cport, "GET", "/v1/modules", "nope", "").0 == 401 && cc_http(w, cport, "POST", "/v1/invoke", "nope", "", length=9000000).0 == 401, "a wrong bearer refused before anything")
+    let (st, mods) = cc_http(w, cport, "GET", "/v1/modules", "tok", "")
+    let ids : Array[String] = []
+    for m in mods.get_array("modules").unwrap_or([]) { ids.push(m.get_str("id").unwrap_or("")) }
+    debug_assert(st == 200 && ids.join(",") == "airdrop,devices,global-settings,client-settings,app,in-app-browser", "the modules, in the Electron app's order: " + comma_protocol::encode(mods))
+    let (st2, m) = cc_http(w, cport, "GET", "/v1/modules/in-app-browser", "tok", "")
+    let apis = m.get_array("apis").unwrap_or([])
+    debug_assert(st2 == 200 && apis.length() == 14 && apis[0].get("inputSchema").unwrap_or(json::Json::null()).get_str("type") == Some("object"), "its APIs and their schemas")
+    let (st3, unknown) = cc_http(w, cport, "GET", "/v1/modules/photoshop", "tok", "")
+    debug_assert(st3 == 404 && unknown.get_str("error") == Some("Unknown module: photoshop"), "a module not served")
+    debug_assert(cc_http(w, cport, "POST", "/v1/invoke", "tok", "", length=65537).0 == 413 && cc_http(w, cport, "DELETE", "/v1/invoke", "tok", "").0 == 404, "an invocation past 64 KiB; a method not served")
+    debug_assert(cc_http(w, cport, "POST", "/v1/invoke", "tok", "{nope").0 == 400 && cc_http(w, cport, "POST", "/v1/invoke", "tok", "{\"module\":\"in-app-browser\",\"api\":\"snapshot\",\"input\":{},\"x\":1}").0 == 400, "not JSON; not the envelope")
+    debug_assert(cc_http(w, cport, "POST", "/v1/invoke", "tok", "{\"module\":\"nope\",\"api\":\"snapshot\",\"input\":{}}").0 == 404 && cc_invoke(w, cport, "send-cdp-command", "{}").0 == 404, "a module or API not served")
+    let (st4, echo) = cc_invoke(w, cport, "list-targets", "{}")
+    debug_assert(st4 == 200 && echo.get_str("api") == Some("list-targets"), "run by the render thread: " + comma_protocol::encode(echo))
+    let (st5, big) = cc_invoke(w, cport, "snapshot", "{\"tabId\":\"huge\"}")
+    debug_assert(st5 == 413 && big.get_str("error") == Some("Response exceeds limit."), "an answer past 1 MiB")
+    debug_assert(cc_status_line(w, cport, "POST", "/v1/invoke", "{\"module\":\"in-app-browser\",\"api\":\"snapshot\",\"input\":{\"tabId\":\"huge\"}}") == "HTTP/1.1 413 Payload Too Large", "its status line")
+    debug_assert(cc_http(w, cport, "GET", "/v1/modules?x=1", "tok", "").0 == 200 && cc_http(w, cport, "GET", "/v1/modules/in%2Dapp%2Dbrowser?y", "tok", "").0 == 200, "a query not routed; an id percent-decoded")
+    debug_assert(cc_http(w, cport, "POST", "/v1/invoke", "tok", "{\"module\":\"in-app-browser\",\"api\":\"list-targets\"}").0 == 400, "an envelope without its input")
+    let paths : Array[String] = []
+    for _i in 0..<9 {
+      let (sst, shot) = cc_invoke(w, cport, "capture-screenshot", "{\"tabId\":\"3\"}")
+      debug_assert(sst == 200 && shot.get_str("mimeType") == Some("image/png") && shot.get_i64("size") == Some(png.length().to_int64()) && shot.get("target").unwrap_or(json::Json::null()).get_str("tabId") == Some("3"), "a screenshot written")
+      paths.push(shot.get_str("path").unwrap_or(""))
+    }
+    debug_assert(!fs_exists(w, paths[0]) && fs_read_bytes(w, paths[8]).unwrap_or(Bytes::new(0)) == png && paths[7] != paths[8], "the last 8 kept, each its own file, byte for byte")
+    // (the blender MCP as before)
+    debug_assert(cc_http(w, cport, "POST", "/v1/mcp/blender", "tok", "{not json").0 == 400 && cc_http(w, cport, "POST", "/v1/mcp/other", "tok", "{}").0 == 404 && cc_http(w, cport, "POST", "/v1/mcp/blender", "tok", "", length=9000000).0 == 413, "blender's route untouched")
+    calls.close()
+    let _ = asks.send(BlenderAsk::BlStop)
+  })
+  let failed : Array[String] = []
+  let _ = remove_tree(w, root, failed)
+}
+
+test "client control: served without Blender (Linux, no bridge script): modules and invocations answered, its MCP none, its bridge never resumed" (w : World) {
+  let root = "/tmp/comma-cc-" + os_random_hex(6)
+  let _ = fs_mkdir_p(w, root)
+  // (Blender was turned on in an earlier run: still never listened for here)
+  let _ = fs_write(w, root + "/switch.json", "{\"enabled\":true}")
+  let (cfd, cport) = match blender_control_listen(w) { Some(x) => x; None => (-1, 0) }
+  let asks : Channel[BlenderAsk] = Channel::new(0)
+  let calls : Channel[ClientControlCall] = Channel::new(8)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let place = BlenderPlace::{ os: DesktopOs::Linux, home: root, appdata: "", program_files: [], xdg: "" }
+      blender_serve(w, BlenderServe::new(root, place, root, cfd, "tok", fn(_e : BlenderSaid) { () }, invoke=fn(c : ClientControlCall) { let _ = calls.send(c) }, artifacts=root + "/cc", blender_enabled=false), asks)
+    })
+    spawn(s, fn() -> Unit {
+      while true {
+        match calls.recv() {
+          Some(c) => { let _ = asks.send(BlenderAsk::BlAnswered(c.id, 200, "{\"api\":\"" + c.api + "\"}")) }
+          None => break
+        }
+      }
+    })
+    let (st, mods) = cc_http(w, cport, "GET", "/v1/modules", "tok", "")
+    debug_assert(st == 200 && mods.get_array("modules").unwrap_or([]).length() == 6, "the modules served")
+    let (st2, m) = cc_http(w, cport, "GET", "/v1/modules/in-app-browser", "tok", "")
+    debug_assert(st2 == 200 && m.get_array("apis").unwrap_or([]).length() == 14, "the browser's APIs")
+    let (st3, echo) = cc_invoke(w, cport, "click", "{\"tabId\":\"1\",\"ref\":\"e1\"}")
+    debug_assert(st3 == 200 && echo.get_str("api") == Some("click"), "an invocation run: " + comma_protocol::encode(echo))
+    let (st4, mcp) = cc_http(w, cport, "POST", "/v1/mcp/blender", "tok", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+    debug_assert(st4 == 404 && mcp.get_str("error") == Some("Unknown MCP server."), "no blender MCP: " + comma_protocol::encode(mcp))
+    debug_assert(cc_http(w, cport, "GET", "/v1/modules", "nope", "").0 == 401, "the bearer still first")
+    debug_assert(!fs_exists(w, root + "/bridge.json"), "the bridge never resumed")
+    calls.close()
+    let _ = asks.send(BlenderAsk::BlStop)
+  })
+  let failed : Array[String] = []
+  let _ = remove_tree(w, root, failed)
+}
+
+// (what `written` was told within 5 s: -1 none)
+fn cc_told(written : Channel[(Int, Bool)]) -> (Int, Bool) {
+  for _i in 0..<500 {
+    match written.try_recv() { Ok(Some(x)) => return x; _ => ls_sleep_ms(10) }
+  }
+  (-1, false)
+}
+
+// (the keys of module `id`'s API `api`'s input schema, sorted)
+fn cc_schema_keys(w : World, port : Int, id : String, api : String) -> String {
+  let (_, m) = cc_http(w, port, "GET", "/v1/modules/" + id, "tok", "")
+  for a in m.get_array("apis").unwrap_or([]) {
+    if a.get_str("id") == Some(api) {
+      match a.get("inputSchema").unwrap_or(json::Json::null()).get("properties") {
+        Some(json::Json::Object(o)) => {
+          let ks : Array[String] = []
+          for k in o.keys() { ks.push(k) }
+          ks.sort()
+          return ks.join(",")
+        }
+        _ => ()
+      }
+    }
+  }
+  "-"
+}
+
+test "client control: the settings, app and devices modules declared and routed; an answer waited on told once it went out" (w : World) {
+  let root = "/tmp/comma-cc-" + os_random_hex(6)
+  let _ = fs_mkdir_p(w, root)
+  let (cfd, cport) = match blender_control_listen(w) { Some(x) => x; None => (-1, 0) }
+  let asks : Channel[BlenderAsk] = Channel::new(0)
+  let calls : Channel[ClientControlCall] = Channel::new(8)
+  let written : Channel[(Int, Bool)] = Channel::new(64)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let place = BlenderPlace::{ os: DesktopOs::Linux, home: root, appdata: "", program_files: [], xdg: "" }
+      blender_serve(w, BlenderServe::new(root, place, root, cfd, "tok", fn(_e : BlenderSaid) { () }, invoke=fn(c : ClientControlCall) { let _ = calls.send(c) }, written=fn(id : Int, ok : Bool) { let _ = written.send((id, ok)) }, artifacts=root + "/cc", blender_enabled=false), asks)
+    })
+    // (the render thread's part: a restart answered with its going out waited on, the rest echoed)
+    spawn(s, fn() -> Unit {
+      while true {
+        match calls.recv() {
+          Some(c) => {
+            let body = comma_protocol::encode(json::Json::obj([("module", json::Json::str(c.module_id)), ("api", json::Json::str(c.api)), ("id", json::Json::int(c.id.to_int64()))]))
+            let _ = asks.send(if c.api == "restart" { BlenderAsk::BlAnsweredThen(c.id, 200, body) } else { BlenderAsk::BlAnswered(c.id, 200, body) })
+          }
+          None => break
+        }
+      }
+    })
+    debug_assert(cc_schema_keys(w, cport, "global-settings", "update") == "airDropName,keepAwakeWhenLidClosed,launchAtLogin,notchSideWidth,notificationSound,notifyRouterMessages,quickChatEnabled,showComputerUseInNotch,showInAirDrop,showInDock,showInMenuBar,showInNotch", "global-settings update's keys: " + cc_schema_keys(w, cport, "global-settings", "update"))
+    let client = cc_schema_keys(w, cport, "client-settings", "update")
+    debug_assert(client.contains("appearance") && client.contains("appShortcutOverrides") && client.contains("localePreference") && client.contains("openCommaShortcut") && !client.contains("onboardingCompletedUserIds") && !client.contains("routerProfileNoticeSeen") && !client.contains("usageAnalyticsEnabled"), "client-settings update's keys: " + client)
+    debug_assert(cc_schema_keys(w, cport, "devices", "set-access") == "allow_operations,workspaceId" && cc_schema_keys(w, cport, "app", "restart") == "" && cc_schema_keys(w, cport, "global-settings", "get") == "", "devices and app")
+    let (_, app) = cc_http(w, cport, "GET", "/v1/modules/app", "tok", "")
+    debug_assert(app.get_array("apis").unwrap_or([])[0].get_str("usage") == Some("comma call app restart"), "restart's usage")
+    let call = fn(m : String, api : String) { cc_http(w, cport, "POST", "/v1/invoke", "tok", "{\"module\":\"" + m + "\",\"api\":\"" + api + "\",\"input\":{}}") }
+    for x in [("global-settings", "get"), ("client-settings", "update"), ("devices", "set-access")] {
+      let (st, v) = call(x.0, x.1)
+      debug_assert(st == 200 && v.get_str("module") == Some(x.0) && v.get_str("api") == Some(x.1), "routed with its module: " + comma_protocol::encode(v))
+    }
+    debug_assert(call("app", "update").0 == 404 && call("devices", "get").0 == 404 && call("global-settings", "restart").0 == 404 && call("airdrop", "restart").0 == 404 && call("photoshop", "status").0 == 404, "an API another module's, or a module not served")
+    let (st, v) = call("app", "restart")
+    // (told after the answer was read here whole: its socket closed once written)
+    let (id, ok) = cc_told(written)
+    debug_assert(st == 200 && v.get_i64("id") == Some(id.to_int64()) && ok, "the restart's answer, then all of it written told: \{id}")
+    let (st2, _) = call("global-settings", "get")
+    ls_sleep_ms(100)
+    debug_assert(st2 == 200 && !(written.try_recv() is Ok(Some(_))), "a plain answer's going out not told")
+    // (one whose call is no one's now: told at once, not written)
+    let _ = asks.send(BlenderAsk::BlAnsweredThen(987654, 200, "{}"))
+    let (gone, gone_ok) = cc_told(written)
+    debug_assert(gone == 987654 && !gone_ok, "a call no one waits on: told, not written")
+    calls.close()
+    let _ = asks.send(BlenderAsk::BlStop)
+  })
+  let failed : Array[String] = []
+  let _ = remove_tree(w, root, failed)
+}

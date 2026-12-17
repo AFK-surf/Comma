@@ -195,16 +195,6 @@ pub fn sent_has_result_row(r : SentRequestRow) -> Bool {
   r.status == "declined" || sent_sender_status(r) == "replied"
 }
 
-pub fn sent_has_result(status : String, task_status : String) -> Bool {
-  if status == "declined" {
-    return true
-  }
-  if status == "accepted" && task_status != "" {
-    return task_status != "in_progress" && task_status != "running" && task_status != "queued" && task_status != "archived"
-  }
-  false
-}
-
 ///|
 /// Pure diffing for the in-app toasts of sent requests' results and people joined (`useRequestArrivalToasts`,
 /// TaskRequestInbox.tsx:237-541; requests that arrived are `request_arrivals`'). First read of any list (`was.* ==

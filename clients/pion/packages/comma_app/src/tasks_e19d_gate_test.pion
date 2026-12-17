@@ -76,6 +76,7 @@ test "P2-067: Always-On banner formats expiry in local timezone for both en and 
       remaining_credits: None,
       busy: false,
       renew_seq: 0,
+      sandbox_kind: "",
     })),
   )))
   t.run_for(120.0)
@@ -122,6 +123,7 @@ test "P2-251: Always-On renew dialog shows 0/0 seats, credit warnings, pins targ
     remaining_credits: Some(10000000L),
     busy: false,
     renew_seq: 0,
+    sandbox_kind: "",
   }
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
     comma_app_state::MoreFeed::KeepaliveRead(Some(initial_ka)),

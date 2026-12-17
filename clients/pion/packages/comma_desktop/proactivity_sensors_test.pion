@@ -1,4 +1,4 @@
-// Unit tests for Wave 3B: File intent watchers, probes, Spotlight prewarm,
+// Unit tests for Wave 3B: File intent watchers, probes,
 // CompanionHistory + authorized local docs, `#7498` desktop_note, and `#7496`/`#7512`
 // AdmissionEpochGate + Vision OCR coordinator.
 
@@ -54,7 +54,7 @@ test "sensors: screenshot naming (#7512) and Downloads inode + AdmissionStamp co
   }
 }
 
-test "sensors: thumbnail cloud placeholder guard, mdfind parsing and prewarm ordering" {
+test "sensors: thumbnail cloud placeholder guard and chunked UTF-8 output" {
   // Cloud placeholder rejected (blocks == 0 && size > 0)
   debug_assert(thumbnail_source_bytes(4096L, 0L) is None, "cloud placeholder rejected")
   debug_assert(thumbnail_source_bytes(THUMBNAIL_MAX_SOURCE_BYTES + 1L, 100L) is None, ">20MiB rejected")
@@ -66,28 +66,6 @@ test "sensors: thumbnail cloud placeholder guard, mdfind parsing and prewarm ord
   debug_assert(!gate.try_acquire(), "slot 3 blocked at THUMBNAIL_MAX_CONCURRENT=2")
   gate.release()
   debug_assert(gate.try_acquire(), "slot available after release")
-
-  // mdfind line parsing
-  let attrs = ["kMDItemLastUsedDate", "kMDItemFSContentChangeDate"]
-  let line1 = "/Users/lin/Documents/Q4 Plan.pdf   kMDItemLastUsedDate = 2026-12-13 10:00:00 +0000   kMDItemFSContentChangeDate = 2026-12-12 08:30:00 +0000"
-  match parse_mdfind_line(line1, attrs) {
-    Some(f) => {
-      debug_assert(f.path == "/Users/lin/Documents/Q4 Plan.pdf", "path with spaces parsed")
-      debug_assert(f.opened_at_ms == Some(1797156000000L), "kMDItemLastUsedDate parsed to Unix ms")
-      debug_assert(f.modified_at_ms is Some(_), "kMDItemFSContentChangeDate parsed")
-    }
-    None => debug_assert(false, "mdfind line must parse")
-  }
-  debug_assert(parse_mdfind_line("relative/foo.pdf", attrs) is None, "non-absolute path rejected")
-
-  // prewarm_collect_lines filters rejected dirs and sorts oldest-first
-  let line_old = "/Users/lin/Documents/old.pdf   kMDItemLastUsedDate = 2026-12-10 10:00:00 +0000"
-  let line_new = "/Users/lin/Documents/new.pdf   kMDItemLastUsedDate = 2026-12-13 10:00:00 +0000"
-  let line_tmp = "/tmp/ignore.pdf   kMDItemLastUsedDate = 2026-12-13 10:00:00 +0000"
-  let collected = prewarm_collect_lines("/Users/lin", [], [(attrs, [line_new, line_tmp, line_old, line_new])])
-  debug_assert(collected.length() == 2, "deduped and /tmp filtered")
-  debug_assert(collected[0].path == "/Users/lin/Documents/old.pdf", "oldest first")
-  debug_assert(collected[1].path == "/Users/lin/Documents/new.pdf", "newest last")
 
   // Cross-chunk multi-byte UTF-8 concatenation (P1 #1 regression)
   let raw_cjk = "/Users/lin/文档/季度预算表.pdf"

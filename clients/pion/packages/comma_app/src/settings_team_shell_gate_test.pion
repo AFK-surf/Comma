@@ -223,6 +223,7 @@ test "Team Usage: localized period dates, progress meter, over-cap amount, billi
     role: "owner",
     can_manage: true,
     loaded: true,
+    billing_tier: "managed",
     pool_balance: Some(0L),
     pool_expiring: Some(0L),
     pool_prepaid: Some(0L),
@@ -241,6 +242,48 @@ test "Team Usage: localized period dates, progress meter, over-cap amount, billi
   debug_assert(st_has_word(t, msg("team_settings_alert_pool_admin")), "pool exhaustion alert shown (P2-263)")
   debug_assert(st_has_word(t, msg("team_settings_my_over")), "over-cap row shown (P2-369)")
   t.dispose()
+}
+
+test "Team Usage of a self-serve org: Change seats opens Members for whom may manage seats; no CFT billing link otherwise" {
+  set_locale(comma_i18n::Locale::En)
+  let feed = comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team-1",
+    name: "Acme Labs",
+    slug: "acme-labs",
+    role: "owner",
+    can_manage: true,
+    loaded: true,
+    billing_tier: "self_serve",
+    seats_manage: true,
+    pool_balance: Some(380000000L),
+  }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamUsage)
+  st_team_feed(m, feed)
+  st_team_admin(m, st_base_admin(role="owner"))
+  t.run_for(300.0)
+  debug_assert(!st_has_word(t, msg("team_settings_open_billing_console")), "no CFT billing link for a self-serve org")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_seats_change"))
+  t.run_for(300.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::TeamMembers), "Change seats opens Members")
+  t.dispose()
+
+  let (m2, t2, _fx2) = opened(comma_app_state::SettingsTab::TeamUsage)
+  st_team_feed(m2, comma_app_state::TeamFeed::{ ..feed, role: "admin", seats_manage: false })
+  st_team_admin(m2, st_base_admin(role="admin"))
+  t2.run_for(300.0)
+  debug_assert(st_has_word(t2, "$380"), "the balance still shown")
+  debug_assert(!st_has_word(t2, msg("team_settings_open_billing_console")) && !st_has_word(t2, msg("team_settings_seats_change")), "neither link for whom may not manage seats")
+  t2.dispose()
+
+  // (a tier not known: the balance, and neither link, even with a console address)
+  let (m3, t3, _fx3) = opened(comma_app_state::SettingsTab::TeamUsage)
+  st_team_feed(m3, comma_app_state::TeamFeed::{ ..feed, billing_tier: "", seats_manage: true })
+  st_team_admin(m3, st_base_admin(role="owner"))
+  t3.run_for(300.0)
+  debug_assert(st_has_word(t3, "$380"), "the balance shown for an unknown tier")
+  debug_assert(!st_has_word(t3, msg("team_settings_open_billing_console")) && !st_has_word(t3, msg("team_settings_seats_change")), "neither link for an unknown tier")
+  t3.dispose()
 }
 
 test "Settings shell fades 48/96 (P2-066) and default theme is Light (P2-347)" {

@@ -25,6 +25,9 @@ defmodule SalixWeb.VoiceHTTPClient do
         ""
       )
 
+    # Keep the clock at the open request until the owner can send session.start.
+    SystemsClock.awaiting({__MODULE__, ref})
+
     {:ok,
      %{
        conn: conn,
@@ -34,13 +37,14 @@ defmodule SalixWeb.VoiceHTTPClient do
        url: url,
        pending: "",
        ready: nil,
+       awaiting_ready?: true,
        sequence: 0
      }}
   end
 
   def handle_call(:reset, _from, state) do
     {:ok, conn} = Mint.HTTP2.cancel_request(state.conn, state.ref)
-    {:reply, :ok, %{state | conn: conn}}
+    {:reply, :ok, finish_wait(%{state | conn: conn})}
   end
 
   def handle_call({:upload, frames, opts}, _from, state) do
@@ -78,11 +82,14 @@ defmodule SalixWeb.VoiceHTTPClient do
                 {:http_status, SystemsRuntime.Proc.self(), status}
               )
 
-              state
+              if status >= 400, do: finish_wait(state), else: state
+
+            {:error, _, _}, state ->
+              finish_wait(state)
 
             {:done, _}, state ->
               SystemsRuntime.Proc.send(state.owner, {:http_closed, SystemsRuntime.Proc.self()})
-              state
+              finish_wait(state)
 
             _, state ->
               state
@@ -91,7 +98,7 @@ defmodule SalixWeb.VoiceHTTPClient do
         {:noreply, state}
 
       {:error, conn, _, _} ->
-        {:noreply, %{state | conn: conn}}
+        {:noreply, finish_wait(%{state | conn: conn})}
 
       :unknown ->
         {:noreply, state}
@@ -122,10 +129,21 @@ defmodule SalixWeb.VoiceHTTPClient do
       end
 
     SystemsRuntime.Proc.send(state.owner, {:http, SystemsRuntime.Proc.self(), event})
+    state = if kind in [3, 4], do: finish_wait(state), else: state
     decode(%{state | pending: rest})
   end
 
   defp decode(state), do: state
 
-  def terminate(_, state), do: Mint.HTTP.close(state.conn)
+  defp finish_wait(%{awaiting_ready?: true} = state) do
+    SystemsClock.replied({__MODULE__, state.ref})
+    %{state | awaiting_ready?: false}
+  end
+
+  defp finish_wait(state), do: state
+
+  def terminate(_, state) do
+    finish_wait(state)
+    Mint.HTTP.close(state.conn)
+  end
 end

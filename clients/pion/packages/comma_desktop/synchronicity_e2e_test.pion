@@ -40,12 +40,6 @@ test "synchronicity output parsers and safe path validation match Electron" {
   let peers_txt = "peer1  key:one, key:two  connected\npeer2  (untrusted)  idle\n"
   debug_assert(parse_synch_peer_origins(peers_txt) == ["key:one", "key:two"], "untrusted peers skipped")
 
-  let adopt_c = parse_synch_adopt_tree("would adopt 3 · current 5 · differing 1 · skipped 2")
-  debug_assert(adopt_c == SynchAdoptCounts::{ adopt: 3, current: 5, differing: 1, skipped: 2 }, "adopt counts")
-
-  let rep_c = parse_synch_replica_sync("checkout comma-drive  written 2 · current 1 · removed 0 · blocked 4")
-  debug_assert(rep_c == SynchReplicaCounts::{ written: 2, current: 1, removed: 0, blocked: 4 }, "replica counts")
-
   let (orig, dom, wait) = parse_synch_id("origin: key:abc\nnamed by: team.example (zone)\n")
   debug_assert(orig == "key:abc" && dom == "team.example" && wait == "", "id parsed")
 

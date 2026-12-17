@@ -11,6 +11,10 @@
 // Unlike React's DOM token (an inline button with its 16px icon, `px-xs` and a pill when chosen), the field draws a
 // token as its label alone, in the link's ink and medium weight (`text-markdown-text-link font-medium`).
 
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "text"
 import "ui"
 import "utf16"
 
@@ -309,11 +313,99 @@ pub fn caret_snapped(text : String, toks : Array[ComposerToken], caret : Int) ->
 }
 
 ///|
-/// How the field sets its tokens: each label in the link's ink, medium.
-pub fn token_sets(toks : Array[ComposerToken], ink : Int64, weight : Int) -> Array[ui::WordsSet] {
-  let out : Array[ui::WordsSet] = []
+/// The glyph a token's pill leads with, as an SVG document: the menu row's it was picked from, by what it writes (a
+/// person to work with or ask, a Task, a model's vendor, Comma, a Slack channel or person, a plugin's brand, a link, a
+/// command or skill).
+pub fn token_glyph(wire : String) -> String {
+  let at = wire.index_of("](")
+  let target = if at >= 0 { wire.view(at + 2, wire.length()).to_string() } else { wire }
+  let icon = if target.starts_with("comma:share/") {
+    "PeopleGroupIcon"
+  } else if target.starts_with("comma:request/") {
+    "ArrowUpRightIcon"
+  } else if target.starts_with("comma:task/") || wire == "/new-task" {
+    "ListChecksIcon"
+  } else if target.starts_with("comma:model/") {
+    let id = target.view(12, target.length()).to_string()
+    let q = id.index_of("?")
+    let p = id.index_of(")")
+    let id = if q >= 0 { id.view(0, q).to_string() } else if p >= 0 { id.view(0, p).to_string() } else { id }
+    match comma_icons::model_vendor_mark(comma_icons::worker_vendor("", id)) {
+      Some(comma_icons::ModelVendorMark::BrandIcon(icon)) => return icon.svg
+      _ => "SparklesIcon"
+    }
+  } else if wire == "@Comma" {
+    return comma_icons::brand_comma_mark.svg
+  } else if slack_host(target) {
+    return comma_icons::brand_logo("SlackProviderLogo").unwrap_or(ic("PuzzleIcon").svg)
+  } else if wire.starts_with("@") {
+    return comma_icons::brand_logo_for(wire.view(1, wire.length()).to_string()).unwrap_or(ic("PuzzleIcon").svg)
+  } else if at >= 0 {
+    "GlobeIcon"
+  } else if wire == "/computer-use" {
+    "WindowCursorIcon"
+  } else if wire == "/browser-use" {
+    "WindowAppIcon"
+  } else {
+    "CubeIcon"
+  }
+  ic(icon).svg
+}
+
+// (whether a link's target is Slack's: its host, without scheme, who, port, path, query or fragment, in lower case,
+// `slack.com` or under it)
+fn slack_host(target : String) -> Bool {
+  let n = target.length()
+  // (a scheme only as RFC 3986 has one, at its start: a letter, then letters, digits, `+`, `.` or `-`)
+  let scheme = target.index_of("://")
+  let mut lawful = scheme > 0
+  for i in 0..<(if scheme > 0 { scheme } else { 0 }) {
+    let c = target.code_unit_at(i)
+    let letter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    if !(letter || (i > 0 && ((c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2E || c == 0x2D))) {
+      lawful = false
+    }
+  }
+  let mut from = if lawful { scheme + 3 } else { 0 }
+  let mut to = from
+  while to < n {
+    let c = target.code_unit_at(to)
+    if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x29 {
+      break
+    }
+    if c == 0x40 {
+      from = to + 1
+    }
+    to += 1
+  }
+  let b = StringBuilder::new()
+  for i in from..<to {
+    let c = target.code_unit_at(i)
+    if c == 0x3A {
+      break
+    }
+    b.write_byte((if c >= 0x41 && c <= 0x5A { c + 32 } else { c }).to_byte())
+  }
+  let host = b.to_string()
+  host == "slack.com" || host.ends_with(".slack.com")
+}
+
+///|
+/// How the field shows its tokens (styles.ts `aiInputRichToken`): each one pill in place of its label, its kind's glyph
+/// (`aiInputRichTokenIcon`: size-4, `gap-xxs` before the label) then the label, medium in `ink`, `px-xs` in,
+/// `rounded-full` as high as a line `line` of words `size`; its ground `active` while the selection `sel` holds it
+/// whole (`data-[active=true]:bg-brand-primary`), none otherwise. Their words stay the field's: the caret, a pick, a
+/// copy, an undo and the input method's composing all still of them.
+pub fn token_inlines(toks : Array[ComposerToken], ink : Int64, weight : Int, size : Double, line : Double, sel : (Int, Int), active : Int64) -> Array[ui::WordsInline] {
+  let out : Array[ui::WordsInline] = []
+  let (a, b) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) }
+  let ground = Some(text::Ground::{ room: comma_tokens::space_xs / size, height: line / size, corner: line / size / 2.0, after: 0.0 })
   for t in sorted_tokens(toks) {
-    out.push(ui::WordsSet::{ from: t.from, to: t.to, weight, style: 0, color: ink, ground: 0L, strike: false, leads: false })
+    // (a ground of no colour has no room: white at no opacity, RRGGBBAA, where it is not active)
+    let bg = if a < b && a <= t.from && t.to <= b { active } else { 0xFFFFFF00L }
+    let glyph = comma_ui::svg_inline_run(token_glyph(t.wire), comma_ui::tw(4.0), size, ink, gap=comma_tokens::space_xxs)
+    let runs = [text::Run::{ ..glyph, bg, ground }, text::span(t.label, weight~, color=ink, bg~, ground~)]
+    out.push(ui::WordsInline::{ from: t.from, to: t.to, runs, hold_after: false })
   }
   out
 }

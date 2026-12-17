@@ -11,8 +11,6 @@ pub let STATIONS_ME_PATH : String = "/v1/comma/stations/me"
 pub let STATION_CREDENTIAL_MARGIN_MS : Int64 = 60000L
 /// A request to a station, or its connection being opened, gives up after this long (`STATION_TIMEOUT_MS`).
 pub let STATION_TIMEOUT_MS : Int = 30000
-/// The most of a station's answer read (`MAX_ANSWER_BYTES`).
-pub let STATION_MAX_ANSWER_BYTES : Int = 4194304
 
 pub fn station_credential_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/station-credential"
@@ -284,95 +282,6 @@ fn station_last_index(s : String, sub : String) -> Int {
   at
 }
 
-/// A model's id as a station names it, whatever the spelling (`normalizeModelKey`): lower case, no provider before a
-/// `/`, no `@` version, no `vendor.` prefixes, no `-v<n>` suffix, its `[context]` kept.
-fn station_model_key(spelled : String) -> String {
-  let id = ascii_lower(spelled.trim())
-  let bracket = id.index_of("[")
-  let base = if bracket >= 0 { id.slice(0, bracket).to_string() } else { id }
-  let context = if bracket >= 0 { id.slice(bracket, id.length()).to_string() } else { "" }
-  let slash = station_last_index(base, "/")
-  let after = if slash >= 0 { base.slice(slash + 1, base.length()).to_string() } else { base }
-  let at = after.index_of("@")
-  let mut model = if at >= 0 { after.slice(0, at).to_string() } else { after }
-  while true {
-    let dot = model.index_of(".")
-    if dot <= 0 || dot == model.length() - 1 {
-      break
-    }
-    let head = model.slice(0, dot).to_string()
-    let mut letters = true
-    for i in 0..<head.length() {
-      let c = head.code_unit_at(i).to_int()
-      if c < 97 || c > 122 {
-        letters = false
-      }
-    }
-    if !letters {
-      break
-    }
-    model = model.slice(dot + 1, model.length()).to_string()
-  }
-  let v = station_last_index(model, "-v")
-  if v >= 0 {
-    {
-      let tail = model.slice(v + 2, model.length()).to_string()
-      let mut ok = tail.length() > 0
-      let mut colon = false
-      let mut digits_after = 0
-      for i in 0..<tail.length() {
-        let c = tail.code_unit_at(i).to_int()
-        if c == 58 && !colon && i > 0 {
-          colon = true
-          digits_after = 0
-        } else if c >= 48 && c <= 57 {
-          digits_after = digits_after + 1
-        } else {
-          ok = false
-        }
-      }
-      if ok && (!colon || digits_after > 0) {
-        model = model.slice(0, v).to_string()
-      }
-    }
-  }
-  model + context
-}
-
-/// The reasoning efforts a station runtime's model offers (`stationRunEfforts`): as its profile's check said them (an
-/// empty list: none), else the runtime's standard levels.
-pub fn station_run_efforts(runtime : String, model : String, efforts : Array[(String, String, Array[String])]) -> Array[String] {
-  if runtime == "" {
-    return []
-  }
-  if model != "" {
-    for x in efforts {
-      if x.0 == runtime && x.1 == model {
-        return x.2
-      }
-    }
-    let key = station_model_key(model)
-    for x in efforts {
-      if x.0 == runtime && station_model_key(x.1) == key {
-        return x.2
-      }
-    }
-  }
-  if runtime == "agy" || runtime == "kiro" || runtime == "copilot" {
-    ["low", "medium", "high"]
-  } else if runtime == "hermes" || runtime == "cursor" {
-    []
-  } else if runtime == "dsh" {
-    ["low", "medium", "high", "max"]
-  } else if runtime == "pi" {
-    ["minimal", "low", "medium", "high", "xhigh", "max"]
-  } else if runtime == "codex" {
-    ["minimal", "low", "medium", "high", "xhigh"]
-  } else {
-    ["low", "medium", "high", "xhigh", "max"]
-  }
-}
-
 /// A station's event stream (`/events`), going on from the last event heard when there is one (`since`).
 pub fn station_events_path(since : String) -> String {
   if since == "" {
@@ -626,14 +535,4 @@ pub fn decode_station_chat_rows(v : json::Json) -> Option[Array[StationChatRow]]
     out.push(decode_station_chat_row(x)?)
   }
   Some(out)
-}
-
-///|
-/// A station's chat rows as kept on the device.
-pub fn encode_station_chat_rows(rows : Array[StationChatRow]) -> json::Json {
-  let out : Array[json::Json] = []
-  for r in rows {
-    out.push(r.raw)
-  }
-  json::Json::Array(out)
 }

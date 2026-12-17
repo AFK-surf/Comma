@@ -204,6 +204,10 @@ pub enum Effect {
   FillRequest(String, Array[(String, String)])
   // A generated UI that failed read again (WidgetFailureNotice's Retry): its card.
   RetryUi(String)
+  // What a message's generated UI saved (dynamic_ui.pion): its key, `"state"` or `"cards"`, the JSON text.
+  SaveUiState(String, String, String)
+  // A link a generated UI asked to open: an `https:` one with no user or password in it (`dynamic_ui_link_ok`).
+  OpenUiLink(String)
   // What an Agent's request card asks of the host (surfaces.pion `AskFx`).
   Ask(AskFx)
   // A plugin installed (`plugin.install`, pluginInstall.tsx:76): the plugin, where it was asked from (plugins |
@@ -435,6 +439,8 @@ pub enum AppAction {
   CardType(String, String, String)
   CardSubmit(Card)
   CardSkip(String)
+  // A message's generated UI (dynamic_ui.pion `UiAct`): what it saved, a link it asked for, its proposal taken.
+  Ui(UiAct)
   // What a person does on an Agent's request card, and the host's position for one (surfaces.pion `AskAct`).
   Ask(AskAct)
   // Whether the workspace worked in is a Team Workspace, and whether it may use this computer's Drive (the core's
@@ -698,6 +704,8 @@ pub struct AppModel {
   tasks : signals::Signal[Array[TaskItem]]
   tasks_view : signals::Signal[TasksView]
   chat : signals::Signal[Array[Message]]
+  // What the generated UI in the chats shown saved, as the core keeps it: key, state, cards ("" none).
+  ui_saved : signals::Signal[Array[(String, String, String)]]
   account : signals::Signal[Account]
   threads : signals::Signal[Array[(String, Array[Message])]]
   thread_titles : signals::Signal[Array[(String, String)]]
@@ -790,6 +798,8 @@ pub struct AppModel {
   devices : signals::Signal[DevicesFeed]
   // Add device's Bluetooth setup of a Comma device (device_setup.pion).
   device_setup : signals::Signal[DeviceSetupFeed]
+  // Add device's ask for the Router's help (devices_state.pion `RouterAsk`).
+  devices_router : signals::Signal[RouterAsk]
   local_models : signals::Signal[LocalModelsFeed]
   // Settings › Proactive suggestions: what this Mac's suggestions report, as the desktop's host said it last
   // (proactivity_settings.pion).
@@ -840,6 +850,9 @@ pub struct AppModel {
   mcp_servers : signals::Signal[Array[McpServerItem]]
   task_paging : signals::Signal[TaskPaging]
   chat_loading : signals::Signal[Bool]
+  // The shown conversations whose read is out of date, retrying by itself ("home" or a conversation's id: the route's
+  // and the right sidebar's Task, each on its own): said quietly beside their titles (AppModel::chat_sync_paused_set).
+  chat_sync_paused : signals::Signal[Array[String]]
   // This device's sent rows by thread (AppAction::SentRows): (thread, [(message id, client_request_id, send order)]).
   sent_rows : signals::Signal[Array[(String, Array[(String, String, Int)])]]
   // This device's sends so far (AppAction::SendsMade).
@@ -994,6 +1007,7 @@ pub fn AppModel::new(
       _ => TasksView::Board
     }),
     chat: signals::signal(chat),
+    ui_saved: signals::signal([]),
     account: signals::signal(account),
     threads: signals::signal(threads),
     clock: signals::signal(clock),
@@ -1053,6 +1067,7 @@ pub fn AppModel::new(
     settings_net: signals::signal(settings_net_empty),
     devices: signals::signal(devices_feed_empty),
     device_setup: signals::signal(device_setup_empty),
+    devices_router: signals::signal(RouterAsk::AskIdle),
     local_models: signals::signal(local_models_feed_empty),
     proactivity: signals::signal(proactivity_runtime_none),
     local_hold: signals::signal(("", "", "")),
@@ -1087,6 +1102,7 @@ pub fn AppModel::new(
     mcp_servers: signals::signal([]),
     task_paging: signals::signal(TaskPaging::{ has_more: false, loading_more: false }),
     chat_loading: signals::signal(false),
+    chat_sync_paused: signals::signal([]),
     sent_rows: signals::signal([]),
     sends_made: signals::signal(0),
     router_opened_at: signals::signal(0),
@@ -1635,7 +1651,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if resolved == SettingsTab::Proactivity && !signals::untracked(fn() { self.settings_feed.get().proactivity_enabled }) {
         resolved = SettingsTab::General
       }
-      self.settings.set(Some(resolved))
+      self.set_settings_tab(Some(resolved))
       // (General's editor of `/new-task`'s choices lets the draft go with its page)
       if resolved != SettingsTab::General {
         let _ = self.new_task_choices(false)
@@ -1654,7 +1670,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           }
       }
     AppAction::CloseSettings => {
-      self.settings.set(None)
+      self.set_settings_tab(None)
       self.settings_dialog.set(SettingsDialog::NoDialog)
       let _ = self.new_task_choices(false)
       self.voice_sample_left(None)
@@ -2141,7 +2157,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.onboarding_name_error.set("")
       self.onboarding_name_active_req.v = 0
       self.google_retry.set(false)
-      self.settings.set(None)
+      self.set_settings_tab(None)
       self.settings_dialog.set(SettingsDialog::NoDialog)
       self.settings_query.set("")
       self.settings_feed.set(settings_feed_empty)
@@ -2166,6 +2182,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.inbox_unread.set([])
       self.router_unread.set(0L)
       self.home_chat.set("")
+      self.devices_router.set(RouterAsk::AskIdle)
       self.cards.set([])
       self.asks.set([])
       self.workspace_team.set(false)
@@ -2201,6 +2218,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.recent.set([])
       self.ui.draft.set((0, ""))
       self.ui.draft_queue.clear()
+      self.ui.screen_recent.clear()
       self.ui.router_open.set(false)
       self.ui.workspace_gen.set(signals::untracked(fn() { self.ui.workspace_gen.get() }) + 1)
       self.ui.workspaces.set([])
@@ -2245,6 +2263,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.inbox_unread.set([])
       self.router_unread.set(0L)
       self.home_chat.set("")
+      self.devices_router.set(RouterAsk::AskIdle)
       self.cards.set([])
       self.asks.set([])
       self.workspace_team.set(false)
@@ -2654,7 +2673,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         // (a failed generated UI: read again each time, its card never answered)
         Card::UiFailed(_, _) => [Effect::RetryUi(id)]
         // (an Agent's request answers through `AppAction::Ask`)
-        Card::Agent(_) | Card::MiniApp(_) | Card::MacAppItem(_) => none
+        Card::Agent(_) | Card::MiniApp(_) | Card::MacAppItem(_) | Card::UiWidget(_) => none
         // (a question's whole answer stays in its state, which the host reads: its picks and Other words)
         Card::Question(_, _, _, _) =>
           if question_blocked(c, s, images=signals::untracked(fn() { self.card_images(id) })) != "" {
@@ -2674,6 +2693,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           }
       }
     }
+    AppAction::Ui(a) => self.ui_act(a)
     AppAction::CardSkip(id) => {
       if self.card_answer(id) != CardAnswer::Open {
         return none
@@ -2818,11 +2838,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NoticeOpened(id) if id.starts_with(REQUEST_NOTICE) => {
       // (a task request's notification: the Inbox's row of it, in the workspace shown (message-notifications.ts
       // `task-request-clicked`, `/inbox/request/<id>`))
-      self.settings.set(None)
+      self.set_settings_tab(None)
       self.dispatch(AppAction::Navigate(Route::InboxOpen(inbox_request_id(id.slice(REQUEST_NOTICE.length(), id.length())))))
     }
     AppAction::NoticeOpened(id) => {
-      self.settings.set(None)
+      self.set_settings_tab(None)
       // (a Router message's notification, in the message's workspace (MessageNotificationSync.tsx): Settings closed, the
       // floating Router chat opened and expanded where it is when enabled, else Home, #6911; Settings here is the
       // overlay alone, `closeSettings`: there is no `/settings` page to come back from)
@@ -2906,6 +2926,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           // (the account may not read it: said until another notice takes its place (`duration: Infinity`), no Retry)
           self.say("", said="chat_unauthorized", tone=NoticeTone::NoticeFailed, key=home_resolution_notice, stays=true)
         }
+        // (Add device's ask for the Router waited for this chat: done once it is ready, failed as it cannot be)
+        return self.devices_router_said(status)
       }
       none
     }
@@ -3149,13 +3171,13 @@ fn AppModel::open_link(self : AppModel, l : AppLink) -> Array[Effect] {
     AppLink::LinkChannelReturn(_) => {
       // (Settings reads the canonical binding when the category opens; already open, it is read again now)
       let there = signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::Channels)
-      self.settings.set(Some(SettingsTab::Channels))
+      self.set_settings_tab(Some(SettingsTab::Channels))
       return if there { [Effect::RefreshChannels] } else { [] }
     }
     AppLink::LinkBillingReturn(st) => {
       // (already on Usage & billing, nothing else reads it again: read it now)
       let there = signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::UsageBilling)
-      self.settings.set(Some(SettingsTab::UsageBilling))
+      self.set_settings_tab(Some(SettingsTab::UsageBilling))
       self.billing_entry.v = "billing_return"
       self.billing_returns.v = (self.billing_returns.v.0 + 1, st)
       return if there { [Effect::Settings(SettingsCmd::OpenArea("usage"))] } else { [] }
@@ -3163,7 +3185,7 @@ fn AppModel::open_link(self : AppModel, l : AppLink) -> Array[Effect] {
     AppLink::LinkAuthorizationReturn => return []
     _ => ()
   }
-  self.settings.set(None)
+  self.set_settings_tab(None)
   match l {
     AppLink::LinkTask(ws, _, _) | AppLink::LinkInbox(ws, _, _) => {
       let cur_ws = signals::untracked(fn() { self.ui.workspace_id.get() })

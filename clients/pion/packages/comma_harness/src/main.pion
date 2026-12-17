@@ -117,7 +117,7 @@ fn make_direct_model(mode : String, task_id : String, w : Double, h : Double) ->
     let m = comma_app_state::AppModel::new(w=w, h=h, route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
     m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{
       rows: [comma_app_state::TaskItem::{ id: task_id, title: "冒烟任务", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - 60000L, report: "" }],
-      unread: [task_id], has_more: false, loading_more: false, more_error: "",
+      unread: [task_id], has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L,
     }))
     m
   } else {

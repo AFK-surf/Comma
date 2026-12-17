@@ -18,6 +18,8 @@ comma_app = { workspace = true }
 comma_protocol = { workspace = true }
 comma_core = { workspace = true }
 comma_bridge = { workspace = true }
+# (the package's version as the host reads it: live.pion `mobile_bundle_version`)
+hostapi = { workspace = true }
 markdown = { workspace = true }
 signals = { workspace = true }
 view = { workspace = true }

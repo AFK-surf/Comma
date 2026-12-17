@@ -433,17 +433,6 @@ pub fn secure_backend() -> String {
   tls::tls_version()
 }
 
-pub fn secure_protocol(c : SecureConn) -> String {
-  let cap = 64
-  let buf = ptr_alloc(cap.to_int64())
-  ptr_write_i32(buf, 0L, 0)
-  let n = comma_mactls_protocol(c.handle, buf, cap)
-  let slen = if n > 0 { n } else { comma_cstr_len(buf, cap) }
-  let out = if slen > 0 { bytes_from_ptr(buf, slen).to_string() } else { "" }
-  ptr_free(buf)
-  out
-}
-
 // --- TLS inside TLS (an HTTPS proxy's CONNECT tunnel) ----------------------------------------------------------------
 
 ///|
@@ -505,12 +494,6 @@ pub fn plain_readable(fd : Int, timeout_ms : Int) -> Bool {
 /// Waits up to `timeout_ms` for a TLS connection's underlying descriptor to become readable.
 pub fn secure_readable(c : SecureConn, timeout_ms : Int) -> Bool {
   comma_sock_readable(c.fd, timeout_ms) != 0
-}
-
-///|
-/// Whether the platform TLS backend uses a background loopback relay (`Network.framework` on macOS/iOS).
-pub fn secure_uses_relay() -> Bool {
-  tls::tls_version().contains("Network")
 }
 
 ///|

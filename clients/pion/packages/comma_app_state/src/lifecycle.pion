@@ -625,10 +625,10 @@ pub fn app_reset_step(s : AppReset, e : ResetEvent, can_reset : Bool) -> (AppRes
 pub fn router_display_name(name : String, fallback : String) -> String {
   let mut n = name.trim()
   let prefix = "default workspace"
-  if n.length() > prefix.length() && eq_ci(n.slice(0, prefix.length()), prefix) && is_white(n.code_unit_at(prefix.length())) {
+  if n.length() > prefix.length() && same_ci(n.slice(0, prefix.length()), prefix) && is_white(n.code_unit_at(prefix.length())) {
     n = n.slice(prefix.length(), n.length()).trim()
   }
-  if n == "" || eq_ci(n, "router") { fallback } else { n }
+  if n == "" || same_ci(n, "router") { fallback } else { n }
 }
 
 pub let ASSISTANT_BRAND_NAME : String = "Comma"
@@ -639,23 +639,6 @@ pub fn onboarding_assistant_name(name : String) -> String {
 
 fn is_white(c : Int) -> Bool {
   c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0xA0 || c == 0x3000
-}
-
-// ASCII case-insensitive equality.
-fn eq_ci(a : String, b : String) -> Bool {
-  if a.length() != b.length() {
-    return false
-  }
-  for i in 0..<a.length() {
-    let x = a.code_unit_at(i)
-    let y = b.code_unit_at(i)
-    let lx = if x >= 0x41 && x <= 0x5A { x + 32 } else { x }
-    let ly = if y >= 0x41 && y <= 0x5A { y + 32 } else { y }
-    if lx != ly {
-      return false
-    }
-  }
-  true
 }
 
 ///|

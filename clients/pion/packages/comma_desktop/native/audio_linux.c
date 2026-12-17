@@ -656,6 +656,9 @@ int comma_audio_open_voice(const char *device, int rate, int channels) {
   return open_pulse_async(dev, 0, COMMA_AUDIO_OPEN_SCOPE_VOICE, "CommaVoiceMic", "Comma voice call mic", rate, channels);
 }
 
+/* No system grant to read here: the capture's silence is left to guess it (audio_common.h). */
+int comma_audio_system_access(void) { return COMMA_SYSTEM_ACCESS_UNKNOWN; }
+
 int comma_audio_open_system(int rate, int channels) {
   if (getenv("COMMA_AUDIO_NONE") || getenv("COMMA_SYSTEM_AUDIO_NONE")) return COMMA_AUDIO_UNAVAILABLE;
   return open_pulse_async(NULL, 1, COMMA_AUDIO_OPEN_SCOPE_MEETING, "CommaSystemAudio", "Comma system audio", rate, channels);

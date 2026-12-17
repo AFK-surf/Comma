@@ -148,88 +148,120 @@ test.beforeEach(async ({ page }) => {
   await login(page);
 });
 
-test("Slack triage Agent picker keeps the chosen Agent in the address", async ({
-  page,
-}) => {
-  // The picker shows only when the org has more than one router Agent; the
-  // seed has one Agent Swarm, and a new one brings its own router Agent.
-  const projectId = await createAndOpenProject(page, `triage-${uniq()}`);
-  // The new router is provisioned asynchronously; the page reads the routers
-  // once, so wait until triage lists the new swarm's router.
+type TriageAgent = { id: string; name: string };
+
+async function readAgents<T>(page: Page, path: string): Promise<T[]> {
+  const response = await page.request.get(
+    `/dashboard/api/v1/orgs/${ORG_SLUG}/${path}`,
+  );
+  if (!response.ok()) {
+    throw new Error(
+      `GET ${path}: HTTP ${response.status()} ${await response.text()}`,
+    );
+  }
+  return (await response.json()).data.agents;
+}
+
+async function triageRoster(page: Page, projectId: string) {
+  // The project and the triage roster can list a new Router at different times.
+  let routerId: string | undefined;
+  let agents: TriageAgent[] = [];
   await expect
     .poll(
       async () => {
-        const response = await page.request.get(
-          `/dashboard/api/v1/orgs/${ORG_SLUG}/triage`,
-        );
-        if (!response.ok()) return false;
-        const agents: { project_id: string }[] =
-          (await response.json()).data?.agents ?? [];
-        return agents.some((agent) => agent.project_id === projectId);
+        if (!routerId) {
+          const projectAgents = await readAgents<{ id: string; role: string }>(
+            page,
+            `projects/${projectId}/agents`,
+          );
+          routerId = projectAgents.find((agent) => agent.role === "router")?.id;
+          if (!routerId) return false;
+        }
+        agents = await readAgents<TriageAgent>(page, "lark-triage");
+        return agents.some((agent) => agent.id === routerId);
       },
       { intervals: [500, 1_000, 2_000] },
     )
     .toBe(true);
-  await page.goto(`/orgs/${ORG_SLUG}/triage`);
+  return { agents, router: agents.find((agent) => agent.id === routerId)! };
+}
+
+function triagePicker(page: Page) {
+  return page.getByRole("main").getByRole("button", { name: / Agent Swarm$/ });
+}
+
+test("Group chat triage keeps the chosen Agent in the address and across pages", async ({
+  page,
+}) => {
+  const projectId = await createAndOpenProject(page, `triage-${uniq()}`);
+  const { agents } = await triageRoster(page, projectId);
+  await page.goto(`${SPA_PAGE}/triage`);
   await expect(
-    page.getByRole("heading", { level: 1, name: "Slack triage" }),
+    page.getByRole("heading", {
+      level: 1,
+      name: "Group chat triage",
+      exact: true,
+    }),
   ).toBeVisible();
 
-  // The trigger is named by its selection and its label: "<Agent> Agent".
-  const picker = page
-    .getByRole("main")
-    .getByRole("button", { name: / Agent$/ });
+  const picker = triagePicker(page);
   await picker.click();
   const options = page.getByRole("option");
   await expect(options.first()).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(options.first()).toBeHidden();
+  const current = await picker.innerText();
+  const chosen = agents.find((agent) => agent.name !== current)!;
   await picker.click();
-  const last = options.last();
-  const name = (await last.innerText()).split("\n")[0];
-  await last.click();
-  await expect(page).toHaveURL(/[?&]agent=[^&]+/);
-  await expect(picker).toContainText(name);
-
-  // The Timeline and Knowledge pages keep the same Agent.
   await page
-    .getByRole("link", { name: "Slack timeline", exact: true })
+    .getByRole("option", { selected: false })
+    .filter({ hasText: chosen.name })
     .click();
-  await expect(picker).toContainText(name);
+  await expect(page).toHaveURL(`${SPA_PAGE}/triage?agent=${chosen.id}`);
+  await expect(picker).toHaveText(chosen.name);
+
+  for (const [link, title] of [
+    ["Timeline", "Timeline"],
+    ["Knowledge", "Project knowledge"],
+  ]) {
+    await page.getByRole("link", { name: link, exact: true }).click();
+    await expect(
+      page.getByRole("heading", { level: 1, name: title, exact: true }),
+    ).toBeVisible();
+    await expect(picker).toHaveText(chosen.name);
+  }
 });
 
-test("Triage says where its Tasks run and links to the Agent Swarm's Settings", async ({
+test("Triage opens the requested Router and links an unconnected swarm to Agent Swarms", async ({
   page,
 }) => {
   const projectName =
     process.env.E2E_TRIAGE_PROJECT_NAME || "E2E External Runtime";
   const projectId = await projectIdByName(page, projectName);
-  // The Agents API lists the swarm's Router.
-  const response = await page.request.get(
-    `/dashboard/api/v1/orgs/${ORG_SLUG}/projects/${projectId}/agents`,
-  );
-  expect(response.ok(), await response.text()).toBe(true);
-  const routerId = (await response.json()).data.agents.find(
-    (agent: { role: string }) => agent.role === "router",
-  ).id;
-  await page.goto(`/orgs/${ORG_SLUG}/triage?agent=${routerId}`);
-  const section = page.locator("#triage-tasks");
+  const { agents, router } = await triageRoster(page, projectId);
+  // The picker needs a second swarm even when this test runs alone.
+  if (agents.length === 1) {
+    const other = await createAndOpenProject(page, `triage-${uniq()}`);
+    await triageRoster(page, other);
+  }
+  await page.goto(`${SPA_PAGE}/triage?agent=${router.id}`);
+  await expect(triagePicker(page)).toHaveText(router.name);
+  const main = page.getByRole("main");
   await expect(
-    section.getByRole("heading", { name: "Triage Tasks" }),
+    main.getByRole("heading", {
+      name: "No Slack, Feishu, Lark or Telegram connection",
+      exact: true,
+    }),
   ).toBeVisible();
-  await expect(section).toContainText(
-    "Triage Tasks run on this Agent Swarm at its default place and default Task model.",
-  );
-  const settings = section.getByRole("link", {
-    name: "Change them in Settings",
+  const swarms = main.getByRole("link", {
+    name: "Open Agent Swarms",
+    exact: true,
   });
-  await expect(settings).toHaveAttribute(
-    "href",
-    `/orgs/${ORG_SLUG}/projects/${projectId}/settings`,
-  );
-  await settings.click();
+  await expect(swarms).toHaveAttribute("href", `${SPA_PAGE}/projects`);
+  await swarms.click();
+  await expect(page).toHaveURL(`${SPA_PAGE}/projects`);
   await expect(
-    page.getByRole("main").getByRole("heading", { level: 1, name: "Settings" }),
+    main.getByRole("heading", { level: 1, name: "Agent Swarms", exact: true }),
   ).toBeVisible();
 });
 
@@ -332,11 +364,19 @@ test("the Agents page lists the swarm's Router; a new Worker is refused", async 
   // The header row and the Router.
   await expect(agentRows(page)).toHaveCount(2);
   await expect(agentRows(page).nth(1)).toContainText("Router");
+  const settings = page
+    .getByRole("main")
+    .getByRole("link", { name: "Change them in Settings" });
+  await expect(settings).toHaveAttribute(
+    "href",
+    `${SPA_PAGE}/projects/${projectId}/settings`,
+  );
+  await settings.click();
   await expect(
     page
       .getByRole("main")
-      .getByRole("link", { name: "Change them in Settings" }),
-  ).toHaveAttribute("href", `/orgs/${ORG_SLUG}/projects/${projectId}/settings`);
+      .getByRole("heading", { level: 1, name: "Settings", exact: true }),
+  ).toBeVisible();
 
   // Workers are retired: Tasks run on the swarm's Task agent instead.
   const refused = await dashboardApi(

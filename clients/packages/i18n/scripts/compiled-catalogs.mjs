@@ -204,7 +204,7 @@ function install(from, output) {
  * has no whole one. The copy is what gets checked: the cache is read once,
  * across the host's file share.
  */
-function restore(directory, output, cache, key) {
+function restore(directory, output, cache, key, backfill) {
   const kept = join(cache, key);
   if (!fs.existsSync(join(kept, stampName))) return false;
   const copied = staging(directory);
@@ -219,6 +219,7 @@ function restore(directory, output, cache, key) {
     fs.rmSync(copied, { recursive: true, force: true });
     return false;
   }
+  if (backfill) keep(copied, backfill, key);
   install(copied, output);
   try {
     // Used now: the outputs used longest ago are the ones dropped.
@@ -243,6 +244,7 @@ const paraglideCompile = async (job) =>
  * @param {string} [given.isServer] The runtime's `isServer` expression; Paraglide's default without one.
  * @param {string} [given.directory] The i18n package.
  * @param {string} [given.cache] A directory that outlives the checkout, shared by the host's jobs; none without one.
+ * @param {string} [given.backfill] The host cache that missed before CI tried the Actions cache.
  * @param {boolean} [given.restoreOnly] Return `missing` on a miss so CI can try a second cache before install.
  * @param {(job: { project: string, outdir: string }) => Promise<unknown>} [given.compile] Paraglide's `compile`.
  */
@@ -251,6 +253,7 @@ export async function ensureCompiled({
   directory = packageDirectory,
   cache,
   compile = paraglideCompile,
+  backfill,
   restoreOnly = false,
 } = {}) {
   const options = {
@@ -262,7 +265,7 @@ export async function ensureCompiled({
   const key = inputsKey({ directory, lockfile: workspaceLockfile(directory), options });
   const output = join(directory, outputDirectory);
   if (holds(output, key)) return "current";
-  if (cache && restore(directory, output, cache, key)) return "restored";
+  if (cache && restore(directory, output, cache, key, backfill)) return "restored";
   if (restoreOnly) return "missing";
   // Compiled beside the output, which stays whole for its readers meanwhile.
   const compiled = staging(directory);
@@ -294,6 +297,7 @@ export async function ensureCompiled({
   }
   // Kept from what this job compiled: the output may meanwhile be another job's.
   if (cache) keep(compiled, cache, key);
+  if (backfill) keep(compiled, backfill, key);
   install(compiled, output);
   return "compiled";
 }

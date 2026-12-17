@@ -16,13 +16,19 @@ defmodule CommaWeb.RecommendationMemberRead do
 
   @doc "Runs one request, returning its result or a deadline error by the deadline."
   def within(deadline, fun) do
-    task = SystemsRuntime.Task.async(fun)
+    remaining = deadline - now()
 
-    case SystemsClock.yield(task, max(deadline - now(), 0)) ||
-           SystemsRuntime.Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> result
-      {:exit, reason} -> exit(reason)
-      nil -> {:error, :member_read_deadline}
+    if remaining <= 0 do
+      {:error, :member_read_deadline}
+    else
+      task = SystemsRuntime.Task.async(fun)
+
+      case SystemsClock.yield(task, remaining) ||
+             SystemsRuntime.Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        {:exit, reason} -> exit(reason)
+        nil -> {:error, :member_read_deadline}
+      end
     end
   end
 

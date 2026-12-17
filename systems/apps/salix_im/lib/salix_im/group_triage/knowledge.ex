@@ -1,13 +1,17 @@
 defmodule SalixIM.GroupTriage.Knowledge do
   @moduledoc """
   Swarm knowledge bridge for group triage (`SalixIM.GroupTriage`) over the
-  shared `triage_context_entries` store (`SalixStore.TriageProductRuntime`).
+  shared `triage_context_entries` and dedicated `triage_channel_context_entries`
+  stores (`SalixStore.TriageProductRuntime`).
 
-  * Read side: queries active `project`-scoped `project_fact` and `decision`
+  * Read side: queries active `project`-scoped and (when an authorized channel
+    snapshot is provided) `channel`-scoped `project_fact` and `decision`
     entries (SQL-filtered before `LIMIT`, excluding `person` and `follow_up`
-    entries) and drops any entry whose subject, value, or concatenated
-    `"subject: value"` triggers `SalixIM.CredentialRedaction` credential
-    detection.
+    entries, with active channel entries shadowing legacy `project` rows of the
+    same `(kind, subject)`). Fails closed when `connect_resync_pending: true`
+    or when channel authorization fails, and drops any entry whose subject,
+    value, or concatenated `"subject: value"` triggers
+    `SalixIM.CredentialRedaction` credential detection.
   * Write side: grounds `context_candidates` strictly against the message IDs
     actually passed to the evaluator (`batch.messages_json`), withholds
     standalone `Bearer` spans via `CredentialRedaction.withhold_bearer_credentials/1`,
@@ -16,13 +20,19 @@ defmodule SalixIM.GroupTriage.Knowledge do
     (literal API keys, credential URLs, or known credential header/field
     assignments).
   * Persistence: called only after `SalixStore.GroupTriage.complete_batch/4`
-    confirms batch lease ownership; `inferred`/`unattributed` candidates return
-    `not_retained`, `explicit` non-conflicting candidates activate automatically
-    under the project's canonical `subject_key`, matching active values
-    reinforce idempotently without bumping `updated_at`, and conflicting
-    `explicit` values atomically supersede only when both the active entry and
-    incoming candidate carry complete verified explicit timestamps with a
-    strictly newer incoming timestamp (all other conflicts return `stale_ignored`).
+    confirms batch lease ownership and `SalixIM.GroupTriage.persist_context/3`
+    verifies a matching channel snapshot, live internal audience, and fresh S3
+    connect epoch. Gated solely by `channel_context_writes_enabled?/0` (strict
+    `channel_context_table_v1` completion evidence in PostgreSQL, checked under
+    `FOR SHARE` at transaction start; when closed, channel writes are skipped
+    without falling back to project writes). Under the channel's generation-scoped
+    `subject_key`, `inferred`/`unattributed` candidates return `not_retained`,
+    `explicit` non-conflicting candidates activate automatically, matching
+    active values reinforce idempotently without bumping `updated_at`, and
+    conflicting `explicit` values atomically supersede only when both the active
+    entry and incoming candidate carry complete verified explicit timestamps
+    with a strictly newer incoming timestamp (all other conflicts return
+    `stale_ignored`).
   """
 
   require Logger
@@ -34,6 +44,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
   @context_kinds ~w(project_fact decision)
   @context_confidences ~w(explicit inferred)
   @read_scopes ~w(project)
+  @channel_read_scopes ~w(project channel)
   @max_knowledge_entries 8
   @max_knowledge_query_bytes 2_000
   @max_knowledge_field_bytes 500
@@ -110,34 +121,53 @@ defmodule SalixIM.GroupTriage.Knowledge do
     _kind, _reason -> :none
   end
 
-  @doc "Projects active `project`-scoped `project_fact` and `decision` entries for `batch`."
+  @spec channel_context_writes_enabled?() :: boolean()
+  def channel_context_writes_enabled?, do: TriageProductRuntime.channel_context_writes_enabled?()
+
+  @doc "Projects active `project` (and authorized `channel`) `project_fact` and `decision` entries for `batch`."
   @spec read_for_batch(term(), map(), keyword()) :: [map()]
   def read_for_batch(scope, batch, opts \\ [])
 
   def read_for_batch({:ok, %{project_id: project_id}}, batch, opts)
       when is_binary(project_id) and is_map(batch) and is_list(opts) do
     query = knowledge_query(batch)
+    channel = Keyword.get(opts, :channel)
 
-    if query == "" do
-      []
-    else
-      reader = Keyword.get(opts, :context_reader, &TriageProductRuntime.list_active_context/2)
+    cond do
+      query == "" ->
+        []
 
-      case reader.(project_id,
-             query: query,
-             limit: @max_knowledge_entries,
-             kinds: @context_kinds,
-             knowledge_scopes: @read_scopes
-           ) do
-        {:ok, entries} when is_list(entries) ->
-          entries
-          |> Enum.filter(&shareable_entry?/1)
-          |> Enum.flat_map(&project_entry/1)
-          |> Enum.take(@max_knowledge_entries)
+      Keyword.get(opts, :connect_resync_pending, false) == true ->
+        []
 
-        _unavailable ->
-          []
-      end
+      true ->
+        reader = Keyword.get(opts, :context_reader, &TriageProductRuntime.list_active_context/2)
+
+        {scopes, read_opts} =
+          if is_map(channel) do
+            {@channel_read_scopes, [channel: channel]}
+          else
+            {@read_scopes, []}
+          end
+
+        case reader.(
+               project_id,
+               [
+                 query: query,
+                 limit: @max_knowledge_entries,
+                 kinds: @context_kinds,
+                 knowledge_scopes: scopes
+               ] ++ read_opts
+             ) do
+          {:ok, entries} when is_list(entries) ->
+            entries
+            |> Enum.filter(&shareable_entry?(&1, channel))
+            |> Enum.flat_map(&project_entry/1)
+            |> Enum.take(@max_knowledge_entries)
+
+          _unavailable ->
+            []
+        end
     end
   rescue
     _exception -> []
@@ -179,6 +209,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
 
   @doc """
   Best-effort persists validated `context_candidates` into `triage_context_entries`
+  (non-channel) or `triage_channel_context_entries` (when `channel:` is supplied)
   after batch lease ownership has been confirmed.
   """
   @spec persist(term(), map(), [map()], keyword()) :: :ok
@@ -191,16 +222,38 @@ defmodule SalixIM.GroupTriage.Knowledge do
         opts
       )
       when is_binary(project_id) and is_binary(agent_id) and is_binary(batch_id) do
-    writer =
-      Keyword.get(opts, :context_writer, &TriageProductRuntime.record_group_triage_context/4)
+    channel = Keyword.get(opts, :channel)
 
-    case writer.(project_id, agent_id, batch_id, candidates) do
-      {:ok, _summary} ->
+    cond do
+      is_map(channel) and not channel_context_writes_enabled?() ->
         :ok
 
-      {:error, reason} ->
-        Logger.warning("group_triage_context_write_failed reason=#{inspect(reason)}")
-        :ok
+      true ->
+        writer =
+          case Keyword.get(opts, :context_writer) do
+            fun when is_function(fun, 5) ->
+              fun
+
+            fun when is_function(fun, 4) ->
+              fn p, a, b, c, _o -> fun.(p, a, b, c) end
+
+            nil ->
+              &TriageProductRuntime.record_group_triage_context/5
+          end
+
+        write_opts = if is_map(channel), do: [channel: channel], else: []
+
+        case writer.(project_id, agent_id, batch_id, candidates, write_opts) do
+          {:ok, _summary} ->
+            :ok
+
+          {:error, reason} when reason in [:authority_stale, :channel_writes_disabled] ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning("group_triage_context_write_failed reason=#{inspect(reason)}")
+            :ok
+        end
     end
   rescue
     exception ->
@@ -212,11 +265,18 @@ defmodule SalixIM.GroupTriage.Knowledge do
 
   def persist(_scope, _batch, _candidates, _opts), do: :ok
 
-  defp shareable_entry?(%{kind: kind, payload: %{"knowledge_scope" => "project"}})
+  defp shareable_entry?(%{kind: kind, payload: %{"knowledge_scope" => "project"}}, _channel)
        when kind in @context_kinds,
        do: true
 
-  defp shareable_entry?(_entry), do: false
+  defp shareable_entry?(
+         %{kind: kind, payload: %{"knowledge_scope" => "channel"}},
+         %{} = _channel
+       )
+       when kind in @context_kinds,
+       do: true
+
+  defp shareable_entry?(_entry, _channel), do: false
 
   defp knowledge_query(batch) do
     batch.messages_json
@@ -286,7 +346,11 @@ defmodule SalixIM.GroupTriage.Knowledge do
               )
           }
 
-          verified_ts? = batch.provider == "slack" or msg["sent_at_verified"] == true
+          synthetic_ts? = msg["sent_at_synthetic"] == true
+
+          verified_ts? =
+            not synthetic_ts? and
+              (batch.provider == "slack" or msg["sent_at_verified"] == true)
 
           if verified_ts? do
             case format_sent_at(msg["sent_at_ms"]) do
@@ -299,7 +363,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
                 |> Map.put("ts_verified", true)
             end
           else
-            base
+            if synthetic_ts?, do: Map.put(base, "sent_at_synthetic", true), else: base
           end
         end)
 
@@ -386,7 +450,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
       value: public_string(payload["value"]),
       confidence: public_member(payload["confidence"], ["explicit", "inferred"]),
       knowledge_scope:
-        public_member(payload["knowledge_scope"], ["person", "project", "unattributed"]),
+        public_member(payload["knowledge_scope"], ["person", "project", "channel", "unattributed"]),
       scope_owner: payload["scope_owner"],
       source_attribution: payload["source_attribution"] || [],
       follow_up_basis:

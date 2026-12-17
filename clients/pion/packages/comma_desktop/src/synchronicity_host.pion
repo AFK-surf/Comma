@@ -60,11 +60,68 @@ pub enum SynchEv {
   Snapshot(String) // JSON-encoded local Drive snapshot (spaces, files, local state)
   TransferResult(Int, Bool, String) // (transfer_id, ok, path_or_reason)
   Notice(Bool, String) // (ok, message)
-  SpaceSynced(String, String, Bool, String) // (space id, its name, synced now, its root here: "" one it replicates)
+  SpaceSynced(String, String, Bool, String, Int) // (space id, its name, synced now, its root here: "" one it replicates; the files it took in from the cluster)
+  SpaceSyncFailed(String) // (why the node refused turning a space's sync on or off)
   SpaceRenamed(String, String) // (the name it had, the name it has)
   SpaceRemoved(String) // (its name)
   KeptOffline(Bool, ImmArray[String], String) // (kept or let go, the names of the files that changed, why one could not)
   KeptVersion(String, String, String, String) // (the file, the version kept, the file's name, why it could not be: "" kept)
+}
+
+///|
+/// Takes into this device's folder, one path at a time, what only other devices of the cluster hold of a space
+/// (drive/index.ts `#adoptFromCluster`), and how many it took: a path the devices disagree about (`versions > 1`), one
+/// this device's origin already holds, or one this device deleted (a tombstone it attests) is left as it is; each other
+/// is adopted by its origin (`adopt path --select origin=<id>`). `run` runs one `synch` command; the first refusal ends
+/// it.
+pub fn adopt_from_cluster(space : String, entries : Array[SynchListEntry], origin : String, run : (Array[String]) -> Result[String, String]) -> Result[Int, String] {
+  let mut adopted = 0
+  // (this device's origin not known yet: what is its own cannot be told apart, so nothing is taken)
+  if origin == "" {
+    return Ok(0)
+  }
+  for e in entries {
+    if e.kind != "file" || e.versions > 1 || e.origin == "" || e.origin == origin {
+      continue
+    }
+    let reference = space + "/" + e.rel_path
+    let mut deleted_here = false
+    match run(["status", reference]) {
+      Ok(out) => {
+        for v in parse_synch_versions(out) {
+          for a in v.attestors {
+            // (attestors named by prefix: `attestedBy`)
+            if v.kind == "tombstone" && origin.starts_with(a) {
+              deleted_here = true
+            }
+          }
+        }
+      }
+      Err(why) => return Err(why)
+    }
+    if deleted_here {
+      continue
+    }
+    match run(["adopt", "path", "--select", "origin=" + e.origin, reference]) {
+      Ok(_) => adopted += 1
+      Err(why) => return Err(why)
+    }
+  }
+  Ok(adopted)
+}
+
+///|
+/// What a space's sync turned on or off says under its title (DriveRoute.tsx `onSpaceSyncedChange`): turned off, that
+/// what is here stays; turned on, for a space this device publishes (its `root` here) how many files it took in, and
+/// for one it replicates where its checkout is (under `driveSpacesRoot`).
+pub fn space_synced_detail(id : String, on : Bool, root : String, adopted : Int, local_root : String) -> String {
+  if !on {
+    comma_app::msg("drive_sync_space_off_description")
+  } else if root == "" {
+    comma_app::msg("drive_sync_space_on_replica_description", args=[("path", drive_spaces_root(local_root) + "/" + id)])
+  } else {
+    comma_app::msg("drive_sync_space_on_description", args=[("count", adopted.to_string())])
+  }
 }
 
 ///|
@@ -73,6 +130,8 @@ pub struct SynchWorkerState {
   mut data_dir : String
   mut local_root : String
   mut default_want_root : String
+  // (the default root this computer gives the node, `default_local_roots`, whatever root it was configured with)
+  mut default_root : String
   default_legacy_roots : Array[String]
   mut synch_bin : String
   mut node_status : String // "ready" | "starting" | "unavailable" | "error"
@@ -107,6 +166,7 @@ pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWor
     data_dir: "",
     local_root: "",
     default_want_root: "",
+    default_root: "",
     default_legacy_roots: [],
     synch_bin: "",
     node_status: "unavailable",
@@ -659,6 +719,13 @@ pub fn local_space_name(id : String, label : String) -> String {
   }
 }
 
+///|
+/// Whether the sync root is the default one this computer gave it (`default_local_roots`: `~/Comma Drive`, or an earlier
+/// install's), not one the person chose: only that one, not made yet, may say the home disk's free space.
+pub fn SynchWorkerState::at_default_root(self : SynchWorkerState) -> Bool {
+  self.local_root == "" || self.local_root == self.default_root || self.default_legacy_roots.contains(self.local_root)
+}
+
 fn SynchWorkerState::encode_snapshot(self : SynchWorkerState, w : World) -> String {
   let sp_json : Array[json::Json] = []
   let files_json : Array[json::Json] = []
@@ -762,6 +829,8 @@ fn SynchWorkerState::encode_snapshot(self : SynchWorkerState, w : World) -> Stri
     ("reason", comma_protocol::jstr(self.node_reason)),
     ("local_sync_enabled", json::Json::Bool(any_synced)),
     ("local_sync_root", comma_protocol::jstr(self.local_root)),
+    // (the disk's free space read here, on the worker: a slow or network disk never holds the window's frames)
+    ("local_free_bytes", json::Json::Int(drive_free_bytes(self.local_root, system_user_home, allow_home_fallback=self.at_default_root()))),
     ("default_space", comma_protocol::jstr(SYNCH_DEFAULT_SPACE)),
     ("origin", comma_protocol::jstr(self.origin)),
     ("domain", comma_protocol::jstr(self.domain)),
@@ -897,6 +966,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       let (def_root, legacy) = default_local_roots(home, os)
       let want_root = if local_root != "" { local_root } else { def_root }
       st.default_want_root = want_root
+      st.default_root = def_root
       st.default_legacy_roots.clear()
       if local_root == "" {
         for lg in legacy {
@@ -1322,8 +1392,30 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
                 let cur = st.spaces[i]
                 st.spaces[i] = (cur.0, cur.1, cur.2, on)
                 any_changed = true
-                if changes.length() == 1 {
-                  emit(SynchEv::SpaceSynced(cur.0, local_space_name(cur.0, cur.1), on, cur.2))
+                // (a space this device publishes, turned on, takes in what only the cluster has, path by path
+                // (DriveRoute.tsx `drive.setSpaceSynced`'s `counts.adopt`))
+                let adopted : Result[Int, String] = if on && cur.2 != "" {
+                  // (the space listed as the unified view, `newest`, whatever Drive shows now)
+                  match synch_mcp_list(w, st.synch_bin, st.data_dir, [sid], "newest", false, SYNCH_MCP_CALL_TIMEOUT_MS, st.abort) {
+                    Ok(listed) => {
+                      let entries : Array[SynchListEntry] = []
+                      for pair in listed {
+                        if pair.0 == sid {
+                          for e in pair.1 {
+                            entries.push(e)
+                          }
+                        }
+                      }
+                      adopt_from_cluster(sid, entries, st.own_origin, fn(args) { st.control_run(w, args) })
+                    }
+                    Err(e) => Err(e)
+                  }
+                } else {
+                  Ok(0)
+                }
+                match adopted {
+                  Ok(n) => if changes.length() == 1 { emit(SynchEv::SpaceSynced(cur.0, local_space_name(cur.0, cur.1), on, cur.2, n)) }
+                  Err(e) => emit(SynchEv::SpaceSyncFailed(e))
                 }
               }
             }
@@ -1331,7 +1423,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
           Err(e) => {
             st.node_status = "error"
             st.node_reason = e
-            emit(SynchEv::Notice(false, "Local sync toggle failed: " + e))
+            emit(SynchEv::SpaceSyncFailed(e))
           }
         }
       }
@@ -1721,16 +1813,11 @@ fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
     SynchEv::Snapshot(raw) => self.apply_snapshot(raw)
     // (DriveRoute.tsx `onSpaceSyncedChange`: the space named; turned on, where a space it replicates is copied to (its
     // checkout under `driveSpacesRoot`), turned off, that what is here stays)
-    SynchEv::SpaceSynced(id, name, on, root) => {
-      let detail = if !on {
-        comma_app::msg("drive_sync_space_off_description")
-      } else if root == "" {
-        comma_app::msg("drive_sync_space_on_replica_description", args=[("path", drive_spaces_root(self.local_root) + "/" + id)])
-      } else {
-        ""
-      }
-      self.bridge.model.say("", said=if on { "drive_sync_space_on_title" } else { "drive_sync_space_off_title" }, said_args=[("name", name)], detail~, key="comma-drive-space-sync-" + id)
-    }
+    SynchEv::SpaceSynced(id, name, on, root, adopted) =>
+      self.bridge.model.say("", said=if on { "drive_sync_space_on_title" } else { "drive_sync_space_off_title" }, said_args=[("name", name)], detail=space_synced_detail(id, on, root, adopted, self.local_root), key="comma-drive-space-sync-" + id)
+    // (DriveRoute.tsx `nodeRejected(drive_sync_failed_title, error)`)
+    SynchEv::SpaceSyncFailed(why) =>
+      self.bridge.model.say("", said="drive_sync_failed_title", detail=why, tone=comma_app_state::NoticeTone::NoticeFailed)
     // (DriveRoute.tsx `submitFolderName`)
     SynchEv::SpaceRenamed(from, to) =>
       self.bridge.model.say("", said="drive_folder_renamed_title", detail=comma_app::msg("drive_space_renamed_description", args=[("from", from), ("to", to)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-folder-renamed")
@@ -1806,6 +1893,14 @@ pub fn drive_spaces_root(local_root : String) -> String {
   // (`/[/\\][^/\\]+$/`: the last segment goes only where one follows its separator)
   let base = if cut < local_root.length() - 1 { local_root.view(0, cut).to_string() } else { local_root }
   base + "/Comma Spaces"
+}
+
+// (the free space a snapshot says: -1 where it says none, or a negative)
+fn snapshot_free_bytes(v : json::Json) -> Int64 {
+  match v.get_i64("local_free_bytes") {
+    Some(n) if n >= 0L => n
+    _ => -1L
+  }
 }
 
 fn SynchHost::apply_snapshot(self : SynchHost, raw : String) -> Unit {
@@ -1988,6 +2083,7 @@ fn SynchHost::apply_snapshot(self : SynchHost, raw : String) -> Unit {
     space_paths,
     domain: v.get_str("domain").unwrap_or(""),
     device_name: v.get_str("device_name").unwrap_or(""),
+    local_free_bytes: snapshot_free_bytes(v),
   }
   // Merge local spaces & files by space id so loaded remote spaces/files are never cleared.
   self.bridge.act(comma_app_state::AppAction::DriveLocalSpacesLoaded(local_spaces, local_files, said))

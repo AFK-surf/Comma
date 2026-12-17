@@ -84,6 +84,7 @@ defmodule Comma.MemberSourceItems do
   )
   @low_priority_relationships ~w(
     failed_in_your_repo
+    open_in_your_repo
     authored_by_you
     your_recently_changed_file
     edited_by_you

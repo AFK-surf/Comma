@@ -167,13 +167,18 @@ defmodule SalixIM.Ports.TaskStations do
   whether its connector is connected now; `sent` is the Message seq through
   which it was given the Task; `vm_status` is the Cloud VM's Workload status
   (`ready`, `waking`, `archived`…), nil for a device or for a Group with no
-  Cloud VM Workload. `:not_station` when no station takes part in the Task;
+  Cloud VM Workload (a coding sandbox's state for `:sandbox`).
+  `billing_refused_seq`, only for a Task's own coding sandbox that billing
+  refused to start in its current generation, the Task told, with no stop left
+  unconfirmed, is the highest Message seq of the work it refused; `vm_status`
+  stays the sandbox's state. `:not_station` when no station takes part in the Task;
   `{:error, reason}` when a read failed, so the watch asks again later rather
   than taking the failure for a stage.
   """
   @callback standing(group_id :: String.t(), conversation_id :: String.t()) ::
               {:ok,
                %{
+                 optional(:billing_refused_seq) => pos_integer(),
                  place: :cloud_vm | :sandbox | :device,
                  connected?: boolean(),
                  sent: non_neg_integer(),

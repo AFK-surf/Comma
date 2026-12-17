@@ -63,10 +63,13 @@ pub fn client_platform_now() -> String {
   client_platform_from_ua(ui::env("__ua"), explicit=ui::env("platform"))
 }
 
-pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64) -> comma_core::HostInfo {
+// What the browser is, for the core: the channel, a seed for its ids, and the version build-web.sh said (`version`).
+pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64, version~ : String = ui::env("__app_version")) -> comma_core::HostInfo {
   comma_core::HostInfo::{
     channel,
-    client: comma_protocol::ClientIdentity::{ kind: "web", platform: client_platform_now(), version: Some("0.1.0-pion") },
+    // (`x-comma-client`: the version build-web.sh wrote into the page, `version` (`COMMA_APP_VERSION`); none said
+    // where it wrote none)
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: client_platform_now(), version: if version != "" { Some(version) } else { None } },
     client_kind: comma_protocol::ClientKind::Web,
     seed,
     google: true,
@@ -601,29 +604,6 @@ fn apply_shell_hash(b : comma_bridge::Bridge, target : ShellHash) -> Unit {
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
     }
-  }
-}
-
-///|
-/// Applies a browser pathname/hash (or `?route=`) to `b`: first tries `WebRoute` deep links (`MoreAct::OpenRoute`),
-/// then shell hash routes (`#/...`, applied when signed in). Returns whether a route matched and was applied.
-pub fn apply_web_location(b : comma_bridge::Bridge, pathname : String, hash : String, query_route~ : String = "") -> Bool {
-  match resolve_web_route(pathname, hash, query_route~) {
-    Some(path) => {
-      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute(path)))
-      return true
-    }
-    None => ()
-  }
-  match parse_shell_hash(hash) {
-    Some(sh) => {
-      if signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login {
-        return false
-      }
-      apply_shell_hash(b, sh)
-      true
-    }
-    None => false
   }
 }
 

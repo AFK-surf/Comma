@@ -193,9 +193,9 @@ defmodule Comma.Stations.Members do
         false
     end
   rescue
-    _ -> false
-  catch
-    :exit, _ -> false
+    # A read that fails raises: `SalixStore.StationMembers.device_accounts/3`
+    # takes it as no answer, so a station keeps the accounts it was lent.
+    DBConnection.OwnershipError -> false
   end
 
   def device_accounts_allowed?(_tenant_id, _group_id, _user_id), do: false
@@ -225,10 +225,9 @@ defmodule Comma.Stations.Members do
       end
     end
   rescue
+    # A read that fails raises: `SalixStore.StationMembers.vmm_host_accounts/2`
+    # takes it as no answer, so a station keeps the accounts it was lent.
     DBConnection.OwnershipError -> :none
-    _ -> false
-  catch
-    :exit, _ -> false
   end
 
   def workspace_accounts_allowed?(_tenant_id, _group_id), do: :none

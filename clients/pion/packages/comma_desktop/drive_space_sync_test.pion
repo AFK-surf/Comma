@@ -1,0 +1,155 @@
+// A Drive space's sync turned on or off through the node (`SynchCmd::SetSpacesSynced`), as DriveRoute.tsx's
+// `onSpaceSyncedChange` says it: a space this device publishes takes in, path by path, what only other devices hold
+// (`#adoptFromCluster`) and says how many files came, none included; one it replicates says where its checkout is; turned off, that what is
+// here stays; refused, Couldn't sync with the node's words. Through a fake `synch` CLI and the host's notice.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_net"
+import "comma_protocol"
+import "signals"
+
+// (a fake `synch`: `source resume|pause` answered, anything else (its `mcp` listing too) refused; every call logged in
+// `$DATA_DIR/cli.log`)
+let ss_fake_synch : String = "#!/bin/sh\nset -eu\nDATA_DIR=\"$2\"; shift 2\necho \"$*\" >> \"$DATA_DIR/cli.log\"\n" +
+  "case \"$1 $2\" in\n" +
+  "  'source resume'|'source pause') if [ -f \"$DATA_DIR/refuse\" ]; then echo 'no such source' >&2; exit 1; fi; echo ok ;;\n" +
+  "  *) echo \"error: unrecognized subcommand '$1'\" >&2; exit 2 ;;\n" +
+  "esac\n"
+
+struct SsRig {
+  dir : String
+  st : SynchWorkerState
+  host : SynchHost
+  m : comma_app_state::AppModel
+}
+
+fn ss_rig(w : World) -> SsRig {
+  let dir = "/tmp/comma-space-sync-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_p(w, dir + "/root")
+  let _ = fs_write(w, dir + "/control.token", "0123456789abcdef0123456789abcdef")
+  let _ = fs_write(w, dir + "/control.sock", "sock")
+  let _ = fs_write(w, dir + "/synch", ss_fake_synch)
+  let _ = proc_exec_capture(w, ["/bin/chmod", "+x", dir + "/synch"])
+  let st = SynchWorkerState::new()
+  st.data_dir = dir
+  st.local_root = dir + "/root"
+  st.synch_bin = dir + "/synch"
+  st.node_status = "ready"
+  // (one this device publishes, from its folder here, and one it replicates)
+  st.spaces.push(("notes", "Notes", dir + "/root/notes", false))
+  st.spaces.push(("team", "Team", "", false))
+  let demo = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let bridge = comma_bridge::Bridge::new(demo.ports(fn(_u : String) { () }, platform_now(), false))
+  SsRig::{ dir, st, host: SynchHost::{ bridge, worker: SynchLink::new(), local_root: dir + "/root" }, m: bridge.model }
+}
+
+// (the space's sync set as the Drive page asks it; the notice it left)
+fn ss_set(w : World, r : SsRig, space : String, on : Bool) -> comma_app_state::Notice {
+  r.m.ui.notice.set(None)
+  synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced([(space, on)].to_imm()), fn(ev : SynchEv) { r.host.on_event(ev) })
+  match signals::untracked(fn() { r.m.ui.notice.get() }) {
+    Some(n) => n
+    None => abort("no notice")
+  }
+}
+
+fn ss_done(w : World, r : SsRig) -> Unit {
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", r.dir])
+}
+
+// (a listed path: a file of one version from `origin`)
+fn ss_entry(path : String, origin : String, versions~ : Int = 1, kind~ : String = "file") -> SynchListEntry {
+  SynchListEntry::{ kind, size: 2L, versions, rel_path: path, modified_ms: 0L, root: "c1", origin }
+}
+
+// (a node answering `status` from `status` by reference, refusing the adopts in `refuse`; every call kept)
+fn ss_node(status : Map[String, String], refuse : Array[String], calls : Array[String]) -> (Array[String]) -> Result[String, String] {
+  fn(args : Array[String]) -> Result[String, String] {
+    let line = args.join(" ")
+    calls.push(line)
+    if args[0] == "status" {
+      return Ok(status.get(args[1]).unwrap_or(""))
+    }
+    if refuse.contains(args[args.length() - 1]) {
+      return Err("adopt refused")
+    }
+    Ok("adopted")
+  }
+}
+
+test "Drive space sync: a published space turned on takes in, path by path, what only other devices hold, and counts it" {
+  let calls : Array[String] = []
+  let status : Map[String, String] = Map::new()
+  // (b.md: this device deleted it, its tombstone attested by this device's origin (by prefix))
+  status.set("notes/b.md", "notes/b.md\n    (deleted)  deleted  0  seq 4  key:own\n    c2  file  2  seq 3  key:peer\n")
+  status.set("notes/a.md", "notes/a.md\n    c1  file  2  seq 2  key:peer\n")
+  let entries = [
+    ss_entry("a.md", "key:peer"),
+    ss_entry("b.md", "key:peer"),
+    ss_entry("c.md", "key:peer", versions=2),
+    ss_entry("d.md", "key:own0001"),
+    ss_entry("sub", "key:peer", kind="dir"),
+    ss_entry("e.md", "key:other"),
+  ]
+  let r = adopt_from_cluster("notes", entries, "key:own0001", ss_node(status, [], calls))
+  debug_assert(r == Ok(2), "a.md and e.md taken in")
+  debug_assert(calls.contains("adopt path --select origin=key:peer notes/a.md") && calls.contains("adopt path --select origin=key:other notes/e.md"), "each by its own origin: " + calls.join(" | "))
+  debug_assert(!calls.contains("adopt path --select origin=key:peer notes/b.md"), "a path deleted here not written back")
+  debug_assert(!calls.contains("status notes/c.md") && !calls.join("|").contains("notes/c.md"), "a path the devices disagree about left alone")
+  debug_assert(!calls.join("|").contains("notes/d.md"), "this device's own left alone")
+  debug_assert(!calls.join("|").contains("notes/sub"), "a folder is not adopted")
+  debug_assert(!calls.join("|").contains("adopt tree"), "never the whole tree")
+  // (nothing only others hold: none)
+  debug_assert(adopt_from_cluster("notes", [ss_entry("d.md", "key:own0001")], "key:own0001", ss_node(status, [], [])) == Ok(0), "none came")
+  // (this device's origin unknown: nothing taken, nothing asked)
+  let blind : Array[String] = []
+  debug_assert(adopt_from_cluster("notes", entries, "", ss_node(status, [], blind)) == Ok(0) && blind.is_empty(), "no origin, no adopt")
+}
+
+test "Drive space sync: a refused adopt fails the turn-on with the node's words" {
+  let calls : Array[String] = []
+  let r = adopt_from_cluster("notes", [ss_entry("a.md", "key:peer"), ss_entry("e.md", "key:peer")], "key:own", ss_node(Map::new(), ["notes/a.md"], calls))
+  debug_assert(r == Err("adopt refused"), "refused")
+  debug_assert(!calls.join("|").contains("notes/e.md"), "stops at the first refusal")
+}
+
+test "Drive space sync: what a published space turned on says, none included, apart from a replica's" {
+  debug_assert(space_synced_detail("notes", true, "/x/notes", 3, "/x") == comma_app::msg("drive_sync_space_on_description", args=[("count", "3")]), "three")
+  debug_assert(space_synced_detail("notes", true, "/x/notes", 0, "/x") == comma_app::msg("drive_sync_space_on_description", args=[("count", "0")]), "zero said")
+}
+
+test "Drive space sync: a published space whose listing fails is said as the sync failing, nothing adopted" (w : World) {
+  let r = ss_rig(w)
+  let n = ss_set(w, r, "notes", true)
+  debug_assert(n.said == "drive_sync_failed_title" && n.tone == comma_app_state::NoticeTone::NoticeFailed, "failed: " + n.said)
+  debug_assert(!fs_read(w, r.dir + "/cli.log").unwrap_or("").contains("adopt"), "nothing adopted")
+  ss_done(w, r)
+}
+
+test "Drive space sync: a replicated space turned on says where its checkout is and adopts nothing" (w : World) {
+  let r = ss_rig(w)
+  let n = ss_set(w, r, "team", true)
+  debug_assert(n.detail == comma_app::msg("drive_sync_space_on_replica_description", args=[("path", drive_spaces_root(r.dir + "/root") + "/team")]), "the checkout: " + n.detail)
+  debug_assert(!fs_read(w, r.dir + "/cli.log").unwrap_or("").contains("adopt"), "a replica is not adopted into")
+  ss_done(w, r)
+}
+
+test "Drive space sync: turned off says what is here stays, and adopts nothing" (w : World) {
+  let r = ss_rig(w)
+  r.st.spaces[0] = ("notes", "Notes", r.dir + "/root/notes", true)
+  let n = ss_set(w, r, "notes", false)
+  debug_assert(n.said == "drive_sync_space_off_title" && n.detail == comma_app::msg("drive_sync_space_off_description"), "off: " + n.detail)
+  debug_assert(!fs_read(w, r.dir + "/cli.log").unwrap_or("").contains("adopt"), "nothing adopted")
+  debug_assert(!r.st.spaces[0].3, "not synced now")
+  ss_done(w, r)
+}
+
+test "Drive space sync: a refusal is said as the sync failing, with the node's words" (w : World) {
+  let r = ss_rig(w)
+  let _ = fs_write(w, r.dir + "/refuse", "1")
+  let n = ss_set(w, r, "notes", true)
+  debug_assert(n.said == "drive_sync_failed_title" && n.tone == comma_app_state::NoticeTone::NoticeFailed, "failed: " + n.said)
+  debug_assert(n.detail.contains("no such source"), "the node's words: " + n.detail)
+  ss_done(w, r)
+}

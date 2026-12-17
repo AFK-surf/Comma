@@ -1,0 +1,48 @@
+// The Inbox's list source (InboxView.tsx `inbox-source`, `app-sr-only`): where the list comes from, said as a status
+// with how long ago it was read where that is known, never drawn; nothing said until the list is known.
+
+import "comma_app_state"
+import "view"
+
+fn is_feed(m : comma_app_state::AppModel, source : String, synced_at : Int64) -> Unit {
+  let rows = [comma_app_state::TaskItem::{ id: "s1", title: "Review the deck", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" }]
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread: [], has_more: false, loading_more: false, more_error: "", source, synced_at }))
+}
+
+fn is_said(t : ui::Tester, words : String) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Status, label=words) {
+    Some(n) => Some(n.rect)
+    None => None
+  }
+}
+
+test "Inbox source: each source said as a status, with when it was read, and never drawn" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
+  let t = page(m)
+  t.run_shown(300.0)
+  for k in ["inbox_source_cache", "inbox_source_live", "inbox_source_error", "inbox_source_unavailable"] {
+    debug_assert(t.query(view::Role::Status, label=msg(k)) is None, "nothing said before the list is known: " + k)
+  }
+  // (kept from a read 5 minutes ago, the stream not open)
+  is_feed(m, "cache", comma_app_state::fixture_now_ms - 300000L)
+  t.run_for(100.0)
+  match is_said(t, msg("inbox_source_cache") + " · " + relative_words(comma_app_state::fixture_now_ms - 300000L, comma_app_state::fixture_now_ms)) {
+    Some((_, _, w, h)) => debug_assert(w == 0.0 && h == 0.0, "said only, no room taken")
+    None => debug_assert(false, "the kept list said with when it was read")
+  }
+  is_feed(m, "live-sync", comma_app_state::fixture_now_ms)
+  t.run_for(100.0)
+  debug_assert(is_said(t, msg("inbox_source_live") + " · " + msg("inbox_time_now", args=[("formattedCount", "0")])) is Some(_), "live, read just now")
+  debug_assert(is_said(t, msg("inbox_source_cache") + " · " + relative_words(comma_app_state::fixture_now_ms - 300000L, comma_app_state::fixture_now_ms)) is None, "one source at a time")
+  // (nothing kept and the read failed; signed out: no read time to say)
+  is_feed(m, "error", 0L)
+  t.run_for(100.0)
+  debug_assert(is_said(t, msg("inbox_source_error")) is Some(_), "the failed read")
+  is_feed(m, "unavailable", 0L)
+  t.run_for(100.0)
+  debug_assert(is_said(t, msg("inbox_source_unavailable")) is Some(_), "unavailable")
+  is_feed(m, "", 0L)
+  t.run_for(100.0)
+  debug_assert(is_said(t, msg("inbox_source_unavailable")) is None, "a source not said: nothing")
+  t.dispose()
+}

@@ -700,6 +700,17 @@ defmodule SalixAgent.InternalSessionStore.PG do
     error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
   end
 
+  def external_shell_input_committed?(agent_id, session_id, source_id) do
+    sql =
+      "SELECT 1 FROM salix_sessions s JOIN salix_session_input_dedupe d ON d.agent_id = s.agent_id AND d.session_id = s.session_id " <>
+        "WHERE s.agent_id = $1 AND s.session_id = $2 AND s.birth_kind = 'internal' AND s.deleted_at IS NULL AND s.control_payload IS NOT NULL AND s.revision = 1 AND COALESCE(s.last_seq, 0) = 0 " <>
+        "AND NOT EXISTS (SELECT 1 FROM salix_session_inputs i WHERE i.agent_id = s.agent_id AND i.session_id = s.session_id) AND d.dedupe_key = $3 AND d.queue_id IS NULL AND d.accepted_revision = s.revision LIMIT 1"
+
+    {:ok, rows(sql, [agent_id, session_id, PGCodec.identity(source_id)]) != []}
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  end
+
   @doc """
   Whether the Session holds a turn an external runtime's turn end may
   acknowledge: any transcript record or queued input. A Session an external

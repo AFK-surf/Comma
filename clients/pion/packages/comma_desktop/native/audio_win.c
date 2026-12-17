@@ -551,6 +551,9 @@ int comma_audio_open(const char *device, int rate, int channels) {
   return h;
 }
 
+/* No system grant to read here: the capture's silence is left to guess it (audio_common.h). */
+int comma_audio_system_access(void) { return COMMA_SYSTEM_ACCESS_UNKNOWN; }
+
 int comma_audio_open_system(int rate, int channels) {
   (void)rate;
   if (getenv("COMMA_AUDIO_NONE") || getenv("COMMA_SYSTEM_AUDIO_NONE")) return COMMA_AUDIO_UNAVAILABLE;

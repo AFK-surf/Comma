@@ -99,10 +99,6 @@ pub fn api_timeout(method : String, path : String) -> ApiError {
   ApiError::{ code: "timeout", message: method + " " + path_shape(path) + " took too long", status: None }
 }
 
-pub fn api_signed_out() -> ApiError {
-  ApiError::{ code: "signed_out", message: "The session ended before the answer came.", status: None }
-}
-
 // `#refusal`'s error: the server's code, else `http_<status>`.
 pub fn api_refusal(method : String, path : String, status : Int, body : Option[json::Json]) -> ApiError {
   match error_code(body) {

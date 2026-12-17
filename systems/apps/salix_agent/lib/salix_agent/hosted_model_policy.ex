@@ -138,17 +138,27 @@ defmodule SalixAgent.HostedModelPolicy do
   model has no catalog id.
   """
   @spec tier_model(String.t()) :: {:ok, String.t()} | :error
-  def tier_model(tier) when is_binary(tier) do
+  def tier_model(tier) do
+    case read_tier_model(tier) do
+      {:ok, id} -> {:ok, id}
+      _ -> :error
+    end
+  end
+
+  # As `tier_model/1`, with `{:error, reason}` when a read did not answer.
+  defp read_tier_model(tier) when is_binary(tier) do
     with {:ok, %{"tiers" => %{^tier => %{"model" => model} = entry}}} <- PlatformModels.get(),
          {:ok, record} <- Store.get(AccountPool.platform_tenant(), entry["profile_id"]),
          {:ok, id} <- Models.catalog_id(record["source"] || "", model) do
       {:ok, id}
     else
+      {:error, :not_found} -> :error
+      {:error, _} = error -> error
       _ -> :error
     end
   end
 
-  def tier_model(_tier), do: :error
+  defp read_tier_model(_tier), do: :error
 
   @doc """
   The catalog model a choice runs on platform credentials: `{:ok, id}`;
@@ -340,14 +350,22 @@ defmodule SalixAgent.HostedModelPolicy do
   station for Codex (`SalixAgent.PlatformModels.station_tier/0`).
   """
   @spec station_tier_allowed?(map()) :: boolean()
-  def station_tier_allowed?(policy) do
+  def station_tier_allowed?(policy), do: station_tier_allowed(policy) == {:ok, true}
+
+  @doc """
+  As `station_tier_allowed?/1`, but `{:error, reason}` when a read that
+  decides it (the platform models or the tier's Profile) did not answer.
+  """
+  @spec station_tier_allowed(map()) :: {:ok, boolean()} | {:error, term()}
+  def station_tier_allowed(policy) do
     if restricted?(policy) do
-      case tier_model("worker") do
-        {:ok, id} -> allows?(policy, id)
-        :error -> false
+      case read_tier_model("worker") do
+        {:ok, id} -> {:ok, allows?(policy, id)}
+        :error -> {:ok, false}
+        {:error, _} = error -> error
       end
     else
-      true
+      {:ok, true}
     end
   end
 

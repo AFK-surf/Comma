@@ -18,6 +18,10 @@ defmodule Salix.Bindings.IMAgentDelivery do
   end
 
   @impl true
+  def external_shell_input_committed?(agent, session, src),
+    do: SalixAgent.InternalSessionStore.external_shell_input_committed?(agent, session, src)
+
+  @impl true
   def get_session(agent_id, session_id, opts),
     do: SalixAgent.Runtime.get_session(agent_id, session_id, opts)
 

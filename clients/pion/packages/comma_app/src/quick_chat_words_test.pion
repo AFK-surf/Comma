@@ -1002,3 +1002,251 @@ test "quick chat split windows keep all nonediting ink in FX and the key panel i
   debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcEditing, "a click on the transcript edits")
   panel.dispose()
 }
+
+// (the round buttons drawn, seen or not: Close on the left)
+fn qcw_rounds(t : ui::Tester) -> Array[view::Drawn] {
+  let round : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.w == 32.0 && d.h == 32.0 && d.radius == 16.0 {
+      round.push(d)
+    }
+  }
+  if round.length() == 2 && round[1].x < round[0].x {
+    let first = round[0]
+    round[0] = round[1]
+    round[1] = first
+  }
+  round
+}
+
+fn qcw_seen(t : ui::Tester, words : String) -> Double {
+  let mut a = 0.0
+  for d in t.drawn() {
+    if d.words == words && d.alpha > a {
+      a = d.alpha
+    }
+  }
+  a
+}
+
+test "quick chat on macOS: at Escape the effect window's hint and round buttons fade as one from the first frame; the panel draws neither" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  qcw_act(m, comma_app_state::QuickChatAct::SetMicStatus(m.quick_chat.state.untracked().session_id, comma_app_state::QuickChatMicStatus::QcMicLive))
+  let scroll = signals::signal(0.0)
+  let controls = QuickChatControls::new()
+  // (the two windows side by side in one tree: the panel on the left, the effect window's layer on the right)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(a : view::View) -> Unit {
+      let _ = a.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(408.0))).height(view::Live::Is(Some(240.0)))
+      quick_chat_panel_node(a, m, auto_focus=true, left_elsewhere=fn() { true }, scroll=Some(scroll), controls=Some(controls))
+    })
+    let _ = root.box(fn(a : view::View) -> Unit {
+      let _ = a.over(view::Live::Is(true), edges=(Some(408.0), Some(0.0), None, None)).width(view::Live::Is(Some(408.0))).height(view::Live::Is(Some(240.0)))
+      quick_chat_words_left_node(a, m, fn() { true }, rise=fn() { 270.0 }, scroll=Some(scroll), controls=Some(controls))
+    })
+  }, w=816.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  let hint = msg("quick_chat_listening")
+  // (what each window draws: the panel left of 408, the effect window right of it)
+  let panel_ink = fn() {
+    let mut a = 0.0
+    for d in t.drawn() {
+      if d.x < 408.0 && (d.words == hint || d.w == 32.0 && d.h == 32.0 && d.radius == 16.0) && d.alpha > a {
+        a = d.alpha
+      }
+    }
+    a
+  }
+  let fx_rounds = fn() {
+    let rs : Array[view::Drawn] = []
+    for d in qcw_rounds(t) {
+      if d.x >= 408.0 {
+        rs.push(d)
+      }
+    }
+    rs
+  }
+  debug_assert(panel_ink() <= 0.001, "the panel draws no hint and no button: \{panel_ink()}")
+  let rounds = fx_rounds()
+  debug_assert(rounds.length() == 2 && rounds[0].alpha == 1.0 && rounds[1].alpha == 1.0, "the effect window draws both buttons")
+  debug_assert((rounds[0].ground & 0xFFL) == 255L && (rounds[1].ground & 0xFFL) == 255L, "opaque over the Dock")
+  // Pointed at in the panel, drawn so in the effect window: close darkens in 0.12 s; then let go.
+  let close_was = rounds[0].ground
+  t.move_to(rounds[0].x - 408.0 + 16.0, rounds[0].y + 16.0)
+  t.run_for(200.0)
+  debug_assert(controls.close_hover.untracked() && (fx_rounds()[0].ground >> 8) < (close_was >> 8), "the pointed close darkens where it is drawn")
+  debug_assert(panel_ink() <= 0.001, "still unseen in the panel while pointed")
+  t.move_to(204.0, 20.0)
+  t.run_for(200.0)
+  debug_assert(!controls.close_hover.untracked() && fx_rounds()[0].ground == close_was, "let go, as it was")
+
+  t.key(ui::key_escape)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcLeaving(false), "Escape closes")
+  let mut prev = 1.0
+  let mut frames = 0
+  let mut elapsed = 0.0
+  while elapsed < 160.0 {
+    // (the frame Escape lands in is the first: the fade is under way there, never held at 1)
+    if frames > 0 {
+      t.frame()
+      elapsed = elapsed + t.frame_period()
+    }
+    frames = frames + 1
+    let h = qcw_seen(t, hint)
+    let rs = fx_rounds()
+    let close = if rs.length() == 2 { rs[0].alpha } else { 0.0 }
+    let send = if rs.length() == 2 { rs[1].alpha } else { 0.0 }
+    debug_assert((close - h).abs() < 0.001 && (send - h).abs() < 0.001, "frame \{frames}: the buttons fade with the hint: \{close}, \{send}, \{h}")
+    if frames == 1 {
+      debug_assert(h < 0.7, "the first frame already fades: \{h}")
+    }
+    debug_assert(h < prev || h == 0.0, "frame \{frames}: always down, never held: \{h} after \{prev}")
+    prev = h
+    debug_assert(panel_ink() <= 0.001, "frame \{frames}: nothing in the panel")
+  }
+  debug_assert(prev <= 0.001, "gone within 0.16 s: \{prev}")
+  t.dispose()
+}
+
+test "quick chat on Windows: the round buttons fade with the hint at Escape and go at once at a send" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcw_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let t = qcw_tester(m)
+  t.run_for(200.0)
+  let hint = msg("quick_chat_listening")
+  t.key(ui::key_escape)
+  let mut prev = 1.0
+  for i in 0..<10 {
+    if i > 0 {
+      t.frame()
+    }
+    let h = qcw_seen(t, hint)
+    let rs = qcw_rounds(t)
+    debug_assert(rs.length() == 2 && (rs[0].alpha - h).abs() < 0.001 && (rs[1].alpha - h).abs() < 0.001, "frame \{i}: the buttons as the hint: \{h}")
+    debug_assert(h < prev || h == 0.0, "frame \{i}: down from the first frame: \{h}")
+    prev = h
+  }
+  debug_assert(prev <= 0.001, "gone: \{prev}")
+  t.dispose()
+
+  let m2 = qcw_test_model()
+  qcw_act(m2, comma_app_state::QuickChatAct::Open)
+  let t2 = qcw_tester(m2)
+  t2.run_for(100.0)
+  qcw_act(m2, comma_app_state::QuickChatAct::SetText("Ship it"))
+  t2.run_for(100.0)
+  t2.enter()
+  t2.frame()
+  debug_assert(qcm_phase(m2) == comma_app_state::QuickChatOverlayPhase::QcLeaving(true), "Return sends")
+  for d in qcw_rounds(t2) {
+    debug_assert(d.alpha <= 0.001, "the buttons go at once at a send: \{d.alpha}")
+  }
+  t2.dispose()
+}
+
+test "quick chat on macOS: at Escape on a display whose frames come unevenly the fade only ever goes down; summoned again its buttons rest" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  let open = fn() {
+    qcw_act(m, comma_app_state::QuickChatAct::Open)
+    qcw_act(m, comma_app_state::QuickChatAct::SetMicStatus(m.quick_chat.state.untracked().session_id, comma_app_state::QuickChatMicStatus::QcMicLive))
+  }
+  open()
+  let controls = QuickChatControls::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(a : view::View) -> Unit {
+      let _ = a.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(408.0))).height(view::Live::Is(Some(240.0)))
+      quick_chat_panel_node(a, m, auto_focus=true, left_elsewhere=fn() { true }, controls=Some(controls))
+    })
+    let _ = root.box(fn(a : view::View) -> Unit {
+      let _ = a.over(view::Live::Is(true), edges=(Some(408.0), Some(0.0), None, None)).width(view::Live::Is(Some(408.0))).height(view::Live::Is(Some(240.0)))
+      quick_chat_words_left_node(a, m, fn() { true }, controls=Some(controls))
+    })
+  }, w=816.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  let hint = msg("quick_chat_listening")
+  let fx_close = fn() {
+    let mut g = 0L
+    for d in qcw_rounds(t) {
+      if d.x >= 408.0 && d.x < 408.0 + 204.0 {
+        g = d.ground
+      }
+    }
+    g
+  }
+  let idle = fx_close()
+  // (a 60 Hz frame, Escape in it, then 8 ms frames, as ProMotion moves between rates)
+  for round in 0..<2 {
+    t.set_frame_period(1000.0 / 60.0)
+    t.frame()
+    t.key(ui::key_escape)
+    let mut prev = qcw_seen(t, hint)
+    debug_assert(prev < 0.8, "round \{round}: the Escape frame already fades: \{prev}")
+    t.set_frame_period(8.0)
+    for i in 0..<24 {
+      t.frame()
+      let h = qcw_seen(t, hint)
+      let rs = qcw_rounds(t)
+      for d in rs {
+        if d.x >= 408.0 {
+          debug_assert((d.alpha - h).abs() < 0.001, "round \{round} frame \{i}: the buttons as the hint: \{d.alpha}, \{h}")
+        }
+      }
+      debug_assert(h < prev || h == 0.0, "round \{round} frame \{i}: never held or brighter: \{h} after \{prev}")
+      prev = h
+    }
+    debug_assert(prev == 0.0, "round \{round}: gone: \{prev}")
+    // (pointed at as the panel went: its window gone with the pointer on Close, nothing told it the pointer left)
+    controls.close_hover.set(true)
+    controls.send_pressed.set(true)
+    t.set_frame_period(1000.0 / 60.0)
+    open()
+    t.run_for(300.0)
+    debug_assert(!controls.close_hover.untracked() && !controls.send_pressed.untracked(), "round \{round}: summoned again, nothing pointed or pressed")
+    debug_assert(fx_close() == idle, "round \{round}: Close as it rests: \{fx_close()} vs \{idle}")
+  }
+  t.dispose()
+}
+
+test "quick chat on macOS: Escape at any moment between two display frames fades the words down on every frame after it, never one held" {
+  set_locale(comma_i18n::Locale::En)
+  let hint = msg("quick_chat_listening")
+  // (Escape as a frame is drawn, early in the period, late in it, just past the next frame's moment, and a frame later)
+  for lead in [0.0, 5.0, 12.0, 16.0, 17.0, 20.0, 30.0] {
+    let m = qcm_test_model()
+    qcw_act(m, comma_app_state::QuickChatAct::Open)
+    qcw_act(m, comma_app_state::QuickChatAct::SetMicStatus(m.quick_chat.state.untracked().session_id, comma_app_state::QuickChatMicStatus::QcMicLive))
+    // (the panel, which takes the keys, beside the effect window's layer, which draws what leaves)
+    let controls = QuickChatControls::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(a : view::View) -> Unit {
+        let _ = a.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(408.0))).height(view::Live::Is(Some(240.0)))
+        quick_chat_panel_node(a, m, auto_focus=true, left_elsewhere=fn() { true }, controls=Some(controls))
+      })
+      let _ = root.box(fn(a : view::View) -> Unit {
+        let _ = a.over(view::Live::Is(true), edges=(Some(408.0), Some(0.0), None, None)).width(view::Live::Is(Some(408.0))).height(view::Live::Is(Some(240.0)))
+        quick_chat_words_left_node(a, m, fn() { true }, controls=Some(controls))
+      })
+    }, w=816.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+    t.set_frame_period(1000.0 / 60.0)
+    t.run_for(200.0)
+    t.frame()
+    t.advance(lead)
+    debug_assert(qcw_seen(t, hint) > 0.9, "Escape \{lead} ms into the period: the words shown before it: \{qcw_seen(t, hint)}")
+    t.key(ui::key_escape)
+    let mut prev = qcw_seen(t, hint)
+    debug_assert(prev > 0.0 && prev < 1.0, "Escape \{lead} ms into the period: its frame already fades, not gone at once: \{prev}")
+    for i in 0..<8 {
+      t.frame()
+      let h = qcw_seen(t, hint)
+      // (old report: 1.0, 0.477, 0.477, 0.065: one frame held)
+      debug_assert(h < prev || h == 0.0, "Escape \{lead} ms into the period, frame \{i}: down on every frame: \{h} after \{prev}")
+      prev = h
+    }
+    debug_assert(prev <= 0.001, "Escape \{lead} ms into the period: gone within 0.15 s: \{prev}")
+    t.dispose()
+  }
+}

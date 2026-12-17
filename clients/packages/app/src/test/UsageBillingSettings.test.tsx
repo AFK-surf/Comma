@@ -111,12 +111,12 @@ const topupPack = {
   name: "700 credits",
   currency: "usd",
   amount_minor: 900,
-  grant_credits: 700,
+  grant_credits: 700_000,
 };
 describe("useUsageBillingCategory", () => {
   it("shows an empty catalog without unavailable subscription controls", async () => {
     renderUsageBilling(ready(billingSummary({ current_credits: 20000000 })));
-    expect(await screen.findByText("20,000,000")).toBeVisible();
+    expect(await screen.findByText("20,000")).toBeVisible();
     expect(screen.getByText("No subscription")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Manage" })).not.toBeInTheDocument();
     // Nothing in the catalog can size the balance, so no meter claims to.
@@ -131,23 +131,21 @@ describe("useUsageBillingCategory", () => {
     const page = renderUsageBilling(
       ready(
         billingSummary({
-          current_credits: 12,
+          current_credits: 12_000,
           non_llm_credits: 4_500_000,
           non_llm_credits_expires_at: "2026-12-01T00:00:00Z",
         })
       )
     );
     expect(await screen.findByText("12")).toBeVisible();
-    expect(screen.getByText("4,500,000")).toBeVisible();
+    expect(screen.getByText("4,500")).toBeVisible();
     expect(
       screen.getByText(/For cloud sandboxes and storage only, not hosted models/)
     ).toBeVisible();
     act(() =>
-      page.core.emit("billing", ready(billingSummary({ current_credits: 12 })))
+      page.core.emit("billing", ready(billingSummary({ current_credits: 12_000 })))
     );
-    await waitFor(() =>
-      expect(screen.queryByText("4,500,000")).not.toBeInTheDocument()
-    );
+    await waitFor(() => expect(screen.queryByText("4,500")).not.toBeInTheDocument());
   });
 
   it("says billing is unavailable when the core could read nothing, and reads again on entering", async () => {
@@ -293,7 +291,7 @@ describe("useUsageBillingCategory", () => {
   });
 
   it("asks the core to read the balance again on entering and when the window regains focus", async () => {
-    const page = renderUsageBilling(ready(billingSummary({ current_credits: 12 })));
+    const page = renderUsageBilling(ready(billingSummary({ current_credits: 12_000 })));
     expect(await screen.findByText("12")).toBeVisible();
     // Entering reads all of it, as a topic start does: the menu-bar item can
     // hold the topic, which then reads nothing as the page opens.
@@ -306,14 +304,14 @@ describe("useUsageBillingCategory", () => {
     );
     // The core's newer balance is what shows.
     act(() =>
-      page.core.emit("billing", ready(billingSummary({ current_credits: 712 })))
+      page.core.emit("billing", ready(billingSummary({ current_credits: 712_000 })))
     );
     expect(await screen.findByText("712")).toBeVisible();
   });
 
   it("lists plans and packs as rows of the page and redeems a code", async () => {
     const page = renderUsageBilling(
-      ready(billingSummary({ current_credits: 12 }), [
+      ready(billingSummary({ current_credits: 12_000 }), [
         valuePlan,
         topupPack,
         valueAnnualPlan,
@@ -328,12 +326,12 @@ describe("useUsageBillingCategory", () => {
     expect(screen.getByRole("heading", { name: "Subscription plans" })).toBeVisible();
     expect(screen.getByText("Comma Value")).toBeInTheDocument();
     expect(
-      screen.getByText("$20.00 / month + tax · 20M credits ($20) every month")
+      screen.getByText("$20.00 / month + tax · 20,000 credits ($20) every month")
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Annual" }));
     expect(
-      screen.getByText("$200.00 / year + tax · 20M credits ($20) every month")
+      screen.getByText("$200.00 / year + tax · 20,000 credits ($20) every month")
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeInTheDocument();
 
@@ -396,7 +394,7 @@ describe("useUsageBillingCategory", () => {
       resolveCheckout = resolve;
     });
     const page = renderUsageBilling(
-      ready(billingSummary({ current_credits: 12 }), [valuePlan, proPlan]),
+      ready(billingSummary({ current_credits: 12_000 }), [valuePlan, proPlan]),
       (name) => (name === "billing.checkout" ? checkout : null)
     );
 
@@ -608,7 +606,7 @@ describe("useUsageBillingCategory", () => {
     expect(screen.getByText("60% left")).toBeVisible();
     expect(
       screen.getByText(
-        "Personal · 20,000,000 original credits across active grants · Subscription credits expire Oct 1, 2026"
+        "Personal · 20,000 original credits across active grants · Subscription credits expire Oct 1, 2026"
       )
     ).toBeVisible();
     expect(screen.getByText("$20.00 / month · Active")).toBeVisible();

@@ -167,7 +167,7 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
     renderBilling([personalPlan]);
 
     expect(
-      await screen.findByText("$9.90 / month + tax · 80M credits ($80) every month")
+      await screen.findByText("$9.90 / month + tax · 80,000 credits ($80) every month")
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeVisible();
     expect(

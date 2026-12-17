@@ -14,4 +14,7 @@ module.exports = {
   requestLocationAuthorization() {
     return Promise.resolve("denied");
   },
+  systemAudioAuthorizationStatus() {
+    return Promise.resolve("denied");
+  },
 };

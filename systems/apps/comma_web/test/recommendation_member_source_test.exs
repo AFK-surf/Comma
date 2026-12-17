@@ -752,6 +752,421 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              )
   end
 
+  test "ProactiveEvidence.linked/5 forwards retry: false to stop after one transient failure",
+       ctx do
+    matter = %{
+      "toolkit" => "github",
+      "url" => "https://github.com/acme/app/pull/43",
+      "excerpt" => "Review PR"
+    }
+
+    source = Map.put(github_source(ctx), "enabled", true)
+    attempts = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      :atomics.add(attempts, 1, 1)
+      Plug.Conn.send_resp(conn, 503, "unavailable")
+    end)
+
+    assert [] ==
+             CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter,
+               web: false,
+               retry: false,
+               deadline: CommaWeb.RecommendationMemberRead.deadline(5_000)
+             )
+
+    assert :atomics.get(attempts, 1) == 1
+  end
+
+  test "ProactiveEvidence.changed_entries/2 returns only new or materially changed live entries" do
+    pr_open = %{
+      "kind" => "github_pull_request",
+      "url" => "https://github.com/acme/app/pull/680",
+      "state" => "open",
+      "merged" => false,
+      "draft" => false,
+      "updated_at" => "2026-12-17T10:39:00Z"
+    }
+
+    pr_bumped = Map.put(pr_open, "updated_at", "2026-12-17T10:40:00Z")
+
+    pr_merged =
+      Map.merge(pr_open, %{
+        "state" => "closed",
+        "merged" => true,
+        "merged_at" => "2026-12-17T10:40:51Z"
+      })
+
+    run_pending = %{
+      "kind" => "github_actions_run",
+      "url" => "https://github.com/acme/app/actions/runs/9",
+      "status" => "in_progress",
+      "conclusion" => nil,
+      "attempt" => 1
+    }
+
+    run_done = Map.merge(run_pending, %{"status" => "completed", "conclusion" => "success"})
+
+    channel_before = %{
+      "kind" => "slack_channel_after",
+      "messages" => 1,
+      "owner_replied" => false,
+      "before" => [%{"ts" => "0", "text" => "earlier", "from" => "U1"}],
+      "first" => [%{"ts" => "1", "text" => "ping", "from" => "U1"}]
+    }
+
+    channel_renamed = %{
+      channel_before
+      | "before" => nil,
+        "first" => [%{"ts" => "1", "text" => "ping", "from" => "Alice"}]
+    }
+
+    channel_answered = %{
+      channel_before
+      | "messages" => 2,
+        "first" => [
+          %{"ts" => "1", "text" => "ping", "from" => "Alice"},
+          %{"ts" => "2", "text" => "yes", "from" => "Bob"}
+        ]
+    }
+
+    thread_before = %{
+      "kind" => "slack_thread",
+      "replies" => 0,
+      "owner_replied" => false,
+      "owner_in_thread" => false,
+      "latest" => [%{"ts" => "10", "text" => "q", "from" => "Alice"}]
+    }
+
+    thread_replied = %{
+      thread_before
+      | "replies" => 1,
+        "owner_replied" => true,
+        "owner_in_thread" => true,
+        "latest" => [
+          %{"ts" => "10", "text" => "q", "from" => "Alice"},
+          %{"ts" => "11", "text" => "done", "from" => "Owner"}
+        ]
+    }
+
+    assert [] ==
+             CommaWeb.ProactiveEvidence.changed_entries(
+               [pr_open, run_pending, channel_before],
+               [pr_bumped, channel_renamed]
+             )
+
+    assert [] == CommaWeb.ProactiveEvidence.changed_entries([pr_open], [])
+    assert [] == CommaWeb.ProactiveEvidence.changed_entries(nil, [pr_merged])
+
+    assert [^pr_merged, ^run_done, ^channel_answered, ^thread_replied] =
+             CommaWeb.ProactiveEvidence.changed_entries(
+               [pr_open, run_pending, channel_before, thread_before],
+               [pr_merged, run_done, channel_answered, thread_replied]
+             )
+
+    # Draft flip, owner_replied-only flip, and newly readable entry absent from previous.
+    pr_draft = Map.put(pr_open, "draft", true)
+    thread_owner_only = Map.put(thread_before, "owner_replied", true)
+    pr_new = Map.put(pr_open, "url", "https://github.com/acme/app/pull/681")
+
+    assert [^pr_draft, ^thread_owner_only, ^pr_new] =
+             CommaWeb.ProactiveEvidence.changed_entries(
+               [pr_open, thread_before],
+               [pr_draft, thread_owner_only, pr_new]
+             )
+  end
+
+  test "ProactiveEvidence.linked/5 with strict_channel_after skips a Slack target whose narrow window fails while keeping sibling PRs",
+       ctx do
+    gh_source = Map.put(github_source(ctx), "enabled", true)
+    sl_source = Map.put(slack_source(ctx), "enabled", true)
+
+    matter = %{
+      "toolkit" => "slack",
+      "url" => "https://acme.slack.com/archives/C12345678/p1795000000000000",
+      "excerpt" => "Please look at https://github.com/acme/app/pull/680"
+    }
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      conn = Plug.Conn.fetch_query_params(conn)
+
+      cond do
+        conn.request_path == "/repos/acme/app/pulls/680" ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/pull/680",
+            "title" => "PR #680",
+            "state" => "closed",
+            "merged" => true
+          })
+
+        conn.query_params["latest"] == "1795003600" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "has_more" => true,
+            "messages" => [
+              %{"ts" => "1795003500.000100", "user" => "UOTHER", "text" => "later chatter"}
+            ]
+          })
+
+        conn.query_params["latest"] == "1795000600" ->
+          Plug.Conn.send_resp(conn, 503, "unavailable")
+
+        true ->
+          Req.Test.json(conn, %{"ok" => true, "messages" => []})
+      end
+    end)
+
+    # Default (initial screening): preserves partial tail fallback alongside PR.
+    fallback =
+      CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [gh_source, sl_source], matter,
+        web: false,
+        retry: false
+      )
+
+    assert Enum.any?(fallback, &(&1["kind"] == "slack_channel_after" and &1["truncated"] == true))
+    assert Enum.any?(fallback, &(&1["kind"] == "github_pull_request" and &1["merged"] == true))
+
+    # strict_channel_after: skips incomplete Slack target so only the merged PR remains.
+    strict =
+      CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [gh_source, sl_source], matter,
+        web: false,
+        retry: false,
+        strict_channel_after: true
+      )
+
+    assert [%{"kind" => "github_pull_request", "merged" => true}] = strict
+  end
+
+  test "ProactiveEvidence.linked/5 skips expired deadlines and run_bounded_recheck detaches without killing slow work",
+       ctx do
+    source = Map.put(github_source(ctx), "enabled", true)
+
+    matter = %{
+      "toolkit" => "github",
+      "url" => "https://github.com/acme/app/pull/44",
+      "excerpt" => "Review"
+    }
+
+    calls = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      :atomics.add(calls, 1, 1)
+      Plug.Conn.send_resp(conn, 200, "{}")
+    end)
+
+    expired = SystemsClock.monotonic_time(:millisecond) - 1
+
+    assert [] ==
+             CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter,
+               web: false,
+               deadline: expired
+             )
+
+    assert {:error, :member_read_deadline} ==
+             CommaWeb.RecommendationMemberRead.within(expired, fn ->
+               :atomics.add(calls, 1, 1)
+               :ok
+             end)
+
+    assert :atomics.get(calls, 1) == 0
+
+    parent = SystemsRuntime.Proc.self()
+
+    result =
+      CommaWeb.ProactiveCheck.run_bounded_recheck(
+        fn deadline ->
+          assert is_integer(deadline)
+          SystemsRuntime.Proc.send(parent, {:started, SystemsRuntime.Proc.self()})
+
+          receive do
+            :finish -> SystemsRuntime.Proc.send(parent, :child_finished)
+          end
+
+          [%{"kind" => "github_pull_request"}]
+        end,
+        25
+      )
+
+    assert result == []
+    settle_receive({:started, child_pid})
+    assert is_pid(child_pid)
+    SystemsRuntime.Proc.send(child_pid, :finish)
+    settle_receive(:child_finished)
+  end
+
+  test "ProactiveResearch github_issue fetches PR details and newest comment page, and avoids stale page-1 comments on tail failure",
+       ctx do
+    source = Map.put(github_source(ctx), "enabled", true)
+    profile = %Comma.Data.RecommendationProfile{user_id: "user", sources: [source]}
+    snap = %{memory_docs: [], pool_docs: [], station_docs: [], slack_grant: nil}
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      conn = Plug.Conn.fetch_query_params(conn)
+
+      case {conn.request_path, conn.query_params["page"]} do
+        {"/repos/AFK-surf/zan/issues/680", nil} ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/AFK-surf/zan/pull/680",
+            "title" => "Machine updater",
+            "state" => "open",
+            "pull_request" => %{"url" => "https://api.github.com/repos/AFK-surf/zan/pulls/680"},
+            "comments" => 35,
+            "user" => %{"login" => "CommaBot"}
+          })
+
+        {"/repos/AFK-surf/zan/pulls/680", nil} ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/AFK-surf/zan/pull/680",
+            "title" => "Machine updater",
+            "state" => "open",
+            "merged" => false,
+            "draft" => false,
+            "user" => %{"login" => "CommaBot"},
+            "head" => %{"sha" => "c29622cc"},
+            "comments" => 35,
+            "review_comments" => 2,
+            "changed_files" => 5
+          })
+
+        {"/repos/AFK-surf/zan/issues/680/comments", "2"} ->
+          Req.Test.json(conn, [
+            %{"user" => %{"login" => "alice"}, "body" => "newest-34"},
+            %{"user" => %{"login" => "bob"}, "body" => "newest-35"}
+          ])
+
+        {"/repos/AFK-surf/zan/issues/680/comments", nil} ->
+          Req.Test.json(conn, [
+            %{"user" => %{"login" => "old"}, "body" => "stale-1"}
+          ])
+
+        {"/repos/AFK-surf/zan/issues/681", nil} ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/AFK-surf/zan/issues/681",
+            "title" => "Long issue",
+            "state" => "open",
+            "comments" => 40,
+            "user" => %{"login" => "pengx17"}
+          })
+
+        {"/repos/AFK-surf/zan/issues/681/comments", "2"} ->
+          Plug.Conn.send_resp(conn, 503, "unavailable")
+
+        {"/repos/AFK-surf/zan/issues/681/comments", nil} ->
+          Req.Test.json(conn, [%{"user" => %{"login" => "old"}, "body" => "stale-1"}])
+
+        {"/repos/AFK-surf/zan/issues/682", nil} ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/AFK-surf/zan/issues/682",
+            "title" => "Short issue",
+            "state" => "open",
+            "comments" => 1,
+            "user" => %{"login" => "pengx17"}
+          })
+
+        {"/repos/AFK-surf/zan/issues/682/comments", nil} ->
+          Plug.Conn.send_resp(conn, 503, "unavailable")
+
+        {"/repos/AFK-surf/zan/issues/683", nil} ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/AFK-surf/zan/pull/683",
+            "title" => "Page boundary PR",
+            "state" => "open",
+            "pull_request" => %{"url" => "https://api.github.com/repos/AFK-surf/zan/pulls/683"},
+            "comments" => 30,
+            "user" => %{"login" => "CommaBot"}
+          })
+
+        {"/repos/AFK-surf/zan/issues/683/comments", nil} ->
+          Req.Test.json(
+            conn,
+            for(i <- 1..30, do: %{"user" => %{"login" => "u"}, "body" => "comment-#{i}"})
+          )
+
+        {"/repos/AFK-surf/zan/pulls/683", nil} ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/AFK-surf/zan/pull/683",
+            "title" => "Page boundary PR",
+            "state" => "open",
+            "merged" => false,
+            "comments" => 31,
+            "head" => %{"sha" => "deadbeef"},
+            "user" => %{"login" => "CommaBot"}
+          })
+      end
+    end)
+
+    env = CommaWeb.ProactiveResearch.from_runtime(ctx.workspace, %{}, profile, nil, snap)
+
+    assert [
+             %{
+               "source" => "github_issue",
+               "matches" => [
+                 %{
+                   "kind" => "github_pull_request",
+                   "head_sha" => "c29622cc",
+                   "changed_files" => 5,
+                   "review_comments" => 2,
+                   "comments_count" => 35,
+                   "comments_truncated" => true,
+                   "recent_comments" => [%{"body" => "newest-34"}, %{"body" => "newest-35"}]
+                 }
+               ]
+             },
+             %{
+               "source" => "github_issue",
+               "matches" => [%{"kind" => "github_issue", "comments_truncated" => true} = m681]
+             },
+             %{
+               "source" => "github_issue",
+               "matches" => [%{"kind" => "github_issue", "comments_truncated" => true} = m682]
+             }
+           ] =
+             CommaWeb.ProactiveResearch.run(
+               [
+                 %{
+                   "source" => "github_issue",
+                   "query" => "https://github.com/AFK-surf/zan/pull/680"
+                 },
+                 %{"source" => "github_issue", "query" => "AFK-surf/zan#681"},
+                 %{"source" => "github_issue", "query" => "AFK-surf/zan#682"}
+               ],
+               env
+             )
+
+    refute Map.has_key?(m681, "recent_comments")
+    refute Map.has_key?(m682, "recent_comments")
+
+    assert [
+             %{
+               "source" => "github_issue",
+               "matches" => [
+                 %{
+                   "kind" => "github_pull_request",
+                   "comments_count" => 31,
+                   "comments_truncated" => true
+                 } = m683
+               ]
+             }
+           ] =
+             CommaWeb.ProactiveResearch.run(
+               [%{"source" => "github_issue", "query" => "AFK-surf/zan#683"}],
+               env
+             )
+
+    refute Map.has_key?(m683, "recent_comments")
+
+    empty_profile = %Comma.Data.RecommendationProfile{user_id: "user", sources: []}
+
+    empty_env =
+      CommaWeb.ProactiveResearch.from_runtime(ctx.workspace, %{}, empty_profile, nil, snap)
+
+    assert [%{"source" => "github_issue", "matches" => []}] =
+             CommaWeb.ProactiveResearch.run(
+               [%{"source" => "github_issue", "query" => "AFK-surf/zan#680"}],
+               empty_env
+             )
+  end
+
   test "ProactiveEvidence.linked/5 rejects in-place rebound GitHub and Slack bindings when expected_subjects no longer matches",
        ctx do
     gh_source = Map.put(github_source(ctx), "enabled", true)
@@ -1686,6 +2101,320 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              "title" => "Production macOS Patrol failed on main (attempt 1)",
              "memberRelation" => "failed_in_your_repo"
            } = run
+  end
+
+  test "GitHub watched repos emit bounded recent non-draft PRs by others and deduplicate behind direct relations",
+       ctx do
+    now = SystemsClock.utc_now()
+    fresh = fn mins -> now |> DateTime.add(-mins * 60, :second) |> DateTime.to_iso8601() end
+    stale = now |> DateTime.add(-90_000, :second) |> DateTime.to_iso8601()
+
+    repos = for i <- 1..5, do: "acme/r#{i}"
+
+    source =
+      ctx
+      |> github_source()
+      |> Map.put("memberTargets", %{"repos" => ["../bad" | repos]})
+
+    pr_json = fn repo, id, num, author_id, login, opts ->
+      %{
+        "id" => id,
+        "number" => num,
+        "title" => "#{repo} ##{num}",
+        "html_url" => "https://github.com/#{repo}/pull/#{num}",
+        "url" => "https://api.github.com/repos/#{repo}/pulls/#{num}",
+        "state" => "open",
+        "draft" => Keyword.get(opts, :draft, false),
+        "updated_at" => Keyword.get(opts, :updated_at, fresh.(num)),
+        "user" => %{"id" => author_id, "login" => login},
+        "body" => "summary"
+      }
+    end
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      params = Plug.Conn.fetch_query_params(conn).query_params
+
+      cond do
+        conn.request_path == "/user" ->
+          Req.Test.json(conn, %{"id" => 42, "login" => "member"})
+
+        conn.request_path == "/search/issues" and
+            String.contains?(params["q"] || "", "review-requested:") ->
+          # Issue ID (1001) differs from PR ID (9001); dedup must match by html_url.
+          Req.Test.json(conn, %{
+            "incomplete_results" => false,
+            "items" => [
+              %{
+                "id" => 1001,
+                "number" => 1,
+                "title" => "acme/r1 #1",
+                "html_url" => "https://github.com/acme/r1/pull/1",
+                "state" => "open",
+                "updated_at" => fresh.(1),
+                "pull_request" => %{},
+                "body" => "please review"
+              }
+            ]
+          })
+
+        conn.request_path == "/search/issues" ->
+          Req.Test.json(conn, %{"items" => [], "incomplete_results" => false})
+
+        conn.request_path == "/graphql" ->
+          Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
+
+        String.ends_with?(conn.request_path, "/actions/runs") ->
+          Req.Test.json(conn, %{"workflow_runs" => []})
+
+        conn.request_path == "/repos/acme/r1/pulls" ->
+          Req.Test.json(conn, [
+            pr_json.("acme/r1", 9001, 1, 99, "CommaBot", updated_at: fresh.(1)),
+            pr_json.("acme/r1", 9002, 2, 99, "CommaBot", updated_at: fresh.(2)),
+            pr_json.("acme/r1", 9003, 3, 99, "CommaBot", draft: true, updated_at: fresh.(3)),
+            pr_json.("acme/r1", 9004, 4, 42, "member", updated_at: fresh.(4)),
+            pr_json.("acme/r1", 9005, 5, 99, "CommaBot", updated_at: stale),
+            pr_json.("acme/r1", 9006, 6, 99, "CommaBot", updated_at: fresh.(6)),
+            pr_json.("acme/r1", 9007, 7, 99, "CommaBot", updated_at: fresh.(7))
+          ])
+
+        match = Regex.run(~r|^/repos/(acme/r[2-5])/pulls$|, conn.request_path) ->
+          [_, repo] = match
+          base = String.to_integer(String.last(repo)) * 100
+
+          Req.Test.json(conn, [
+            pr_json.(repo, base + 1, base + 1, 99, "CommaBot", updated_at: fresh.(base + 1)),
+            pr_json.(repo, base + 2, base + 2, 99, "CommaBot", updated_at: fresh.(base + 2)),
+            pr_json.(repo, base + 3, base + 3, 99, "CommaBot", updated_at: fresh.(base + 3)),
+            pr_json.(repo, base + 4, base + 4, 99, "CommaBot", updated_at: fresh.(base + 4))
+          ])
+
+        true ->
+          Req.Test.json(conn, [])
+      end
+    end)
+
+    assert {:ok, %{"issues" => items}, _identity} =
+             RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
+
+    by_url = Map.new(items, &{&1["html_url"], &1})
+
+    assert by_url["https://github.com/acme/r1/pull/1"]["memberRelation"] ==
+             "review_requested_from_you"
+
+    assert by_url["https://github.com/acme/r1/pull/2"]["memberRelation"] == "open_in_your_repo"
+    assert by_url["https://github.com/acme/r1/pull/6"]["memberRelation"] == "open_in_your_repo"
+    # Draft, owner-authored, stale, and 4th valid PR per repo are excluded.
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/3")
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/4")
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/5")
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/7")
+    # Global cap of 12 repo PRs (1 already deduped with review_requested_from_you).
+    repo_pr_items = Enum.filter(items, &(&1["memberRelation"] == "open_in_your_repo"))
+    assert length(repo_pr_items) == 11
+    refute Map.has_key?(by_url, "https://github.com/acme/r5/pull/501")
+
+    assert Comma.MemberSourceItems.relationship_priority("open_in_your_repo") ==
+             Comma.MemberSourceItems.relationship_priority("failed_in_your_repo")
+  end
+
+  test "GitHub skips watched-repo PR supplement when notification subject lookup fails transiently",
+       ctx do
+    now = SystemsClock.utc_now() |> DateTime.to_iso8601()
+    pulls_hits = :atomics.new(1, [])
+
+    source =
+      ctx
+      |> github_source()
+      |> Map.put("memberTargets", %{"repos" => ["acme/r1"]})
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      params = Plug.Conn.fetch_query_params(conn).query_params
+
+      cond do
+        conn.request_path == "/user" ->
+          Req.Test.json(conn, %{"id" => 42, "login" => "member"})
+
+        conn.request_path == "/search/issues" and
+            String.contains?(params["q"] || "", "review-requested:") ->
+          Req.Test.json(conn, %{
+            "incomplete_results" => false,
+            "items" => [
+              %{
+                "id" => 1001,
+                "number" => 1,
+                "title" => "acme/r1 #1",
+                "html_url" => "https://github.com/acme/r1/pull/1",
+                "state" => "open",
+                "updated_at" => now,
+                "pull_request" => %{}
+              }
+            ]
+          })
+
+        conn.request_path == "/search/issues" ->
+          Req.Test.json(conn, %{"items" => [], "incomplete_results" => false})
+
+        conn.request_path == "/graphql" ->
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+          if Jason.decode!(body)["query"] =~ "issueOrPullRequest" do
+            Plug.Conn.send_resp(conn, 503, "")
+          else
+            Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
+          end
+
+        conn.request_path == "/notifications" ->
+          Req.Test.json(conn, [
+            %{
+              "id" => "n-pr-88",
+              "reason" => "comment",
+              "updated_at" => now,
+              "subject" => %{
+                "type" => "PullRequest",
+                "url" => "https://api.github.com/repos/acme/r1/pulls/88",
+                "title" => "PR waiting on subject"
+              },
+              "repository" => %{
+                "full_name" => "acme/r1",
+                "html_url" => "https://github.com/acme/r1"
+              }
+            }
+          ])
+
+        conn.request_path == "/repos/acme/r1/actions/runs" ->
+          Req.Test.json(conn, %{
+            "workflow_runs" => [
+              %{
+                "id" => 501,
+                "name" => "CI",
+                "head_branch" => "main",
+                "run_attempt" => 1,
+                "conclusion" => "failure",
+                "html_url" => "https://github.com/acme/r1/actions/runs/501",
+                "updated_at" => now
+              }
+            ]
+          })
+
+        conn.request_path == "/repos/acme/r1/pulls" ->
+          :atomics.add(pulls_hits, 1, 1)
+
+          Req.Test.json(conn, [
+            %{
+              "id" => 9088,
+              "number" => 88,
+              "title" => "PR waiting on subject",
+              "html_url" => "https://github.com/acme/r1/pull/88",
+              "url" => "https://api.github.com/repos/acme/r1/pulls/88",
+              "state" => "open",
+              "draft" => false,
+              "updated_at" => now,
+              "user" => %{"id" => 99, "login" => "CommaBot"}
+            }
+          ])
+
+        true ->
+          Req.Test.json(conn, [])
+      end
+    end)
+
+    assert {:ok, %{"issues" => items} = data, _identity} =
+             RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
+
+    assert :atomics.get(pulls_hits, 1) == 0
+    urls = Enum.map(items, & &1["html_url"])
+    refute "https://github.com/acme/r1/pull/88" in urls
+    assert "https://github.com/acme/r1/pull/1" in urls
+    assert "https://github.com/acme/r1/actions/runs/501" in urls
+    assert data.source_warnings == [{:oauth_provider_http, 503}]
+  end
+
+  test "GitHub watched-repo PRs skip malformed or missing user entries without failing the read",
+       ctx do
+    now = SystemsClock.utc_now() |> DateTime.to_iso8601()
+
+    source =
+      ctx
+      |> github_source()
+      |> Map.put("memberTargets", %{"repos" => ["acme/r1"]})
+
+    valid_pr = fn num ->
+      %{
+        "id" => 9000 + num,
+        "number" => num,
+        "title" => "acme/r1 ##{num}",
+        "html_url" => "https://github.com/acme/r1/pull/#{num}",
+        "url" => "https://api.github.com/repos/acme/r1/pulls/#{num}",
+        "state" => "open",
+        "draft" => false,
+        "updated_at" => now,
+        "user" => %{"id" => 99, "login" => "CommaBot"}
+      }
+    end
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      params = Plug.Conn.fetch_query_params(conn).query_params
+
+      cond do
+        conn.request_path == "/user" ->
+          Req.Test.json(conn, %{"id" => 42, "login" => "member"})
+
+        conn.request_path == "/search/issues" and
+            String.contains?(params["q"] || "", "review-requested:") ->
+          Req.Test.json(conn, %{
+            "incomplete_results" => false,
+            "items" => [
+              %{
+                "id" => 1001,
+                "number" => 1,
+                "title" => "acme/r1 #1",
+                "html_url" => "https://github.com/acme/r1/pull/1",
+                "state" => "open",
+                "updated_at" => now,
+                "pull_request" => %{}
+              }
+            ]
+          })
+
+        conn.request_path == "/search/issues" ->
+          Req.Test.json(conn, %{"items" => [], "incomplete_results" => false})
+
+        conn.request_path == "/graphql" ->
+          Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
+
+        conn.request_path == "/repos/acme/r1/actions/runs" ->
+          Req.Test.json(conn, %{"workflow_runs" => []})
+
+        conn.request_path == "/repos/acme/r1/pulls" ->
+          Req.Test.json(conn, [
+            Map.put(valid_pr.(10), "user", "not-a-map"),
+            Map.delete(valid_pr.(11), "user"),
+            Map.put(valid_pr.(12), "user", %{"id" => "99", "login" => "bad-id"}),
+            Map.put(valid_pr.(13), "html_url", ""),
+            valid_pr.(20),
+            valid_pr.(21),
+            valid_pr.(22),
+            valid_pr.(23)
+          ])
+
+        true ->
+          Req.Test.json(conn, [])
+      end
+    end)
+
+    assert {:ok, %{"issues" => items}, _identity} =
+             RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
+
+    by_url = Map.new(items, &{&1["html_url"], &1["memberRelation"]})
+    assert by_url["https://github.com/acme/r1/pull/1"] == "review_requested_from_you"
+    assert by_url["https://github.com/acme/r1/pull/20"] == "open_in_your_repo"
+    assert by_url["https://github.com/acme/r1/pull/21"] == "open_in_your_repo"
+    assert by_url["https://github.com/acme/r1/pull/22"] == "open_in_your_repo"
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/10")
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/11")
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/12")
+    refute Map.has_key?(by_url, "")
+    refute Map.has_key?(by_url, "https://github.com/acme/r1/pull/23")
   end
 
   test "GitHub uses live numeric identity and only assigned open work", ctx do

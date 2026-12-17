@@ -112,13 +112,19 @@ extern "C" fn comma_packed_identity(out_len : Ptr) -> Ptr
 /// What the program was packed as (`comma_desktop --build-identity`, which the packaging scripts ask before they write
 /// `identity` into build.json): `app_id=<id>` (Windows: the AppUserModelID, by which a second launch finds the running
 /// one, Invar's win_life.h; macOS: the bundle identifier; "" where the program has none) and, where it has one,
-/// `shaders=<folder>`, one per line. `settings` is the program's NAME=VALUE lines (`MBUI_ENV`).
+/// `shaders=<folder>`, `data_dir=<folder>` and `data_dir_only=<flag>` (Invar's strict mode), one per line. `settings`
+/// is the program's NAME=VALUE lines (`MBUI_ENV`).
 pub fn packed_identity_report(settings : String) -> String {
   let id = packed_setting_of(settings, "MBUI_APP_ID")
   let shaders = packed_setting_of(settings, "MBUI_SHADERS")
   let data = packed_setting_of(settings, "MBUI_DATA_DIR")
+  // (Invar's strict mode, by its name or its old one)
+  let only = match packed_setting_of(settings, "INVAR_DATA_DIR_ONLY") {
+    "" => packed_setting_of(settings, "MBUI_DATA_DIR_ONLY")
+    v => v
+  }
   "app_id=" + id + "\n" + (if shaders == "" { "" } else { "shaders=" + shaders + "\n" }) +
-  (if data == "" { "" } else { "data_dir=" + data + "\n" })
+  (if data == "" { "" } else { "data_dir=" + data + "\n" }) + (if only == "" { "" } else { "data_dir_only=" + only + "\n" })
 }
 
 ///|

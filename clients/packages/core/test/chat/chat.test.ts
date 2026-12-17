@@ -161,6 +161,26 @@ describe("a conversation kept on the device", () => {
     expect(texts(again.shown())).toEqual(["First", "Second", "Third"]);
   });
 
+  it("opens on what the device kept, not said out of date while its first read is under way", async () => {
+    const host = new FakeHost();
+    host.api.on("GET", base, conversation([message("m1", "user", "Hi")]));
+    const first = setup(host);
+    first.core.observeSession(signedIn());
+    await first.client.call("chat.retain", first.lease);
+    await first.time.pass(1_500);
+    first.client.close();
+    first.core.close();
+
+    host.api.hold("GET", base);
+    const again = setup(host);
+    again.core.observeSession(signedIn());
+    await again.client.call("chat.retain", again.lease);
+    await again.time.pass(100);
+    expect(texts(again.shown())).toEqual(["Hi"]);
+    // Only a read failing long says "Sync paused": what was kept starts as it was.
+    expect(again.shown()?.syncWarning).toBeUndefined();
+  });
+
   it("shows nothing of a kept conversation the chat contract no longer takes, and reads it from the server", async () => {
     const host = new FakeHost();
     host.api.on("GET", base, conversation([message("m1", "user", "Hi")]));

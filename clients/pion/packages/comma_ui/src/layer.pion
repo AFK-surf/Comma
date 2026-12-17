@@ -119,17 +119,6 @@ pub fn opening(n : view::View, open : () -> Bool, in_ms : Double, out_ms : Doubl
   e
 }
 
-///|
-/// An opacity-only fade-in from 0 to 1 over `ms` on `ease` that keeps its full duration even when reduced motion is on
-/// (for surfaces that replace transform motion with a gentle opacity fade under `prefers-reduced-motion: reduce`).
-pub fn fade_in_always(n : view::View, ms : Double, ease : comma_tokens::Bezier) -> Eased {
-  let e = Eased::new(0.0)
-  let _ = n.at_moment(0.0, fn() {
-    e.inner.go_by(n, 1.0, motion::tween_to(duration=ms, ease=curve(ease)))
-  })
-  e
-}
-
 // (how the press-outside catcher of something that floats is read out: "Close" and its name, in the app's language
 // once the app says how (`set_close_label`))
 let close_label_said : signals::Ref[(String) -> String] = signals::ref_new(fn(label : String) { "Close " + label })

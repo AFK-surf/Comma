@@ -1,18 +1,19 @@
 // Independent Live Control (`comma.cua.v1`) key & WebSocket channel in `comma_core`.
-// Separate from `VoiceCall`; secrets (`key`, `key_id`, `sessions_url`) never leave `Core`.
+// Separate from `VoiceCall`; secrets stay in `Core` and pass only via `Effect::LiveControlOpen` to `comma_net` (never `comma_bridge`/UI/logs/store).
 import "comma_protocol"
 import "json"
 
-pub enum LiveControlCmd { Open(String, String, Option[String]); Send(String); Close }
+pub enum LiveControlCmd { Open(String, String, Option[String]); Send(String); Close; Disconnect }
 #derive(Eq)
 pub enum LiveControlEvent { Opened(Int); Frame(Int, String); Closed(Int, Int, String) }
-enum LiveControlReq { MintKey(Int, String, String, Option[String]); DeleteKey }
+enum LiveControlReq { MintKey(Int, String, String, Option[String], Int64); DeleteKey }
 struct LiveControlState {
   mut ver : Int; mut generation : Int; mut conn_id : Int; mut open : Bool
-  mut key_ws : String; mut key_id : String; mut key_lease : Int; events : Array[LiveControlEvent]
+  mut key_ws : String; mut key_id : String; mut key_secret : String; mut key_url : String
+  mut key_expires_at : Int64; mut key_lease : Int; events : Array[LiveControlEvent]
 }
 fn new_live_control_state() -> LiveControlState {
-  LiveControlState::{ ver: 0, generation: 0, conn_id: 0, open: false, key_ws: "", key_id: "", key_lease: -1, events: [] }
+  LiveControlState::{ ver: 0, generation: 0, conn_id: 0, open: false, key_ws: "", key_id: "", key_secret: "", key_url: "", key_expires_at: 0L, key_lease: -1, events: [] }
 }
 pub fn Core::version_live_control(self : Core) -> Int { self.live_control.ver }
 pub fn Core::live_control_gen(self : Core) -> Int { self.live_control.generation }
@@ -29,29 +30,45 @@ fn Core::lc_del_key(self : Core, ws : String, key_id : String, key_lease : Int) 
     let _ = self.api_request("DELETE", comma_protocol::voice_key_path(ws, key_id), None, Pending::LiveControl(lgen, LiveControlReq::DeleteKey))
   }
 }
-fn Core::lc_close_inner(self : Core, emit_close : Bool) -> Unit {
-  let lc = self.live_control; let (cid, kws, kid, kl) = (lc.conn_id, lc.key_ws, lc.key_id, lc.key_lease)
-  lc.conn_id = 0; lc.open = false; lc.key_ws = ""; lc.key_id = ""; lc.key_lease = -1; lc.generation = lc.generation + 1
-  if emit_close && cid > 0 { self.emit(Effect::LiveControlClose(cid)) }
+fn Core::lc_revoke_key(self : Core) -> Unit {
+  let lc = self.live_control; let (kws, kid, kl) = (lc.key_ws, lc.key_id, lc.key_lease)
+  lc.key_ws = ""; lc.key_id = ""; lc.key_secret = ""; lc.key_url = ""; lc.key_expires_at = 0L; lc.key_lease = -1
   if kws != "" && kid != "" { self.lc_del_key(kws, kid, kl) }
+}
+fn Core::lc_close_inner(self : Core, emit_close : Bool, revoke_key~ : Bool = true) -> Unit {
+  let lc = self.live_control; let cid = lc.conn_id
+  lc.conn_id = 0; lc.open = false; lc.generation = lc.generation + 1
+  if emit_close && cid > 0 { self.emit(Effect::LiveControlClose(cid)) }
+  if revoke_key { self.lc_revoke_key() }
 }
 fn Core::on_live_control_cmd(self : Core, cmd : LiveControlCmd) -> Unit {
   match cmd {
     LiveControlCmd::Open(ws, dev, model) => {
-      self.lc_close_inner(true); let gen = self.live_control.generation
-      let ok = self.voice_call.view.available && self.voice_call_reject_reason(ws).is_none() &&
-        comma_protocol::voice_id_ok(dev, 128) && comma_protocol::encode_live_control_start(dev, model_override=model).is_some()
-      if !ok { self.lc_push(LiveControlEvent::Closed(gen, 0, "unavailable")); return }
-      let body = comma_protocol::voice_call_key_create_body("Live Control", self.now + 900000L)
-      let req = Pending::LiveControl(self.lease_gen(), LiveControlReq::MintKey(gen, ws, dev, model))
+      self.lc_close_inner(true, revoke_key=false); let gen = self.live_control.generation
+      let first = comma_protocol::encode_live_control_start(dev, model_override=model)
+      let ok = self.voice_call.view.available && self.voice_call_reject_reason(ws).is_none() && comma_protocol::voice_id_ok(dev, 128) && first.is_some()
+      if !ok { self.lc_revoke_key(); self.lc_push(LiveControlEvent::Closed(gen, 0, "unavailable")); return }
+      let lc = self.live_control; let lgen = self.lease_gen()
+      if lc.key_ws == ws && lc.key_id != "" && lc.key_secret != "" && lc.key_url != "" && lgen >= 0 && lc.key_lease == lgen && lc.key_expires_at - self.now > 60000L {
+        let cid = self.fresh_id(); lc.conn_id = cid
+        if first is Some(f) { self.emit(Effect::LiveControlOpen(cid, gen, lc.key_url, lc.key_secret, f)) }
+        return
+      }
+      self.lc_revoke_key(); let expires_at = ((self.now / 1000L) + 900L) * 1000L
+      let body = comma_protocol::voice_call_key_create_body("Live Control", expires_at)
+      let req = Pending::LiveControl(lgen, LiveControlReq::MintKey(gen, ws, dev, model, expires_at))
       if self.api_request("POST", comma_protocol::voice_keys_path(ws), Some(body), req).is_none() { self.lc_push(LiveControlEvent::Closed(gen, 0, "unauthorized")) }
     }
     LiveControlCmd::Send(t) => if self.live_control.open && self.live_control.conn_id > 0 && t != "" { self.emit(Effect::LiveControlSend(self.live_control.conn_id, t)) }
     LiveControlCmd::Close => self.lc_close_inner(true)
+    LiveControlCmd::Disconnect => {
+      let keep = self.live_control.key_id != "" && self.live_control.key_expires_at - self.now > 60000L
+      self.lc_close_inner(true, revoke_key=!keep)
+    }
   }
 }
 fn Core::on_live_control_http(self : Core, gen : Int, req : LiveControlReq, r : HttpResult, timed_out : Bool) -> Unit {
-  if req is LiveControlReq::MintKey(lc_gen, ws, dev, model) {
+  if req is LiveControlReq::MintKey(lc_gen, ws, dev, model, expires_at) {
     self.on_product(gen, r, timed_out, fn(v : json::Json) -> Unit {
       let created = match comma_protocol::decode_voice_key_created(v, "live_control_key") {
         Ok(c) => c
@@ -62,7 +79,8 @@ fn Core::on_live_control_http(self : Core, gen : Int, req : LiveControlReq, r : 
       match (comma_protocol::live_control_url_from_voice_url(created.sessions_url), comma_protocol::encode_live_control_start(dev, model_override=model)) {
         (Some(url), Some(first)) => {
           let cid = self.fresh_id(); let lc = self.live_control
-          lc.key_ws = ws; lc.key_id = created.key_id; lc.key_lease = gen; lc.conn_id = cid
+          lc.key_ws = ws; lc.key_id = created.key_id; lc.key_secret = created.key; lc.key_url = url
+          lc.key_expires_at = expires_at; lc.key_lease = gen; lc.conn_id = cid
           self.emit(Effect::LiveControlOpen(cid, lc_gen, url, created.key, first))
         }
         (u, _) => { self.lc_del_key(ws, created.key_id, gen); self.lc_push(LiveControlEvent::Closed(lc_gen, 0, if u.is_none() { "bad_url" } else { "bad_start" })) }

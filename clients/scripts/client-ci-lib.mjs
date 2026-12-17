@@ -136,6 +136,8 @@ const synchInputs = [
   // The unit test harness the smoke's synchronicity-control test runs under.
   "clients/packages/test-utils/src/",
   "clients/scripts/install-electron.ts",
+  "clients/vitest.host-smoke.config.ts",
+  "clients/scripts/test/host-smoke.test.mjs",
   "clients/vitest.config.ts",
 ];
 

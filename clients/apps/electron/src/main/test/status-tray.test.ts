@@ -133,13 +133,13 @@ function fakeTray() {
 const start = Date.parse("2026-10-13T08:00:00Z");
 const usage: StatusTrayUsageSnapshot = {
   comma: {
-    credits: 9_000,
+    credits: 9_000_000,
     plan: "Comma Pro",
     status: "ready",
     unlimited: false,
     usage: {
       ends: false,
-      otherCredits: 1_500,
+      otherCredits: 1_500_000,
       resetsAt: "2026-10-13T11:00:00Z",
       usedPercent: 6.4,
     },
@@ -563,7 +563,12 @@ describe("the usage block", () => {
         title: "Monthly credits",
         tone: "normal",
       },
-      { detail: "1.5K left", id: "usage:extra", kind: "meter", title: "Extra credits" },
+      {
+        detail: "1,500 left",
+        id: "usage:extra",
+        kind: "meter",
+        title: "Extra credits",
+      },
       { kind: "separator" },
       { kind: "header", title: "Claude · Max" },
       {
@@ -605,7 +610,7 @@ describe("the usage block", () => {
       rows().filter((row) => row.kind !== "header" && row.kind !== "separator")
     ).toMatchObject([
       { detail: "6% · resets 1h" },
-      { detail: "1.5K left" },
+      { detail: "1,500 left" },
       { detail: "6% · resets 1h" },
       { detail: "95% · resets 4d" },
       { detail: "Updated 2h ago" },

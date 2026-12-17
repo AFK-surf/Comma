@@ -82,6 +82,7 @@ private final class Speech: TranscriptSource {
     let audio: Data? = nil
     var isClipFallbackActive = false
     var stopped = false
+    var sealCount = 0
     private var pieces: [Int: DictationPiece] = [:]
     private var activeIndex: Int?
     private var nextPieceIndex = 0
@@ -93,6 +94,7 @@ private final class Speech: TranscriptSource {
     func serverWords(waitForSlot: Bool) async -> String? { stopped ? nil : text }
 
     func sealCurrentUtterance() -> Int? {
+        sealCount += 1
         let id = currentUtterance
         currentUtterance += 1
         return id
@@ -245,6 +247,37 @@ struct QuickCuaControllerTests {
         #expect(overlay.sources[0].stopped)
     }
 
+    @Test func pointerMotionStartsAtCommitAndOnlyTheRippleIsDelayed() throws {
+        let pointer = QuickCuaPointer()
+        let screen = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        pointer.enter(at: CGPoint(x: 600, y: 400), on: screen, reduced: false)
+        let ripple = pointer.layer.sublayers?.compactMap { $0.animation(forKey: "ripple") }.first
+        for key in ["fly", "lean", "fade"] {
+            #expect(pointer.layer.animation(forKey: key)?.beginTime == 0)
+        }
+        pointer.leave(reduced: false)
+        for key in ["fly", "lean", "fade"] {
+            #expect(pointer.layer.animation(forKey: key)?.beginTime == 0)
+        }
+
+        let land = try #require(ripple as? CAAnimationGroup)
+        #expect(land.beginTime == 0)
+        #expect(land.duration == 0.56 * 0.82 + 0.5)
+        #expect(land.timingFunction == nil)
+        let burst = try #require(land.animations?.first as? CAAnimationGroup)
+        #expect(burst.beginTime == 0.56 * 0.82)
+        #expect(burst.duration == 0.5)
+        #expect(burst.fillMode == .backwards)
+        #expect(burst.animations?.count == 2)
+        for animation in burst.animations ?? [] {
+            #expect(animation.duration == 0.5)
+            #expect(animation.fillMode == .backwards)
+        }
+        let dim = try #require(burst.animations?.last as? CAKeyframeAnimation)
+        #expect(dim.values as? [Int] == [0, 1, 0])
+        #expect(dim.keyTimes == [0, 0.15, 1])
+    }
+
     @Test func closingByTheButtonOrEscLetsCommasPointerLeaveAlongItsArc() {
         for reduced in [false, true] {
             let overlay = Overlay()
@@ -296,6 +329,25 @@ struct QuickCuaControllerTests {
 
     // MARK: Speech
 
+    @Test func speechBeganWarmsImmediatelyWithoutADraft() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 7)
+        let speech = overlay.listening
+        speech.onSpeech?(.began)
+        #expect(overlay.events == [.cuaWarm(epoch: 7, draft: nil)])
+        #expect(speech.sealCount == 0)
+    }
+
+    @Test func speechBeganAfterCloseDoesNotWarm() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 7)
+        let speech = overlay.listening
+        overlay.controller.close()
+        let afterClose = overlay.events
+        speech.onSpeech?(.began)
+        #expect(overlay.events == afterClose)
+    }
+
     @Test func aPauseSendsTheSettledWordsAndTheNextWordsAreHeardAtOnce() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 7)
@@ -305,17 +357,17 @@ struct QuickCuaControllerTests {
         speech.onSpeech?(.paused)
         // The same persistent source keeps listening without recreating AVAudioEngine or DictationSocket.
         #expect(overlay.sources.count == 1)
-        #expect(overlay.events == [.cuaWarm(epoch: 7, draft: "Open Cal")])
+        #expect(overlay.events == [.cuaWarm(epoch: 7), .cuaWarm(epoch: 7, draft: "Open Cal")])
         speech.final(first, "Open Calendar")
         await overlay.drain()
-        #expect(overlay.events.count == 2)
+        #expect(overlay.events.count == 3)
         guard case let .cuaSubmit(_, text, epoch, activeApp) = overlay.events.last else { Issue.record(); return }
         #expect(text == "Open Calendar")
         #expect(epoch == 7)
         #expect(activeApp == "Safari")
     }
 
-    @Test func aPauseWithFinalWordsSubmitsWithoutWarming() {
+    @Test func aPauseWithFinalWordsSubmitsWithoutAnotherWarm() {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 7)
         let speech = overlay.listening
@@ -323,7 +375,7 @@ struct QuickCuaControllerTests {
         speech.final(0, "Open Calendar")
         speech.onSpeech?(.paused)
         #expect(overlay.said == ["Open Calendar"])
-        #expect(overlay.events.count == 1)
+        #expect(overlay.events.count == 2)
     }
 
     @Test func threeConsecutivePausesReuseSinglePersistentSource() async {
@@ -351,8 +403,13 @@ struct QuickCuaControllerTests {
         speech.onSpeech?(.paused)
         // Second sentence begins before first sentence is final: first closes, pieces never mix.
         speech.onSpeech?(.began)
-        speech.partial(1, "and add lunch")
+        speech.partial(1, "and add")
         speech.onSpeech?(.paused)
+        let atPause = overlay.events
+        speech.partial(1, "and add lunch", utterance: 1)
+        #expect(overlay.events == atPause)
+        speech.partial(0, "Open Calend", utterance: 0)
+        #expect(overlay.events == atPause + [.cuaWarm(epoch: 1, draft: "Open Calend")])
         speech.final(1, "and add lunch at noon")
         await overlay.drain()
         #expect(overlay.said.isEmpty)
@@ -370,8 +427,11 @@ struct QuickCuaControllerTests {
         speech.onSpeech?(.paused)
         // No piece existed at pause; partial then final arrive tagged with utterance 0.
         speech.partial(0, "Open", utterance: 0)
-        #expect(overlay.events == [.cuaWarm(epoch: 1)])
+        speech.partial(0, "Open", utterance: 0)
+        speech.partial(0, " Open ", utterance: 0)
+        #expect(overlay.events == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1), .cuaWarm(epoch: 1, draft: "Open")])
         speech.final(0, "Open Notes", utterance: 0)
+        #expect(overlay.events.count == 4)
         await overlay.drain()
         #expect(overlay.sources.count == 1)
         #expect(overlay.said == ["Open Notes"])
@@ -387,7 +447,7 @@ struct QuickCuaControllerTests {
         await overlay.drain()
         speech.say("Open")
         await overlay.drain()
-        #expect(overlay.events == [.cuaWarm(epoch: 1)])
+        #expect(overlay.events == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1), .cuaWarm(epoch: 1)])
         speech.onSpeech?(.paused)
         speech.settle("Open Calendar")
         await overlay.drain()
@@ -403,7 +463,7 @@ struct QuickCuaControllerTests {
         await overlay.drain()
         overlay.clock.advance(to: QuickCuaController.fastSettleLimit - 0.01)
         await overlay.drain()
-        #expect(overlay.events == [.cuaWarm(epoch: 1, draft: "Open Calendar")])
+        #expect(overlay.events == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1, draft: "Open Calendar")])
         #expect(!speech.stopped)
         overlay.clock.advance(to: QuickCuaController.fastSettleLimit)
         await overlay.drain()
@@ -431,22 +491,107 @@ struct QuickCuaControllerTests {
         #expect(overlay.said == ["open calendar settings"])
     }
 
-    @Test func productionDictationConfigPreservesMidSentencePauses() {
-        #expect(QuickCuaController.pauseLength == 0.75)
-        var pause = SpeechPause(length: QuickCuaController.pauseLength)
-        var time = 0.0
-        var cuts: [Double] = []
-        let runs: [(Double, Double)] = [(-60, 1), (-30, 0.5), (-60, 0.70), (-30, 0.5), (-60, 1)]
-        for (decibels, seconds) in runs {
-            for _ in 0..<Int((seconds / 0.02).rounded()) {
-                time += 0.02
-                if pause.hear(decibels: decibels, seconds: 0.02) {
-                    cuts.append((time * 100).rounded() / 100)
-                }
+    @Test func productionDictationConfigAdaptsToVoicedTimeAcrossGaps() {
+        let dictation = LiveDictation(
+            draft: "", ticket: { nil }, transcribe: { _, _ in nil }, listens: false,
+            pauseLength: QuickCuaController.pauseLength, prewarmLength: QuickCuaController.prewarmLength,
+            shortPauseLength: QuickCuaController.shortPauseLength, shortSpeechLimit: QuickCuaController.shortSpeechLimit
+        )
+        let detector = dictation.pauseDetector
+        func voice(_ seconds: Double) -> SpeechEdge? { detector.hear(decibels: -30, seconds: seconds) }
+        func quiet(_ seconds: Double) -> SpeechEdge? { detector.hear(decibels: -60, seconds: seconds) }
+
+        #expect(quiet(1) == nil)
+        #expect(voice(0.6) == .began)
+        #expect(quiet(0.24) == .prewarm)
+        #expect(voice(0.6) == nil)
+        #expect(quiet(0.20) == .prewarm)
+        #expect(quiet(0.18) == nil)
+        #expect(quiet(0.12) == nil)
+        #expect(quiet(0.05) == .paused)
+
+        for length in [0.4, 1.1] {
+            #expect(voice(length) == .began)
+            #expect(quiet(0.20) == .prewarm)
+            #expect(quiet(0.16) == nil)
+            #expect(quiet(0.02) == .paused)
+        }
+        #expect(voice(1.5) == .began)
+        #expect(quiet(0.20) == .prewarm)
+        #expect(quiet(0.18) == nil)
+        #expect(quiet(0.17) == .paused)
+        #expect(quiet(1) == nil)
+    }
+
+    @Test func prewarmEmitsCuaWarmWithoutSealingOrSplittingUtterance() async {
+        #expect(QuickCuaController.prewarmLength == 0.20)
+        #expect(QuickCuaController.pauseLength == 0.55)
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 7)
+        let speech = overlay.listening
+        let first = speech.say("Open")
+        speech.onSpeech?(.prewarm)
+        #expect(overlay.events == [.cuaWarm(epoch: 7), .cuaWarm(epoch: 7, draft: "Open")])
+        #expect(speech.sealCount == 0)
+        #expect(overlay.said.isEmpty)
+        // Resuming speech refines the same open utterance; a second prewarm still does not seal.
+        speech.partial(first, "Open Calendar")
+        speech.onSpeech?(.prewarm)
+        #expect(overlay.events == [.cuaWarm(epoch: 7), .cuaWarm(epoch: 7, draft: "Open"), .cuaWarm(epoch: 7, draft: "Open Calendar")])
+        #expect(speech.sealCount == 0)
+        // The pause seals once and delivers the single utterance.
+        speech.onSpeech?(.paused)
+        #expect(speech.sealCount == 1)
+        speech.final(first, "Open Calendar")
+        await overlay.drain()
+        #expect(overlay.said == ["Open Calendar"])
+        // Prewarm with no words yet still warms with nil draft without sealing; closed overlay ignores prewarm.
+        let beforeNextUtterance = overlay.events.count
+        speech.onSpeech?(.began)
+        speech.onSpeech?(.prewarm)
+        #expect(overlay.events.dropFirst(beforeNextUtterance) == [.cuaWarm(epoch: 7), .cuaWarm(epoch: 7)])
+        #expect(speech.sealCount == 1)
+        overlay.controller.close()
+        let countAfterClose = overlay.events.count
+        speech.onSpeech?(.prewarm)
+        #expect(overlay.events.count == countAfterClose)
+    }
+
+    @Test func pauseDetectorPrewarmOptInLeavesQuickChatDefaultUnchanged() {
+        let cuaDict = LiveDictation(
+            draft: "", ticket: { nil }, transcribe: { _, _ in nil }, listens: false,
+            pauseLength: QuickCuaController.pauseLength, prewarmLength: QuickCuaController.prewarmLength,
+            shortPauseLength: QuickCuaController.shortPauseLength, shortSpeechLimit: QuickCuaController.shortSpeechLimit,
+            fast: true, requireSpeechForClips: true
+        )
+        let quickChatDict = LiveDictation(
+            draft: "", ticket: { nil }, transcribe: { _, _ in nil }, listens: false
+        )
+        #expect(cuaDict.fast)
+        #expect(cuaDict.pauseDetector.prewarmLength == 0.20)
+        #expect(!quickChatDict.fast)
+        #expect(quickChatDict.pauseDetector.prewarmLength == nil)
+        let ticket = DictationTicket(url: "wss://api.example.com/v1/comma/dictation", ticket: "tk-1")
+        let cuaURL = DictationSocket.socketURL(
+            ticket: ticket, fast: cuaDict.fast, utterances: cuaDict.usesExplicitUtteranceCompletion
+        )?.absoluteString
+        let qcURL = DictationSocket.socketURL(
+            ticket: ticket, fast: quickChatDict.fast, utterances: quickChatDict.usesExplicitUtteranceCompletion
+        )?.absoluteString
+        #expect(cuaURL == "wss://api.example.com/v1/comma/dictation?ticket=tk-1&fast=1&utterances=1")
+        #expect(qcURL == "wss://api.example.com/v1/comma/dictation?ticket=tk-1")
+        let cua = cuaDict.pauseDetector
+        let quickChat = quickChatDict.pauseDetector
+        var cuaEdges: [SpeechEdge] = []
+        var qcEdges: [SpeechEdge] = []
+        for (db, secs) in [(-60.0, 1.0), (-30.0, 0.5), (-60.0, 0.30), (-30.0, 0.4), (-60.0, 1.0)] {
+            for _ in 0..<Int((secs / 0.02).rounded()) {
+                if let e = cua.hear(decibels: db, seconds: 0.02) { cuaEdges.append(e) }
+                if let e = quickChat.hear(decibels: db, seconds: 0.02) { qcEdges.append(e) }
             }
         }
-        // 0.70 s mid-sentence gap does not cut; 0.75 s quiet ends the utterance.
-        #expect(cuts == [3.46])
+        #expect(cuaEdges == [.began, .prewarm, .prewarm, .paused])
+        #expect(qcEdges == [.began, .paused])
     }
 
     @Test func outOfOrderPartialBThenFinalADeliversFifoWithOriginalActiveApp() async {
@@ -549,7 +694,7 @@ struct QuickCuaControllerTests {
         await overlay.drain()
         overlay.clock.advance(to: 0.5)
         await overlay.drain()
-        #expect(overlay.events == [.cuaWarm(epoch: 1, draft: "算了，打开")])
+        #expect(overlay.events == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1, draft: "算了，打开")])
         #expect(!speech.stopped)
         speech.settle("算了，打开 Spotify")
         await overlay.drain()
@@ -566,7 +711,7 @@ struct QuickCuaControllerTests {
         speech.partial(0, "Open Mail", utterance: 0)
         overlay.clock.advance(to: QuickCuaController.settleLimit - 0.01)
         await overlay.drain()
-        #expect(overlay.events == [.cuaWarm(epoch: 1)])
+        #expect(overlay.events == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1), .cuaWarm(epoch: 1, draft: "Open Mail")])
         overlay.clock.advance(to: QuickCuaController.settleLimit)
         await overlay.drain()
         #expect(overlay.said == ["Open Mail"])
@@ -1104,8 +1249,8 @@ struct QuickCuaControllerTests {
         }
         await Task.yield()
         await Task.yield()
-        #expect(events.count == 2)
-        #expect(events.first == .cuaWarm(epoch: 1, draft: "Open Notes"))
+        #expect(events.count == 3)
+        #expect(events.prefix(2) == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1, draft: "Open Notes")])
         // Closing drops the persistent source with no retain cycle.
         controller.close()
         #expect(leakedSource == nil)
@@ -1140,7 +1285,7 @@ struct QuickCuaControllerTests {
         // Live socket drops into offline clip fallback before fastSettleLimit fires.
         first.isClipFallbackActive = true
         overlay.clock.advance(to: QuickCuaController.fastSettleLimit + 0.3)
-        #expect(overlay.events == [.cuaWarm(epoch: 1, draft: "Open")])
+        #expect(overlay.events == [.cuaWarm(epoch: 1), .cuaWarm(epoch: 1, draft: "Open")])
         first.settle("Open Safari")
         await Task.yield()
         await Task.yield()

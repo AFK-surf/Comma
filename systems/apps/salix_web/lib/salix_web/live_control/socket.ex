@@ -1,8 +1,11 @@
 defmodule SalixWeb.LiveControl.Socket do
   @behaviour WebSock
+  alias SalixAgent.StandingMemoryPort
+  alias SalixStore.StandingMemoryPolicy
   alias SalixVoice.LiveControl.{Session, Supervisor, Protocol}
   alias SalixWeb.LiveControl.{AdapterB, DeviceAdapter}
   alias SystemsRuntime.Proc
+  require SystemsClock
 
   @impl true
   def init(s) do
@@ -53,8 +56,9 @@ defmodule SalixWeb.LiveControl.Socket do
            environment_id: m["environment"],
            model_override: m["model_override"],
            crop: m["crop"] || "active_window",
-           model: AdapterB,
-           device: DeviceAdapter,
+           model: Map.get(s, :model, AdapterB),
+           device: Map.get(s, :device, DeviceAdapter),
+           standing_memory: standing_memory(s, agent, key),
            handoff: Map.get(s, :handoff, SalixWeb.LiveControl.HandoffAdapter)
          },
          {:ok, pid} <- Supervisor.start(Map.merge(s, args)) do
@@ -63,6 +67,77 @@ defmodule SalixWeb.LiveControl.Socket do
     else
       _ -> {:stop, :normal, 4403, s}
     end
+  end
+
+  @doc false
+  def standing_memory(s, agent, key) do
+    with true <- SystemsRuntime.get_env(:salix_agent, :standing_memory_enabled, true),
+         "comma_user:" <> uid when uid != "" <- key["created_by"],
+         ms when is_integer(ms) and ms > 0 <-
+           SystemsRuntime.get_env(:salix_agent, :standing_memory_prepare_budget_ms, 40) do
+      deadline = SystemsClock.monotonic_time(:millisecond) + ms
+      # Dropping this alias also discards late replies from the reader.
+      reply = Proc.alias()
+
+      try do
+        {:ok, pid} =
+          SystemsRuntime.Task.start(fn ->
+            Proc.send(reply, {reply, preferences(s.tenant_id, s.group_id, agent, uid)})
+          end)
+
+        SystemsClock.vreceive do
+          {^reply, notes} ->
+            if SystemsClock.monotonic_time(:millisecond) < deadline, do: notes, else: []
+        after
+          max(0, deadline - SystemsClock.monotonic_time(:millisecond)) ->
+            Proc.exit(pid, :kill)
+            []
+        end
+      after
+        Proc.unalias(reply)
+      end
+    else
+      _ -> []
+    end
+  catch
+    _, _ -> []
+  end
+
+  defp preferences(tenant, group, agent, uid) do
+    with {:ok, gate, %{} = memory} <-
+           StandingMemoryPort.eligibility_with_memory(tenant, group, agent),
+         %{eligible?: true, enabled?: true, privacy_group?: false, sole_owner_user_id: ^uid} <-
+           gate,
+         false <- Map.get(gate, :org_disabled?, false) do
+      now = SystemsClock.timestamp(:utc_datetime_usec)
+
+      active =
+        StandingMemoryPolicy.active_statements(memory.statements, memory[:cursors], nil, 0, now)
+
+      compact(active)
+    else
+      _ -> []
+    end
+  catch
+    _, _ -> []
+  end
+
+  defp compact(active) do
+    texts =
+      for %{"text" => text} <- active,
+          is_binary(text),
+          String.valid?(text),
+          trimmed = String.trim(text),
+          trimmed != "",
+          do: trimmed
+
+    texts
+    |> Enum.take(20)
+    |> Enum.map_reduce(2048, fn text, left ->
+      {String.byte_slice(text, 0, left), max(0, left - byte_size(text))}
+    end)
+    |> elem(0)
+    |> Enum.reject(&(&1 == ""))
   end
 
   @impl true

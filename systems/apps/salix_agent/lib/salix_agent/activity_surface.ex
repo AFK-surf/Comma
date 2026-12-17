@@ -95,22 +95,22 @@ defmodule SalixAgent.ActivitySurface do
   def get_session(agent_id, session_id)
       when is_binary(agent_id) and is_binary(session_id) do
     case SystemsRuntime.ETS.lookup(@table, {agent_id, session_id}) do
-      [{{^agent_id, ^session_id}, activity, at}] ->
-        if now_ms() - at <= @stale_after_ms do
-          activity
-        else
-          SystemsRuntime.ETS.delete(@table, {agent_id, session_id})
-          nil
-        end
-
-      [] ->
-        nil
+      [record] -> resolve_session_record(record, now_ms())
+      [] -> nil
     end
   rescue
     ArgumentError -> nil
   end
 
   def get_session(_agent_id, _session_id), do: nil
+
+  @doc false
+  def resolve_session_record({_, act, at}, now) when now - at <= @stale_after_ms, do: act
+
+  def resolve_session_record(record, _now) do
+    SystemsRuntime.ETS.delete_object(@table, record)
+    nil
+  end
 
   defp new_producer_epoch do
     @producer_epoch_bytes

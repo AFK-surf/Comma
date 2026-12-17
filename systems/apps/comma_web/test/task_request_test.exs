@@ -873,7 +873,7 @@ defmodule CommaWeb.TaskRequestTest do
 
     defp in_review!(c, task_id) do
       # The Worker's turn and the watch's checks run on the test clock.
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
       assert task_record(c, task_id)["status"] == "ready_for_review"
       run_receipts!(task_id)
@@ -888,7 +888,7 @@ defmodule CommaWeb.TaskRequestTest do
       )
       |> expect_status(202)
 
-      settle_after(60_000)
+      SystemsClock.run_for(60_000)
     end
 
     defp sent_view(c, id),
@@ -979,7 +979,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      settle_after(600_000)
+      SystemsClock.run_for(600_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "failed" end)
       assert task_record(c, task_id)["status"] == "failed"
       run_receipts!(task_id)
@@ -997,7 +997,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      settle_after(600_000)
+      SystemsClock.run_for(600_000)
       settle_until(fn -> task_record(c, task_id)["status"] in ["failed", "ready_for_review"] end)
 
       {:ok, messages} =
@@ -1021,7 +1021,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
       jobs = all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id})
       assert jobs != []
@@ -1240,7 +1240,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
 
       # Owner immediately reopens the Task with a follow-up before the Oban receipt job runs,
@@ -1279,7 +1279,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
 
       round1_record = task_record(c, task_id)
@@ -1516,7 +1516,7 @@ defmodule CommaWeb.TaskRequestTest do
         SystemsRuntime.put_env(:salix_im, :task_status_observer, prev_observer)
       end)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
 
       round1 = task_record(c, task_id)
@@ -1610,7 +1610,7 @@ defmodule CommaWeb.TaskRequestTest do
                  }
                )
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
       assert task_record(c, task_id)["status"] == "ready_for_review"
 
@@ -1798,7 +1798,7 @@ defmodule CommaWeb.TaskRequestTest do
       # Release delayed delivery: worker consumes seq=2 and writes the correct answer.
       SplitSnapshotSessionActivity.restore(prev_activity)
       DelayedAgentDelivery.release!()
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
       assert task_record(c, task_id)["status"] == "ready_for_review"
 
@@ -1877,7 +1877,7 @@ defmodule CommaWeb.TaskRequestTest do
 
       SplitSnapshotSessionActivity.restore(prev_activity_a)
       DelayedAgentDelivery.release!()
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_a)["status"] in ["ready_for_review", "failed"] end)
       assert task_record(c, task_a)["status"] == "ready_for_review"
 
@@ -1951,7 +1951,7 @@ defmodule CommaWeb.TaskRequestTest do
 
       SplitSnapshotSessionActivity.restore(prev_activity_b)
       DelayedAgentDelivery.release!()
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_b)["status"] in ["ready_for_review", "failed"] end)
       assert task_record(c, task_b)["status"] == "ready_for_review"
 
@@ -2008,7 +2008,7 @@ defmodule CommaWeb.TaskRequestTest do
 
       # Release delayed delivery: epoch 2 runs and publishes the correct answer at seq=4.
       DelayedAgentDelivery.release!()
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
 
       final_record = task_record(c, task_id)
@@ -2058,7 +2058,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert task_record(c, task_a)["status"] == "active"
 
       DelayedAgentDelivery.release!()
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_a)["status"] in ["ready_for_review", "failed"] end)
 
       final_a = task_record(c, task_a)
@@ -2094,7 +2094,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_b}} =
                req(c.owner, :post, "#{c.incoming}/#{sent_b["id"]}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_b)["status"] in ["ready_for_review", "failed"] end)
 
       final_b = task_record(c, task_b)
@@ -2132,7 +2132,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      settle_after(600_000)
+      SystemsClock.run_for(600_000)
       settle_until(fn -> task_record(c, task_id)["status"] in ["failed", "ready_for_review"] end)
 
       final_record = task_record(c, task_id)
@@ -3153,7 +3153,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
       settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
 
       # The check read the request before the sender cancelled it.
@@ -4210,7 +4210,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.me, :post, "#{c.incoming}/#{c.id}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
 
       settle_until(fn ->
         {:ok, task} = SalixIM.Conversations.get_group_conversation_record(c.group, task_id)
@@ -6617,7 +6617,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.me, :post, "#{c.incoming}/#{request.id}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
 
       settle_until(fn ->
         match?(
@@ -6669,7 +6669,7 @@ defmodule CommaWeb.TaskRequestTest do
       assert %{"task" => %{"id" => task_id}} =
                req(c.me, :post, "#{c.incoming}/#{request.id}/accept") |> expect_status(200)
 
-      settle_after(120_000)
+      SystemsClock.run_for(120_000)
 
       settle_until(fn ->
         match?(

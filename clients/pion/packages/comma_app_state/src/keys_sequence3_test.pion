@@ -1,0 +1,30 @@
+// A shortcut of three plain keys (appKeybinding.ts `codes.min(2).max(3)`, useAppShortcutListener's sequences): kept and
+// read back as `appShortcuts` writes it, its keycaps three, one that starts another a conflict, and run on its third key
+// within each key's time of the one before, as the React listener does.
+
+test "keys: a three-key sequence kept, shown, run on its third key in time, its two-key prefix a conflict" {
+  let saved = "go-drive=seq:KeyQ KeyW KeyE,go-tasks=seq:KeyQ KeyW,go-inbox=-"
+  let table = shortcut_bindings(saved, Platform::MacOS)
+  let mut drive = Binding::Unbound
+  let mut tasks = Binding::Unbound
+  for e in table {
+    if e.0 == Shortcut::GoDrive { drive = e.1 }
+    if e.0 == Shortcut::GoTasks { tasks = e.1 }
+  }
+  debug_assert(drive == Binding::Sequence("KeyQ", "KeyW", "KeyE"), "three keys kept")
+  debug_assert(tasks != Binding::Sequence("KeyQ", "KeyW", ""), "its two-key prefix conflicts: not taken")
+  debug_assert(binding_caps(drive, Platform::MacOS) == ["Q", "W", "E"] && binding_text(drive) == "seq:KeyQ KeyW KeyE" && binding_of_text("seq:KeyQ KeyW KeyE") == Some(drive), "its caps and text")
+  debug_assert(binding_of_text("seq:KeyQ KeyW KeyE KeyR") is None && binding_of_text("seq:KeyQ") is None && binding_of_text("seq:KeyQ  KeyW") is None, "one, four keys or an empty one: none")
+  debug_assert(bindings_conflict(Binding::Sequence("KeyQ", "KeyW", "KeyE"), Binding::Sequence("KeyQ", "KeyW", "")) && !bindings_conflict(Binding::Sequence("KeyQ", "KeyW", "KeyE"), Binding::Sequence("KeyQ", "KeyW", "KeyR")), "a prefix conflicts, a different third key does not")
+  let (a, s1) = key_step(keys_idle, key("KeyQ"), 0.0, Platform::MacOS, bindings=table)
+  let (b, s2) = key_step(s1, key("KeyW"), 900.0, Platform::MacOS, bindings=table)
+  let (c, s3) = key_step(s2, key("KeyE"), 1800.0, Platform::MacOS, bindings=table)
+  debug_assert(a == None && b == None && s2 != keys_idle && c == Some(Shortcut::GoDrive) && s3 == keys_idle, "run on its third key, each in time of the one before")
+  let (late, _) = key_step(s2, key("KeyE"), 1901.0, Platform::MacOS, bindings=table)
+  let (wrong, _) = key_step(s2, key("KeyR"), 1000.0, Platform::MacOS, bindings=table)
+  debug_assert(late == None && wrong == None, "too late, or another third key: nothing")
+  // (a two-key default beside it still runs on its second key)
+  let (g, sg) = key_step(keys_idle, key("KeyG"), 0.0, Platform::MacOS, bindings=table)
+  let (gc, _) = key_step(sg, key("KeyC"), 10.0, Platform::MacOS, bindings=table)
+  debug_assert(g == None && gc == Some(Shortcut::GoCommaAssistant), "G then C still")
+}

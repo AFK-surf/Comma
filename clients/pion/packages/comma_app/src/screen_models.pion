@@ -1,0 +1,204 @@
+// A computer's simulators and emulators to start and its phones (ScreenMenus.tsx `useStartScreenDevice`, `modelItems`,
+// `DeviceModelItem`, `MoreModels`; ScreenPhones.tsx `ScreenPhonesDialog`), over the host's `ScreenAsks`.
+//
+// Bounds: a start reads the computer's list once each 2 s until its device is up, for 180 s at most, one start at a
+// time in a tab (a new one, the tab closed, another Workspace or a sign-out gives it up); the phones' dialog reads the
+// list once as it opens and asks one change at a time.
+
+import "comma_app_state"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// A device takes its time to boot: it is asked for at this pace, one read of one computer, until this long has gone.
+let started_every_ms : Double = 2000.0
+let started_within_ms : Double = 180000.0
+
+///|
+/// Starts `start` on `device` (an AVD, or a simulator booted) and tells `up` its device once the station lists it
+/// (`useStartScreenDevice`): said as it starts, and as it fails (refused, not up within 180 s); `valid` false (the tab
+/// gone, another Workspace, signed out) gives it up unsaid. Its timers are `at`'s. What gives it up.
+pub fn screen_start_device(m : comma_app_state::AppModel, at : view::View, asks : ScreenAsks, device : String, start : comma_app_state::ScreenStartable, valid : () -> Bool, up : (comma_app_state::ListedDevice) -> Unit) -> () -> Unit {
+  let named = comma_app_state::screen_startable_name(start)
+  let over = signals::ref_new(false)
+  let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let live = fn() { !over.v && signals::untracked(valid) }
+  let failed = fn() {
+    if live() {
+      over.v = true
+      m.say("", said="remote_screen_start_failed", said_args=[("device", named)], tone=comma_app_state::NoticeTone::NoticeFailed)
+    }
+  }
+  m.say("", said="remote_screen_starting_device", said_args=[("device", named)])
+  cancel.v = (asks.start)(device, start, fn(r : Result[String, (String, String)]) {
+    let id = match r { Ok(id) => id; Err(_) => return failed() }
+    let until = ui::clock_now() + started_within_ms
+    let look : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    look.v = fn() {
+      if !live() { return }
+      if ui::clock_now() >= until { return failed() }
+      cancel.v = (asks.list)(device, fn(read : Result[comma_app_state::ScreenListing, (String, String)]) {
+        if !live() { return }
+        let l = match read { Ok(l) => l; Err(_) => return failed() }
+        for d in l.screens {
+          if comma_app_state::screen_started_is(d, id, start) {
+            over.v = true
+            return up(d)
+          }
+        }
+        cancel.v = ui::after(at, started_every_ms, fn() { (look.v)() })
+      })
+    }
+    (look.v)()
+  })
+  fn() {
+    over.v = true
+    (cancel.v)()
+  }
+}
+
+///|
+/// A model's row (`ModelItem` in a submenu: its runtime as its note; `DeviceModelItem` in a device tab's sections: its
+/// runtime and an agent's use under its name, a check after the one the tab shows).
+pub fn screen_model_row(model : comma_app_state::ScreenModel, current : String, press : () -> Unit, under~ : Bool = false, section~ : String = "", dot~ : Bool = false, divided~ : Bool = false, agent~ : Option[Bool] = None) -> comma_ui::MenuRow {
+  let (shown, uses) = match model.running {
+    Some(r) => (current != "" && r.instance == current, if current != "" && r.instance == current { agent.unwrap_or(r.agent) } else { r.agent })
+    None => (false, false)
+  }
+  let words : Array[String] = []
+  if model.runtime != "" { words.push(model.runtime) }
+  if uses { words.push(msg("remote_screen_agent_using")) } else if !under && model.running is Some(_) && !shown { words.push(msg("remote_screen_device_running")) }
+  let said = words.join(" · ")
+  comma_ui::menu_item(model.name, press, checked=shown, note=if under { "" } else { said }, detail=if under { said } else { "" }, section~, section_dot=dot, divided~, key=model.name + (match model.running { Some(r) => r.instance; None => "" }))
+}
+
+///|
+/// Models a person rarely wants, out of the way (`MoreModels`): `rows`, then those of `more` behind More…, in a row
+/// named `label` that opens them beside the menu.
+pub fn screen_models_menu(label : String, rows : Array[comma_ui::MenuRow], more : Array[comma_ui::MenuRow], divided~ : Bool = false, section~ : String = "") -> comma_ui::MenuRow {
+  let all = rows.copy()
+  if more.length() > 0 { all.push(comma_ui::menu_submenu(msg("remote_screen_more_models"), more)) }
+  comma_ui::menu_submenu(label, all, divided~, section~)
+}
+
+///|
+/// What a phone's line says of it beside its name (`phoneLine`): what to do on it, or its serial.
+pub fn screen_phone_line(p : comma_app_state::ListedPhone) -> String {
+  if p.state == "unauthorized" { msg("remote_screen_phone_unauthorized") } else if p.state == "absent" { msg("remote_screen_phone_absent") } else { p.serial }
+}
+
+///|
+/// The computer's owner chooses its phones (`ScreenPhonesDialog`), open while `open` says: whether its station takes USB
+/// phones, which phones show and which agents may use, one over Wi-Fi by its address. Its list read as it opens; one
+/// change asked at a time; what fails said (`remote_screen_phones_failed`). `valid` false closes it, and what was asked
+/// before is told nothing.
+pub fn screen_phones_dialog(f : Frame, owner : view::View, asks : ScreenAsks, device : String, computer : () -> String, open : signals::Signal[Bool], valid : () -> Bool) -> Unit {
+  let m = f.model
+  let phones : signals::Signal[Option[comma_app_state::ScreenPhones]] = signals::signal(None)
+  // (read by every switch in it: set while its list is read and while a change goes, until answered)
+  let busy = signals::signal(false)
+  busy.set_broadcast(true)
+  let address = ui::Field::new()
+  // (one a time it opens: an answer to an ask of an earlier opening, or of another Workspace, reaches nothing)
+  let opened : signals::Ref[Int] = signals::ref_new(0)
+  let reading : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let changing : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let give_up = fn() {
+    (reading.v)()
+    (changing.v)()
+    reading.v = fn() { () }
+    changing.v = fn() { () }
+  }
+  let _ = owner.owns(fn() { opened.v += 1; give_up() })
+  let failed = fn() { m.say("", said="remote_screen_phones_failed", tone=comma_app_state::NoticeTone::NoticeFailed) }
+  let current = fn(at : Int) { at == opened.v && open.untracked() && valid() }
+  owner.reacts(fn() { open.get() && valid() }, fn(on : Bool) {
+    opened.v += 1
+    give_up()
+    phones.set(None)
+    if !on {
+      busy.set(false)
+      if open.untracked() { open.set(false) }
+      return
+    }
+    address.set("")
+    busy.set(true)
+    let at = opened.v
+    reading.v = (asks.list)(device, fn(r : Result[comma_app_state::ScreenListing, (String, String)]) {
+      if !current(at) { return }
+      reading.v = fn() { () }
+      busy.set(false)
+      match r {
+        Ok(l) => phones.set(Some(l.phones.unwrap_or(comma_app_state::ScreenPhones::{ usb: false, list: [], said: "" })))
+        Err(_) => failed()
+      }
+    })
+  })
+  let change = fn(what : comma_app_state::PhoneChange) {
+    if busy.untracked() { return }
+    busy.set(true)
+    let at = opened.v
+    changing.v = (asks.phones)(device, what, fn(r : Result[comma_app_state::ScreenPhones, (String, String)]) {
+      if !current(at) { return }
+      changing.v = fn() { () }
+      busy.set(false)
+      match r {
+        Ok(p) => {
+          phones.set(Some(p))
+          match what { comma_app_state::PhoneChange::PhoneConnect(_) => address.set(""); _ => () }
+        }
+        Err(_) => failed()
+      }
+    })
+  }
+  let under = fn() { comma_ui::colors().bg_popup_primary }
+  let tertiary = fn() { comma_ui::colors().text_tertiary }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("remote_screen_phones_title", args=[("computer", computer())]) }, owner~, description=fn() { msg("remote_screen_phones_body") }, close_button=true, body=fn(b : view::View) {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
+    let _ = comma_ui::toggle_node(b, fn() { match phones.get() { Some(p) => p.usb; None => false } }, fn(on : Bool) { change(comma_app_state::PhoneChange::PhoneUsb(on)) }, fn() { msg("remote_screen_phones_usb") }, show_label=true, hint=msg("remote_screen_phones_usb_hint"), disabled=fn() { busy.get() || phones.get() is None }, under~)
+    b.switch_by(fn() { match phones.get() { Some(p) => Some(p.list); None => None } }, fn(list_box : view::View, list : Option[Array[comma_app_state::ListedPhone]]) {
+      let _ = list_box.gap(view::Live::Is(comma_tokens::space_md))
+      let list = match list { Some(l) => l; None => return }
+      if list.length() == 0 {
+        let _ = words_node(list_box, fn() { msg("remote_screen_phones_none") }, comma_tokens::type_small, tertiary, wrap=true)
+      }
+      for p in list {
+        // (`flex flex-wrap items-center justify-between gap-md`: its name over its line, truncated, then Show and Agents)
+        let _ = list_box.box(fn(row : view::View) {
+          let _ = row.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = row.box(fn(names : view::View) {
+            let _ = names.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(names, fn() { if p.model != "" { p.model } else { p.serial } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+            let _ = words_node(names, fn() { screen_phone_line(p) }, comma_tokens::type_mini, tertiary, max_lines=1)
+          })
+          let _ = row.box(fn(both : view::View) {
+            let _ = both.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).shrink(view::Live::Is(0.0))
+            let _ = comma_ui::toggle_node(both, fn() { p.shown }, fn(on : Bool) { change(comma_app_state::PhoneChange::PhoneShown(p.serial, on, false)) }, fn() { msg("remote_screen_phone_show") }, show_label=true, disabled=fn() { busy.get() }, under~)
+            let _ = comma_ui::toggle_node(both, fn() { p.agents }, fn(on : Bool) { change(comma_app_state::PhoneChange::PhoneShown(p.serial, true, on)) }, fn() { msg("remote_screen_phone_agents") }, show_label=true, disabled=fn() { busy.get() || !p.shown }, under~)
+          })
+        })
+      }
+    })
+    // (`flex flex-col gap-xs`: the address and Connect on one foot line, `items-end gap-md`, then the hint)
+    let _ = b.box(fn(wifi : view::View) {
+      let _ = wifi.gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = wifi.box(fn(line : view::View) {
+        let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = line.box(fn(field : view::View) {
+          // (InputField `w-full` in `flex-1`, its label `text-sm font-medium text-secondary` over it, `gap-1.5`)
+          let _ = field.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_ui::tw(1.5)))
+          let _ = words_node(field, fn() { msg("remote_screen_phones_wifi") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+          let _ = comma_ui::input_node(field, address, placeholder="192.168.1.20:41234", label=msg("remote_screen_phones_wifi"), size=comma_ui::ControlSize::ControlSm, disabled=fn() { busy.get() })
+        })
+        let _ = comma_ui::button_node(line, fn() { msg("remote_screen_phones_connect") }, fn() {
+          let at = address.text().trim().to_string()
+          if at != "" { change(comma_app_state::PhoneChange::PhoneConnect(at)) }
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { busy.get() || address.text().trim() == "" })
+      })
+      let _ = words_node(wifi, fn() { msg("remote_screen_phones_wifi_hint") }, comma_tokens::type_small, tertiary, wrap=true)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("remote_screen_phones_done") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, hierarchy=comma_ui::Hierarchy::Primary)
+  })
+}

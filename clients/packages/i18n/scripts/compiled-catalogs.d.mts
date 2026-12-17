@@ -10,6 +10,7 @@ export function ensureCompiled(given?: {
   isServer?: string;
   directory?: string;
   cache?: string | undefined;
+  backfill?: string | undefined;
   compile?: (job: {
     project: string;
     outdir: string;

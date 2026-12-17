@@ -1,0 +1,575 @@
+// The client control's in-app browser actions (the Electron app's agent/index.ts `click`, `fill`, `press`, `scroll`,
+// `select`, `wait` and `actions`) and the agent's presence on a tab, beside the commands of browser_agent.pion:
+//
+// - An action is a batch of one step, `actions` one of up to ten; each step starts within the batch's 20 s and asks
+//   the page (browser_agent_host.js) to resolve its target and act in one go. A target not found while the document
+//   still changes (loading, or moved within the last 500 ms) is asked again every 50 ms for up to 3 s; one quiet for
+//   500 ms fails at once. A batch stops at its first step that failed before input reached the page (`LOCAL_FAILURES`)
+//   and says it (`failedStep`, `stepsCompleted`); any other failure fails the call. An action that started a load is
+//   given up to 5 s to settle before its receipt.
+// - Presence: while the agent works on a tab, and 30 s after, the tab is the agent's (`PageControl` ByAgent) and its
+//   page shows the agent's edge and cursor (cursor.js, again on each new document). The person takes it back from the
+//   control strip or by their own press, key or wheel in the page: the tab is then theirs (ByHuman) until they hand it
+//   back, every command on it fails `user_took_control`, and the refs given before are stale.
+
+import "comma_app_state"
+import "json"
+import "signals"
+import "ui"
+
+let browser_agent_cursor_source : String = include_str("browser_agent_cursor.js")
+let browser_agent_host_source : String = include_str("browser_agent_host.js")
+
+let BA_BATCH_MS : Int64 = 20000L
+let BA_SETTLE_MS : Int64 = 5000L
+let BA_POLL_MS : Int64 = 100L
+let BA_RETRY_MS : Int64 = 3000L
+let BA_RETRY_POLL_MS : Int64 = 50L
+let BA_IDLE_FAST_MS : Double = 500.0
+let BA_WAIT_MS : Int64 = 5000L
+let BA_PRESENCE_MS : Int64 = 30000L
+let BA_PRESENCE_REFRESH_MS : Int64 = 10000L
+fn ba_step_ops() -> Array[String] { ["navigate", "click", "fill", "press", "scroll", "select", "wait"] }
+let BA_LOCAL_FAILURES : Array[String] = ["target_not_found", "ambiguous_target", "stale_element", "invalid_input", "invalid_url", "wait_timeout", "dialog_open", "batch_timeout"]
+
+/// What a command on a tab the person took answers (`BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE`).
+pub let BROWSER_AGENT_TOOK_CONTROL : String = "The user took control of this browser tab. Stop calling browser commands on this tab immediately and wait until the user returns control; once control is returned, call snapshot before acting."
+
+// (the commands whose input fails as a result, `invalidInputResult`, not a 400)
+fn ba_agent_api(api : String) -> Bool {
+  api == "snapshot" || api == "navigate" || api == "dialog" || api == "actions" || ba_step_ops().contains(api)
+}
+
+// (each field's JSON Schema, as zod's `toJSONSchema` says it)
+fn ba_field_schema(kind : String, lo : Int, hi : Int) -> json::Json {
+  let bound = fn(t : String, a : String, b : String) { json::Json::obj([("type", json::Json::str(t)), (a, json::Json::int(lo.to_int64())), (b, json::Json::int(hi.to_int64()))]) }
+  if kind == "bool" { return json::Json::obj([("type", json::Json::str("boolean"))]) }
+  if kind == "int" { return bound("integer", "minimum", "maximum") }
+  if kind == "num" { return bound("number", "minimum", "maximum") }
+  if kind.starts_with("enum:") {
+    let one : Array[json::Json] = []
+    for e in kind.slice(5, kind.length()).to_string().split("|") { one.push(json::Json::str(e.to_string())) }
+    return json::Json::obj([("type", json::Json::str("string")), ("enum", json::Json::arr(one))])
+  }
+  if kind == "steps" {
+    let one : Array[json::Json] = []
+    for op in ba_step_ops() { one.push(ba_schema_of(ba_step_fields(op), Some(op))) }
+    return json::Json::obj([("type", json::Json::str("array")), ("items", json::Json::obj([("oneOf", json::Json::arr(one))])), ("minItems", json::Json::int(lo.to_int64())), ("maxItems", json::Json::int(hi.to_int64()))])
+  }
+  if lo > 0 { bound("string", "minLength", "maxLength") } else { json::Json::obj([("type", json::Json::str("string")), ("maxLength", json::Json::int(hi.to_int64()))]) }
+}
+
+fn ba_schema_of(fields : Array[(String, String, Bool, Int, Int)], op : Option[String]) -> json::Json {
+  let props : Array[(String, json::Json)] = []
+  let required : Array[json::Json] = []
+  match op {
+    Some(o) => {
+      props.push(("op", json::Json::obj([("type", json::Json::str("string")), ("const", json::Json::str(o))])))
+      required.push(json::Json::str("op"))
+    }
+    None => ()
+  }
+  for f in fields {
+    props.push((f.0, ba_field_schema(f.1, f.3, f.4)))
+    if f.2 { required.push(json::Json::str(f.0)) }
+  }
+  json::Json::obj([("type", json::Json::str("object")), ("properties", json::Json::obj(props)), ("required", json::Json::arr(required)), ("additionalProperties", json::Json::bool(false))])
+}
+
+/// API `api`'s input schema (strict), made from the fields it is checked by.
+pub fn browser_agent_schema(api : String) -> json::Json {
+  ba_schema_of(ba_fields(api), None)
+}
+
+// (a step's fields: its API's, without the tab and `observe`)
+fn ba_step_fields(op : String) -> Array[(String, String, Bool, Int, Int)] {
+  let out : Array[(String, String, Bool, Int, Int)] = []
+  for f in ba_fields(op) {
+    if f.0 != "tabId" && f.0 != "observe" { out.push(f) }
+  }
+  out
+}
+
+// (`s` without `pre` at its start and `post` at its end, where it has them)
+fn ba_strip(s : String, pre : String, post : String) -> String {
+  let mut t = s
+  if pre != "" && t.starts_with(pre) { t = t.slice(pre.length(), t.length()).to_string() }
+  if post != "" && t.ends_with(post) { t = t.slice(0, t.length() - post.length()).to_string() }
+  t
+}
+
+fn ba_digits(s : String, lo : Int, hi : Int) -> Bool {
+  if s.length() < lo || s.length() > hi { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 { return false }
+  }
+  true
+}
+
+// (a word of `[\w-]` at the start of `s`: its length)
+fn ba_word_len(s : String) -> Int {
+  let mut n = 0
+  while n < s.length() {
+    let c = s.code_unit_at(n)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D) { break }
+    n = n + 1
+  }
+  n
+}
+
+// (`"x"` or `'x'` whole: x)
+fn ba_quoted(s : String) -> Option[String] {
+  if s.length() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) { Some(s.slice(1, s.length() - 1).to_string()) } else { None }
+}
+
+fn ba_text_target(value : String) -> json::Json {
+  match ba_quoted(value) {
+    Some(q) => json::Json::obj([("exact", json::Json::bool(true)), ("text", json::Json::str(q))])
+    None => json::Json::obj([("exact", json::Json::bool(false)), ("text", json::Json::str(value))])
+  }
+}
+
+/// A role and its name as an agent writes them (`parseRoleExpr`): `button`, `button[name="Save"]`, `button[name='Save']`,
+/// `button[name=Save]`, `button:Save` or `button:"Save"`.
+pub fn ba_parse_role(spec : String) -> Result[json::Json, String] {
+  let n = ba_word_len(spec)
+  if n == 0 { return Err("invalid_input") }
+  let role = json::Json::str(spec.slice(0, n).to_string())
+  let rest = spec.slice(n, spec.length()).to_string()
+  if rest == "" { return Ok(json::Json::obj([("role", role)])) }
+  if rest.starts_with("[name=") && rest.ends_with("]") {
+    let inner = rest.slice(6, rest.length() - 1).to_string()
+    let q = if inner.starts_with("\"") { "\"" } else { "'" }
+    let named = match ba_quoted(inner) {
+      Some(x) if inner.starts_with(q) && x.index_of(q) < 0 => Some(x)
+      _ => if inner.index_of("]") < 0 { Some(inner.trim()) } else { None }
+    }
+    match named {
+      Some(name) => return Ok(json::Json::obj([("name", json::Json::str(name)), ("role", role)]))
+      None => ()
+    }
+  }
+  if rest.starts_with(":") && rest.length() > 1 && rest.index_of("\n") < 0 && rest.index_of("\r") < 0 && rest.index_of("\u{2028}") < 0 && rest.index_of("\u{2029}") < 0 {
+    let raw = rest.slice(1, rest.length()).to_string().trim()
+    return Ok(json::Json::obj([("role", role), ("name", json::Json::str(ba_quoted(raw).unwrap_or(raw)))]))
+  }
+  Err("invalid_input")
+}
+
+/// A target as page.js resolves it (`parseTarget`): a ref (`@12`, `@e12`, `[e12]`, `e12`), `loc=role:`, `loc=css:`,
+/// `loc=href:`, `loc=text:`, `text=`, `role=`, `css=`, or else a CSS selector.
+pub fn ba_parse_target(raw : String) -> Result[json::Json, String] {
+  let target = raw.trim()
+  if target == "" { return Err("invalid_input") }
+  let bare = ba_strip(target, "@", "")
+  let inner = ba_strip(bare, "[", "]")
+  if (target.starts_with("@") && ba_digits(bare, 1, 9)) || (inner.starts_with("e") && ba_digits(inner.slice(1, inner.length()).to_string(), 1, 9)) {
+    return Ok(json::Json::obj([("ref", json::Json::str(ba_ref(target).unwrap_or("")))]))
+  }
+  let after = fn(p : String) { target.slice(p.length(), target.length()).to_string() }
+  if target.starts_with("loc=") {
+    let spec = after("loc=").trim()
+    let tail = fn(p : String) { spec.slice(p.length(), spec.length()).to_string() }
+    if spec.starts_with("role:") { return ba_parse_role(tail("role:").trim()) }
+    if spec.starts_with("css:") { return Ok(json::Json::obj([("selector", json::Json::str(tail("css:")))])) }
+    if spec.starts_with("href:") { return Ok(json::Json::obj([("href", json::Json::str(tail("href:").trim()))])) }
+    if spec.starts_with("text:") { return Ok(ba_text_target(tail("text:").trim())) }
+    return Err("invalid_input")
+  }
+  if target.starts_with("text=") { return Ok(ba_text_target(after("text=").trim())) }
+  if target.starts_with("role=") { return ba_parse_role(after("role=")) }
+  if target.starts_with("css=") { return Ok(json::Json::obj([("selector", json::Json::str(after("css=")))])) }
+  Ok(json::Json::obj([("selector", json::Json::str(target))]))
+}
+
+// (a step's target, `ref` before `target`: None when it has neither; Err, a ref that names nothing or a target unread)
+fn ba_target_of(step : json::Json) -> Result[Option[json::Json], String] {
+  match (step.get_str("ref"), step.get_str("target")) {
+    (Some(r), _) =>
+      match ba_ref(r) {
+        Some(name) => Ok(Some(json::Json::obj([("ref", json::Json::str(name))])))
+        None => Err("stale_element")
+      }
+    (None, Some(t)) => match ba_parse_target(t) { Ok(x) => Ok(Some(x)); Err(e) => Err(e) }
+    _ => Ok(None)
+  }
+}
+
+let ba_named_keys : Array[(String, String, Int)] = [
+  ("Enter", "Enter", 13), ("Tab", "Tab", 9), ("Backspace", "Backspace", 8), ("Delete", "Delete", 46), ("Escape", "Escape", 27),
+  ("ArrowLeft", "ArrowLeft", 37), ("ArrowUp", "ArrowUp", 38), ("ArrowRight", "ArrowRight", 39), ("ArrowDown", "ArrowDown", 40),
+  ("Home", "Home", 36), ("End", "End", 35), ("PageUp", "PageUp", 33), ("PageDown", "PageDown", 34),
+  ("Shift", "ShiftLeft", 16), ("Control", "ControlLeft", 17), ("Alt", "AltLeft", 18), ("Meta", "MetaLeft", 91),
+]
+
+fn ba_upper(c : Int) -> Int { if c >= 0x61 && c <= 0x7A { c - 32 } else { c } }
+
+fn ba_char(c : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_byte(c.to_byte())
+  sb.to_string()
+}
+
+// (a key by its name (`keyOf`): its key, code and key code)
+fn ba_key_of(name : String) -> Option[(String, String, Int)] {
+  if name == "Space" { return Some((" ", "Space", 32)) }
+  for k in ba_named_keys {
+    if k.0 == name { return Some(k) }
+  }
+  let c = if name.length() > 0 { name.code_unit_at(0) } else { 0 }
+  let letter = fn(x : Int) { (x >= 0x41 && x <= 0x5A) || (x >= 0x61 && x <= 0x7A) }
+  if name.length() == 1 && letter(c) { return Some((name, "Key" + ba_char(ba_upper(c)), ba_upper(c))) }
+  if name.length() == 4 && name.starts_with("Key") && name.code_unit_at(3) >= 0x41 && name.code_unit_at(3) <= 0x5A {
+    return Some((comma_protocol::ascii_lower(name.slice(3, 4).to_string()), name, name.code_unit_at(3)))
+  }
+  if ba_digits(name, 1, 1) { return Some((name, "Digit" + name, c)) }
+  if name.starts_with("F") && ba_digits(name.slice(1, name.length()).to_string(), 1, 2) {
+    let n = name.slice(1, name.length()).to_string().to_int().unwrap_or(0)
+    if n >= 1 && n <= 12 && !name.starts_with("F0") { return Some((name, name, 111 + n)) }
+  }
+  if name.split("").length() == 1 { return Some((name, "", 0)) }
+  None
+}
+
+/// A key or chord as an agent writes it (`parseChord`: `Enter`, `a`, `Shift+Tab`, `ControlOrMeta+a`, ControlOrMeta
+/// being Meta on macOS): the page's key, code, key code and modifiers.
+pub fn ba_parse_chord(chord : String, mac : Bool) -> Result[json::Json, String] {
+  let parts : Array[String] = []
+  if chord == "+" { parts.push("+") } else { for p in chord.split("+") { parts.push(p.to_string()) } }
+  let name = parts.pop().unwrap_or("")
+  let mut mask = 0
+  let mods : Array[json::Json] = []
+  for p in parts {
+    let m = if p == "ControlOrMeta" { if mac { "Meta" } else { "Control" } } else { p }
+    let bit = match m { "Alt" => 1; "Control" => 2; "Meta" => 4; "Shift" => 8; _ => return Err("invalid_input") }
+    mask = mask | bit
+    match ba_key_of(m) {
+      Some((k, c, n)) => mods.push(json::Json::obj([("key", json::Json::str(k)), ("code", json::Json::str(c)), ("keyCode", json::Json::int(n.to_int64()))]))
+      None => ()
+    }
+  }
+  let (key0, code, key_code) = match ba_key_of(name) { Some(k) => k; None => return Err("invalid_input") }
+  let key = if (mask & 8) != 0 && key0.length() == 1 { ba_char(ba_upper(key0.code_unit_at(0))) } else { key0 }
+  let flag = fn(bit : Int) { json::Json::bool((mask & bit) != 0) }
+  Ok(json::Json::obj([("key", json::Json::str(key)), ("code", json::Json::str(code)), ("keyCode", json::Json::int(key_code.to_int64())), ("alt", flag(1)), ("ctrl", flag(2)), ("meta", flag(4)), ("shift", flag(8)), ("mods", json::Json::arr(mods))]))
+}
+
+fn ba_min(a : Int64, b : Int64) -> Int64 { if a < b { a } else { b } }
+
+// (a step failed: Err with its reason and what it adds)
+fn ba_err(e : String, more : Array[(String, json::Json)]) -> Result[Bool, (String, Array[(String, json::Json)])] { Err((e, more)) }
+
+// (the page's `next` and where its cursor went kept: the refs it gave are of its document)
+fn AgentTab::kept(self : AgentTab, r : json::Json, doc : String) -> Unit {
+  match r.get_i64("next") {
+    Some(n) if n > 0L && doc != "" && !self.needs_snapshot => {
+      if n.to_int() > self.next_ref { self.next_ref = n.to_int() }
+      self.refs_doc = doc
+    }
+    _ => ()
+  }
+  let at = match r.get("point") { Some(p) if p.get_f64("x") is Some(_) => p; _ => r }
+  match (at.get_f64("x"), at.get_f64("y")) {
+    (Some(x), Some(y)) => self.cursor = json::Json::obj([("x", json::Json::float(x)), ("y", json::Json::float(y))])
+    _ => ()
+  }
+}
+
+// (an action's command on the page: its step's target and what it acts with, the refs to resolve it by, and the time
+// it has (a click that waited to scroll sends nothing past it))
+fn BrowserAgentHost::act_post(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, kind : String, step : json::Json, now : Int64) -> Unit {
+  op.deadline = if kind == "wait" { ba_min(self.by(op, BA_PAGE_MS), op.until) } else { self.by(op, BA_PAGE_MS) }
+  let budget = ba_min(op.deadline, op.expires) - now
+  let pairs = [("refs", json::Json::obj([("next", json::Json::int(t.next_ref.to_int64())), ("reset", json::Json::bool(t.refs_doc != t.doc))])), ("visible", json::Json::bool(browser_front[0] == t.tab && browser_agent_shown(t.tab))), ("at", t.cursor), ("budgetMs", json::Json::int(if budget > 1L { budget } else { 1L }))]
+  // (on a wall clock (the app's, not a test's), its end as the page's `Date.now()` reads it: its time in the queue counted)
+  if now >= 1000000000000L { pairs.push(("deadlineEpochMs", json::Json::int(ba_min(op.deadline, op.expires)))) }
+  if !op.lookup.is_null() { pairs.push(("target", op.lookup)) }
+  for k in ["x", "y", "text", "value"] {
+    match step.get(k) { Some(x) => pairs.push((k, x)); None => () }
+  }
+  if kind == "press" { pairs.push(("key", ba_parse_chord(step.get_str("key").unwrap_or(""), desktop_os() == DesktopOs::MacOS).unwrap_or(json::Json::null()))) }
+  if kind == "wait" {
+    let cond = match (step.get("text"), step.get("selector")) { (Some(x), _) => [("text", x)]; (None, Some(sel)) => [("selector", sel)]; _ => [] }
+    self.post(t, op, v, "check", json::Json::obj([("condition", json::Json::obj(cond))]))
+  } else {
+    self.post(t, op, v, kind, json::Json::obj(pairs))
+  }
+  op.sub = 1
+}
+
+// (the page told to drop the command it runs for `op`: it sends no input after its wait; `taken`, nor any of this
+// control generation)
+fn BrowserAgentHost::abort(self : BrowserAgentHost, t : AgentTab, op : AgentOp, taken~ : Bool = false) -> Unit {
+  if op.phase == 1 && op.sub == 1 {
+    match browser_view_of(t.tab) {
+      Some(v) => self.script(t, v, 0, "abort", json::Json::obj([("req", json::Json::int(op.req.to_int64())), ("controlGen", json::Json::int(t.control_gen.to_int64())), ("taken", json::Json::bool(taken))]))
+      None => ()
+    }
+  }
+}
+
+// (an action or a batch taken a step: each step in turn, then the load it started settled and its receipt; none while
+// the tab, handed back, has had no snapshot since)
+fn BrowserAgentHost::act(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, url : String, loading : Bool, now : Int64) -> Unit {
+  if op.phase == 0 {
+    if t.needs_snapshot {
+      t.op = None
+      return self.answer(op, 200, ba_fail(t.tab, "stale_element", [("message", json::Json::str("Control was returned; call snapshot before acting."))]))
+    }
+    op.phase = 1
+    op.mark = t.docs
+    op.batch_end = self.by(op, BA_BATCH_MS)
+    op.steps = if op.api == "actions" { op.input.get_array("steps").unwrap_or([]) } else { [match op.input.as_obj() { Some(o) => json::Json::Object(o.set("op", json::Json::str(op.api))); None => op.input }] }
+  }
+  while op.phase == 1 {
+    if op.at_step >= op.steps.length() {
+      self.settle_from(op, [])
+      break
+    }
+    let step = op.steps[op.at_step]
+    match self.act_step(t, op, v, step, step.get_str("op").unwrap_or(""), url, loading, now) {
+      Ok(true) => {
+        op.at_step = op.at_step + 1
+        op.sub = 0
+        op.why = ""
+        op.lookup = json::Json::null()
+      }
+      Ok(false) => return
+      Err((e, more)) => {
+        self.abort(t, op)
+        if op.api == "actions" && BA_LOCAL_FAILURES.contains(e) {
+          let failed = more.copy()
+          for p in [("index", json::Json::int(op.at_step.to_int64())), ("op", json::Json::str(step.get_str("op").unwrap_or(""))), ("error", json::Json::str(e))] { failed.push(p) }
+          self.settle_from(op, [("failedStep", json::Json::obj(failed))])
+        } else {
+          t.op = None
+          self.answer(op, 200, ba_fail(t.tab, e, more))
+          return
+        }
+      }
+    }
+  }
+  // (settled: a dialog, or no load under way and no new document still coming; at 5 s one still loading is said so)
+  let navigating = loading || (t.docs != op.mark && !t.ready)
+  if op.phase == 3 && (t.dialog is Some(_) || !navigating || now >= op.until) {
+    if navigating && t.dialog is None {
+      self.done(t, op, self.page(t, v, [("loading", json::Json::bool(true))]))
+    } else {
+      self.receipt(t, op, v)
+    }
+  }
+}
+
+// (the steps over: what the receipt adds, then the settling)
+fn BrowserAgentHost::settle_from(self : BrowserAgentHost, op : AgentOp, more : Array[(String, json::Json)]) -> Unit {
+  if op.api == "actions" {
+    op.extra = [("stepsCompleted", json::Json::int(op.at_step.to_int64()))]
+    for p in more { op.extra.push(p) }
+  }
+  op.phase = 3
+  op.until = self.by(op, BA_SETTLE_MS)
+}
+
+// (one step taken as far as it goes now: Ok(true) done, Ok(false) waiting, Err its failure)
+fn BrowserAgentHost::act_step(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v : BrowserView, step : json::Json, kind : String, url : String, loading : Bool, now : Int64) -> Result[Bool, (String, Array[(String, json::Json)])] {
+  let dialog = match t.dialog { Some(d) => [("dialog", ba_dialog(d))]; None => [] }
+  let remaining = if op.batch_end - now > 1L { op.batch_end - now } else { 1L }
+  let time_up = fn() { if now >= op.batch_end { ba_err("batch_timeout", []) } else { ba_err("browser_operation_failed", [("message", json::Json::str(ba_time_up))]) } }
+  if op.sub == 0 {
+    if now >= op.batch_end { return ba_err("batch_timeout", []) }
+    if dialog.length() > 0 { return ba_err("dialog_open", dialog) }
+  }
+  if kind == "navigate" {
+    if op.sub == 0 {
+      let to = match browser_agent_url(step.get_str("url").unwrap_or("")) { Some(u) => u; None => return ba_err("invalid_url", []) }
+      let (_, _, _, _, title) = signals::untracked(fn() { v.view.page_at() })
+      self.nav_start(t, op, v, to, title, ba_min(now + BA_NAVIGATE_MS, op.batch_end))
+      op.sub = 3
+      return Ok(false)
+    }
+    if dialog.length() > 0 { return Ok(true) }
+    return match self.nav_where(t, op, v, loading, now >= op.deadline || now >= op.expires) { Err(m) => ba_err("browser_operation_failed", [("message", json::Json::str(m))]); Ok(n) => Ok(n != 0) }
+  }
+  if kind == "wait" {
+    if op.sub == 0 {
+      if step.get("text") is None && step.get("selector") is None && step.get("urlContains") is None { return ba_err("invalid_input", []) }
+      op.until = now + ba_min(step.get_i64("timeoutMs").unwrap_or(BA_WAIT_MS), remaining)
+      op.sub = 2
+      op.wake = now
+    }
+    // (a dialog first, then its time: an answer that comes after it is not taken)
+    if dialog.length() > 0 { return ba_err("dialog_open", dialog) }
+    if now >= op.until { return ba_err("wait_timeout", []) }
+    if now >= op.batch_end || now >= op.expires { return time_up() }
+    // (an answer of a document gone says nothing of the one there now: looked at again there)
+    if op.sub == 1 && op.said is Some(_) && (t.docs != op.ask_gen || op.said_doc != t.doc) {
+      op.said = None
+      op.sub = 2
+      op.wake = now
+    }
+    if op.sub == 1 {
+      match op.said {
+        Some(r) if r.as_bool() == Some(true) => return Ok(true)
+        Some(r) if r.get_str("error") is Some(_) => return ba_err(r.get_str("error").unwrap_or(""), [])
+        // (its document gone, or no answer in time: asked again)
+        None if t.docs == op.ask_gen && now < op.deadline => return Ok(false)
+        _ => ()
+      }
+      op.sub = 2
+      op.wake = now + BA_POLL_MS
+    }
+    if now < op.wake { return Ok(false) }
+    // (the address first, then the page's text or selector, while no load is under way)
+    let holds = match step.get_str("urlContains") { Some(u) => url.contains(u); None => true }
+    if holds && !loading {
+      if step.get("text") is None && step.get("selector") is None { return Ok(true) }
+      self.act_post(t, op, v, kind, step, now)
+      return Ok(false)
+    }
+    op.wake = now + BA_POLL_MS
+    return Ok(false)
+  }
+  if op.sub == 0 {
+    let target = match ba_target_of(step) { Ok(x) => x; Err(e) => return ba_err(e, []) }
+    let needs = match target {
+      Some(_) => true
+      None => (kind == "click" && step.get("x") is Some(_) && step.get("y") is Some(_)) || (kind == "scroll" && step.get("y") is Some(_)) || kind == "press"
+    }
+    if !needs || (kind == "press" && ba_parse_chord(step.get_str("key").unwrap_or(""), desktop_os() == DesktopOs::MacOS) is Err(_)) { return ba_err("invalid_input", []) }
+    match target {
+      Some(x) if x.get("ref") is Some(_) && t.refs_doc != t.doc => return ba_err("stale_element", [])
+      Some(x) => op.lookup = x
+      None => ()
+    }
+    op.until = now + ba_min(BA_RETRY_MS, remaining)
+    self.act_post(t, op, v, kind, step, now)
+    return Ok(false)
+  }
+  // (waiting to look again: never past a dialog, the batch's or the call's time, or a missing target's 3 s)
+  if op.sub == 2 {
+    if dialog.length() > 0 { return ba_err("dialog_open", dialog) }
+    if now >= op.batch_end || now >= op.expires { return time_up() }
+    if op.why == "target_not_found" && now >= op.until { return ba_err("target_not_found", []) }
+    if now >= op.wake { self.act_post(t, op, v, kind, step, now) }
+    return Ok(false)
+  }
+  // (a dialog the input opened holds the page: the input reached it; only a scroll's is a failure)
+  if dialog.length() > 0 { return if kind == "scroll" { ba_err("dialog_open", dialog) } else { Ok(true) } }
+  let r = match op.said {
+    Some(r) => r
+    // (the document went before it answered: what became of the input is not known, and nothing more is done)
+    None =>
+      return if t.docs != op.ask_gen {
+        ba_err("browser_operation_failed", [("message", json::Json::str("The page navigated while the action was running."))])
+      } else if now >= op.deadline {
+        ba_err("browser_operation_failed", [("message", json::Json::str("The page did not answer in time."))])
+      } else {
+        Ok(false)
+      }
+  }
+  if r.as_obj() is None { return ba_err("browser_operation_failed", []) }
+  // (an answer is heard only from the document it was asked of: one asked of a document gone is refused by the page
+  // (`expectDoc`) and never heard, its step failed above as the document went)
+  t.kept(r, op.said_doc)
+  let error = r.get_str("error").unwrap_or("")
+  let by_ref = op.lookup.get("ref") is Some(_)
+  // (a target not found while the document still changes is asked again; one quiet for 500 ms fails now)
+  let changing = r.get_str("readyState") == Some("loading") || r.get_f64("idleMs").unwrap_or(BA_IDLE_FAST_MS) < BA_IDLE_FAST_MS
+  if error == "target_not_found" && !by_ref && r.get_f64("idleMs") is Some(_) && now < op.until && changing {
+    op.sub = 2
+    op.why = error
+    op.wake = now + BA_RETRY_POLL_MS
+    return Ok(false)
+  }
+  // (a click whose element cannot take it yet is tried again on that element within the batch's time)
+  if kind == "click" && error == "browser_operation_failed" && r.get_str("ref") is Some(_) && r.get_bool("aborted") != Some(true) {
+    if now >= op.batch_end { return ba_err("browser_operation_failed", []) }
+    op.lookup = json::Json::obj([("ref", json::Json::str(r.get_str("ref").unwrap_or("")))])
+    op.sub = 2
+    op.why = error
+    op.wake = now + BA_POLL_MS
+    return Ok(false)
+  }
+  if error != "" {
+    return ba_err(error, match r.get("candidates") { Some(c) => [("candidates", c), ("count", r.get("count").unwrap_or(json::Json::null()))]; None => [] })
+  }
+  Ok(true)
+}
+
+// (a command beginning on tab `t` and its page shown as the agent's, renewed; the agent's presence there kept 30 s after
+// its last, then let go of; the person taking the tab: every command on it failed, its refs stale, the edge gone)
+fn BrowserAgentHost::control(self : BrowserAgentHost, t : AgentTab, now : Int64) -> Unit {
+  let m = self.bridge.model
+  let who = fn() { signals::untracked(fn() { m.browser_control(t.tab) }) }
+  let act = fn(a : comma_app_state::SidebarAct) { self.bridge.act(comma_app_state::AppAction::Sidebar(a)) }
+  // (taken in the page in this very generation, even as its presence was let go of (its 30 s up as the person pressed):
+  // the page refuses this generation from now, so the tab is theirs until handed back; a page that names no generation
+  // only while the agent is there; one of an earlier generation, or the tab already theirs, changes nothing)
+  if t.took {
+    t.took = false
+    let mine = if t.took_gen > 0 { t.took_gen == t.control_gen } else { t.took_gen < 0 && t.present }
+    if mine && who() != Some(comma_app_state::BrowserControl::ByHuman) {
+      if who() != Some(comma_app_state::BrowserControl::ByAgent) { act(comma_app_state::SidebarAct::PageControl(t.tab, Some(comma_app_state::BrowserControl::ByAgent))) }
+      act(comma_app_state::SidebarAct::TakeControl(t.tab))
+    }
+  }
+  let v = browser_view_of(t.tab)
+  let presence = fn(on : Bool, mode : String, taken : Bool) {
+    match v {
+      Some(view) => self.script(t, view, 0, "presence", json::Json::obj([("on", json::Json::bool(on)), ("holdMs", json::Json::int(BA_PRESENCE_MS)), ("at", t.cursor), ("mode", json::Json::str(mode)), ("controlGen", json::Json::int(t.control_gen.to_int64())), ("taken", json::Json::bool(taken))]))
+      None => ()
+    }
+    t.present = on
+    t.present_doc = t.doc
+    t.present_at = now
+  }
+  if who() == Some(comma_app_state::BrowserControl::ByHuman) {
+    // (taken: the page refuses this generation's commands from now, even those already on their way)
+    if !t.human {
+      t.human = true
+      t.refs_doc = ""
+      t.needs_snapshot = true
+      t.lease = 0L
+      presence(false, "", true)
+    }
+    match t.op { Some(op) => self.abort(t, op, taken=true); None => () }
+    let ops : Array[AgentOp] = []
+    match t.op { Some(op) => ops.push(op); None => () }
+    for op in t.queue { ops.push(op) }
+    t.op = None
+    t.queue.clear()
+    for op in ops {
+      match v {
+        Some(view) if op.api == "capture-screenshot" && op.phase == 1 => {
+          let _ = view.view.grabbed()
+          if view.view.grabbing() { view.view.give_up_grab() }
+        }
+        _ => ()
+      }
+      if op.canceled.load() == 0 { self.answer(op, 200, ba_fail(t.tab, "user_took_control", [("message", json::Json::str(BROWSER_AGENT_TOOK_CONTROL))])) }
+    }
+    return
+  }
+  // (handed back: the agent's again, for as long as it would be after a command)
+  if t.human {
+    t.human = false
+    t.control_gen = t.control_gen + 1
+    t.lease = now + BA_PRESENCE_MS
+  }
+  let busy = match t.op { Some(op) => op.api != "close-tab"; None => false }
+  if busy && t.dialog is None {
+    if who() != Some(comma_app_state::BrowserControl::ByAgent) { act(comma_app_state::SidebarAct::PageControl(t.tab, Some(comma_app_state::BrowserControl::ByAgent))) }
+    if !t.present || t.present_doc != t.doc || now - t.present_at >= BA_PRESENCE_REFRESH_MS { presence(true, if t.present { "steady" } else { "enter" }, false) }
+    t.lease = now + BA_PRESENCE_MS
+  } else if t.op is None {
+    // (its hold restarted as the command ends, and on each new document while it lasts)
+    if t.present && (t.busy || t.present_doc != t.doc) { presence(true, "steady", false) }
+    if t.lease > 0L && now >= t.lease {
+      t.lease = 0L
+      if t.present { presence(false, "", false) }
+      if who() == Some(comma_app_state::BrowserControl::ByAgent) { act(comma_app_state::SidebarAct::PageControl(t.tab, None)) }
+    }
+  }
+  t.busy = busy
+}

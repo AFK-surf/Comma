@@ -443,8 +443,6 @@ let sh_qr_side : Double = 68.0
 
 let sh_qr_plate_pad : Double = 8.0
 
-let sh_qr_gap : Double = 8.0
-
 let sh_footer_gap : Double = 17.0
 
 let sh_plate_width : Double = 8.0 * 2.0 + 68.0 * 2.0 + 8.0

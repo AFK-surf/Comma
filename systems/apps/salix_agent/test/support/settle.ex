@@ -88,8 +88,9 @@ defmodule SalixAgent.TestSupport.Settle do
   @doc "Settles until `fun` returns a truthy value, and returns it."
   def settle_until(fun) when is_function(fun, 0), do: SystemsClock.settle(until: fun)
 
-  @doc "Moves the clock `ms` milliseconds and settles."
+  @doc "Settles pending work, moves the clock `ms` milliseconds, and settles."
   def settle_after(ms) do
+    SystemsClock.settle()
     SystemsClock.advance(ms)
     SystemsClock.settle()
   end

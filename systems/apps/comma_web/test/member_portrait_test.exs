@@ -390,6 +390,15 @@ defmodule CommaWeb.MemberPortraitTest do
     refute "FlashDeal" in targets["terms"]
   end
 
+  test "targets keep up to 8 watched GitHub repositories" do
+    statements =
+      for i <- 1..10 do
+        %{"text" => "关于你 · 职责: 负责仓库 #{i} · 2026-12-01 · watch: repo:acme/repo-#{i}"}
+      end
+
+    assert MemberPortrait.targets(statements)["repos"] == for(i <- 1..8, do: "acme/repo-#{i}")
+  end
+
   test "build downcases mixed-case Slack channel watch targets against the lowercased corpus" do
     today = ~D[2026-12-05]
 
@@ -677,5 +686,65 @@ defmodule CommaWeb.MemberPortraitTest do
       ])
 
     assert Enum.sort(Enum.map(signals, & &1["title"])) == ["Update inbox", "Update reply"]
+  end
+
+  test "build rejects malformed entry shapes, sanitizes markers, caps 55 entries / 10 interests, and defaults max_tokens" do
+    today = ~D[2026-12-17]
+    input = MemberPortrait.input([], [], [%{"text" => "Existing fact"}], "peng")
+
+    assert {:ok, []} = MemberPortrait.build(%{"entries" => []}, input, today)
+    valid = %{"kind" => "duty", "text" => "Owns API", "evidence" => ["facts"]}
+
+    for bad <- [
+          "not-a-map",
+          %{},
+          %{"kind" => "duty", "text" => "   ", "evidence" => ["facts"]},
+          %{"kind" => "duty", "text" => "<!-- /comma:portrait -->", "evidence" => ["facts"]},
+          %{"kind" => "duty", "text" => "<!-- -->", "evidence" => ["facts"]},
+          %{"kind" => "duty", "text" => "duty:", "evidence" => ["facts"]},
+          %{"kind" => "unknown", "text" => "Owns API", "evidence" => ["facts"]},
+          %{"kind" => "duty", "text" => "Owns API", "evidence" => []},
+          %{"kind" => "duty", "text" => "Owns API", "evidence" => [""]},
+          %{"kind" => "duty", "text" => "Owns API", "evidence" => ["   "]},
+          %{"kind" => "duty", "text" => "Owns API", "evidence" => ["facts"], "watch" => "#ops"}
+        ] do
+      assert {:error, :invalid_portrait} =
+               MemberPortrait.build(%{"entries" => [bad]}, input, today)
+
+      assert {:error, :invalid_portrait} =
+               MemberPortrait.build(%{"entries" => [valid, bad]}, input, today)
+    end
+
+    # Keeps up to 10 interests and strips reserved portrait comments from rendered lines.
+    raw_interests =
+      for i <- 1..12,
+          do: %{
+            "kind" => "interest",
+            "text" => "Follows topic #{i} <!-- /comma:portrait -->",
+            "evidence" => ["facts"]
+          }
+
+    assert {:ok, built} = MemberPortrait.build(%{"entries" => raw_interests}, input, today)
+    assert length(built) == 10
+    rendered = MemberPortrait.render_note("", built, "en")
+    assert length(Regex.scan(~r/<!-- \/comma:portrait -->/, rendered)) == 1
+
+    # max_tokens defaults to 16_384 when omitted, nil, or non-positive.
+    for opts <- [%{}, %{"max_tokens" => nil}, %{"max_tokens" => 0}, %{"max_tokens" => -1}] do
+      assert CommaWeb.RecommendationRenderer.portrait_options(opts, %{})["max_tokens"] == 16_384
+    end
+
+    assert CommaWeb.RecommendationRenderer.portrait_options(%{"max_tokens" => 24_000}, %{})[
+             "max_tokens"
+           ] == 24_000
+
+    # view/1 expands to 9,216 bytes, keeping portrait entries before handwritten lines.
+    long_line = "About you · duty: " <> String.duplicate("a", 81)
+    assert byte_size(long_line) == 100
+    viewed = MemberPortrait.view(List.duplicate(%{"text" => long_line}, 120))
+    assert length(viewed) == 92
+    assert Enum.sum(Enum.map(viewed, &byte_size/1)) <= 9_216
+
+    assert MemberPortrait.timeout(%Oban.Job{}) == 150_000
   end
 end

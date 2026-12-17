@@ -49,7 +49,7 @@ test "billing bridge: the allowance, a plan change quoted then confirmed, the re
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
   r.b.sync()
   let bill = m.settings_feed.get().billing.unwrap_or(comma_app_state::billing_view_none)
-  debug_assert(bill.allowance == Some((64, 20000L)) && bill.sub_expires_ms > 0L && bill.non_llm_expires_ms > 0L, "64% of 20,000 left, the ends known")
+  debug_assert(bill.allowance == Some((64, 20_000_000L)) && bill.sub_expires_ms > 0L && bill.non_llm_expires_ms > 0L, "64% of 20,000 left, the ends known")
   debug_assert(match bill.active { Some(p) => p.key == "pro-monthly"; None => false }, "the active plan")
   let packs : Array[comma_app_state::BillingPlanRow] = []
   for p in m.settings_feed.get().plans {

@@ -52,6 +52,7 @@
   },
   "include": [
     "vitest.config.ts",
+    "vitest.host-smoke.config.ts",
     "playwright.config.ts",
     "vite",
     "e2e",

@@ -436,9 +436,74 @@ describe("AudioCaptureService", () => {
     expect(await readdir(recordingsDir)).toEqual([]);
   });
 
-  it("starts as granted when Electron already holds Screen Recording", async () => {
-    const { service } = createService({ screenAccessStatus: () => "granted" });
+  it("reports the grant macOS gave when a recording starts", async () => {
+    const { service } = createService({ systemAudioAccess: async () => "granted" });
+    await service.start({ source: { kind: "system" } });
     await expect(service.state()).resolves.toMatchObject({ permission: "granted" });
+    await service.cancel();
+  });
+
+  it("warns of a denied grant although the tap's frames carry the microphone", async () => {
+    let nowMs = 1_700_000_000_000;
+    const { native, service } = createService({
+      clock: { ...realMainClock, now: () => nowMs },
+      systemAudioAccess: async () => "denied",
+    });
+
+    await service.start({ source: { kind: "system" } });
+    await expect(service.state()).resolves.toMatchObject({
+      permission: "suspected_denied",
+      status: "recording",
+    });
+
+    // Without the grant the tap still delivers the person's own voice.
+    native.taps[0]?.emit(new Float32Array(48 * 2).fill(0.3));
+    nowMs += 10_000;
+    native.taps[0]?.emit(new Float32Array(48 * 2).fill(0.3));
+    await expect(service.state()).resolves.toMatchObject({
+      permission: "suspected_denied",
+      status: "recording",
+    });
+    await service.cancel();
+  });
+
+  it("follows the person's answer to macOS's prompt while recording", async () => {
+    let nowMs = 1_700_000_000_000;
+    let answer!: (access: "denied") => void;
+    const answered = new Promise<"denied">((resolve) => (answer = resolve));
+    const systemAudioAccess = vi
+      .fn<() => Promise<"undecided" | "denied">>()
+      .mockResolvedValueOnce("undecided")
+      .mockReturnValueOnce(answered);
+    const { native, service } = createService({
+      clock: { ...realMainClock, now: () => nowMs },
+      systemAudioAccess,
+    });
+
+    await service.start({ source: { kind: "system" } });
+    const tap = native.taps[0];
+    // Neither the microphone's sound nor silence answers for macOS.
+    tap?.emit(new Float32Array(48 * 2).fill(0.3));
+    nowMs += 1_000;
+    tap?.emit(new Float32Array(48 * 2));
+    await expect(service.state()).resolves.toMatchObject({ permission: "unknown" });
+    expect(systemAudioAccess).toHaveBeenCalledTimes(1);
+
+    nowMs += 1_100;
+    tap?.emit(new Float32Array(48 * 2).fill(0.3));
+    expect(systemAudioAccess).toHaveBeenCalledTimes(2);
+    answer("denied");
+    await answered;
+    await expect(service.state()).resolves.toMatchObject({
+      permission: "suspected_denied",
+      status: "recording",
+    });
+
+    // A decided grant is not read again during the recording.
+    nowMs += 60_000;
+    tap?.emit(new Float32Array(48 * 2).fill(0.3));
+    expect(systemAudioAccess).toHaveBeenCalledTimes(2);
+    await service.cancel();
   });
 
   it("flags a suspected missing grant after sustained all-zero audio, then clears it", async () => {
@@ -981,7 +1046,7 @@ function createService({
   nativeAvailable = true,
   openExternalUrl,
   openPath,
-  screenAccessStatus,
+  systemAudioAccess,
   onSaved,
 }: {
   onSaved?: NonNullable<
@@ -993,7 +1058,7 @@ function createService({
   nativeAvailable?: boolean;
   openExternalUrl?: (url: string) => Promise<void>;
   openPath?: (path: string) => Promise<string>;
-  screenAccessStatus?: () => "granted" | "unknown";
+  systemAudioAccess?: () => Promise<"granted" | "denied" | "undecided" | "unknown">;
 } = {}) {
   const native = createFakeNative();
   const recordingsDir = join(tempDirectory(), "recordings");
@@ -1037,7 +1102,7 @@ function createService({
     onStateChanged: (state) => published.push(state),
     ...(openExternalUrl ? { openExternalUrl } : {}),
     recordingsDir,
-    ...(screenAccessStatus ? { screenAccessStatus } : {}),
+    ...(systemAudioAccess ? { systemAudioAccess } : {}),
     drive,
   });
 

@@ -1944,12 +1944,92 @@ defmodule SalixIM.ProviderConnects do
   defdelegate get_signal_im_connect(tenant_id, group_id), to: SalixIM.SignalConnects
   defdelegate find_signal_connect(account_id, peer), to: SalixIM.SignalConnects
 
-  def disable_im_connect(tenant_id, group_id, connect_id),
-    do: set_im_connect_disabled(tenant_id, group_id, connect_id, true)
+  def disable_im_connect(tenant_id, group_id, connect_id, opts \\ []),
+    do: set_im_connect_disabled(tenant_id, group_id, connect_id, true, opts)
 
-  def enable_im_connect(tenant_id, group_id, connect_id) do
+  def enable_im_connect(tenant_id, group_id, connect_id, opts \\ []) do
     with :ok <- reject_managed_telegram_mutation(group_id, connect_id) do
-      set_im_connect_disabled(tenant_id, group_id, connect_id, false)
+      set_im_connect_disabled(tenant_id, group_id, connect_id, false, opts)
+    end
+  end
+
+  @doc """
+  Idempotently completes a pending PG channel-knowledge resync and conditional
+  S3 CAS unlock for a group-triage connect. Safe to retry after PG outages or
+  lost S3 unlock receipts.
+  """
+  @spec complete_connect_knowledge_resync(String.t(), String.t(), String.t(), keyword()) ::
+          :ok | {:error, term()}
+  def complete_connect_knowledge_resync(tenant_id, group_id, connect_id, opts \\ []) do
+    active_epoch_opt = Keyword.get(opts, :exclude_batch_for_active_epoch)
+
+    bound_active_epoch? =
+      match?(
+        {observed_epoch, batch_id}
+        when is_integer(observed_epoch) and observed_epoch > 0 and is_binary(batch_id),
+        active_epoch_opt
+      )
+
+    with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
+         {:ok, rec} <- get_active_or_disabled_connect(group_id, connect_id),
+         true <- rec["tenant_id"] == tenant_id do
+      provider = rec["provider"]
+      epoch = rec["knowledge_resync_epoch"]
+
+      case active_epoch_opt do
+        {observed_epoch, batch_id}
+        when is_integer(observed_epoch) and observed_epoch > 0 and is_binary(batch_id) ->
+          cond do
+            not is_nil(rec["disabled_at"]) or not is_nil(rec["deleted_at"]) or
+                epoch != observed_epoch ->
+              {:error, :connect_changed}
+
+            provider in SalixIM.GroupTriage.Adapter.providers() and
+                rec["knowledge_resync_pending"] == true ->
+              resync_opts =
+                opts
+                |> Keyword.delete(:exclude_batch_for_active_epoch)
+                |> Keyword.put(:exclude_batch_id, batch_id)
+
+              run_connect_knowledge_resync(
+                tenant_id,
+                group_id,
+                provider,
+                connect_id,
+                epoch,
+                false,
+                resync_opts
+              )
+
+            true ->
+              :ok
+          end
+
+        _none ->
+          if provider in SalixIM.GroupTriage.Adapter.providers() and
+               rec["knowledge_resync_pending"] == true and is_integer(epoch) and epoch > 0 do
+            run_connect_knowledge_resync(
+              tenant_id,
+              group_id,
+              provider,
+              connect_id,
+              epoch,
+              not is_nil(rec["disabled_at"]),
+              Keyword.delete(opts, :exclude_batch_id)
+            )
+          else
+            :ok
+          end
+      end
+    else
+      false ->
+        if bound_active_epoch?, do: {:error, :connect_changed}, else: {:error, :not_found}
+
+      {:error, :not_found} ->
+        if bound_active_epoch?, do: {:error, :connect_changed}, else: {:error, :not_found}
+
+      other ->
+        other
     end
   end
 
@@ -2100,6 +2180,7 @@ defmodule SalixIM.ProviderConnects do
           retire_group_triage(%{
             "tenant_id" => tenant_id,
             "provider" => provider,
+            "group_id" => group_id,
             "connect_id" => connect_id
           })
         )
@@ -2123,7 +2204,8 @@ defmodule SalixIM.ProviderConnects do
         SalixIM.GroupTriage.store(provider).retire_source(
           connect["tenant_id"],
           provider,
-          connect["connect_id"]
+          connect["connect_id"],
+          group_id: connect["group_id"]
         ),
       else: :ok
   end
@@ -4688,31 +4770,135 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  defp set_im_connect_disabled(tenant_id, group_id, connect_id, disabled?) do
+  defp set_im_connect_disabled(tenant_id, group_id, connect_id, disabled?, opts \\ []) do
     with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
          {:ok, rec} <- get_active_or_disabled_connect(group_id, connect_id),
          true <- rec["tenant_id"] == tenant_id do
-      maybe_with_slack_authority_write(rec, fn ->
-        update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
-          rec =
-            if disabled? do
-              rec
-              |> Map.put("disabled_at", now())
-              |> maybe_revoke_disabled_slack_triage()
-            else
-              Map.delete(rec, "disabled_at")
-            end
+      triage_provider? = rec["provider"] in SalixIM.GroupTriage.Adapter.providers()
 
-          Map.put(rec, "updated_at", now())
+      maybe_with_slack_authority_write(rec, fn ->
+        update_existing(Keys.ctl_im_connect(group_id, connect_id), fn current ->
+          currently_disabled? = not is_nil(current["disabled_at"])
+
+          if currently_disabled? == disabled? do
+            # Same-state call: NEVER bump knowledge_resync_epoch. If
+            # knowledge_resync_pending is true, keep the existing epoch so the
+            # caller resumes PG resync + conditional unlock; otherwise true no-op.
+            {:unchanged, current}
+          else
+            current =
+              if disabled? do
+                current
+                |> Map.put("disabled_at", now())
+                |> maybe_revoke_disabled_slack_triage()
+              else
+                Map.delete(current, "disabled_at")
+              end
+
+            current =
+              if triage_provider? do
+                next_epoch =
+                  case current["knowledge_resync_epoch"] do
+                    n when is_integer(n) and n >= 0 -> n + 1
+                    _ -> 1
+                  end
+
+                current
+                |> Map.put("knowledge_resync_epoch", next_epoch)
+                |> Map.put("knowledge_resync_pending", true)
+              else
+                current
+              end
+
+            Map.put(current, "updated_at", now())
+          end
         end)
         |> case do
-          {:ok, _} -> :ok
-          other -> other
+          {:ok, updated} ->
+            epoch = updated["knowledge_resync_epoch"]
+
+            if triage_provider? and updated["knowledge_resync_pending"] == true and
+                 is_integer(epoch) and epoch > 0 do
+              run_connect_knowledge_resync(
+                tenant_id,
+                group_id,
+                updated["provider"],
+                connect_id,
+                epoch,
+                not is_nil(updated["disabled_at"]),
+                opts
+              )
+            else
+              :ok
+            end
+
+          other ->
+            other
         end
       end)
     else
       false -> {:error, :not_found}
       other -> other
+    end
+  end
+
+  defp run_connect_knowledge_resync(
+         tenant_id,
+         group_id,
+         provider,
+         connect_id,
+         epoch,
+         disabled?,
+         opts
+       ) do
+    resync_fn =
+      Keyword.get(opts, :resync_fn, fn t_id, prov, c_id, ep ->
+        SalixIM.GroupTriage.store(prov).resync_connect_authority(t_id, prov, c_id, ep, opts)
+      end)
+
+    case resync_fn.(tenant_id, provider, connect_id, epoch) do
+      {:ok, status} when status in [:applied, :already_applied, :noop] ->
+        if disabled? do
+          :ok
+        else
+          unlock_connect_knowledge_resync(group_id, connect_id, epoch, opts)
+        end
+
+      {:ok, :stale_epoch} ->
+        :ok
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  @doc false
+  def unlock_connect_knowledge_resync(group_id, connect_id, epoch, opts \\ [])
+      when is_binary(group_id) and is_binary(connect_id) and is_integer(epoch) and epoch > 0 do
+    key = Keys.ctl_im_connect(group_id, connect_id)
+    cas_opts = [create: false] ++ Keyword.take(opts, [:store, :attempts])
+
+    case CasRecord.update(
+           key,
+           fn
+             %{} = current ->
+               # Condition strictly inside CAS callback after each re-read so
+               # 412 / ambiguous-result retries re-check fresh state and a stale
+               # retry can NEVER unlock a newer disable or higher epoch.
+               if current["knowledge_resync_epoch"] == epoch and
+                    is_nil(current["disabled_at"]) and
+                    is_nil(current["deleted_at"]) do
+                 current
+                 |> Map.put("knowledge_resync_pending", false)
+                 |> Map.put("updated_at", now())
+               else
+                 {:unchanged, current}
+               end
+           end,
+           cas_opts
+         ) do
+      {:ok, _updated} -> :ok
+      {:error, _reason} = error -> error
     end
   end
 

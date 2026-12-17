@@ -648,7 +648,6 @@ final class QuickCuaPointer {
     /// Flies to `target` (in `screen`'s coordinates, which the layer's window covers).
     func enter(at target: CGPoint, on screen: CGRect, reduced: Bool) {
         self.screen = screen
-        let now = layer.convertTime(CACurrentMediaTime(), from: nil)
         layer.removeAllAnimations()
         ripple.removeAllAnimations()
         CATransaction.begin()
@@ -657,14 +656,13 @@ final class QuickCuaPointer {
         layer.opacity = 1
         layer.transform = CATransform3DIdentity
         CATransaction.commit()
-        guard !reduced else { return fade(from: 0, to: 1, at: now, duration: Self.fading) }
+        guard !reduced else { return fade(from: 0, to: 1, duration: Self.fading) }
         let from = edge(near: target)
         let arc = Self.arc(from: from, to: target)
         let fly = CAKeyframeAnimation(keyPath: "position")
         fly.path = arc.path
         fly.duration = Self.entering
         fly.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
-        fly.beginTime = now
         fly.fillMode = .backwards
         layer.add(fly, forKey: "fly")
         // It leans into its path and straightens as it lands.
@@ -672,25 +670,31 @@ final class QuickCuaPointer {
         lean.values = [arc.lean, arc.lean * 0.5, -arc.lean * 0.12, 0]
         lean.keyTimes = [0, 0.55, 0.85, 1]
         lean.duration = Self.entering
-        lean.beginTime = now
         lean.fillMode = .backwards
         lean.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 3)
         layer.add(lean, forKey: "lean")
-        fade(from: 0, to: 1, at: now, duration: 0.14)
-        // One ripple where it lands.
-        let land = now + Self.entering * 0.82
+        fade(from: 0, to: 1, duration: 0.14)
+        // Delay the ripple relative to the first committed frame.
         let grow = CABasicAnimation(keyPath: "transform.scale")
         grow.fromValue = 0.3
         grow.toValue = 1.7
+        grow.duration = 0.5
+        grow.fillMode = .backwards
         let dim = CAKeyframeAnimation(keyPath: "opacity")
         dim.values = [0, 1, 0]
         dim.keyTimes = [0, 0.15, 1]
-        let group = CAAnimationGroup()
-        group.animations = [grow, dim]
-        group.duration = 0.5
-        group.beginTime = land
-        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.7, 0.3, 1)
-        ripple.add(group, forKey: "ripple")
+        dim.duration = 0.5
+        dim.fillMode = .backwards
+        let burst = CAAnimationGroup()
+        burst.animations = [grow, dim]
+        burst.beginTime = Self.entering * 0.82
+        burst.duration = 0.5
+        burst.fillMode = .backwards
+        burst.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.7, 0.3, 1)
+        let land = CAAnimationGroup()
+        land.animations = [burst]
+        land.duration = burst.beginTime + burst.duration
+        ripple.add(land, forKey: "ripple")
     }
 
     /// Gone at once.
@@ -707,7 +711,6 @@ final class QuickCuaPointer {
     @discardableResult
     func leave(reduced: Bool) -> CFTimeInterval {
         guard visible else { return 0 }
-        let now = layer.convertTime(CACurrentMediaTime(), from: nil)
         let at = (layer.presentation() ?? layer).position
         layer.removeAllAnimations()
         CATransaction.begin()
@@ -716,7 +719,7 @@ final class QuickCuaPointer {
         layer.opacity = 0
         CATransaction.commit()
         guard !reduced else {
-            fade(from: 1, to: 0, at: now, duration: Self.fading)
+            fade(from: 1, to: 0, duration: Self.fading)
             return Self.fading
         }
         let arc = Self.arc(from: at, to: edge(near: at))
@@ -724,7 +727,6 @@ final class QuickCuaPointer {
         fly.path = arc.path
         fly.duration = Self.leaving
         fly.timingFunction = CAMediaTimingFunction(controlPoints: 0.55, 0, 0.8, 0.3)
-        fly.beginTime = now
         fly.fillMode = .forwards
         fly.isRemovedOnCompletion = false
         layer.add(fly, forKey: "fly")
@@ -732,24 +734,21 @@ final class QuickCuaPointer {
         lean.fromValue = 0
         lean.toValue = -arc.lean
         lean.duration = Self.leaving
-        lean.beginTime = now
         layer.add(lean, forKey: "lean")
         let dim = CAKeyframeAnimation(keyPath: "opacity")
         dim.values = [1, 1, 0]
         dim.keyTimes = [0, 0.35, 1]
         dim.duration = Self.leaving
-        dim.beginTime = now
         dim.fillMode = .backwards
         layer.add(dim, forKey: "fade")
         return Self.leaving
     }
 
-    private func fade(from: Float, to: Float, at time: CFTimeInterval, duration: CFTimeInterval) {
+    private func fade(from: Float, to: Float, duration: CFTimeInterval) {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = from
         fade.toValue = to
         fade.duration = duration
-        fade.beginTime = time
         fade.fillMode = .backwards
         layer.add(fade, forKey: "fade")
     }
@@ -913,6 +912,7 @@ class QuickCuaPanel: NSPanel {
         let view = NSView()
         view.wantsLayer = true
         window.contentView = view
+        CoreAnimationPrivate.hostLayersInWindowServer(window)
         return window
     }
 

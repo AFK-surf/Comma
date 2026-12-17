@@ -1,0 +1,176 @@
+// A message's generated UI in a web view of the app's own (dynamic_ui_host.pion): the site serves its shell and script
+// alone, only what the page says with its own nonce is heard, a page's words are checked before the app is told them,
+// it starts with what it saved (`{}` none), and at most three pages run at once, those in view kept first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "json"
+import "ui"
+import "view"
+
+fn dh_msg(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+fn dh_told(text : String) -> Option[comma_app::DynamicUiTold] {
+  dynamic_ui_told(dh_msg(text))
+}
+
+fn dh_rep(c : String, n : Int) -> String {
+  let b = StringBuilder()
+  for _ in 0..<n {
+    b.write_string(c)
+  }
+  b.to_string()
+}
+
+test "dynamic UI host: `/` and `/host.js` alone, GET or HEAD; other paths 404, other methods 405" {
+  debug_assert(dynamic_ui_answer("GET", "/") == (200, "shell", true), "the shell")
+  debug_assert(dynamic_ui_answer("GET", "/?x=1") == (200, "shell", true), "the shell with a query")
+  debug_assert(dynamic_ui_answer("HEAD", "/host.js") == (200, "script", false), "the script's head alone")
+  debug_assert(dynamic_ui_answer("GET", "/host.js") == (200, "script", true), "the script")
+  debug_assert(dynamic_ui_answer("GET", "/document") == (404, "", false), "anything else 404")
+  debug_assert(dynamic_ui_answer("GET", "/host.js/../secret") == (404, "", false), "no way around")
+  debug_assert(dynamic_ui_answer("POST", "/") == (405, "", false), "POST 405")
+  debug_assert(dynamic_ui_answer("PUT", "/host.js") == (405, "", false), "PUT 405")
+  let shell = dynamic_ui_shell_html("ab12")
+  debug_assert(shell.contains("globalThis.commaUiNonce=\"ab12\"</script><script src=\"/host.js\"></script>"), "the nonce given before the shared host")
+  debug_assert(DYNAMIC_UI_HOST_JS.contains("allow-scripts") && DYNAMIC_UI_HOST_JS.contains("commaUiNonce"), "the shared host keeps it")
+  debug_assert(DYNAMIC_UI_SHELL_CSP.contains("connect-src 'none'") && DYNAMIC_UI_SHELL_CSP.contains("default-src 'none'"), "no network")
+}
+
+test "dynamic UI host: only what is said with the page's own nonce is heard" {
+  debug_assert((match dynamic_ui_open("{\"nonce\":\"n1\",\"msg\":{\"type\":\"boot\"}}", "n1") { Some(m) => m.get_str("type") == Some("boot"); None => false }), "its own")
+  debug_assert(dynamic_ui_open("{\"nonce\":\"n2\",\"msg\":{\"type\":\"ready\"}}", "n1") is None, "another nonce")
+  debug_assert(dynamic_ui_open("{\"msg\":{\"type\":\"ready\"}}", "n1") is None, "none")
+  debug_assert(dynamic_ui_open("{\"type\":\"ready\"}", "n1") is None, "unwrapped")
+  debug_assert(dynamic_ui_open("{\"nonce\":\"\",\"msg\":{\"type\":\"ready\"}}", "") is None, "an empty nonce never")
+  let big = "{\"nonce\":\"n1\",\"msg\":{\"type\":\"error\",\"reason\":\"" + dh_rep("e", 40100) + "\"}}"
+  debug_assert(dynamic_ui_open(big, "n1") is None, "a message over 40 KB")
+}
+
+test "dynamic UI host: a page's words are checked: links, proposals by characters, saves over 32 KiB fail it" {
+  debug_assert(dh_told("{\"type\":\"ready\"}") == Some(comma_app::DynamicUiTold::UiReady), "ready")
+  debug_assert(dh_told("{\"type\":\"height\",\"value\":240.5}") == Some(comma_app::DynamicUiTold::UiHeight(240.5)), "height")
+  debug_assert(dh_told("{\"type\":\"height\",\"value\":\"9\"}") is None, "a height that is not a number")
+  debug_assert(dh_told("{\"type\":\"open-link\",\"url\":\"https://example.com/x\"}") == Some(comma_app::DynamicUiTold::UiLink("https://example.com/x")), "a safe link")
+  for url in ["http://example.com/", "javascript:alert(1)", "https://u:p@example.com/", "HTTPS://user@example.com/"] {
+    debug_assert(dh_told("{\"type\":\"open-link\",\"url\":\"" + url + "\"}") is None, "refused: " + url)
+  }
+  // (1500 Chinese characters are 4500 UTF-8 bytes and 1500 characters: taken; 4001 are not)
+  let han = dh_rep("订", 1500)
+  debug_assert(dh_told("{\"type\":\"request\",\"value\":\"" + han + "\"}") == Some(comma_app::DynamicUiTold::UiRequest(han)), "1500 characters taken")
+  debug_assert(dh_told("{\"type\":\"request\",\"value\":\"" + dh_rep("a", 4001) + "\"}") is None, "a proposal over 4000")
+  debug_assert(dh_told("{\"type\":\"save\",\"value\":{\"a\":[1,2]}}") == Some(comma_app::DynamicUiTold::UiSaved("state", "{\"a\":[1,2]}")), "a save")
+  debug_assert(dh_told("{\"type\":\"card-state\",\"value\":true}") == Some(comma_app::DynamicUiTold::UiSaved("cards", "true")), "cards' progress")
+  let failed = Some(comma_app::DynamicUiTold::UiError("UI state could not be saved"))
+  debug_assert(dh_told("{\"type\":\"save\"}") == failed, "a save of nothing fails it")
+  debug_assert(dh_told("{\"type\":\"save\",\"value\":\"" + dh_rep("x", 32767) + "\"}") == failed, "a save over 32 KiB fails it")
+  debug_assert(dh_told("{\"type\":\"error\",\"reason\":\"boom\"}") == Some(comma_app::DynamicUiTold::UiError("boom")), "an error")
+  match dh_told("{\"type\":\"error\",\"reason\":\"" + dh_rep("错", 300) + "\"}") {
+    Some(comma_app::DynamicUiTold::UiError(why)) => debug_assert(why == dh_rep("错", 200), "cut at 200 characters, never inside one")
+    _ => debug_assert(false, "an error")
+  }
+  debug_assert(dh_told("{\"type\":\"map-snapshot\",\"id\":\"1\"}") is None, "the rest dropped")
+  debug_assert(dynamic_ui_js("{\"a\":\"x\u{2028}y\u{2029}\"}") == "{\"a\":\"x\\u2028y\\u2029\"}", "line separators escaped for a script")
+}
+
+test "dynamic UI host: a page starts with what it saved, `{}` none; a saved value that is not JSON fails it" {
+  let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{\"kind\":\"chart\"}", origin_task_id: "" }
+  let mount = fn(state : String, cards : String) {
+    comma_app::DynamicUiMount::{ widget: w, saved: fn() { (state, cards) }, scheme: fn() { "dark" }, locale: "en", told: fn(_t : comma_app::DynamicUiTold) { () } }
+  }
+  debug_assert(dynamic_ui_init(mount("", ""), "dark") == Ok("{\"payload\":{\"kind\":\"chart\"},\"state\":{},\"cardState\":{},\"seed\":\"c1\",\"theme\":{\"scheme\":\"dark\"},\"locale\":\"en\"}"), "none saved: {}")
+  match dynamic_ui_init(mount("{\"tab\":2}", "[1]"), "light") {
+    Ok(init) => debug_assert(init.contains("\"state\":{\"tab\":2},\"cardState\":[1]") && init.contains("\"scheme\":\"light\""), "what it saved")
+    Err(_) => debug_assert(false, "started")
+  }
+  debug_assert(dynamic_ui_init(mount("{broken", ""), "dark") == Err("Saved UI state could not be read"), "not JSON: failed")
+}
+
+test "dynamic UI host: with three running a fourth takes the place of the oldest out of view; all in view, one out of view waits, one in view takes the oldest's" {
+  let closed : Array[Int] = []
+  let evicted : Array[Int] = []
+  let in_view = [true, false, true, true]
+  let admit = fn(pages : DynamicUiPages, i : Int) {
+    pages.admit(fn() { closed.push(i) }, fn() { evicted.push(i) }, fn() { in_view[i] })
+  }
+  // (A in view, B out of view, C in view: D takes B's place)
+  let pages = DynamicUiPages::new()
+  let ids : Array[Int] = []
+  for i in 0..<4 {
+    match admit(pages, i) {
+      Some(id) => ids.push(id)
+      None => debug_assert(false, "a place for \{i}")
+    }
+  }
+  debug_assert(pages.running() == 3 && closed == [1] && evicted == [1], "the one out of view closed and told")
+  // (all three in view: a newcomer out of view gets none, nothing closed)
+  in_view[1] = false
+  debug_assert(admit(pages, 1) is None && pages.running() == 3 && closed == [1], "it waits")
+  // (one in view takes the oldest's place, A)
+  in_view[1] = true
+  debug_assert(admit(pages, 1) is Some(_) && closed == [1, 0] && evicted == [1, 0], "the oldest closed and told")
+  pages.release(ids[2])
+  debug_assert(closed == [1, 0, 2] && evicted == [1, 0] && pages.running() == 2, "a slot let go closes its page, nothing told")
+  pages.release(ids[2])
+  debug_assert(closed == [1, 0, 2], "once")
+}
+
+test "dynamic UI host: a page is told each state the core keeps, its own saves too; cards' progress only another view's" {
+  // (started with state s0 and cards c0)
+  let seen = ["s0", "c0"]
+  debug_assert(dynamic_ui_echo(seen, ("s0", "c0")).length() == 0, "nothing new")
+  debug_assert(dynamic_ui_echo(seen, ("{\"tab\":2}", "c0")) == [("state", "{\"tab\":2}")], "its own state save comes back")
+  // (it saved its cards: as the host heard it, `seen` has them)
+  seen[1] = "[1]"
+  debug_assert(dynamic_ui_echo(seen, ("{\"tab\":2}", "[1]")).length() == 0, "its own cards never back")
+  debug_assert(dynamic_ui_echo(seen, ("{\"tab\":2}", "[1,2]")) == [("card-state", "[1,2]")], "another view's cards")
+  debug_assert(dynamic_ui_echo(seen, ("", "")).length() == 0, "none saved: nothing")
+}
+
+test "dynamic UI host: in what scrolls, a page is taken once laid out in view; one below waits, then takes the oldest's place as what is above it shrinks" {
+  let pages = DynamicUiPages::new()
+  let mounted : Array[String] = []
+  let closed : Array[String] = []
+  let tells : Array[comma_app::DynamicUiMount] = []
+  // (the real pool and its rules; only the system's page is a stand-in)
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::DynamicUiSlot(ui) => {
+        let c = ui.widget.content_id
+        if dynamic_ui_admit(pages, slot, ui, fn() { closed.push(c) }) {
+          mounted.push(c)
+          tells.push(ui)
+          (ui.told)(comma_app::DynamicUiTold::UiReady)
+        }
+        true
+      }
+      _ => false
+    }
+  }))
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  let w = comma_app_state::UiWidget::{ id: "", message_id: "m", thread: "home", title: "", summary: "s", content_id: "", state_key: "k", payload_json: "{}", origin_task_id: "" }
+  // (four of 160 in a view 470 high: A, B and C in view, D below it)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::scroll_area_node(root, fn(col : view::View) {
+      for c in ["A", "B", "C", "D"] {
+        let _ = comma_app::ui_widget_node(col, m, comma_app_state::UiWidget::{ ..w, id: "ui:" + c, content_id: c, state_key: "k-" + c })
+      }
+    })
+  }, w=600.0, h=470.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  debug_assert(mounted == ["A", "B", "C"] && closed.length() == 0, "A, B and C run, D waits: \{mounted.length()} \{closed.length()}")
+  debug_assert(t.all(view::Role::Button, label=comma_app::msg("chat_ui_reload")).length() == 0, "no Reload")
+  // (A says it is 60 high: D comes into view, the scroll where it was)
+  (tells[0].told)(comma_app::DynamicUiTold::UiHeight(60.0))
+  t.run_for(400.0)
+  debug_assert(mounted == ["A", "B", "C", "D"] && closed == ["A"], "D runs, the oldest closed: \{mounted.length()} \{closed.length()}")
+  debug_assert(t.all(view::Role::Button, label=comma_app::msg("chat_ui_reload")).length() == 1, "A, in view, shows Reload")
+  t.dispose()
+  comma_app::set_web_views(None)
+}

@@ -1,0 +1,145 @@
+// What a chat message's generated UI saved on this device, per account (`clients/packages/core/src/dynamic-ui-state.ts`):
+// its own state (`state`) and its cards' progress (`cards`), each one JSON value, by the widget's key (the API, the
+// account, the workspace and the content it belongs to). Every view of the widget sees a save at once; the account's
+// copy goes with it at a sign-out, and another account reads only its own.
+//
+// Bounds: a saved value is at most 32 KiB of JSON text and a key at most 1 KiB; at most 256 keys are kept, and past
+// that the least recently saved go first (a lost state only starts the widget over).
+
+import "comma_protocol"
+import "json"
+import "utf16"
+
+///|
+/// The most UTF-8 bytes of JSON a widget saves at once (`DYNAMIC_UI_STATE_MAX_BYTES`).
+pub let DYNAMIC_UI_STATE_MAX_BYTES : Int = 32768
+let UI_STATE_MAX_KEY : Int = 1024
+let UI_STATE_MAX_KEPT : Int = 256
+// (the keys in the order they were last saved: the first is the next to go)
+let UI_STATE_INDEX : String = "dynamicUiState"
+
+fn ui_state_doc(key : String) -> String {
+  UI_STATE_INDEX + ":" + key
+}
+
+///|
+/// What the widget `key` saved for the signed-in account: its state and its cards' progress, each JSON text (None:
+/// nothing saved, or no account).
+pub fn Core::dynamic_ui_state(self : Core, key : String) -> (Option[String], Option[String]) {
+  if self.account_key == "" || key == "" {
+    return (None, None)
+  }
+  match self.kept_json(ui_state_doc(key)) {
+    Some(d) => (d.get_str("state"), d.get_str("cards"))
+    None => (None, None)
+  }
+}
+
+///|
+/// Moves whenever what `dynamic_ui_state` reads may have changed (a save, a key let go, another account).
+pub fn Core::dynamic_ui_state_ver(self : Core) -> Int {
+  self.ui_state_ver
+}
+
+fn Core::ui_state_moved(self : Core) -> Unit {
+  self.ui_state_ver = self.ui_state_ver + 1
+  // (the chats' cards read it: their views move with it)
+  self.live.ver_cards = self.live.ver_cards + 1
+}
+
+///|
+/// Keeps `text` as the widget `key`'s `kind` (`"state"` or `"cards"`) for the signed-in account (`dynamicUiState.save`).
+/// Refused (false): no account, a key empty or over 1024 characters (UTF-16 units, as JavaScript counts them), another
+/// kind, or text that is not JSON or is over 32 KiB. The same text again changes nothing.
+pub fn Core::save_dynamic_ui_state(self : Core, key : String, kind : String, text : String) -> Bool {
+  if self.account_key == "" || key == "" || utf16::len(key) > UI_STATE_MAX_KEY || (kind != "state" && kind != "cards") {
+    return false
+  }
+  if text.to_bytes().length() > DYNAMIC_UI_STATE_MAX_BYTES || json::parse(text) is Err(_) {
+    return false
+  }
+  let (state, cards) = self.dynamic_ui_state(key)
+  let was = if kind == "state" { state } else { cards }
+  if was == Some(text) {
+    return true
+  }
+  let field = fn(name : String, v : Option[String]) -> (String, json::Json) {
+    (name, match v { Some(t) => json::Json::Str(t); None => json::Json::Null })
+  }
+  let doc = if kind == "state" { [field("state", Some(text)), field("cards", cards)] } else { [field("state", state), field("cards", Some(text))] }
+  self.put_kept(ui_state_doc(key), comma_protocol::jobj(doc))
+  let order = self.ui_state_order(key)
+  order.push(key)
+  while order.length() > UI_STATE_MAX_KEPT {
+    self.kept_drop(ui_state_doc(order.remove(0)))
+  }
+  let keys : Array[json::Json] = []
+  for k in order {
+    keys.push(json::Json::Str(k))
+  }
+  self.put_kept(UI_STATE_INDEX, json::Json::Array(keys))
+  self.ui_state_moved()
+  true
+}
+
+// (the keys in the order they were last saved; None where the index is missing or not a list of keys)
+fn Core::ui_state_index(self : Core) -> Option[Array[String]] {
+  let order : Array[String] = []
+  match self.kept_json(UI_STATE_INDEX) {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(k) => if !order.contains(k) { order.push(k) }
+          _ => return None
+        }
+      }
+      Some(order)
+    }
+    _ => None
+  }
+}
+
+// (every document of the account's but those of `keep` let go: none is kept that no index counts)
+fn Core::ui_state_sweep(self : Core, keep : Array[String]) -> Unit {
+  let prefix = self.acct_key(ui_state_doc(""))
+  let gone : Array[String] = []
+  for k in self.kept.keys() {
+    if k.starts_with(prefix) && !keep.contains(k.slice(prefix.length(), k.length()).to_string()) {
+      gone.push(k.slice(prefix.length(), k.length()).to_string())
+    }
+  }
+  for k in gone {
+    self.kept_drop(ui_state_doc(k))
+  }
+}
+
+// (the keys before `key`'s save; an index that is not one read as none, the documents it lost let go)
+fn Core::ui_state_order(self : Core, key : String) -> Array[String] {
+  match self.ui_state_index() {
+    Some(ks) => {
+      let rest : Array[String] = []
+      for k in ks {
+        if k != key {
+          rest.push(k)
+        }
+      }
+      rest
+    }
+    None => {
+      self.ui_state_sweep([key])
+      []
+    }
+  }
+}
+
+///|
+/// As an account opens: the documents its index does not count let go, and an index that is not one with them.
+pub fn Core::ui_state_reconcile(self : Core) -> Unit {
+  match self.ui_state_index() {
+    Some(ks) => self.ui_state_sweep(ks)
+    None => {
+      self.ui_state_sweep([])
+      self.kept_drop(UI_STATE_INDEX)
+    }
+  }
+}

@@ -54,7 +54,7 @@ test "inbox: day grouping, compact relative time boundaries, DeleteInbox closing
 
   // DeleteInbox removes from feed + unread and closes InboxOpen if the deleted row was open.
   let m = AppModel::new(route=Route::InboxOpen("a"), tasks=[t_today, t_yday], unread=["a", "b"])
-  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: [t_today, t_yday], unread: ["a", "b"], has_more: false, loading_more: false, more_error: "" }))
+  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: [t_today, t_yday], unread: ["a", "b"], has_more: false, loading_more: false, more_error: "", source: "", synced_at: 0L }))
   let _ = m.dispatch(AppAction::DeleteInbox(["a"]))
   debug_assert(m.route.get() == Route::Place(Nav::Inbox), "deleting open row returns to Inbox list")
   debug_assert(!m.unread("a") && m.unread("b"), "deleted row removed from unread")

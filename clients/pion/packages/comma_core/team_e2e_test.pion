@@ -70,10 +70,7 @@ test "document share: read by its name, published for a message's attachment, li
   debug_assert(omo(h.core.document_shares().0, 0, fn(r : Array[comma_protocol::DocumentShareRow]) { r.length() }) == 1, "left the list")
 }
 
-test "team workspace: a slug suggested from the name, checked when in format, made under one key the server resumes, then selected" {
-  debug_assert(comma_protocol::team_slug_from_name(" Acme  Labs! ") == "acme-labs", "the server's slug for a name")
-  debug_assert(comma_protocol::team_slug_from_name("研究组") == "", "none for another script")
-  debug_assert(comma_protocol::team_slug_input("Acme Labs-") == "acme-labs-", "typing keeps a trailing hyphen")
+test "team workspace: a slug checked when in format, made under one key the server resumes, then selected" {
   let h = wx_host()
   h.cmd(tx(TeamCmd::CheckTeamSlug("a--b")))
   debug_assert(omo(h.core.slug_availability("a--b"), "", fn(a : comma_protocol::SlugAvailability) { a.reason.unwrap_or("") }) == "invalid_format" && !h.has_request("GET", "/v1/comma/me/team-workspaces/slug-availability"), "out of format: no request")

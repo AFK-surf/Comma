@@ -412,6 +412,8 @@ pub enum CoreCmd {
   AutoShareRequestLocation(comma_protocol::OwnLocationRequest, comma_protocol::ClientLocation)
   // A message's generated UI: (group, conversation, message, block index).
   LoadDynamicUi(String, String, String, Int)
+  // What a message's generated UI saved (`dynamicUiState.save`): its key, `"state"` or `"cards"`, and the JSON text.
+  SaveDynamicUiState(String, String, String)
   // --- Drive (drive.pion) ---
   OpenDrive
   RefreshDrive
@@ -562,6 +564,9 @@ pub enum CoreCmd {
   // current), the device, the screen (`app`, `display`, `android:…`, `simulator:…`) and the view's headers; then what
   // is written on it, its writing side finished, and its close.
   CloseScreenDevice(String, String, String)
+  // A plain ask of a computer's station about its devices (station_duplex.pion `ask_screen_station`): its key, the
+  // workspace ("" the current), the device, the method, the path and the body ("" none); closed as a stream is.
+  AskScreenStation(String, String, String, String, String, String)
   OpenScreenView(String, String, String, String, ImmArray[(String, String)])
   // One debug action on a device's screen (screen_debug.pion, `screen-debug.ts`): its key, the workspace ("" the
   // current), the device, the screen (`android:…`, `simulator:…`), the action and its query (the screen's `instance`

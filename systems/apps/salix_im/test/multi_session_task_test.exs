@@ -288,6 +288,43 @@ defmodule SalixIM.MultiSessionTaskTest do
     })
   end
 
+  describe "a station's notice about its own Session's turn" do
+    # Production 2026-12-11: five Sessions of two sandbox Tasks ran out of
+    # credits. Each "这一轮出错: 402" notice woke every other Session, whose new
+    # turn failed and woke the others again: about 600 notices in 30 minutes.
+    test "wakes the Router and no other Worker Session", f do
+      assert {:ok, created} = create_multi_session_task(f)
+      conv_id = created["conversation_id"]
+      parts = participants_by_role(f, conv_id)
+      [reviewer] = parts.secondaries
+
+      notices = [
+        {parts.primary,
+         %{"message_type" => "task_turn_failed", "task_turn_failed" => %{"reason" => "failed"}}},
+        {reviewer,
+         %{"message_type" => "task_run_blocked", "task_run_blocked" => %{"error" => "no profile"}}},
+        {parts.primary, %{"message_type" => "task_turn_stopped", "station_notice" => "stopped"}},
+        {reviewer, %{"station_notice" => true}}
+      ]
+
+      for {sender, metadata} <- notices do
+        {:ok, res} =
+          ConversationServer.append_group_conversation_message(f.group, conv_id, %{
+            "actor_type" => "agent",
+            "agent_id" => f.worker,
+            "participant_id" => sender["participant_id"],
+            "content" => "⚠️ 这一轮出错：unexpected status 402 Payment Required",
+            "metadata" => Map.put(metadata, "kind", "station_task")
+          })
+
+        {:ok, m} =
+          Conversations.get_group_conversation_message(f.group, conv_id, res["message_id"])
+
+        assert get_in(m, ["metadata", "wake_targets"]) == [parts.router["participant_id"]]
+      end
+    end
+  end
+
   defp create_multi_session_task(f, extra_params \\ %{}, extra_ctx \\ %{}) do
     params =
       Map.merge(
@@ -947,6 +984,24 @@ defmodule SalixIM.MultiSessionTaskTest do
       # A runtime that cannot run the Worker still tells the Router at once.
       assert {:notify, 2, "runtime_failed"} =
                TaskWorkerWatch.decide([delegation], ids, :error, "runtime_failed", "v1")
+    end
+
+    test "an unconfirmed external Worker notice names the creator tools for each Loop state" do
+      reason = "external_worker_unconfirmed_after_reminder"
+
+      contents =
+        for loop_state <- [:active, :paused, :failed, :pending, nil] do
+          content = TaskWorkerWatch.notify_content(reason, %{}, loop_state: loop_state)
+          assert content =~ "(#{reason})"
+
+          for tool <- ~w(read_conversation send_message update_conversation),
+              do: assert(content =~ "im_api.internal.#{tool}")
+
+          content
+        end
+
+      # Each Loop state gets its own guidance.
+      assert contents |> Enum.uniq() |> length() == 5
     end
 
     test "TaskRun.switch rejects multi-session task and RouterWaitProbe checks all active workers",

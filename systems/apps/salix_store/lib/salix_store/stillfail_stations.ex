@@ -644,13 +644,53 @@ defmodule SalixStore.StillfailStations do
   def lock(id) when is_binary(id),
     do: Repo.one(from(s in Station, where: s.id == ^id, lock: "FOR UPDATE"))
 
-  @doc "Whether `device_id` is recorded as a still.fail station (owned or linked) of `group_id`."
+  @doc """
+  Whether `device_id` is recorded as a still.fail station (owned or linked) of
+  `group_id`. False when the directory cannot be read.
+  """
+  @spec stillfail_device?(term(), term()) :: boolean()
   def stillfail_device?(group_id, device_id)
       when is_binary(group_id) and is_binary(device_id) and device_id != "" do
-    Repo.exists?(from(s in Station, where: s.group_id == ^group_id and s.device_id == ^device_id))
+    case safe_repo(fn ->
+           {:ok,
+            Repo.exists?(
+              from(s in Station, where: s.group_id == ^group_id and s.device_id == ^device_id)
+            )}
+         end) do
+      {:ok, exists?} -> exists?
+      {:error, _reason} -> false
+    end
   end
 
   def stillfail_device?(_group_id, _device_id), do: false
+
+  @doc """
+  The ids among `device_ids` recorded as still.fail stations (owned or linked)
+  of `group_id`, read with one query.
+  """
+  @spec stillfail_device_ids(term(), term()) ::
+          {:ok, MapSet.t(String.t())} | {:error, {:stillfail_directory_unavailable, term()}}
+  def stillfail_device_ids(group_id, device_ids)
+      when is_binary(group_id) and group_id != "" and is_list(device_ids) do
+    case device_ids |> Enum.filter(&(is_binary(&1) and &1 != "")) |> Enum.uniq() do
+      [] ->
+        {:ok, MapSet.new()}
+
+      ids ->
+        safe_repo(fn ->
+          {:ok,
+           from(s in Station,
+             where: s.group_id == ^group_id and s.device_id in ^ids,
+             select: s.device_id,
+             distinct: true
+           )
+           |> Repo.all()
+           |> MapSet.new()}
+        end)
+    end
+  end
+
+  def stillfail_device_ids(_group_id, _device_ids), do: {:ok, MapSet.new()}
 
   @doc "Tenant- and Group-scoped check returning `{:ok, boolean()}` or directory error."
   @spec stillfail_device?(String.t(), String.t(), String.t()) ::

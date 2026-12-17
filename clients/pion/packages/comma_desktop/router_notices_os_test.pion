@@ -1,13 +1,19 @@
 import "comma_app_state"
 import "comma_bridge"
+import "comma_host"
 import "comma_protocol"
+import "ui"
+import "view"
 
-// The Router's messages as system notifications, by the system and while Comma is away (TEMPORARY: `router_notices_on`'s
-// Linux case comes off with the Invar upgrade that keeps notifications' words out of standard output).
+// The Router's messages and task requests as system notifications, by the system and while Comma is away, on every
+// desktop: Linux too, where Invar's log says only a notification's tag and how long its title and body are.
 
-test "router notices: shown on Windows and macOS, held back on Linux until Invar logs no notification words" {
-  debug_assert(router_notices_on(DesktopOs::Windows) && router_notices_on(DesktopOs::MacOS), "Windows and macOS")
-  debug_assert(!router_notices_on(DesktopOs::Linux), "not Linux yet")
+test "router notices: the desktop this runs on (Linux in CI) shows the Router's messages and task requests as banners" {
+  let ns = [comma_app_state::RouterNotice::{ tag: "reply:a", title: "Comma", body: "First", opens: comma_app_state::router_notice_opens("ws_1") }]
+  let banners = router_banner_plan(ns, allowed=true, front=false, sound=true)
+  debug_assert(banners.length() == 1 && banners[0].0.tag == "reply:a" && banners[0].1, "a Router message on " + desktop_os().name())
+  let (requests, sounds) = request_banner_plan([comma_app_state::RequestArrival::{ id: "r1", name: "Kai", body: "Please review" }], allowed=true, front=false, refused=false, sound=true)
+  debug_assert(requests.length() == 1 && requests[0].tag == "comma:task-request:r1" && sounds, "a task request on " + desktop_os().name())
 }
 
 test "router notices: while Comma is away each of a read's messages is a banner, in order, opening its workspace" {
@@ -16,14 +22,14 @@ test "router notices: while Comma is away each of a read's messages is a banner,
     comma_app_state::RouterNotice::{ tag: "reply:b", title: "Trip", body: "Second", opens: comma_app_state::router_notice_opens("ws_2") },
     comma_app_state::RouterNotice::{ tag: "reply:c", title: "Comma", body: "Third", opens: comma_app_state::router_notice_opens("ws_1") },
   ]
-  let away = router_banner_plan(ns, allowed=true, front=false, sound=true, os=DesktopOs::Windows)
+  let away = router_banner_plan(ns, allowed=true, front=false, sound=true)
   let shown : Array[String] = []
   for b in away {
     shown.push(b.0.tag + "@" + comma_app_state::router_notice_workspace(b.0.opens).unwrap_or("?") + (if b.1 { "+sound" } else { "" }))
   }
   debug_assert(shown == ["reply:a@ws_1+sound", "reply:b@ws_2", "reply:c@ws_1"], "three, in order, each to its workspace, the first sounding")
-  debug_assert(router_banner_plan(ns, allowed=true, front=true, sound=true, os=DesktopOs::Windows).length() == 0, "in front: none")
-  debug_assert(router_banner_plan(ns, allowed=false, front=false, sound=true, os=DesktopOs::MacOS).length() == 0, "held back by the settings: none")
+  debug_assert(router_banner_plan(ns, allowed=true, front=true, sound=true).length() == 0, "in front: none")
+  debug_assert(router_banner_plan(ns, allowed=false, front=false, sound=true).length() == 0, "held back by the settings: none")
 }
 
 // (a message of the demo's Home chat as the server sends it)
@@ -56,7 +62,7 @@ test "router notices: replies the core reads while Comma is away reach the deskt
   for e in shell {
     match e {
       comma_app_state::Effect::NotifyRouter(ns) => {
-        for x in router_banner_plan(ns, allowed=b.model.notices_allowed(true), front=false, sound=true, os=DesktopOs::Windows) {
+        for x in router_banner_plan(ns, allowed=b.model.notices_allowed(true), front=false, sound=true) {
           let sound = if x.1 { "+sound" } else { "" }
           shown.push(x.0.tag + "@" + comma_app_state::router_notice_workspace(x.0.opens).unwrap_or("?") + sound)
         }
@@ -65,4 +71,25 @@ test "router notices: replies the core reads while Comma is away reach the deskt
     }
   }
   debug_assert(shown == ["reply:a-1@ws_demo+sound", "reply:a-2@ws_demo", "reply:a-3@ws_demo+sound"], "three banners, in order, each to Home's workspace, each read's first sounding: " + shown.join(", "))
+}
+
+test "router notices: the shell asks the system for silent banners, the Router's and the task requests', Comma's own sound played instead" {
+  let b = signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let t = ui::Tester::tree(fn(_root : view::View) { () })
+  t.app_state(true, false)
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini)
+  let ns = [
+    comma_app_state::RouterNotice::{ tag: "reply:a", title: "Comma", body: "First", opens: comma_app_state::router_notice_opens("ws_1") },
+    comma_app_state::RouterNotice::{ tag: "reply:b", title: "Comma", body: "Second", opens: comma_app_state::router_notice_opens("ws_1") },
+  ]
+  sh.effect(comma_app_state::Effect::NotifyRouter(ns))
+  sh.effect(comma_app_state::Effect::RequestsArrived([comma_app_state::RequestArrival::{ id: "r1", name: "Kai", body: "Please review" }]))
+  let shown : Array[String] = []
+  for n in t.notices() {
+    shown.push(n.tag + (if n.silent { ":silent" } else { ":sounding" }))
+  }
+  debug_assert(shown == ["reply:a:silent", "reply:b:silent", "comma:task-request:r1:silent"], "each silent: " + shown.join(", "))
+  t.dispose()
 }

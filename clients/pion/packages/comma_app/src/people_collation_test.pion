@@ -1,0 +1,24 @@
+// People by name in the host's own collation once an app sets it (people.pion `order_names_as_host`, Invar's
+// `ui::locale_compare`); without it, comma_i18n's table (localeCompare's order as approximated).
+
+import "comma_i18n"
+import "ui"
+import "view"
+
+test "people: in the host's collation once the app orders names as its host does, the table's again without it" {
+  let m = pam_people_model([pam_person("a", "apple", ""), pam_person("b", "Banana", "")])
+  let ids = fn() {
+    let out : Array[String] = []
+    for p in people_sorted(m) { out.push(p.id) }
+    out.join(",")
+  }
+  debug_assert(ids() == "a,b", "the table: letters in any case together: \{ids()}")
+  // (a Tester's host compares by UTF-8 bytes: `B` before `a`)
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=10.0, h=10.0)
+  order_names_as_host()
+  debug_assert(ui::locale_compare("apple", "Banana") == 1 && ids() == "b,a", "the host's order: \{ids()}")
+  debug_assert(comma_i18n::name_after("apple", "Banana"), "and the core's, through comma_i18n")
+  comma_i18n::set_name_order(None)
+  debug_assert(ids() == "a,b" && !comma_i18n::name_after("apple", "Banana"), "the table again")
+  t.dispose()
+}

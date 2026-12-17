@@ -6,9 +6,14 @@
 
 @interface CommaOffscreenPanel : NSPanel
 @end
-static BOOL visible;
+static BOOL visible, flightBeforeOrder;
 @implementation CommaOffscreenPanel
-- (void)orderFrontRegardless { visible = YES; }
+- (void)orderFrontRegardless {
+    CALayer *cursor = self.contentView.layer.sublayers.firstObject;
+    if (!visible) assert(cursor && cursor.opacity == 0);
+    flightBeforeOrder = [cursor animationForKey:@"fly"] != nil;
+    visible = YES;
+}
 - (void)orderOut:(id)sender { (void)sender; visible = NO; }
 - (BOOL)isVisible { return visible; }
 @end
@@ -34,7 +39,31 @@ int main(void) {
         [NSApplication sharedApplication];
         comma_cua_cursor_start();
         comma_cua_cursor_start();
-        makePanel();
+        [CATransaction begin];
+        comma_cua_cursor_show();
+        if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) show(NO);
+        CAKeyframeAnimation *fly = (CAKeyframeAnimation *)[tip animationForKey:@"fly"];
+        assert(fly && fly.beginTime == 0 && fly.duration == .56);
+        assert(visible && !flightBeforeOrder);
+        for (NSString *key in @[@"lean", @"fade"]) {
+            CAAnimation *motion = [tip animationForKey:key];
+            assert(motion && motion.beginTime == 0);
+        }
+        __block CGPoint start = tip.position;
+        CGPathApplyWithBlock(fly.path, ^(const CGPathElement *element) {
+            if (element->type == kCGPathElementMoveToPoint) start = element->points[0];
+        });
+        assert(CGPointEqualToPoint(start, edge(tip.position, panel.frame.size)));
+        assert(CGPointEqualToPoint(CGPathGetCurrentPoint(fly.path), tip.position));
+        CAAnimationGroup *land = (CAAnimationGroup *)[ring animationForKey:@"ripple"];
+        assert(land && land.beginTime == 0 && land.duration == .56*.82 + .5 && !land.timingFunction);
+        CAAnimationGroup *burst = (CAAnimationGroup *)land.animations.firstObject;
+        assert(burst.beginTime == .56*.82 && burst.duration == .5 && burst.animations.count == 2);
+        assert([burst.fillMode isEqual:kCAFillModeBackwards]);
+        for (CAAnimation *part in burst.animations) {
+            assert(part.duration == .5 && [part.fillMode isEqual:kCAFillModeBackwards]);
+        }
+        [CATransaction commit];
         assert(!panel.opaque && panel.ignoresMouseEvents && !panel.hidesOnDeactivate);
         assert(panel.level == NSPopUpMenuWindowLevel + 1);
         CGSize screen = CGSizeMake(1200,800);
@@ -44,6 +73,10 @@ int main(void) {
         assert([tip animationForKey:@"fly"].duration == .56 && [ring animationForKey:@"ripple"]);
         animate(NO,NO,center,screen);
         assert([tip animationForKey:@"fly"].duration == .32);
+        for (NSString *key in @[@"fly", @"lean", @"fade"]) {
+            CAAnimation *motion = [tip animationForKey:key];
+            assert(motion && motion.beginTime == 0);
+        }
         animate(YES,YES,center,screen);
         assert(![tip animationForKey:@"fly"] && ![ring animationForKey:@"ripple"]);
         assert([tip animationForKey:@"fade"].duration == .16);
@@ -71,6 +104,8 @@ int main(void) {
         comma_cua_cursor_show();
         comma_cua_cursor_close(0);
         assert(!visible);
+        comma_cua_cursor_show();
+        assert(visible);
         comma_cua_cursor_shutdown();
         comma_cua_cursor_shutdown();
         assert(!panel && !tip && !ring && !observer && !watches);

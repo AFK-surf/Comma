@@ -6,6 +6,8 @@
 //   big-endian length. A Blender operation gets at most 20 s.
 // - The `blender` MCP the station reaches through `client_mcp`: `POST /v1/mcp/blender` on this app's loopback client
 //   control (named with its bearer in each connection's env). The bearer is checked as soon as a request's head is in.
+//   The client control's modules are served on it too (`GET /v1/modules`, `POST /v1/invoke`: client_control.pion), and
+//   the Mac apps' MCP (`POST /v1/mcp/mac-apps`, mac_apps_host.pion), each handed to the render thread as an invocation.
 // - Render jobs: a snapshot of the scene rendered by a background Blender (`render_job.py`), each job's record in its
 //   folder (`jobs/<id>/job.json`), so a job asked about after a restart says what became of it.
 // - The switch is this computer's, for every workspace. Turning it on installs the scripts and listens first, and only
@@ -52,6 +54,13 @@ pub enum BlenderAsk {
   BlStart
   BlPicked(String, Int)
   BlStop
+  // (the client control's invocation of that serial answered by the render thread: its status and body; a screenshot's
+  // PNG and its tab's JSON, written here)
+  BlAnswered(Int, Int, String)
+  BlShot(Int, ImmBytes, String)
+  // (an answer that something waits on going out: `written` is told its serial once, with whether all of it was
+  // written: false where it could not be (its socket broken or gone, the service stopping, its call let go of))
+  BlAnsweredThen(Int, Int, String)
 }
 
 /// What it is told: a snapshot (`blender_snapshot_json`); the end of the page's ask of that id (whether it was done),
@@ -84,6 +93,13 @@ struct BlWait {
   deadline : Int64
   secs : Int64
   done : (Result[json::Json, String]) -> Unit
+}
+
+// (an invocation the render thread runs: its socket, the flag it reads, when its time is up)
+struct BlCall {
+  fd : Int
+  canceled : AtomicInt
+  deadline : Int64
 }
 
 struct BlJob {
@@ -145,15 +161,29 @@ pub struct BlenderServe {
   // (how long a canceled worker is waited for here before `tick` takes it on; the sockets this service closed)
   mut cancel_ms : Int
   mut closed : Int
+  // (the client control's invocations handed to the render thread, by serial: their sockets, cancel flags and ends; the
+  // sockets that wait for one (fd to serial), watched for their going; the screenshots written)
+  invoke : (ClientControlCall) -> Unit
+  written : (Int, Bool) -> Unit
+  // (the sockets whose answer `written` waits on, to the serial they answer)
+  then_fds : Map[Int, Int]
+  calls : Map[Int, BlCall]
+  waiting : Map[Int, Int]
+  shots : ClientControlShots
+  // (whether this build serves Blender: without it only the client control's modules are, `/v1/mcp/blender` none)
+  blender_enabled : Bool
 }
 
-/// The service under `root`, the scripts' folder `scripts`, the client control's listening socket and its token.
-pub fn BlenderServe::new(root : String, place : BlenderPlace, scripts : String, control_fd : Int, control_token : String, emit : (BlenderSaid) -> Unit) -> BlenderServe {
+/// The service under `root`, the scripts' folder `scripts`, the client control's listening socket and its token; who
+/// runs an invocation (none: the module's calls fail) and who is told an answer it waits on went out
+/// (`BlAnsweredThen`), the folder its screenshots go in and whether Blender is served (off: its bridge never resumed,
+/// its MCP an unknown server).
+pub fn BlenderServe::new(root : String, place : BlenderPlace, scripts : String, control_fd : Int, control_token : String, emit : (BlenderSaid) -> Unit, invoke~ : (ClientControlCall) -> Unit = fn(_c) { () }, written~ : (Int, Bool) -> Unit = fn(_id, _ok) { () }, artifacts~ : String = "", blender_enabled~ : Bool = true) -> BlenderServe {
   BlenderServe::{
     root, place, scripts, token: os_random_hex(32), control_fd, control_token, emit, pfd: -1, bridge_fd: -1, serial: 0, revision: 0, gen: 0,
     stopping: false, write_ms: 30000L, conns: Map::new(), live: [], https: Map::new(), outbox: Map::new(), waits: Map::new(), jobs: Map::new(),
     job_waits: [], starting: Map::new(), probes: Map::new(), probe_asks: Channel::new(0), enabling: [], probe_stop: AtomicInt::new(0),
-    cancel_ms: 2000, closed: 0,
+    cancel_ms: 2000, closed: 0, invoke, written, then_fds: Map::new(), calls: Map::new(), waiting: Map::new(), shots: ClientControlShots::new(artifacts), blender_enabled,
   }
 }
 
@@ -251,14 +281,22 @@ pub fn blender_same(given : String, want : String) -> Bool {
 fn BlenderServe::close_fd(self : BlenderServe, w : World, fd : Int) -> Unit {
   if !(self.conns.contains(fd) || self.https.contains(fd) || self.outbox.contains(fd)) { return }
   let _ = self.outbox.remove(fd)
+  self.told(fd, false)
   if self.conns.contains(fd) {
     self.drop(w, fd)
     return
   }
+  match self.https.get(fd) { Some(x) => self.let_go(x.0); None => () }
+  let _ = self.waiting.remove(fd)
   let _ = self.https.remove(fd)
   let _ = poll_ctl(w, self.pfd, 3, fd, 0)
   tcp_close(w, fd)
   self.closed = self.closed + 1
+}
+
+// (the answer on `fd` that `written` waits on told of: whether all of it was written)
+fn BlenderServe::told(self : BlenderServe, fd : Int, ok : Bool) -> Unit {
+  match self.then_fds.get(fd) { Some(id) => { let _ = self.then_fds.remove(fd); (self.written)(id, ok) }; None => () }
 }
 
 // (written as the socket takes it, the rest queued and never waited for: by `write_ms` from when it was queued, or the
@@ -277,6 +315,7 @@ fn BlenderServe::flush(self : BlenderServe, w : World, fd : Int) -> Bool {
   }
   let n = tcp_write_nb(w, fd, out, 0)
   if n == -1 || (n >= out.length() && close) {
+    if n != -1 { self.told(fd, true) }
     self.close_fd(w, fd)
     return false
   }
@@ -1107,8 +1146,8 @@ fn BlenderServe::job(self : BlenderServe, w : World, args : json::Json, k : (jso
 
 /// What the client control was asked (an HTTP request read so far): None while it is still coming; Err((status, why))
 /// to answer at once, checked in this order once its head is in: the bearer `token` (401, before anything else is read),
-/// the body's size (413), the route (404); Ok((the MCP server named, the body)).
-pub fn blender_control_request(raw : String, token : String) -> Option[Result[(String, String), (Int, String)]] {
+/// the route (404), the body's size (413: an invocation's `CLIENT_CONTROL_MAX_REQUEST`); Ok((method, path, body)).
+pub fn blender_control_request(raw : String, token : String) -> Option[Result[(String, String, String), (Int, String)]] {
   let end = raw.index_of("\r\n\r\n")
   if end < 0 { return if raw.length() > BL_MAX_HEAD { Some(Err((413, "Request head exceeds limit."))) } else { None } }
   let lines = raw.slice(0, end).split("\r\n")
@@ -1125,31 +1164,105 @@ pub fn blender_control_request(raw : String, token : String) -> Option[Result[(S
     }
   }
   if !blender_same(bearer, token) { return Some(Err((401, "Unauthorized."))) }
-  if want < 0 || want > BL_MAX_BODY { return Some(Err((413, "Request body exceeds limit."))) }
-  let path = if first.length() > 1 { first[1].to_string() } else { "" }
-  if first[0].to_string() != "POST" || !path.starts_with("/v1/mcp/") { return Some(Err((404, "Not found."))) }
+  let method = first[0].to_string()
+  let target = if first.length() > 1 { first[1].to_string() } else { "" }
+  // (routed by its path alone: a query is not part of it)
+  let q = target.index_of("?")
+  let path = if q >= 0 { target.slice(0, q).to_string() } else { target }
+  let get = method == "GET" && (path == "/v1/modules" || path.starts_with("/v1/modules/"))
+  let post = method == "POST" && (path == "/v1/invoke" || path.starts_with("/v1/mcp/"))
+  if !get && !post { return Some(Err((404, "Not found."))) }
+  if want < 0 || want > (if path == "/v1/invoke" || bl_mac_apps(path) { CLIENT_CONTROL_MAX_REQUEST } else { BL_MAX_BODY }) { return Some(Err((413, "Request body exceeds limit."))) }
   if raw.length() - end - 4 < want { return None }
-  Some(Ok((path.slice(8, path.length()).to_string(), raw.slice(end + 4, end + 4 + want).to_string())))
+  Some(Ok((method, path, raw.slice(end + 4, end + 4 + want).to_string())))
 }
+// (the Mac apps' MCP: its server's name percent-decoded, as the Electron app's route takes it)
+fn bl_mac_apps(path : String) -> Bool {
+  path.starts_with("/v1/mcp/") && comma_protocol::percent_decode(path.slice(8, path.length()).to_string(), false) == "mac-apps"
+}
+
 fn bl_http(status : Int, body : String) -> String {
   let reason = match status { 200 => "OK"; 202 => "Accepted"; 400 => "Bad Request"; 401 => "Unauthorized"; 404 => "Not Found"; 413 => "Payload Too Large"; _ => "Internal Server Error" }
   "HTTP/1.1 " + status.to_string() + " " + reason + "\r\ncontent-type: application/json\r\ncontent-length: " + body.to_bytes().length().to_string() + "\r\nconnection: close\r\n\r\n" + body
 }
-fn BlenderServe::answer(self : BlenderServe, w : World, fd : Int, serial : Int, status : Int, body : String) -> Unit {
+fn BlenderServe::answer(self : BlenderServe, w : World, fd : Int, serial : Int, status : Int, body : String, then~ : Bool = false) -> Unit {
+  self.let_go(serial)
   match self.https.get(fd) {
-    Some(x) if x.0 == serial => { let _ = self.https.remove(fd); self.send(w, fd, bl_http(status, body), close=true) }
-    _ => ()
+    Some(x) if x.0 == serial => {
+      let _ = self.https.remove(fd)
+      let _ = self.waiting.remove(fd)
+      if then { self.then_fds.set(fd, serial) }
+      self.send(w, fd, bl_http(status, body), close=true)
+    }
+    _ => if then { (self.written)(serial, false) }
+  }
+}
+
+// (the invocation of serial `id` let go of: the render thread told not to run it)
+fn BlenderServe::let_go(self : BlenderServe, id : Int) -> Unit {
+  match self.calls.get(id) { Some(c) => { c.canceled.store(1); let _ = self.calls.remove(id) }; None => () }
+}
+
+/// The socket the invocation of serial `id` still waits on: none once its call was let go of, its time is up (by the
+/// call's end or the request's 60 s, whether or not `tick` has seen it yet), its socket is another request's, or its
+/// peer has gone (asked of the socket now, before its readiness is seen); a call found so is let go of.
+pub fn BlenderServe::call_live(self : BlenderServe, w : World, id : Int) -> Option[Int] {
+  let c = match self.calls.get(id) { Some(c) => c; None => return None }
+  let now = clock_now_ms(w)
+  // (its own request out of time: answered now, its socket let go; a socket that is another request's left alone)
+  match self.https.get(c.fd) {
+    Some(h) if h.0 == id => if c.canceled.load() != 0 || now >= c.deadline || now - h.1 > 60000L { self.answer(w, c.fd, id, 500, "{\"error\":\"Client-control request failed.\"}"); return None }
+    _ => { self.let_go(id); return None }
+  }
+  let r = if c.fd >= 0 { tcp_read_nb(w, c.fd, StringBuilder::new(), 1) } else { 1 }
+  if r == 0 || r == -1 { self.close_fd(w, c.fd); return None }
+  Some(c.fd)
+}
+
+/// A screenshot for the invocation of serial `id`, written only while that call still waits (`call_live`): a late
+/// one, or one whose asker has gone, is let go of unwritten, the ones kept untouched.
+pub fn BlenderServe::shot(self : BlenderServe, w : World, id : Int, png : ImmBytes, target : String) -> Unit {
+  if self.call_live(w, id) is Some(_) {
+    let (status, body) = self.shots.write(w, png, target)
+    self.called(w, id, status, body)
+  }
+}
+
+// (the invocation of serial `id` answered, at most `CLIENT_CONTROL_MAX_RESPONSE`, where its socket still waits for it;
+// `then`: `written` told once it went out)
+fn BlenderServe::called(self : BlenderServe, w : World, id : Int, status : Int, body : String, then~ : Bool = false) -> Unit {
+  match self.call_live(w, id) {
+    Some(fd) => {
+      let _ = self.calls.remove(id)
+      let (status, body) = client_control_bounded(status, body)
+      self.answer(w, fd, id, status, body, then~)
+    }
+    None => if then { (self.written)(id, false) }
   }
 }
 fn BlenderServe::control(self : BlenderServe, w : World, fd : Int, x : (Int, Int64, String)) -> Unit {
   match blender_control_request(x.2, self.control_token) {
     None => ()
     Some(Err((status, why))) => self.answer(w, fd, x.0, status, comma_protocol::encode(bl_obj([("error", bl_str(why))])))
-    Some(Ok((server, body))) => {
-      // (read no more: its answer may come later)
-      let _ = poll_ctl(w, self.pfd, 3, fd, 0)
+    Some(Ok((method, path, body))) => {
+      // (read no more: its answer may come later; an invocation's socket is still watched, for its peer's going)
+      let handed = path == "/v1/invoke" || bl_mac_apps(path)
+      if !handed { let _ = poll_ctl(w, self.pfd, 3, fd, 0) }
       self.https.set(fd, (x.0, x.1, ""))
-      if server != "blender" { self.answer(w, fd, x.0, 404, "{\"error\":\"Unknown MCP server.\"}") } else {
+      let server = path.slice(8, path.length()).to_string()
+      if method == "GET" {
+        let (status, out) = if path == "/v1/modules" { (200, client_control_modules()) } else { client_control_module(path.slice(12, path.length()).to_string()) }
+        let (status, out) = client_control_bounded(status, out)
+        self.answer(w, fd, x.0, status, out)
+      } else if path == "/v1/invoke" {
+        match client_control_invocation(body) {
+          Ok((module_id, api, input)) => self.hand(w, fd, x, module_id, api, input)
+          Err((status, out)) => self.answer(w, fd, x.0, status, out)
+        }
+      } else if handed {
+        // (its body as it came: the render thread finds whether the Mac apps are served, then reads it)
+        self.hand(w, fd, x, "/v1/mcp", "mac-apps", body)
+      } else if server != "blender" || !self.blender_enabled { self.answer(w, fd, x.0, 404, "{\"error\":\"Unknown MCP server.\"}") } else {
         match json::parse(body) {
           Ok(m) => self.mcp(w, m, fn(r : Option[json::Json]) {
             match r { Some(v) => self.answer(w, fd, x.0, 200, comma_protocol::encode(v)); None => self.answer(w, fd, x.0, 202, "") }
@@ -1160,6 +1273,18 @@ fn BlenderServe::control(self : BlenderServe, w : World, fd : Int, x : (Int, Int
     }
   }
 }
+// (an invocation handed to the render thread; its time: `CLIENT_CONTROL_CALL_MS` from now, within the request's 60 s)
+fn BlenderServe::hand(self : BlenderServe, w : World, fd : Int, x : (Int, Int64, String), module_id : String, api : String, input : String) -> Unit {
+  let (now, http_end) = (clock_now_ms(w), x.1 + 60000L)
+  if now >= http_end { self.answer(w, fd, x.0, 500, "{\"error\":\"Client-control request failed.\"}") } else {
+    let deadline = if now + CLIENT_CONTROL_CALL_MS.to_int64() < http_end { now + CLIENT_CONTROL_CALL_MS.to_int64() } else { http_end }
+    let canceled = AtomicInt::new(0)
+    self.calls.set(x.0, BlCall::{ fd, canceled, deadline })
+    self.waiting.set(fd, x.0)
+    (self.invoke)(ClientControlCall::{ id: x.0, module_id, api, input, deadline, canceled })
+  }
+}
+
 fn BlenderServe::heard(self : BlenderServe, w : World, c : BlConn) -> Unit {
   let max = if c.id == "" { BL_MAX_HELLO } else { BL_MAX_FRAME }
   let (msgs, rest) = match blender_unframe(c.buf, max~) {
@@ -1221,6 +1346,12 @@ pub fn BlenderServe::tick(self : BlenderServe, w : World) -> Unit {
   for fd in self.conns.keys() {
     match self.conns.get(fd) {
       Some(c) if c.id == "" && now - c.came > BL_HELLO_MS => self.drop(w, fd)
+      _ => ()
+    }
+  }
+  for id in self.calls.keys() {
+    match self.calls.get(id) {
+      Some(c) if now >= c.deadline => self.answer(w, c.fd, id, 500, "{\"error\":\"Client-control request failed.\"}")
       _ => ()
     }
   }
@@ -1290,22 +1421,24 @@ fn BlenderServe::stop(self : BlenderServe, w : World) -> Unit {
   }
   for fd in self.conns.keys() { self.drop(w, fd) }
   for fd in self.https.keys() { self.close_fd(w, fd) }
+  for id in self.calls.keys() { self.let_go(id) }
   for fd in self.outbox.keys() { self.close_fd(w, fd) }
   for fd in [self.bridge_fd, self.control_fd] {
     if fd >= 0 { tcp_close(w, fd) }
   }
-  let _ = fs_remove(w, self.path("bridge.json"))
+  if self.blender_enabled { let _ = fs_remove(w, self.path("bridge.json")) }
   poll_close(w, self.pfd)
 }
 
-/// The service's loop on its own thread, with its probing thread: `asks` from the render thread until `BlStop`.
+/// The service's loop on its own thread, with its probing thread where Blender is served: `asks` from the render
+/// thread until `BlStop`.
 pub fn blender_serve(w : World, s : BlenderServe, asks : Channel[BlenderAsk]) -> Unit {
   let probe_said : Channel[(Int, String)] = Channel::new(0)
   let probe_asks : Channel[BlProbe] = Channel::new(0)
   let probe_stop = s.probe_stop
   s.probe_asks = probe_asks
   scope(w, fn(sc : Scope) -> Unit {
-    spawn(sc, fn() -> Unit { blender_probe(w, probe_asks, probe_said, probe_stop) })
+    if s.blender_enabled { spawn(sc, fn() -> Unit { blender_probe(w, probe_asks, probe_said, probe_stop) }) }
     bl_loop(w, s, asks, probe_said)
     probe_stop.store(1)
     probe_asks.close()
@@ -1319,7 +1452,7 @@ fn bl_loop(w : World, s : BlenderServe, asks : Channel[BlenderAsk], probe_said :
     let _ = poll_ctl(w, s.pfd, 1, s.control_fd, 1)
   }
   // (at the app's start, when on: listen again and refresh the scripts already there, `resume`)
-  if s.enabled(w) {
+  if s.blender_enabled && s.enabled(w) {
     let template = fs_read(w, bl_join(s.place.os, s.scripts, "comma_bridge.py")).unwrap_or("")
     if s.listen(w) && template.starts_with(BLENDER_SCRIPT_MARK) {
       let _ = blender_install_scripts(w, s.place, blender_installed_versions(w, s.place), blender_render_script(template, s.path("bridge.json")))
@@ -1331,6 +1464,8 @@ fn bl_loop(w : World, s : BlenderServe, asks : Channel[BlenderAsk], probe_said :
   let answers : Array[(Int, String)] = []
   let emit = s.emit
   while true {
+    // (what has a time first: an answer that comes after its time is then no one's)
+    s.tick(w)
     got.clear()
     while asks.try_drain(got, 16) is Ok(n) && n > 0 { }
     for a in got {
@@ -1346,6 +1481,9 @@ fn bl_loop(w : World, s : BlenderServe, asks : Channel[BlenderAsk], probe_said :
           s.stop(w)
           return
         }
+        BlenderAsk::BlAnswered(id, status, body) => s.called(w, id, status, body)
+        BlenderAsk::BlShot(id, png, target) => s.shot(w, id, png, target)
+        BlenderAsk::BlAnsweredThen(id, status, body) => s.called(w, id, status, body, then=true)
       }
     }
     answers.clear()
@@ -1359,7 +1497,6 @@ fn bl_loop(w : World, s : BlenderServe, asks : Channel[BlenderAsk], probe_said :
         None => ()
       }
     }
-    s.tick(w)
     fds.clear()
     evs.clear()
     let n = poll_wait(w, s.pfd, fds, evs, 32, 50)
@@ -1390,6 +1527,12 @@ fn bl_loop(w : World, s : BlenderServe, asks : Channel[BlenderAsk], probe_said :
 /// never read or closed again; one gone or broken with nothing to read let go.
 pub fn BlenderServe::event(self : BlenderServe, w : World, fd : Int, ev : Int) -> Unit {
   if (ev & 2) != 0 && !self.flush(w, fd) { return }
+  // (an invocation's socket waiting for its answer: what more it sends is dropped, its going lets its call go)
+  if self.waiting.contains(fd) {
+    let r = if (ev & 1) != 0 { tcp_read_nb(w, fd, StringBuilder::new(), 4096) } else if (ev & 4) != 0 { 0 } else { 1 }
+    if r == 0 || r == -1 { self.close_fd(w, fd) }
+    return
+  }
   if (ev & 1) == 0 {
     if (ev & 4) != 0 { self.close_fd(w, fd) }
     return

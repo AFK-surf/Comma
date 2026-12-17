@@ -1,2 +1,19 @@
 #!/bin/sh
-exec node "$(dirname "$0")/grok.mjs" "$@"
+for arg do
+  if [ "$arg" = --version ]; then
+    printf '%s\n' 'grok 1.0.0 (fake)'
+    exit 0
+  fi
+done
+if [ "$1" = models ]; then
+  if [ "$FAKE_GROK_SIGNED_OUT" = 1 ]; then
+    printf '%s\n' 'Error: not authenticated. Run grok login.' >&2
+    exit 1
+  fi
+  printf '%s\n' '* grok-4 (default)' '- grok-4-fast' '- grok-3'
+  exit 0
+fi
+
+dir=${0%/*}
+[ "$dir" = "$0" ] && dir=.
+exec node "$dir/grok.mjs" "$@"

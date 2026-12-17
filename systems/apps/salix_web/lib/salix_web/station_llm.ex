@@ -60,9 +60,11 @@ defmodule SalixWeb.StationLLM do
     with {:ok, template} <- tier() do
       case SalixAgent.HostedModelPolicy.for_scope(%{tenant_id: tenant_id, group_id: group_id}) do
         {:ok, policy} ->
-          if SalixAgent.HostedModelPolicy.station_tier_allowed?(policy),
-            do: {:ok, template},
-            else: {:error, :platform_model_not_in_plan}
+          case SalixAgent.HostedModelPolicy.station_tier_allowed(policy) do
+            {:ok, true} -> {:ok, template}
+            {:ok, false} -> {:error, :platform_model_not_in_plan}
+            {:error, _} = error -> error
+          end
 
         {:error, _reason} = error ->
           error

@@ -10,7 +10,8 @@
 // picker said, at most 1 GiB), and a recording is written into Downloads as it comes, the mesh reading only so far
 // ahead of the disk (comma_core's `SCREEN_DEBUG_WINDOW`), beside its name first and named once whole; failed or given
 // up before it is named (its mark, read there), what was written of it goes, and so does what is under way as the
-// view or the app goes.
+// view or the app goes. A screenshot to be dragged out to the desktop is written there too (`ShotWrite`,
+// screen_shot_drag.pion), let go of there (`ShotRemove`), and what is left of them goes with the thread.
 
 import "comma_app"
 import "comma_core"
@@ -26,33 +27,41 @@ let screen_debug_part : Int = 1048576
 ///|
 /// What the disk's thread is asked, each by its ticket: a part of a file to install (its path, where, how much, the
 /// size the picker said), and a recording written into Downloads as it comes (begun under its name with its give-up
-/// mark, a piece, ended: named whole, or let go).
+/// mark, a piece, ended: named whole, or let go); a screenshot written to be dragged out (its thumbnail, the write's
+/// number, the temporary folder, its name, its PNG) and one let go of (its folder and file).
 pub enum ScreenFileCmd {
   ReadPart(Int, String, Int64, Int, Int64)
   SaveBegin(Int, String, AtomicInt)
   SaveWrite(Int, ImmBytes)
   SaveEnd(Int, Bool)
+  ShotWrite(Int, Int, Int, String, String, ImmBytes)
+  ShotRemove(Int, String, String)
 }
 
 ///|
-/// What became of it: a part read, a piece of a recording written (its bytes), a recording kept (its path), or why not.
+/// What became of it: a part read, a piece of a recording written (its bytes), a recording kept (its path), or why not;
+/// a screenshot written (its thumbnail, the write's number, folder and path; "" not written), one let go of (whether
+/// it is gone: one a failed write could not take back is said so too).
 pub enum ScreenFileEv {
   Part(Int, ImmBytes)
   Wrote(Int, Int)
   Saved(Int, String)
   Failed(Int, String)
+  ShotWritten(Int, Int, Int, String, String)
+  ShotRemoved(Int, String, String, Bool)
 }
 
 ///|
 /// The recordings being written on the disk's thread, by ticket: the file, where it is, its name, its give-up mark.
 pub struct ScreenSaving {
   files : Map[Int, (fs::File, String, String, AtomicInt)]
+  shots : Map[String, String]
 }
 
 ///|
 /// None yet.
 pub fn ScreenSaving::new() -> ScreenSaving {
-  ScreenSaving::{ files: Map::new() }
+  ScreenSaving::{ files: Map::new(), shots: Map::new() }
 }
 
 // (a recording let go: its file closed and gone)
@@ -73,6 +82,28 @@ fn screen_save_drop(w : World, saving : ScreenSaving, t : Int) -> Unit {
 /// it is named, it is never named.
 pub fn screen_file_step(w : World, saving : ScreenSaving, cmd : ScreenFileCmd, emit : (ScreenFileEv) -> Unit, dir~ : () -> String = canonical_downloads_dir) -> Unit {
   match cmd {
+    ScreenFileCmd::ShotWrite(t, id, seq, temp, name, png) => {
+      let (folder, path, written) = shot_write(w, temp, name, png.to_bytes())
+      if folder != "" {
+        saving.shots.set(folder, path)
+      }
+      if written {
+        emit(ScreenFileEv::ShotWritten(t, id, seq, folder, path))
+      } else {
+        // (not written: what was made of it goes; what will not stays the thread's, said, and tried again)
+        if folder != "" {
+          if shot_remove(w, folder, path) { saving.shots.remove(folder) } else { emit(ScreenFileEv::ShotRemoved(t, folder, path, false)) }
+        }
+        emit(ScreenFileEv::ShotWritten(t, id, seq, "", ""))
+      }
+    }
+    ScreenFileCmd::ShotRemove(t, folder, path) => {
+      let ok = shot_remove(w, folder, path)
+      if ok {
+        saving.shots.remove(folder)
+      }
+      emit(ScreenFileEv::ShotRemoved(t, folder, path, ok))
+    }
     ScreenFileCmd::ReadPart(t, path, at, n, size) =>
     match fs_read_range_nofollow(w, path, at, n, size) {
       Ok(b) if b.length() == n => emit(ScreenFileEv::Part(t, b.to_imm()))
@@ -172,6 +203,9 @@ pub fn screen_files_run(w : World, ctx : ui::WorkerCtx[ScreenFileCmd, ScreenFile
   for t in left {
     screen_save_drop(w, saving, t)
   }
+  for folder in saving.shots.keys() {
+    let _ = shot_remove(w, folder, saving.shots.get(folder).unwrap_or(""))
+  }
 }
 
 ///|
@@ -253,7 +287,7 @@ pub struct ScreenFiles {
 pub fn ScreenFiles::new(worker : ui::Worker[ScreenFileCmd, ScreenFileEv]) -> ScreenFiles {
   let files = ScreenFiles::{ worker, told: Map::new(), next: 0 }
   worker.bind(fn(ev : ScreenFileEv) {
-    let t = match ev { ScreenFileEv::Part(t, _) | ScreenFileEv::Wrote(t, _) | ScreenFileEv::Saved(t, _) | ScreenFileEv::Failed(t, _) => t }
+    let t = match ev { ScreenFileEv::Part(t, _) | ScreenFileEv::Wrote(t, _) | ScreenFileEv::Saved(t, _) | ScreenFileEv::Failed(t, _) | ScreenFileEv::ShotWritten(t, _, _, _, _) | ScreenFileEv::ShotRemoved(t, _, _, _) => t }
     match files.told.get(t) {
       Some(f) => f(ev)
       None => ()
@@ -262,7 +296,7 @@ pub fn ScreenFiles::new(worker : ui::Worker[ScreenFileCmd, ScreenFileEv]) -> Scr
   files
 }
 
-fn ScreenFiles::ticket(self : ScreenFiles, told : (ScreenFileEv) -> Unit) -> Int {
+pub fn ScreenFiles::ticket(self : ScreenFiles, told : (ScreenFileEv) -> Unit) -> Int {
   self.next += 1
   self.told.set(self.next, told)
   self.next
@@ -358,6 +392,8 @@ fn ScreenView::debug(self : ScreenView, files : ScreenFiles, action : String, qu
         (self.way.close)(id.v)
         end(Err(why))
       }
+      // (a screenshot's file: screen_shot_drag.pion's, under its own ticket)
+      ScreenFileEv::ShotWritten(_, _, _, _, _) | ScreenFileEv::ShotRemoved(_, _, _, _) => ()
     }
   })
   if saving && !ask(ScreenFileCmd::SaveBegin(ticket.v, name, gone)) {

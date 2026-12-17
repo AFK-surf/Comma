@@ -9,11 +9,12 @@ import "ui"
 let browser_inspector_source : String = include_str("browser_page_inspector.js")
 
 ///|
-/// The preload a sidebar web view on `platform` (`hostapi::platform`) runs: the picker, then the WebAuthn guard
+/// The preload a sidebar web view on `platform` (`hostapi::platform`) runs: the agent's page side under tab nonce
+/// `agent` (browser_agent.pion; none for ""), the picker, then the WebAuthn guard
 /// (`browser_passkey_preload`). The picker keeps the bridge for its top frame; where the guard is no broker
 /// (`browser_passkey_bridged` false) it takes the bridge from the page, so that the guard sees none as before.
-pub fn browser_page_preload(platform : Int) -> String {
-  "\"use strict\";(" + browser_inspector_source + "\n)(" + (if browser_passkey_bridged(platform) { "true" } else { "false" }) + ");\n" + browser_passkey_preload(platform)
+pub fn browser_page_preload(platform : Int, agent~ : String = "") -> String {
+  "\"use strict\";" + (if agent == "" { "" } else { browser_agent_preload(agent) }) + "(" + browser_inspector_source + "\n)(" + (if browser_passkey_bridged(platform) { "true" } else { "false" }) + ");\n" + browser_passkey_preload(platform)
 }
 
 let browser_inspector_word : String = "{\"commaInspector\":1,"

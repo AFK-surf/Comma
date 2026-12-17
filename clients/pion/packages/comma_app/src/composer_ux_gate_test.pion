@@ -470,16 +470,16 @@ test "P1-301 R12: pressing Enter while preparing immediately hands frozen snapsh
     "post-Enter isolation: q=" + q3.length().to_string() + " draft=[" + draft3 + "]",
   )
 
-  // 3. P2 #5: 64 completed preparing items leave zero net entries in preparing_outcomes and claimed_preparing_keys
-  let before = preparing_outcomes.keys().length()
+  // 3. P2 #5: a preparing key a sent message claimed is let go once its file is done, for each of 64 completed items
   for i in 0..<64 {
     let k = "r12-completed-" + i.to_string()
     set_preparing_files([PreparingFile::{ thread: "home", key: k, name: "report.png", size: 100L }])
+    claim_preparing_keys([k])
+    debug_assert(signals::untracked(fn() { claimed_preparing_keys.get() }) == [k] && preparing_for("home").length() == 0, "claimed: " + k)
     report_preparing_outcome(k, PreparingOutcome::ReadyPicked(i, "report.png"))
     set_preparing_files([])
+    debug_assert(signals::untracked(fn() { claimed_preparing_keys.get() }).length() == 0, "terminal preparing claim leaked: " + k)
   }
-  let delta = preparing_outcomes.keys().length() - before
-  debug_assert(delta == 0 && signals::untracked(fn() { claimed_preparing_keys.get() }).length() == 0, "terminal preparing records leaked=" + delta.to_string())
 }
 
 test "composer menu: the window going to the back lets the `@` menu go; typing opens it again" {

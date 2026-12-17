@@ -1,2 +1,19 @@
 #!/bin/sh
-exec node "$(dirname "$0")/devin.mjs" "$@"
+for arg do
+  if [ "$arg" = --version ]; then
+    printf '%s\n' 'devin 3000.11.0 (fake)'
+    exit 0
+  fi
+done
+if [ "$1" = auth ] && [ "$2" = status ]; then
+  if [ "$FAKE_DEVIN_SIGNED_OUT" = 1 ]; then
+    printf '%s\n' 'Not logged in'
+    exit 1
+  fi
+  printf '%s\n' 'Logged in' 'Email: devin-user@example.com'
+  exit 0
+fi
+
+dir=${0%/*}
+[ "$dir" = "$0" ] && dir=.
+exec node "$dir/devin.mjs" "$@"

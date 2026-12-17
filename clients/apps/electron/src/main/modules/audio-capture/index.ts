@@ -37,6 +37,12 @@ const LEVEL_PUBLISH_INTERVAL_MS = 80;
 const LEVEL_RELEASE = 0.65;
 /** All-zero PCM for this long after start is treated as a missing TCC grant. */
 const SILENCE_SUSPECT_MS = 4_000;
+/**
+ * While macOS has no answer for system audio recording, the grant is read again
+ * this often: one in-process query, only during the one recording a device runs,
+ * and only until the person answers the system prompt.
+ */
+const SYSTEM_AUDIO_ACCESS_RECHECK_MS = 2_000;
 const MACOS_AUDIO_CAPTURE_SETTINGS_URL =
   "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
 /** Windows' own page for which apps may use the microphone. */
@@ -46,12 +52,11 @@ export interface AudioCaptureLogger {
   warn(message: string, context: Record<string, unknown>): void;
 }
 
-export type ScreenAccessStatus =
-  | "granted"
-  | "denied"
-  | "not-determined"
-  | "restricted"
-  | "unknown";
+/**
+ * What the operating system says about recording the system's audio: `undecided`
+ * while it has not asked the person yet, `unknown` when it cannot be read.
+ */
+export type SystemAudioAccess = "granted" | "denied" | "undecided" | "unknown";
 
 export interface AudioCaptureProvider {
   cancel(input: void): Promise<AudioCaptureState>;
@@ -121,6 +126,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
   readonly #openExternalUrl: (url: string) => Promise<void>;
   readonly #openPath: (path: string) => Promise<string>;
   readonly #recordingsDir: string;
+  readonly #systemAudioAccess: (() => Promise<SystemAudioAccess>) | undefined;
   readonly #drive: AudioCaptureDriveStore;
   readonly #encoder: RecordingEncoder;
   readonly #logger: AudioCaptureLogger | undefined;
@@ -140,7 +146,11 @@ export class AudioCaptureService implements AudioCaptureProvider {
   #available: boolean | undefined;
   #level = 0;
   #levelPublishedAtMs = 0;
-  #permission: AudioCaptureState["permission"];
+  /** The operating system's last answer; `unknown` leaves the silence heuristic in charge. */
+  #access: SystemAudioAccess = "unknown";
+  #accessReadAtMs = 0;
+  #accessReading: Promise<void> | undefined;
+  #permission: AudioCaptureState["permission"] = "unknown";
   #reason: string | undefined;
   #revision = 1;
   #status: AudioCaptureState["status"] = "idle";
@@ -155,7 +165,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
     },
     openPath = async () => "Opening folders is unavailable in this runtime.",
     recordingsDir,
-    screenAccessStatus,
+    systemAudioAccess,
     drive,
     encoder,
     logger,
@@ -171,10 +181,11 @@ export class AudioCaptureService implements AudioCaptureProvider {
     openPath?: (path: string) => Promise<string>;
     recordingsDir: string;
     /**
-     * Electron `systemPreferences.getMediaAccessStatus("screen")`. Screen
-     * Recording implies system-audio capture; anything else stays `unknown`.
+     * The operating system's grant for recording system audio (macOS "System
+     * Audio Recording Only", which Screen Recording does not give). Absent, the
+     * grant is guessed from the tap's silence.
      */
-    screenAccessStatus?: (() => ScreenAccessStatus) | undefined;
+    systemAudioAccess?: (() => Promise<SystemAudioAccess>) | undefined;
     drive: AudioCaptureDriveStore;
     encoder: RecordingEncoder;
     /** Main's diagnostics log; user-facing reasons stay short. */
@@ -192,11 +203,11 @@ export class AudioCaptureService implements AudioCaptureProvider {
     this.#openExternalUrl = openExternalUrl;
     this.#openPath = openPath;
     this.#recordingsDir = recordingsDir;
+    this.#systemAudioAccess = systemAudioAccess;
     this.#drive = drive;
     this.#encoder = encoder;
     this.#logger = logger;
     this.#onSaved = onSaved;
-    this.#permission = readScreenAccess(screenAccessStatus) ? "granted" : "unknown";
   }
 
   async openPermissionSettings(): Promise<{ opened: boolean }> {
@@ -327,6 +338,9 @@ export class AudioCaptureService implements AudioCaptureProvider {
       if (this.#startCancelled) return this.#snapshot();
       throw error;
     }
+    if (this.#startCancelled) return this.#snapshot();
+    // A denied grant is known before the first frame: the tap gives no error for it.
+    await this.#readSystemAudioAccess();
     if (this.#startCancelled) return this.#snapshot();
     const startedAtMs = this.#clock.now();
     const path = join(this.#recordingsDir, recordingFileName(startedAtMs));
@@ -819,7 +833,12 @@ export class AudioCaptureService implements AudioCaptureProvider {
     this.#level = Math.max(level, this.#level * LEVEL_RELEASE);
 
     const elapsedMs = this.#clock.now() - capture.startedAtMs - capture.pausedTotalMs;
-    if (level > 0 && !capture.sawSignal) {
+    if (this.#access !== "unknown") {
+      // The operating system's answer stands. The tap's frames cannot stand in
+      // for it: they also carry the default microphone, so a tap without the
+      // grant is not silent.
+      if (this.#access === "undecided") this.#recheckSystemAudioAccess();
+    } else if (level > 0 && !capture.sawSignal) {
       capture.sawSignal = true;
       if (this.#permission !== "granted") {
         this.#permission = "granted";
@@ -876,6 +895,43 @@ export class AudioCaptureService implements AudioCaptureProvider {
     await rm(capture.path, { force: true }).catch(() => undefined);
   }
 
+  /** Reads the operating system's grant; an unreadable grant changes nothing. */
+  #readSystemAudioAccess(): Promise<void> {
+    const read = this.#systemAudioAccess;
+    if (!read) return Promise.resolve();
+    this.#accessReading ??= (async () => {
+      let access: SystemAudioAccess = "unknown";
+      try {
+        access = await read();
+      } catch {
+        /* an unreadable grant is unknown */
+      }
+      this.#accessReadAtMs = this.#clock.now();
+      this.#access = access;
+      if (access === "unknown") return;
+      const permission =
+        access === "granted"
+          ? "granted"
+          : access === "denied"
+            ? "suspected_denied"
+            : "unknown";
+      if (permission === this.#permission) return;
+      this.#permission = permission;
+      this.#publish({});
+    })().finally(() => {
+      this.#accessReading = undefined;
+    });
+    return this.#accessReading;
+  }
+
+  /** The person may answer macOS's prompt at any time while the tap runs. */
+  #recheckSystemAudioAccess() {
+    if (this.#accessReading) return;
+    if (this.#clock.now() - this.#accessReadAtMs < SYSTEM_AUDIO_ACCESS_RECHECK_MS)
+      return;
+    void this.#readSystemAudioAccess();
+  }
+
   async #resolveNative() {
     if (this.#available === false) return undefined;
     const native = await this.#loadNative();
@@ -926,14 +982,6 @@ export class AudioCaptureService implements AudioCaptureProvider {
       ...(capture ? { source: capture.source } : {}),
       status: this.#status,
     };
-  }
-}
-
-function readScreenAccess(read: (() => ScreenAccessStatus) | undefined) {
-  try {
-    return read?.() === "granted";
-  } catch {
-    return false;
   }
 }
 

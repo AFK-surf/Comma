@@ -535,7 +535,7 @@ test "Inbox: Mark all as read includes unread tasks outside the loaded page" {
   for row in mobile_tasks() {
     if row.id == "t-smoke" { page.push(row) }
   }
-  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: page, unread, has_more: true, loading_more: false, more_error: "" }))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: page, unread, has_more: true, loading_more: false, more_error: "", source: "", synced_at: 0L }))
   let t = on_phone(ph, false, m, MobileNav::new())
   t.click(view::Role::Tab, label="Inbox")
   t.run_shown(600.0)
@@ -820,7 +820,7 @@ test "Task: Jump to latest returns from history to the last reply" {
 test "Settings: Shared heading is localized, Router API keys opens InboundApi, Signed-in devices manages sessions, and Workspace switches" {
   let ph = phones()[0]
   let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
-  m.version = mobile_bundle_version
+  m.version = bundle_version_of("1.0", 1)
   let effects : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([

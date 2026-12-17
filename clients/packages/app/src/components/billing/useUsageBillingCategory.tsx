@@ -9,13 +9,14 @@ import {
   type BillingReturn,
 } from "@comma/core-client";
 import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
+import { formatDisplayCredits } from "@comma/core/billing-display";
 import { formatDate } from "@comma/i18n";
 import { useCommaI18n, useCommaMessages } from "@comma/i18n/react";
 import { Badge } from "@comma/ui/components/Badge";
 import { Dialog } from "@comma/ui/components/dialog";
 import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
 import type { SettingsPanelItem } from "@comma/ui/components/settings-panel";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   openNativePlatformExternalUrl,
   openNativePlatformExternalUrlFromUserAction,
@@ -87,7 +88,6 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
   }>();
   const [billingPeriod, setBillingPeriod] = useState<BillingPeriod>("month");
 
-  const number = useMemo(() => new Intl.NumberFormat(locale), [locale]);
   const activeSubscription = summary?.active_subscription;
   const isActivePlan = (plan: BillingPlan) =>
     activeSubscription?.package_code === plan.package_code &&
@@ -381,13 +381,15 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
   const balanceRows: SettingsPanelItem[] = [
     {
       id: "billing.credits.balance",
-      title: loading ? "—" : number.format(summary?.current_credits ?? 0),
+      title: loading
+        ? "—"
+        : formatDisplayCredits(summary?.current_credits ?? 0, locale),
       description: [
         workspace?.name,
         allowance
           ? zh
-            ? `有效额度初始共 ${number.format(allowance.total)} credits`
-            : `${number.format(allowance.total)} original credits across active grants`
+            ? `有效额度初始共 ${formatDisplayCredits(allowance.total, locale)} credits`
+            : `${formatDisplayCredits(allowance.total, locale)} original credits across active grants`
           : zh
             ? "当前余额"
             : "Current balance",
@@ -409,7 +411,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
       ? [
           {
             id: "billing.credits.nonLlm",
-            title: number.format(nonLlmCredits),
+            title: formatDisplayCredits(nonLlmCredits, locale),
             description: [
               zh
                 ? "仅用于云端沙箱和存储，不能用于模型调用"
@@ -646,8 +648,8 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
             id: `billing.packs.${plan.plan_key}`,
             title: plan.name,
             description: zh
-              ? `一次性 · 到账 ${number.format(plan.grant_credits)} credits · 预计 ${estimatedPackEnd} UTC 月底到期，以实际付款月份为准`
-              : `One-time · ${number.format(plan.grant_credits)} credits · Estimated expiry: end of ${estimatedPackEnd} UTC, based on the payment month`,
+              ? `一次性 · 到账 ${formatDisplayCredits(plan.grant_credits, locale)} credits · 预计 ${estimatedPackEnd} UTC 月底到期，以实际付款月份为准`
+              : `One-time · ${formatDisplayCredits(plan.grant_credits, locale)} credits · Estimated expiry: end of ${estimatedPackEnd} UTC, based on the payment month`,
             keywords: ["buy", "credits", "充值"],
             control: {
               type: "button",

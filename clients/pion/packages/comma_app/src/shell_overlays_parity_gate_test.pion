@@ -208,3 +208,51 @@ test "Meeting recorder: the waveform follows the level; 4 s of silence says so w
   meeting_level_unwired()
   t.dispose()
 }
+
+test "Meeting recorder: the system's grant stands for the 4 s of silence; denied is said at once, granted never, undecided until answered" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  og_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  let t = og_page(m)
+  og_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  t.run_for(300.0)
+  // denied, read before the first frame: said with no silence heard
+  meeting_system_access_heard(comma_app_state::SystemAudioAccess::Denied)
+  t.run_for(300.0)
+  debug_assert(m.more.meeting_silent_denied.get(), "denied said at once")
+  debug_assert(og_shows(t, msg("ui_meeting_recorder_permission_title")), "denied: the warning shown before any silence")
+  // a level heard keeps it said: the tap's frames also carry the microphone
+  meeting_level_heard(0.5)
+  t.run_for(300.0)
+  debug_assert(m.more.meeting_silent_denied.get(), "denied stays said whatever is heard")
+  // granted: 4.5 s of silence from the first beat is a silent computer, not a missing grant
+  meeting_level_unwired()
+  og_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard))
+  t.run_for(300.0)
+  debug_assert(!m.more.meeting_silent_denied.get(), "discarded: nothing said")
+  og_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(9000L)))
+  t.run_for(300.0)
+  debug_assert(!m.more.meeting_silent_denied.get(), "the next recording starts with nothing said")
+  meeting_system_access_heard(comma_app_state::SystemAudioAccess::Granted)
+  for _ in 0..<45 {
+    meeting_level_heard(0.0)
+  }
+  t.run_for(300.0)
+  debug_assert(!m.more.meeting_silent_denied.get(), "granted: silence never says denied")
+  // undecided: nothing said while the system's prompt asks, then the person's answer stands
+  meeting_system_access_heard(comma_app_state::SystemAudioAccess::Undecided)
+  for _ in 0..<45 {
+    meeting_level_heard(0.0)
+  }
+  t.run_for(300.0)
+  debug_assert(!m.more.meeting_silent_denied.get(), "undecided: silence says nothing")
+  meeting_system_access_heard(comma_app_state::SystemAudioAccess::Denied)
+  t.run_for(300.0)
+  debug_assert(m.more.meeting_silent_denied.get(), "answered denied: said at once")
+  meeting_system_access_heard(comma_app_state::SystemAudioAccess::Granted)
+  t.run_for(300.0)
+  debug_assert(!m.more.meeting_silent_denied.get(), "answered granted: cleared")
+  // unwired at the end: the next capture's silence decides again (unknown)
+  meeting_level_unwired()
+  debug_assert(meeting_sys_access_port.get() == comma_app_state::SystemAudioAccess::Unknown, "unwired: unknown again")
+  t.dispose()
+}

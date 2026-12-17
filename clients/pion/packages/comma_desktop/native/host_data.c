@@ -1,6 +1,7 @@
 // An inheriting Windows build's data folder (src/host_data.pion): a folder made and written to (a file of its
 // own made new and let go of, nothing there before touched), and the program's MBUI_DATA_DIR with its %NAMES%
 // expanded as the system expands them. Paths are UTF-8. Elsewhere none of it: no folder, nothing ready.
+// On every system: the bytes free to this account on the disk that holds a path (the Drive sync picker's free space).
 
 #include <stdint.h>
 #include <stdio.h>
@@ -105,7 +106,39 @@ int32_t comma_dir_ready(const char *path) {
   return ok;
 }
 
+// The bytes free to this account on the disk that holds `path` (GetDiskFreeSpaceExW's caller-available count, which
+// a quota lowers); -2 where the folder is not there (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND), -1 where it cannot be
+// read otherwise (refused, no disk).
+int64_t comma_disk_free_bytes(const char *path) {
+  if (!path || !*path) return -1;
+  wchar_t *w = hd_wide(path);
+  if (!w) return -1;
+  ULARGE_INTEGER avail;
+  BOOL ok = GetDiskFreeSpaceExW(w, &avail, NULL, NULL);
+  DWORD err = ok ? 0 : GetLastError();
+  free(w);
+  if (!ok) return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? -2 : -1;
+  if (avail.QuadPart > (ULONGLONG)INT64_MAX) return -1;
+  return (int64_t)avail.QuadPart;
+}
+
 #else
+
+#include <errno.h>
+#include <sys/statvfs.h>
+
+// The bytes free to this account on the disk that holds `path` (statvfs: blocks free to an unprivileged user times the
+// fragment size, in 64 bits so a large disk on a 32-bit `fsblkcnt_t` does not wrap); -2 where the folder is not there
+// (ENOENT), -1 where it cannot be read otherwise (refused, no disk).
+int64_t comma_disk_free_bytes(const char *path) {
+  struct statvfs st;
+  if (!path || !*path) return -1;
+  if (statvfs(path, &st) != 0) return errno == ENOENT ? -2 : -1;
+  uint64_t frag = st.f_frsize ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+  uint64_t avail = (uint64_t)st.f_bavail;
+  if (frag == 0 || avail > (uint64_t)INT64_MAX / frag) return -1;
+  return (int64_t)(avail * frag);
+}
 
 uint8_t *comma_expand_env(const char *path, int64_t *out_len) {
   (void)path;

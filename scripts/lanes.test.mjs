@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,4 +76,45 @@ test("a failed lane fails the step after every lane has finished", async () => {
   assert.match(result.stdout, /::group::install\ncould not install\n::endgroup::\n::error::install failed with exit status 3\n/);
   assert.match(result.stdout, /::group::restore\nslow done\n::endgroup::\n$/);
   assert.equal(result.GITHUB_OUTPUT, "restore-cache-hit=false\n");
+});
+
+test("Electron Shell waits for the install and reports the mesh probe independently", async () => {
+  const root = mkdtempSync(join(tmpdir(), "shell-setup-"));
+  const files = {
+    GITHUB_ENV: join(root, "env"),
+    GITHUB_PATH: join(root, "path"),
+    GITHUB_OUTPUT: join(root, "output"),
+  };
+  try {
+    mkdirSync(join(root, "clients"));
+    mkdirSync(join(root, ".github/scripts"), { recursive: true });
+    mkdirSync(join(root, ".github/actions/setup-macos-cache"), { recursive: true });
+    copyFileSync(lanes, join(root, ".github/scripts/lanes.sh"));
+    writeFileSync(
+      join(root, ".github/actions/setup-macos-cache/install-node-modules.sh"),
+      'test "$COMMA_NODE_MODULES_SCOPE:$1" = e2e:--ignore-scripts || exit 2\necho installed\nexit "$INSTALL_RC"\n',
+    );
+    writeFileSync(join(root, "node"), '#!/bin/sh\necho "$MISSING"\nexit "$PROBE_RC"\n', { mode: 0o755 });
+    writeFileSync(join(root, "xcrun"), "#!/bin/sh\necho sdk\n", { mode: 0o755 });
+    const setup = async (overrides) => {
+      writeFileSync(files.GITHUB_OUTPUT, "");
+      return run("bash", [join(lanes, "../../actions/setup-macos-cache/electron-shell-setup.sh")], {
+        cwd: root,
+        env: {
+          ...files, RUNNER_TEMP: root, PATH: root + ":" + process.env.PATH,
+          CACHE_INPUTS: "fixture", INSTALL_RC: "0", PROBE_RC: "0", ...overrides,
+        },
+      });
+    };
+    for (const missing of ["", "mesh:darwin-arm64"]) {
+      const result = await setup({ MISSING: missing });
+      assert.match(result.stdout, /installed/);
+      assert.equal(readFileSync(files.GITHUB_OUTPUT, "utf8"),
+        `mesh-key=station-rust-v1-fixture-sdk\nmesh-missing=${Boolean(missing)}\n`);
+    }
+    await assert.rejects(setup({ INSTALL_RC: "1" }), { code: 1 });
+    await assert.rejects(setup({ PROBE_RC: "1" }), { code: 1, stdout: /installed/ });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

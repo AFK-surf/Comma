@@ -43,6 +43,7 @@ static void makePanel(void) {
     panel.contentView.wantsLayer = YES;
 
     tip = [CALayer layer];
+    tip.opacity = 0;
     [panel.contentView.layer addSublayer:tip];
     NSColor *blue = [NSColor colorWithSRGBRed:16./255 green:64./255 blue:242./255 alpha:1];
     CGFloat r = size * .45;
@@ -94,7 +95,6 @@ static CAKeyframeAnimation *frames(NSString *key, NSArray *values, NSArray *time
 }
 
 static void animate(BOOL arriving, BOOL reduced, CGPoint point, CGSize screen) {
-    CFTimeInterval now = [tip convertTime:CACurrentMediaTime() fromLayer:nil];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [tip removeAllAnimations];
@@ -105,7 +105,6 @@ static void animate(BOOL arriving, BOOL reduced, CGPoint point, CGSize screen) {
     CAKeyframeAnimation *fade = arriving ? frames(@"opacity",@[@0,@1],@[@0,@1]) :
         reduced ? frames(@"opacity",@[@1,@0],@[@0,@1]) : frames(@"opacity",@[@1,@1,@0],@[@0,@0.35,@1]);
     fade.duration = reduced ? .16 : arriving ? .14 : .32;
-    fade.beginTime = now;
     [tip addAnimation:fade forKey:@"fade"];
     if (reduced) return;
 
@@ -119,7 +118,6 @@ static void animate(BOOL arriving, BOOL reduced, CGPoint point, CGSize screen) {
     fly.path = arc;
     CGPathRelease(arc);
     fly.duration = arriving ? .56 : .32;
-    fly.beginTime = now;
     fly.fillMode = arriving ? kCAFillModeBackwards : kCAFillModeForwards;
     fly.removedOnCompletion = arriving;
     fly.timingFunction = arriving ? [CAMediaTimingFunction functionWithControlPoints:.2 :.9 :.25 :1] :
@@ -133,23 +131,34 @@ static void animate(BOOL arriving, BOOL reduced, CGPoint point, CGSize screen) {
         lean.timingFunctions = @[ease,ease,ease];
     }
     lean.duration = fly.duration;
-    lean.beginTime = now;
     [tip addAnimation:lean forKey:@"lean"];
     if (!arriving) return;
+    // Delay the ripple relative to the first committed frame.
+    CAKeyframeAnimation *scale = frames(@"transform.scale",@[@0.3,@1.7],@[@0,@1]);
+    CAKeyframeAnimation *opacity = frames(@"opacity",@[@0,@1,@0],@[@0,@0.15,@1]);
+    scale.duration = .5;
+    opacity.duration = .5;
+    CAAnimationGroup *burst = [CAAnimationGroup animation];
+    burst.animations = @[scale, opacity];
+    burst.beginTime = fly.duration * .82;
+    burst.duration = .5;
+    burst.fillMode = kCAFillModeBackwards;
+    burst.timingFunction = [CAMediaTimingFunction functionWithControlPoints:.2 :.7 :.3 :1];
     CAAnimationGroup *land = [CAAnimationGroup animation];
-    land.animations = @[frames(@"transform.scale",@[@0.3,@1.7],@[@0,@1]),
-                        frames(@"opacity",@[@0,@1,@0],@[@0,@0.15,@1])];
-    land.duration = .5;
-    land.beginTime = now + .56*.82;
-    land.timingFunction = [CAMediaTimingFunction functionWithControlPoints:.2 :.7 :.3 :1];
+    land.animations = @[burst];
+    land.duration = burst.beginTime + burst.duration;
     [ring addAnimation:land forKey:@"ripple"];
 }
 
 static void hide(void) {
     ++generation;
     leaving = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     [tip removeAllAnimations];
     [ring removeAllAnimations];
+    tip.opacity = 0;
+    [CATransaction commit];
     [panel orderOut:nil];
 }
 
@@ -165,8 +174,8 @@ static void show(BOOL reduced) {
     if (!panel) makePanel();
     [panel setFrame:screen.frame display:NO];
     CGSize s = screen.frame.size;
-    animate(YES,reduced,CGPointMake(round(s.width/2),round(s.height/2)),s);
     [panel orderFrontRegardless];
+    animate(YES,reduced,CGPointMake(round(s.width/2),round(s.height/2)),s);
 }
 
 static BOOL alive(pid_t pid) {

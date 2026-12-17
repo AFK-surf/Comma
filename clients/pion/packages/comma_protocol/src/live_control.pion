@@ -127,8 +127,79 @@ fn lc_action_label(action : json::Json, action_type : String) -> Option[String] 
   }
 }
 
-pub fn decode_live_control_server_frame(text : String) -> Option[LiveControlServerFrame] {
+// Keep the reducer frame independent of command routing and the log projection.
+pub struct LiveControlMessage {
+  pub frame : LiveControlServerFrame
+  pub command_id : Option[String]
+  pub step_log : Option[json::Json]
+}
+
+fn lc_log_session(s : String) -> Bool {
+  let n = s.length()
+  if n >= 2 && n <= 13 && s.starts_with("s") { return digits_only(s.slice(1, n)) }
+  if n != 36 { return false }
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    if c != 45 && !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+  }
+  true
+}
+
+fn lc_log_reason(code : String) -> String {
+  match code {
+    "secure_input" | "user_takeover" | "lease_lost" | "screen_locked" | "permission_denied"
+    | "capture_failed" | "unsupported_action" | "stale_target" | "geom_changed" | "duplicate_action_id"
+    | "invalid_frame" | "bounds" | "command_failed" | "step_failed" | "max_steps" | "too_many_rejections"
+    | "outcome_unknown" | "transport_error" | "command_timeout" => code
+    _ => "other"
+  }
+}
+
+fn lc_step_log(v : json::Json, session_id : Option[String], action : String, outcome : Option[String]) -> json::Json {
+  let fields : Array[(String, json::Json)] = []
+  if session_id is Some(id) { if lc_log_session(id) { fields.push(("session_id", jstr(id))) } }
+  for entry in [
+    ("model", ["claude-haiku-5-5", "gpt-6.1-terra"]), ("coord_space", ["pixel", "normalized_1000"]),
+    ("frame_source", ["prefetch", "piggyback", "fetch"]),
+  ] {
+    let (key, allowed) = entry
+    if v.get_str(key) is Some(s) { if allowed.contains(s) { fields.push((key, jstr(s))) } }
+  }
+  for key in ["fallback", "speculated"] {
+    if v.get_bool(key) is Some(b) { fields.push((key, json::Json::Bool(b))) }
+  }
+  for key in ["step", "queue_ms", "observe_ms", "ttft_ms", "model_ms", "act_ms", "elapsed_ms"] {
+    match v.get(key) {
+      Some(json::Json::Null) => fields.push((key, json::Json::Null))
+      Some(json::Json::Int(n)) if n >= 0L && n <= 2147483647L => fields.push((key, jint(n)))
+      _ => ()
+    }
+  }
+  fields.push(("action_type", jstr(action)))
+  if outcome is Some(o) { fields.push(("outcome", jstr(o))) }
+  if v.get("receipt") is Some(r) {
+    if r.get_str("reason") is Some(code) { if code != "" { fields.push(("reason", jstr(lc_log_reason(code)))) } }
+    if lc_non_neg_int(r, "elapsed_ms") is Some(ms) { fields.push(("mac_act_ms", jint(ms.to_int64()))) }
+  }
+  jobj(fields)
+}
+
+pub fn decode_live_control_message(text : String, session_id : Option[String]) -> Option[LiveControlMessage] {
   let v = match json::parse(text) { Ok(j) => j; Err(_) => return None }
+  let frame = match lc_frame_value(v) { Some(f) => f; None => return None }
+  let step_log = match frame {
+    LiveControlServerFrame::Step(_, action, _, outcome, _, _) => Some(lc_step_log(v, session_id, action, outcome))
+    _ => None
+  }
+  let command_id = match v.get("command_id") { None => None; _ => Some(v.get_str("command_id").unwrap_or("")) }
+  Some(LiveControlMessage::{ frame, command_id, step_log })
+}
+
+pub fn decode_live_control_server_frame(text : String) -> Option[LiveControlServerFrame] {
+  match json::parse(text) { Ok(v) => lc_frame_value(v); Err(_) => None }
+}
+
+fn lc_frame_value(v : json::Json) -> Option[LiveControlServerFrame] {
   match v { json::Json::Object(_) => (); _ => return None }
   let kind = match v.get_str("type") { Some(t) => t; None => return None }
   match kind {

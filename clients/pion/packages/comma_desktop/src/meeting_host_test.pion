@@ -1854,3 +1854,199 @@ test "meeting presence: the next probe's frame is woken by the app's clock 2 s o
   mh.poll_presence()
   debug_assert(clock.ch.recv_timeout(0L) is Err(_), "asked once per probe")
 }
+
+test "system audio grant (#8067): read once before the first frame; undecided read again each 2 s heard until answered, then never" {
+  let answers : Array[Int] = []
+  let reads : Array[Int] = [0]
+  let next = fn() -> Int {
+    reads[0] = reads[0] + 1
+    if answers.length() == 0 { 0 } else { answers[0] }
+  }
+  // granted, denied and unknown are read once: nothing more is asked however long it records
+  for code in [1, 2, 0] {
+    answers.clear()
+    answers.push(code)
+    reads[0] = 0
+    let w = SystemAccessWatch::first(next)
+    debug_assert(w.access == comma_app_state::system_audio_access_of(code), "first read: \{code}")
+    for _ in 0..<10 {
+      debug_assert(w.heard(SYSTEM_ACCESS_RECHECK_SAMPLES) is None, "no change")
+    }
+    debug_assert(reads[0] == 1, "read once, never again: \{reads[0]}")
+  }
+  // undecided: read again only once 2 s were heard, then the person's answer stops the reads
+  answers.clear()
+  answers.push(3)
+  reads[0] = 0
+  let u = SystemAccessWatch::first(next)
+  debug_assert(u.access == comma_app_state::SystemAudioAccess::Undecided, "undecided")
+  debug_assert(u.heard(SYSTEM_ACCESS_RECHECK_SAMPLES - 1) is None && reads[0] == 1, "under 2 s heard: not read again")
+  debug_assert(u.heard(1) is None && reads[0] == 2, "2 s heard: read again, still undecided")
+  answers[0] = 1
+  match u.heard(SYSTEM_ACCESS_RECHECK_SAMPLES) {
+    Some(a) => debug_assert(a == comma_app_state::SystemAudioAccess::Granted, "answered granted")
+    None => panic("the person's answer was not told")
+  }
+  debug_assert(reads[0] == 3, "read a third time")
+  answers[0] = 2
+  for _ in 0..<5 {
+    debug_assert(u.heard(SYSTEM_ACCESS_RECHECK_SAMPLES) is None, "answered: not read again")
+  }
+  debug_assert(reads[0] == 3, "no reads after the answer: \{reads[0]}")
+  // undecided, then denied
+  answers[0] = 3
+  let d = SystemAccessWatch::first(next)
+  answers[0] = 2
+  match d.heard(SYSTEM_ACCESS_RECHECK_SAMPLES) {
+    Some(a) => debug_assert(a == comma_app_state::SystemAudioAccess::Denied, "answered denied")
+    None => panic("denied was not told")
+  }
+}
+
+test "system audio grant (#8067): the recorder says what the system answered; unknown keeps the 4 s of silence; a recording's end forgets it" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (_, b, audio, _, _, t) = lane_rig(files, written)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let ui_t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let start = fn(at : Int64) {
+    b.act(comma_app_state::AppAction::Clock(at))
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(at))))
+  }
+  let silence = fn(beats : Int) {
+    for _ in 0..<beats {
+      audio.heard(AudioEv::MeetingLevels(0.0, 0.0))
+    }
+  }
+  // 1. denied before the first frame: said at once, no 4 s of silence waited for
+  start(10000L)
+  audio.heard(AudioEv::SystemAccess(comma_app_state::SystemAudioAccess::Denied))
+  audio.heard(AudioEv::Started(16000, 1))
+  ui_t.run_shown(300.0)
+  debug_assert(b.model.more.meeting_silent_denied.get(), "denied: said before any level")
+  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_some(), "denied: Open Settings at once")
+  audio.heard(AudioEv::Cancelled)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  ui_t.run_shown(300.0)
+  debug_assert(!b.model.more.meeting_silent_denied.get(), "cancelled: nothing said")
+  debug_assert(comma_app::meeting_sys_access_port.get() == comma_app_state::SystemAudioAccess::Unknown, "cancelled: the grant forgotten")
+
+  // 2. granted: a computer playing nothing for 4.5 s is no missing grant
+  start(20000L)
+  audio.heard(AudioEv::SystemAccess(comma_app_state::SystemAudioAccess::Granted))
+  audio.heard(AudioEv::Started(16000, 1))
+  silence(45)
+  ui_t.run_shown(300.0)
+  debug_assert(!b.model.more.meeting_silent_denied.get(), "granted: silence never says denied")
+
+  // 3. undecided, answered later (the recording thread's next read): nothing said till the answer, then it stands
+  audio.heard(AudioEv::SystemAccess(comma_app_state::SystemAudioAccess::Undecided))
+  silence(45)
+  ui_t.run_shown(300.0)
+  debug_assert(!b.model.more.meeting_silent_denied.get(), "undecided: nothing said while the system asks")
+  audio.heard(AudioEv::SystemAccess(comma_app_state::SystemAudioAccess::Denied))
+  ui_t.run_shown(300.0)
+  debug_assert(b.model.more.meeting_silent_denied.get(), "answered denied: said")
+  audio.heard(AudioEv::Cancelled)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  ui_t.run_shown(300.0)
+
+  // 4. the next recording, nothing read (unknown: Linux, Windows, before macOS 14.2): the 4 s of silence again, nothing
+  //    left from the last one
+  start(30000L)
+  audio.heard(AudioEv::Started(16000, 1))
+  ui_t.run_shown(300.0)
+  debug_assert(!b.model.more.meeting_silent_denied.get(), "a new recording: nothing left from the last")
+  silence(45)
+  ui_t.run_shown(300.0)
+  debug_assert(b.model.more.meeting_silent_denied.get(), "unknown: 4 s of silence still suspects")
+  comma_app::meeting_level_unwired()
+  ui_t.dispose()
+  t.dispose()
+}
+
+test "system audio grant (#8067): undecided reads keep what was heard past 2 s, and stop once the read is unknown" {
+  debug_assert(SYSTEM_ACCESS_RECHECK_SAMPLES == 32000, "2 s at 16 kHz: \{SYSTEM_ACCESS_RECHECK_SAMPLES}")
+  let answer : Array[Int] = [3]
+  let reads : Array[Int] = [0]
+  let next = fn() -> Int {
+    reads[0] = reads[0] + 1
+    answer[0]
+  }
+  let w = SystemAccessWatch::first(next)
+  debug_assert(w.heard(32100) is None && reads[0] == 2, "32100 heard: read again")
+  debug_assert(w.heard(31900) is None && reads[0] == 3, "100 kept + 31900: 4 s in all, read a second time")
+  debug_assert(w.heard(31999) is None && reads[0] == 3, "under 2 s since: not read")
+  // the read fails (unknown): the silence decides from here on, nothing read again
+  answer[0] = 0
+  match w.heard(1) {
+    Some(a) => debug_assert(a == comma_app_state::SystemAudioAccess::Unknown, "told unknown")
+    None => panic("unknown was not told")
+  }
+  answer[0] = 2
+  for _ in 0..<4 {
+    debug_assert(w.heard(SYSTEM_ACCESS_RECHECK_SAMPLES) is None, "unknown: not read again")
+  }
+  debug_assert(reads[0] == 4, "no reads after unknown: \{reads[0]}")
+}
+
+test "system audio grant (#8067): a tap that drops under a grant is no missing grant, before or after the silence" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (_, b, audio, _, _, t) = lane_rig(files, written)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let ui_t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let start = fn(at : Int64) {
+    b.act(comma_app_state::AppAction::Clock(at))
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(at))))
+    audio.heard(AudioEv::SystemAccess(comma_app_state::SystemAudioAccess::Granted))
+    audio.heard(AudioEv::Started(16000, 1))
+    audio.heard(AudioEv::TracksChanged(true, true))
+  }
+  // as record_meeting tells a dropped tap: the track off first, then the grant forgotten
+  let tap_drops = fn() {
+    audio.heard(AudioEv::SystemAudioDegraded("unavailable"))
+    audio.heard(AudioEv::TracksChanged(false, true))
+    audio.heard(AudioEv::SystemAccess(comma_app_state::SystemAudioAccess::Unknown))
+  }
+  let end = fn() {
+    audio.heard(AudioEv::Cancelled)
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+    ui_t.run_shown(300.0)
+  }
+  // 1. 4.5 s of a silent system track under the grant (the microphone heard), then the tap drops
+  start(10000L)
+  for _ in 0..<45 {
+    audio.heard(AudioEv::MeetingLevels(0.5, 0.0))
+  }
+  ui_t.run_shown(300.0)
+  debug_assert(!b.model.more.meeting_silent_denied.get(), "granted: a silent system track says nothing")
+  tap_drops()
+  ui_t.run_shown(300.0)
+  debug_assert(!b.model.more.meeting_silent_denied.get(), "dropped after the silence: no missing grant said")
+  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "no Open Settings over the dropped track")
+  end()
+  // 2. the tap drops first, then 4.5 s of a silent microphone alone
+  start(20000L)
+  tap_drops()
+  for _ in 0..<45 {
+    audio.heard(AudioEv::Level(0.0))
+  }
+  ui_t.run_shown(300.0)
+  debug_assert(!b.model.more.meeting_silent_denied.get(), "dropped, then a silent microphone: no missing grant said")
+  debug_assert(ui_t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_open_settings")).is_none(), "no Open Settings for the microphone's silence")
+  end()
+  // 3. control: the system track live, nothing read (unknown): 4 s of its silence still suspects
+  b.act(comma_app_state::AppAction::Clock(30000L))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(30000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  audio.heard(AudioEv::TracksChanged(true, true))
+  for _ in 0..<45 {
+    audio.heard(AudioEv::MeetingLevels(0.5, 0.0))
+  }
+  ui_t.run_shown(300.0)
+  debug_assert(b.model.more.meeting_silent_denied.get(), "unknown, system track live and silent: still suspected")
+  comma_app::meeting_level_unwired()
+  ui_t.dispose()
+  t.dispose()
+}

@@ -128,6 +128,7 @@ struct CuaSegment {
   paused_at : Int64
   mut due : Int64
   mut words : Option[String]
+  mut warmed_draft : String
   mut closed : Bool
 }
 
@@ -290,11 +291,12 @@ pub fn QuickCua::set_live_control(self : QuickCua, on : Bool, model~ : Option[St
 }
 fn QuickCua::sync_lc(self : QuickCua) -> Unit {
   if self.lc.take_uncertain_halt() {
+    for r in self.requests.copy() { self.end(r) }
     self.segments = []
     if self.listening { self.stop_listening(); self.listen() }
     else { self.heard_n = self.heard_n + 1; self.pieces = []; self.owner.clear() }
   }
-  if self.view_open { self.receive(self.lc.steps(), self.lc.running_count(), "") }
+  self.changed(false)
 }
 
 ///|
@@ -505,18 +507,23 @@ fn cua_repeats_any(text : String, asked : Array[String]) -> Bool {
   false
 }
 
-/// When the person pauses: the microphone stayed near the room's noise floor for 0.75 s after speech (shorter than the
-/// quiet after a sentence, longer than most within one). The floor follows the quietest sound and rises slowly (2 dB a
-/// second), so a fan or a room's hum becomes the floor; speech is 12 dB over it. Loudness is RMS on a linear scale, the
-/// same rules as the decibels' (20 log10 of it).
+pub let CUA_PAUSE_S : Double = 0.55
+pub let CUA_SHORT_PAUSE_S : Double = 0.38
+pub let CUA_SHORT_SPEECH_S : Double = 1.1
+pub let CUA_PREWARM_S : Double = 0.20
+
+/// The noise floor follows the quietest sound and rises 2 dB per second. Speech is 12 dB above the floor.
+/// Each utterance accumulates voiced time to select its silence threshold.
 pub struct SpeechPause {
   mut floor : Double
   mut spoke : Bool
   mut quiet : Double
+  mut prewarmed : Bool
+  mut speech_run : Double
 }
 
 pub fn SpeechPause::new() -> SpeechPause {
-  SpeechPause::{ floor: -1.0, spoke: false, quiet: 0.0 }
+  SpeechPause::{ floor: -1.0, spoke: false, quiet: 0.0, prewarmed: false, speech_run: 0.0 }
 }
 
 ///|
@@ -526,23 +533,42 @@ pub fn SpeechPause::speaking(self : SpeechPause) -> Bool {
 }
 
 ///|
-/// One buffer of `seconds` of audio, `rms` loud: true for the buffer that completes a pause, once for each pause.
-pub fn SpeechPause::hear(self : SpeechPause, rms : Double, seconds : Double) -> Bool {
+/// For one RMS buffer, return 1 on speech onset, 2 on revocable prewarm, -1 on pause, or 0 otherwise.
+pub fn SpeechPause::hear_edge(self : SpeechPause, rms : Double, seconds : Double) -> Int {
   let level = if rms > 0.000001 { rms } else { 0.000001 }
   let risen = if self.floor < 0.0 { level } else { self.floor * 10.0.pow(2.0 * seconds / 20.0) }
   self.floor = if level < risen { level } else { risen }
   // (12 dB: 10^(12 / 20) on this scale)
   if level > self.floor * 3.981071705534973 {
+    let was_speaking = self.spoke
+    if seconds > 0.0 { self.speech_run = self.speech_run + seconds }
     self.spoke = true
     self.quiet = 0.0
-    return false
+    self.prewarmed = false
+    return if !was_speaking { 1 } else { 0 }
   }
   self.quiet = self.quiet + seconds
-  if !self.spoke || self.quiet < 0.75 {
-    return false
+  if !self.spoke { return 0 }
+  // Summing 20 ms buffers can round an exact threshold to either side.
+  let tolerance = 1.0e-12
+  let limit = if self.speech_run <= CUA_SHORT_SPEECH_S + tolerance { CUA_SHORT_PAUSE_S } else { CUA_PAUSE_S }
+  if self.quiet + tolerance >= limit {
+    self.spoke = false
+    self.prewarmed = false
+    self.speech_run = 0.0
+    return -1
   }
-  self.spoke = false
-  true
+  if !self.prewarmed && self.quiet + tolerance >= CUA_PREWARM_S && CUA_PREWARM_S < limit {
+    self.prewarmed = true
+    return 2
+  }
+  0
+}
+
+///|
+/// One buffer of `seconds` of audio, `rms` loud: true for the buffer that completes a pause, once for each pause.
+pub fn SpeechPause::hear(self : SpeechPause, rms : Double, seconds : Double) -> Bool {
+  self.hear_edge(rms, seconds) == -1
 }
 
 // --- This Mac's installed apps (`quick-cua-local.ts`) ----------------------------------------------------------------
@@ -926,13 +952,6 @@ fn QuickCua::submit_request(self : QuickCua, id : String, text : String, workspa
     self.took = false
     if self.live_control && self.lc.running_count() == 0 { self.lc.clear_steps() }
   }
-  if self.live_control {
-    let core = self.bridge.ports.core
-    if workspace == "" { self.result(id, "quick_control_computer_unavailable"); return }
-    if session != self.session || core.current_workspace() != Some(workspace) { self.result(id, "quick_control_computer_moved"); return }
-    let _ = self.lc.submit(id, text, workspace, (self.ports.device_of)(workspace).unwrap_or(""), (self.ports.now)())
-    self.sync_lc(); return
-  }
   let r = CuaRequest::{
     active_app,
     id,
@@ -992,6 +1011,12 @@ fn QuickCua::send(self : QuickCua, r : CuaRequest) -> Unit {
     return self.fail(r, "quick_control_computer_not_taken")
   }
   let device = (self.ports.device_of)(r.workspace)
+  if self.live_control {
+    self.end(r)
+    let _ = self.lc.submit(r.id, r.text, r.workspace, device.unwrap_or(""), (self.ports.now)())
+    self.sync_lc()
+    return
+  }
   let gen = self.call_for(r.workspace, device)
   if gen == -1 {
     return self.fail(r, "quick_control_computer_busy")
@@ -1044,7 +1069,7 @@ fn QuickCua::call_for(self : QuickCua, workspace : String, device : Option[Strin
 
 /// The overlay opened: the focused workspace's call is dialled when no text-only call is up. If it cannot, a request
 /// dials.
-fn QuickCua::prewarm(self : QuickCua) -> Unit {
+fn QuickCua::prewarm_call(self : QuickCua) -> Unit {
   let core = self.bridge.ports.core
   let ws = core.current_workspace().unwrap_or("")
   if !core.voice_call_allowed(ws) { return }
@@ -1065,6 +1090,7 @@ fn QuickCua::prewarm(self : QuickCua) -> Unit {
 
 fn QuickCua::behind_remote(self : QuickCua, r : CuaRequest) -> Bool {
   if cua_body(r.text) == r.text.trim(CUA_SPACE).to_string() { return false }
+  if self.live_control && self.lc.running_count() > 0 { return true }
   for prior in self.requests {
     if prior.workspace == r.workspace && prior.stop == 0 &&
       (prior.state == CuaState::Sending || prior.state == CuaState::Sent || prior.state == CuaState::Taken) {
@@ -1081,10 +1107,11 @@ fn QuickCua::look_for_app(self : QuickCua, r : CuaRequest) -> Bool {
   let volume = cua_asked_volume(r.text)
   let names = if volume.is_some() { [] } else { cua_asked_app(r.text).unwrap_or([]) }
   if volume.is_none() && names.length() == 0 && cua_address(r.text) is None { return false }
+  if self.live_control { self.lc.cancel_unsent((self.ports.now)()) }
   r.state = CuaState::Matching
   self.local_id = r.id
   self.local_opening = false
-  self.local_due = (self.ports.now)() + CUA_MATCH_MS
+  self.local_due = (self.ports.now)() + (if self.live_control { 250L } else { CUA_MATCH_MS })
   if names.length() == 0 {
     self.app_found(r.id, "", "", volume~)
     return true
@@ -1130,6 +1157,11 @@ pub fn QuickCua::app_found(self : QuickCua, id : String, name : String, path : S
       self.fail(r, "quick_control_computer_moved")
       continue
     }
+    if self.live_control {
+      if !core.voice_call_allowed(r.workspace) { self.fail(r, "quick_control_computer_unavailable"); continue }
+      self.lc.cancel((self.ports.now)())
+      self.lc.clear_steps()
+    }
     r.state = CuaState::Opening
     r.take_due = -1L
     self.local_id = id
@@ -1158,6 +1190,7 @@ pub fn QuickCua::app_opened(self : QuickCua, id : String, ok : Bool) -> Unit {
   if id == "" || self.local_id != id || !self.local_opening {
     return
   }
+  if self.live_control && self.bridge.ports.core.current_workspace() != Some(self.listen_ws) { return self.close() }
   let ok = ok && (self.ports.now)() < self.local_due
   let volume = self.local_volume
   self.local_id = ""
@@ -1204,7 +1237,7 @@ fn QuickCua::stop_requests(self : QuickCua, keep_listening~ : Bool = false) -> U
   }
   if self.live_control {
     if keep_listening { self.lc.cancel((self.ports.now)()) } else { self.lc.stop() }
-    self.sync_lc(); return
+    self.sync_lc()
   }
   self.stops = self.stops + 1
   let mut ended = false
@@ -1728,6 +1761,12 @@ fn QuickCua::end(self : QuickCua, r : CuaRequest) -> Unit {
   if r.state == CuaState::Over {
     return
   }
+  if self.live_control && r.id == self.local_id {
+    self.local_id = ""
+    self.local_opening = false
+    self.local_due = -1L
+    self.local_volume = None
+  }
   r.state = CuaState::Over
   r.take_due = -1L
   let rest : Array[CuaRequest] = []
@@ -1935,7 +1974,7 @@ pub fn QuickCua::summon(self : QuickCua) -> Bool {
     self.listen()
   }
   self.changed(true)
-  self.prewarm()
+  self.prewarm_call()
   self.publish()
   true
 }
@@ -2076,6 +2115,18 @@ pub fn QuickCua::dictated(self : QuickCua, n : Int, pieces : Array[(Int, String,
     self.quiet_due = if !self.speaking && now_words != "" { (self.ports.now)() + CUA_TEXT_PAUSE_MS } else { -1L }
   }
   self.settle()
+  if self.live_control && self.bridge.ports.core.current_workspace() == Some(self.listen_ws) {
+    for g in self.segments {
+      if g.words is None {
+        let draft_words = self.words_of_keys(g.keys)
+        if draft_words != "" && draft_words != g.warmed_draft {
+          g.warmed_draft = draft_words
+          self.lc.warm(self.listen_ws, (self.ports.device_of)(self.listen_ws).unwrap_or(""), (self.ports.now)(), draft=Some(draft_words))
+        }
+        break
+      }
+    }
+  }
 }
 
 ///|
@@ -2095,9 +2146,24 @@ pub fn QuickCua::speech(self : QuickCua, n : Int, began : Bool, slot_id~ : Int =
       self.segments[self.segments.length() - 1].closed = true
     }
     self.settle()
+    if self.live_control && self.bridge.ports.core.current_workspace() == Some(self.listen_ws) {
+      self.lc.warm(self.listen_ws, (self.ports.device_of)(self.listen_ws).unwrap_or(""), (self.ports.now)(), draft=None)
+    }
   } else {
     self.paused()
   }
+}
+
+///|
+/// Short-silence prewarm for dictation `n`: warms Live Control with the current open draft without sealing or mutating
+/// slot/segment state.
+pub fn QuickCua::prewarm(self : QuickCua, n : Int, slot_id~ : Int = -1) -> Unit {
+  if !self.listening || n != self.heard_n { return }
+  if slot_id >= 0 && slot_id != self.next_slot { return }
+  if !self.live_control || self.bridge.ports.core.current_workspace() != Some(self.listen_ws) { return }
+  let draft_words = if self.retire is Some(_) { self.words_of_keys([self.next_slot]) } else { self.open_words() }
+  let draft = if draft_words != "" { Some(draft_words) } else { None }
+  self.lc.warm(self.listen_ws, (self.ports.device_of)(self.listen_ws).unwrap_or(""), (self.ports.now)(), draft~)
 }
 
 fn QuickCua::paused(self : QuickCua) -> Unit {
@@ -2124,10 +2190,14 @@ fn QuickCua::paused(self : QuickCua) -> Unit {
   let paused_at = (self.ports.now)()
   let draft_words = self.words_of_keys(keys)
   let limit = if self.clips || draft_words == "" { CUA_SETTLE_MS } else { CUA_FAST_SETTLE_MS }
-  let seg = CuaSegment::{ id, keys, active_app: (self.ports.active_app)(), slot_id, paused_at, due: paused_at + limit, words: None, closed: false }
+  let seg = CuaSegment::{
+    id, keys, active_app: (self.ports.active_app)(), slot_id, paused_at,
+    due: paused_at + limit, words: None, warmed_draft: "", closed: false,
+  }
   self.segments.push(seg)
   self.settle()
   if self.live_control && seg.words is None && self.bridge.ports.core.current_workspace() == Some(self.listen_ws) {
+    seg.warmed_draft = draft_words
     let draft = if draft_words != "" { Some(draft_words) } else { None }
     self.lc.warm(self.listen_ws, (self.ports.device_of)(self.listen_ws).unwrap_or(""), (self.ports.now)(), draft~)
   }
@@ -2307,6 +2377,7 @@ pub fn QuickCua::close(self : QuickCua, fly~ : Bool = false) -> Unit {
     self.told = ([], -1)
   }
   if self.live_control {
+    for r in self.requests.copy() { self.end(r) }
     if self.bridge.ports.core.current_workspace() != Some(self.listen_ws) { self.lc.close() } else { self.lc.dismiss((self.ports.now)()) }
   }
   self.sync_hang_up()
@@ -2705,24 +2776,27 @@ test "quick cua: repeats of the person's words, whole, cut short or as a start t
   debug_assert(!cua_repeats("حجز فندق", "احجز طاولة لشخصين"), "other Arabic words")
 }
 
-test "speech pause: after speech, 0.75 s near the floor is one pause; a 0.35 s mid-sentence gap does not cut; a hum becomes the floor" {
+test "speech pause: voiced time accumulates across gaps and resets after each utterance" {
   let p = SpeechPause::new()
-  for _i in 0..<50 {
-    debug_assert(!p.hear(0.01, 0.02), "a room's hum")
+  debug_assert(p.hear_edge(0.01, 1.0) == 0, "room noise")
+  debug_assert(p.hear_edge(0.2, 0.6) == 1, "speech begins")
+  debug_assert(p.hear_edge(0.01, 0.24) == 2, "first prewarm")
+  debug_assert(p.hear_edge(0.2, 0.6) == 0, "same utterance")
+  debug_assert(p.hear_edge(0.01, 0.20) == 2, "prewarm again")
+  debug_assert(p.hear_edge(0.01, 0.18) == 0, "1.2 s of speech keeps the long pause")
+  debug_assert(p.hear_edge(0.01, 0.12) == 0, "still open at 0.50 s")
+  debug_assert(p.hear_edge(0.01, 0.05) == -1, "pause at 0.55 s")
+  for length in [0.4, 1.1] {
+    debug_assert(p.hear_edge(0.2, length) == 1, "new short command")
+    debug_assert(p.hear_edge(0.01, 0.20) == 2, "prewarm at 0.20 s")
+    debug_assert(p.hear_edge(0.01, 0.16) == 0 && p.speaking(), "keep a 0.36 s gap")
+    debug_assert(p.hear(0.01, 0.02) && !p.speaking(), "short pause at 0.38 s")
   }
-  debug_assert(!p.hear(0.2, 0.02) && p.speaking(), "speech")
-  let mut paused = 0
-  for _i in 0..<18 {
-    if p.hear(0.01, 0.02) { paused = paused + 1 }
-  }
-  debug_assert(paused == 0 && p.speaking(), "0.35 s mid-sentence gap does not cut")
-  debug_assert(!p.hear(0.2, 0.02) && p.speaking(), "speech resumes")
-  for _i in 0..<37 {
-    if p.hear(0.01, 0.02) { paused = paused + 1 }
-  }
-  debug_assert(paused == 0, "not before 0.75 s")
-  debug_assert(p.hear(0.01, 0.02) && !p.speaking(), "a pause at 0.75 s")
-  debug_assert(!p.hear(0.01, 0.02), "once for each pause")
+  debug_assert(p.hear_edge(0.2, 1.5) == 1, "continuous long utterance")
+  debug_assert(p.hear_edge(0.01, 0.20) == 2, "long utterance prewarms")
+  debug_assert(p.hear_edge(0.01, 0.18) == 0, "long utterance stays open")
+  debug_assert(p.hear(0.01, 0.17), "long utterance ends at 0.55 s")
+  debug_assert(!p.hear(0.01, 1.0), "once for each pause")
 }
 
 test "quick cua: each pause is a segment and listening goes on; segments go in the order said, empty ones not at all" {
@@ -3662,7 +3736,7 @@ test "B9 other workspace cannot keep used idle call alive and a team cannot pree
   let gen = r.host.core.voice_call().call_gen
   r.host.cmd(.SelectWorkspace("ws-t"))
   r.b.set_local_device_in("ws-t", "dev-t", true)
-  r.q.prewarm()
+  r.q.prewarm_call()
   debug_assert(!r.q.summon() && r.host.core.voice_call().call_gen == gen && !r.host.core.voice_call().text_only, "team cannot dial")
 }
 

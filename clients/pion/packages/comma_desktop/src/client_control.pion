@@ -1,0 +1,375 @@
+// The client control's modules (the Electron app's `modules/client-control` index.ts), served on the Blender thread's
+// loopback port (blender_serve.pion) with the same bearer: `GET /v1/modules`, `GET /v1/modules/<id>` and
+// `POST /v1/invoke` beside `POST /v1/mcp/blender` and `/v1/mcp/mac-apps`. Served in the Electron app's order: `airdrop`
+// (`status`, `find`, `send`, `operation`, `cancel`, `files`: nearby_host.pion), `devices` (`set-access`), `global-settings` and `client-settings` (`get`, `update`), `app` (`restart`) and `in-app-browser`
+// with the APIs this host carries (`open-tab`, `close-tab`, `list-targets`, `snapshot`, `navigate`, the actions,
+// `dialog`, `capture-screenshot`; every one of the Electron app's but `send-cdp-command`). An invocation is read and
+// checked here, run on the render thread (client_control_host.pion; the browser's in browser_agent.pion) and answered
+// here, at most 1 MiB. A screenshot is written here, off the render thread: a PNG of its own (0600) in the client
+// control's folder, the last 8 kept.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+
+/// What an invocation's body may weigh (`MAX_REQUEST_BYTES`) and an answer's (`MAX_RESPONSE_BYTES`).
+pub let CLIENT_CONTROL_MAX_REQUEST : Int = 65536
+pub let CLIENT_CONTROL_MAX_RESPONSE : Int = 1048576
+
+let CC_SHOT_MAX : Int = 5242880
+let CC_SHOTS_KEPT : Int = 8
+
+/// How long an invocation may take from when it is handed over (the station gives a call 30 s).
+pub let CLIENT_CONTROL_CALL_MS : Int = 28000
+
+/// An invocation handed to the render thread: its serial on the serving thread, its module and API, its input (JSON),
+/// when its time is up (`clock_now_ms`, the serving thread's clock) and whether the serving thread has let go of it (1:
+/// timed out, its socket gone, stopping): either, and it is not run.
+pub struct ClientControlCall {
+  id : Int
+  module_id : String
+  api : String
+  input : String
+  deadline : Int64
+  canceled : AtomicInt
+}
+
+// (id, description, usage, inputSchema) of each API served (none: made from the fields it is checked by)
+let cc_tab_schema : String = "{\"type\":\"object\",\"properties\":{\"tabId\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256}},\"required\":[\"tabId\"],\"additionalProperties\":false}"
+
+let cc_apis : Array[(String, String, String, String)] = [
+  ("open-tab", "Open a new retained in-app browser tab at an http(s) URL. It answers with the tab's stable id once its first page loaded.", "comma call in-app-browser open-tab --json '{\"url\":\"https://example.com/\"}'", "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":8192,\"format\":\"uri\"}},\"required\":[\"url\"],\"additionalProperties\":false}"),
+  ("close-tab", "Close an in-app browser tab by its stable tab id. It answers once the tab is gone.", "comma call in-app-browser close-tab --json '{\"tabId\":\"...\"}'", cc_tab_schema),
+  ("list-targets", "List live in-app browser tabs and their stable tab ids.", "comma call in-app-browser list-targets", "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"),
+  ("snapshot", "Read the tab as an outline of roles, names, states and element refs ([e12]). scope \"viewport\" (default), \"full\", or \"subtree\" with a ref; interactiveOnly drops text.", "comma call in-app-browser snapshot --json '{\"tabId\":\"...\",\"scope\":\"full\"}'", "{\"type\":\"object\",\"properties\":{\"tabId\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256},\"includeLocators\":{\"type\":\"boolean\"},\"interactiveOnly\":{\"type\":\"boolean\"},\"maxChars\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":40000},\"ref\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":32},\"scope\":{\"type\":\"string\",\"enum\":[\"viewport\",\"full\",\"subtree\"]}},\"required\":[\"tabId\"],\"additionalProperties\":false}"),
+  ("navigate", "Load an http(s) URL in the tab and return the receipt of the new page.", "comma call in-app-browser navigate --json '{\"tabId\":\"...\",\"url\":\"https://example.com/\"}'", "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"maxLength\":4096},\"tabId\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256},\"observe\":{\"type\":\"boolean\"}},\"required\":[\"url\",\"tabId\"],\"additionalProperties\":false}"),
+  ("click", "Click an element by ref or target (text=Save, text=\"Save changes\", role=button[name=\"Sign in\"], or a CSS selector), or at x and y.", "comma call in-app-browser click --json '{\"tabId\":\"...\",\"ref\":\"e12\"}'", ""),
+  ("fill", "Replace the text of an input, textarea or editable element.", "comma call in-app-browser fill --json '{\"tabId\":\"...\",\"target\":\"role=textbox[name=Email]\",\"text\":\"me@example.com\"}'", ""),
+  ("press", "Press a key or chord (Enter, Tab, ArrowDown, Shift+Tab, ControlOrMeta+a), on a target if given.", "comma call in-app-browser press --json '{\"tabId\":\"...\",\"key\":\"Enter\"}'", ""),
+  ("scroll", "Scroll the page by y (and x) pixels, or scroll a target into view.", "comma call in-app-browser scroll --json '{\"tabId\":\"...\",\"y\":600}'", ""),
+  ("select", "Choose an option of a <select> by value or visible label.", "comma call in-app-browser select --json '{\"tabId\":\"...\",\"ref\":\"e7\",\"value\":\"Large\"}'", ""),
+  ("wait", "Wait up to timeoutMs (default 5000, at most 10000) for text, a CSS selector or urlContains.", "comma call in-app-browser wait --json '{\"tabId\":\"...\",\"text\":\"Order placed\"}'", ""),
+  ("actions", "Run up to ten steps ({op, ...} with op navigate, click, fill, press, scroll, select or wait) in one call. It stops at the first step that cannot run and reports failedStep and stepsCompleted.", "comma call in-app-browser actions --json '{\"tabId\":\"...\",\"steps\":[{\"op\":\"fill\",\"ref\":\"e3\",\"text\":\"milk\"},{\"op\":\"press\",\"key\":\"Enter\"}]}'", ""),
+  ("dialog", "Accept or dismiss the JavaScript dialog the receipt reported (promptText for a prompt).", "comma call in-app-browser dialog --json '{\"tabId\":\"...\",\"action\":\"accept\"}'", "{\"type\":\"object\",\"properties\":{\"tabId\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256},\"action\":{\"type\":\"string\",\"enum\":[\"accept\",\"dismiss\"]},\"promptText\":{\"type\":\"string\",\"maxLength\":4096}},\"required\":[\"tabId\",\"action\"],\"additionalProperties\":false}"),
+  ("capture-screenshot", "Capture the exact requested tab's web view into a unique bounded local PNG artifact.", "comma call in-app-browser capture-screenshot --json '{\"tabId\":\"...\"}'", cc_tab_schema),
+]
+
+let cc_module_words : String = "Open, inspect, control, and close Comma's retained in-app browser tabs by stable tab id."
+
+// (the modules served, in the Electron app's order: id, description)
+let cc_modules : Array[(String, String)] = [
+  ("airdrop", "Receive files into the current chat draft after local consent. Find nearby devices and send local files when the user requests it."),
+  ("devices", "Manage access through the local station."),
+  ("global-settings", "Read or update Comma's global desktop settings."),
+  ("client-settings", "Read or update Comma's language, appearance, and shortcuts."),
+  ("app", "Restart the Comma desktop app."),
+  ("in-app-browser", cc_module_words),
+]
+
+fn cc_error(why : String) -> String { comma_protocol::encode(json::Json::obj([("error", json::Json::str(why))])) }
+
+// --- Input schemas (as zod's `toJSONSchema` gives the Electron app's) ---
+
+fn cs_t(t : String) -> json::Json { json::Json::obj([("type", json::Json::str(t))]) }
+fn cs_enum(xs : Array[String]) -> json::Json {
+  let vs : Array[json::Json] = []
+  for x in xs { vs.push(json::Json::str(x)) }
+  json::Json::obj([("type", json::Json::str("string")), ("enum", json::Json::arr(vs))])
+}
+fn cs_num(lo : Double, hi : Double, int~ : Bool = false) -> json::Json {
+  json::Json::obj([("type", json::Json::str(if int { "integer" } else { "number" })), ("minimum", json::Json::Float(lo)), ("maximum", json::Json::Float(hi))])
+}
+fn cs_null(v : json::Json) -> json::Json { json::Json::obj([("anyOf", json::Json::arr([v, cs_t("null")]))]) }
+fn cs_strs(max_items~ : Int = -1, max_len~ : Int = -1) -> json::Json {
+  let item = if max_len >= 0 { json::Json::obj([("type", json::Json::str("string")), ("maxLength", json::Json::int(max_len.to_int64()))]) } else { cs_t("string") }
+  let pairs = [("type", json::Json::str("array")), ("items", item)]
+  if max_items >= 0 { pairs.push(("maxItems", json::Json::int(max_items.to_int64()))) }
+  json::Json::obj(pairs)
+}
+// (a strict object of `props`, `required` of them required)
+fn cs_obj(props : Array[(String, json::Json)], required~ : Array[String] = [], strict~ : Bool = true) -> json::Json {
+  let req : Array[json::Json] = []
+  for r in required { req.push(json::Json::str(r)) }
+  let pairs = [("type", json::Json::str("object")), ("properties", json::Json::obj(props))]
+  if req.length() > 0 { pairs.push(("required", json::Json::arr(req))) }
+  if strict { pairs.push(("additionalProperties", json::Json::bool(false))) }
+  json::Json::obj(pairs)
+}
+fn cs_mods() -> json::Json {
+  cs_obj([("alt", cs_t("boolean")), ("control", cs_t("boolean")), ("meta", cs_t("boolean")), ("shift", cs_t("boolean"))], required=["alt", "control", "meta", "shift"], strict=false)
+}
+fn cs_global_shortcut() -> json::Json {
+  cs_obj([("key", cs_enum(["space", "comma", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"])), ("modifiers", cs_mods())], required=["key", "modifiers"], strict=false)
+}
+fn cs_app_binding() -> json::Json {
+  let codes = ["Comma", "BracketLeft", "BracketRight"]
+  let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  for i in 0..<26 { codes.push("Key" + letters.slice(i, i + 1).to_string()) }
+  for i in 0..<10 { codes.push("Digit" + i.to_string()) }
+  let code = cs_enum(codes)
+  let mods = cs_obj([("alt", cs_t("boolean")), ("control", cs_t("boolean")), ("meta", cs_t("boolean")), ("shift", cs_t("boolean"))], required=["alt", "control", "meta", "shift"])
+  json::Json::obj([("anyOf", json::Json::arr([
+    cs_obj([("kind", cs_enum(["chord"])), ("stroke", cs_obj([("code", code), ("modifiers", mods)], required=["code", "modifiers"]))], required=["kind", "stroke"]),
+    cs_obj([("codes", json::Json::obj([("type", json::Json::str("array")), ("items", code), ("minItems", json::Json::int(2L)), ("maxItems", json::Json::int(3L))])), ("kind", cs_enum(["sequence"]))], required=["codes", "kind"]),
+    cs_t("null"),
+  ]))])
+}
+
+let cc_empty_schema : String = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+
+fn cc_global_patch_schema() -> json::Json {
+  // (`airDropNameSchema`: trimmed, no control character)
+  let props : Array[(String, json::Json)] = [("airDropName", cs_null(json::Json::obj([("type", json::Json::str("string")), ("minLength", json::Json::int(1L)), ("maxLength", json::Json::int(64L)), ("pattern", json::Json::str("^\\P{Cc}+$"))])))]
+  for k in ["keepAwakeWhenLidClosed", "launchAtLogin"] { props.push((k, cs_t("boolean"))) }
+  props.push(("notchSideWidth", cs_num(32.0, 240.0, int=true)))
+  for k in ["notificationSound", "notifyRouterMessages", "quickChatEnabled", "showInAirDrop", "showInDock", "showInMenuBar", "showComputerUseInNotch", "showInNotch"] { props.push((k, cs_t("boolean"))) }
+  cs_obj(props)
+}
+
+fn cc_client_patch_schema() -> json::Json {
+  let ids = ["go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task", "toggle-left-sidebar", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat"]
+  let overrides : Array[(String, json::Json)] = []
+  for id in ids { overrides.push((id, cs_app_binding())) }
+  let fam = json::Json::obj([("type", json::Json::str("string")), ("minLength", json::Json::int(1L)), ("maxLength", json::Json::int(256L))])
+  let appearance = cs_obj([("customChroma", cs_num(0.0, 0.16)), ("customHue", cs_num(0.0, 360.0)), ("customLightness", cs_num(0.36, 0.64)), ("customScheme", cs_enum(["system", "light", "dark"])), ("fontFamily", cs_null(fam)), ("fontSize", cs_enum(["small", "default", "large"])), ("pointerCursors", cs_t("boolean")), ("reducedMotion", cs_t("boolean")), ("theme", cs_enum(["default", "light", "dark", "signal-light", "signal-dark", "custom"])), ("windowTranslucency", cs_t("boolean")), ("windowTransparency", cs_num(0.0, 100.0, int=true))])
+  let proactivity = cs_obj([("sensorEnabled", cs_t("boolean")), ("fileLocalMatchEnabled", cs_t("boolean")), ("fileCloudRankEnabled", cs_t("boolean")), ("authorizedDocRoots", cs_strs(max_items=16, max_len=1024)), ("blockedAppBundleIds", cs_strs(max_items=256, max_len=255)), ("blockedWindowPatterns", cs_strs(max_items=128, max_len=255))])
+  let props : Array[(String, json::Json)] = [("appShortcutOverrides", cs_obj(overrides)), ("appearance", appearance), ("localePreference", cs_enum(["system", "en", "zh-CN"])), ("defaultHomeView", cs_enum(["home", "inbox", "people", "tasks", "drive", "apps", "plugins"]))]
+  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled"] { props.push((k, cs_t("boolean"))) }
+  props.push(("computerMesh", cs_enum(["off", "on", "salix"])))
+  props.push(("meetingStartRecording", cs_enum(["reminder", "auto"])))
+  for k in ["meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"] { props.push((k, cs_t("boolean"))) }
+  props.push(("openCommaShortcut", cs_null(cs_global_shortcut())))
+  props.push(("pointToAskShortcut", cs_null(cs_global_shortcut())))
+  props.push(("quickChatShortcut", cs_null(json::Json::obj([("anyOf", json::Json::arr([cs_obj([("tap", cs_enum(["alt", "control", "meta", "shift"]))], required=["tap"]), cs_global_shortcut()]))]))))
+  props.push(("sidebarNavOrder", cs_strs()))
+  props.push(("proactivity", proactivity))
+  cs_obj(props)
+}
+
+let cc_global_update_words : String = "Update one or more global application preferences. keepAwakeWhenLidClosed keeps the user's Mac awake with the lid closed. That drains the battery and can overheat a Mac in a bag, so turn it on only when the user asks, and turn it off when that work ends. macOS runs it only after the user allows Comma in System Settings › General › Login Items. If the result has keepAwakeWhenLidClosedStatus \"requires-approval\", tell the user to allow Comma there. Only the user can give that approval. showInNotch shows running Tasks and AirDrop around the Mac's notch; showComputerUseInNotch runs Computer Use on a virtual desktop with a top notch island (off falls back to plain background mode); notchSideWidth (32 to 240 points, default 156) is how far it reaches past each side. notifyRouterMessages and notificationSound control the notifications the user's Router sends them; both apply only while systemNotifications is on, which only the user changes. showInAirDrop lets nearby devices see Comma as an AirDrop receiver, and airDropName is the name they see (at most 64 characters; null returns to the default, the user's name followed by ’s Comma). quickChatEnabled turns Quick Chat and its shortcut on or off."
+
+let cc_restart_words : String = "Quit Comma through its ordinary shutdown and start it again. Use it only when the user asks to restart Comma, or when a setting applies only after a restart. relaunching false means this build cannot restart itself: tell the user to restart Comma. The station and every command that runs through it stop with Comma, so this answer is the last thing you receive. To check, start a new command after Comma is back: wait, then run comma modules. Never quit, kill or start Comma in a different way (osascript, kill, open, launchctl, a background script). Such a job can outlive the request and restart Comma again and again."
+
+// (module `id`'s APIs: id, description, usage, inputSchema)
+fn cc_module_apis(id : String) -> Array[(String, String, String, json::Json)] {
+  let empty = json::parse(cc_empty_schema).unwrap_or(json::Json::null())
+  match id {
+    "devices" => [("set-access", "Set access for a locally supervised workspace station.", "comma call devices set-access --json '{\"workspaceId\":\"...\",\"allow_operations\":false}'", cs_obj([("workspaceId", json::Json::obj([("type", json::Json::str("string")), ("minLength", json::Json::int(1L)), ("maxLength", json::Json::int(256L))])), ("allow_operations", cs_t("boolean"))], required=["workspaceId", "allow_operations"]))]
+    "global-settings" => [
+      ("get", "Read the current global application preferences.", "comma call global-settings get", empty),
+      ("update", cc_global_update_words, "comma call global-settings update --json '{\"showInDock\":false}'", cc_global_patch_schema()),
+    ]
+    "client-settings" => [
+      ("get", "Read the current language, appearance, and shortcut settings.", "comma call client-settings get", empty),
+      ("update", "Update language, appearance, the default home view, the Open Comma and Quick Chat shortcuts, the complete application shortcut override map, the sidebar order, meeting recording choices, or the session history, computer-use screen, Condensed Workspace and Voice Labs switches.", "comma call client-settings update --json '{\"appearance\":{\"theme\":\"dark\"}}'", cc_client_patch_schema()),
+    ]
+    "app" => [("restart", cc_restart_words, "comma call app restart", empty)]
+    "airdrop" => {
+      let uuid = json::Json::obj([("type", json::Json::str("string")), ("format", json::Json::str("uuid")), ("pattern", json::Json::str("^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"))])
+      let op = cs_obj([("operationId", uuid)], required=["operationId"])
+      let str = fn(lo : Int64, hi : Int64) { json::Json::obj([("type", json::Json::str("string")), ("minLength", json::Json::int(lo)), ("maxLength", json::Json::int(hi))]) }
+      let paths = json::Json::obj([("minItems", json::Json::int(1L)), ("maxItems", json::Json::int(50L)), ("type", json::Json::str("array")), ("items", str(1L, 8192L))])
+      let int = fn(d : Int64, lo : Int64, hi : Int64) { json::Json::obj([("default", json::Json::int(d)), ("type", json::Json::str("integer")), ("minimum", json::Json::int(lo)), ("maximum", json::Json::int(hi))]) }
+      [
+        ("status", "Check helper availability and receiver state. Only receiving means users can send to Comma now.", "comma call airdrop status", empty),
+        ("find", "Start a bounded nearby-device scan. Returns an operationId immediately. Query operation until succeeded, then select the exact peer ID. Device names are not verified identities.", "comma call airdrop find", empty),
+        ("send", "Send 1 to 50 distinct regular files, at most 1 GiB in total, to a peer from a successful scan within two minutes. The recipient gets them as one AirDrop request. Each path can be an absolute Mac file path or /drive/...; /drive uses Synch's existing local Drive mapping. Files must already be available locally. Copy Task VFS files into /drive with fs.copy_file first and allow Drive to sync. Requires the user's intended files and recipient. Use a UUID requestId and reuse it for the same API call. Returns immediately. Only a succeeded send operation confirms acknowledged delivery. No automatic retries.", "comma call airdrop send --json '{\"requestId\":\"<UUID>\",\"peerId\":\"<peer ID>\",\"paths\":[\"/drive/photo.png\",\"/drive/report.pdf\"]}'", cs_obj([("requestId", uuid), ("peerId", str(1L, 256L)), ("paths", paths)], required=["requestId", "peerId", "paths"])),
+        ("operation", "Query scan or send progress by operationId. Poll at most once every five seconds. Terminal states: succeeded, failed, cancelled, timed_out. Recent operations expire on sign-out or after 20 newer operations.", "comma call airdrop operation --json '{\"operationId\":\"<operationId>\"}'", op),
+        ("cancel", "Cancel the active scan or send. This cannot recall files already delivered. Check the recipient before retrying an unconfirmed transfer.", "comma call airdrop cancel --json '{\"operationId\":\"<operationId>\"}'", op),
+        ("files", "List completed local files for the returned receiverId. Use nextCursor as after. Recent metadata is bounded to 200 entries. truncated means older files must be listed from directory on this same device. Local save does not prove sender acknowledgement.", "comma call airdrop files --json '{\"receiverId\":\"<receiverId>\",\"after\":0}'", cs_obj([("receiverId", uuid), ("after", int(0L, 0L, 9007199254740991L)), ("limit", int(50L, 1L, 100L))], required=["receiverId", "after", "limit"])),
+      ]
+    }
+    "in-app-browser" => {
+      let out : Array[(String, String, String, json::Json)] = []
+      for a in cc_apis {
+        out.push((a.0, a.1, a.2, if a.3 == "" { browser_agent_schema(a.0) } else { json::parse(a.3).unwrap_or(json::Json::null()) }))
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+fn cc_module_words_of(id : String) -> Option[String] {
+  for m in cc_modules {
+    if m.0 == id { return Some(m.1) }
+  }
+  None
+}
+
+/// `GET /v1/modules`.
+pub fn client_control_modules() -> String {
+  let ms : Array[json::Json] = []
+  for m in cc_modules {
+    ms.push(json::Json::obj([("description", json::Json::str(m.1)), ("id", json::Json::str(m.0))]))
+  }
+  comma_protocol::encode(json::Json::obj([("modules", json::Json::arr(ms))]))
+}
+
+/// `GET /v1/modules/<id>` (the id percent-encoded): (status, body).
+pub fn client_control_module(raw : String) -> (Int, String) {
+  let id = comma_protocol::percent_decode(raw, false)
+  let words = match cc_module_words_of(id) { Some(w) => w; None => return (404, cc_error("Unknown module: " + id)) }
+  let apis : Array[json::Json] = []
+  for a in cc_module_apis(id) {
+    apis.push(json::Json::obj([("description", json::Json::str(a.1)), ("id", json::Json::str(a.0)), ("inputSchema", a.3), ("usage", json::Json::str(a.2))]))
+  }
+  (200, comma_protocol::encode(json::Json::obj([("apis", json::Json::arr(apis)), ("description", json::Json::str(words)), ("id", json::Json::str(id))])))
+}
+
+fn cc_name(v : json::Json, key : String) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) => { let t = s.trim().to_string(); if t.length() >= 1 && t.length() <= 128 { Some(t) } else { None } }
+    None => None
+  }
+}
+
+/// `POST /v1/invoke`'s body: Ok((module, api, input)) for the render thread, else Err((status, body)) to answer at once
+/// (`invokeSchema`: exactly `module`, `api` and `input`).
+pub fn client_control_invocation(body : String) -> Result[(String, String, String), (Int, String)] {
+  let v = match json::parse(body) {
+    Ok(v) => v
+    Err(_) => return Err((400, cc_error("Invalid JSON body.")))
+  }
+  let o = match v.as_obj() {
+    Some(o) => o
+    None => return Err((400, cc_error("Invalid invocation envelope.")))
+  }
+  for k in o.keys() {
+    if k != "module" && k != "api" && k != "input" { return Err((400, cc_error("Invalid invocation envelope."))) }
+  }
+  if !o.contains_key("input") { return Err((400, cc_error("Invalid invocation envelope."))) }
+  let (m, api) = match (cc_name(v, "module"), cc_name(v, "api")) {
+    (Some(m), Some(a)) => (m, a)
+    _ => return Err((400, cc_error("Invalid invocation envelope.")))
+  }
+  if cc_module_words_of(m) is None { return Err((404, cc_error("Unknown module: " + m))) }
+  let known = match m {
+    "devices" => api == "set-access"
+    "global-settings" | "client-settings" => api == "get" || api == "update"
+    "app" => api == "restart"
+    "airdrop" => ["status", "find", "send", "operation", "cancel", "files"].contains(api)
+    _ => {
+      let mut found = false
+      for a in cc_apis { if a.0 == api { found = true } }
+      found
+    }
+  }
+  if !known { return Err((404, cc_error("Unknown API: " + m + "." + api))) }
+  Ok((m, api, comma_protocol::encode(o.get("input").unwrap_or(json::Json::null()))))
+}
+
+/// An answer's body as it goes out: one over `CLIENT_CONTROL_MAX_RESPONSE` becomes a 413.
+pub fn client_control_bounded(status : Int, body : String) -> (Int, String) {
+  if body.to_bytes().length() > CLIENT_CONTROL_MAX_RESPONSE { (413, cc_error("Response exceeds limit.")) } else { (status, body) }
+}
+
+/// The screenshots written (oldest first) and whether the folder's earlier ones were removed.
+pub struct ClientControlShots {
+  dir : String
+  kept : Array[String]
+  mut swept : Bool
+  mut seq : Int
+}
+
+pub fn ClientControlShots::new(dir : String) -> ClientControlShots {
+  ClientControlShots::{ dir, kept: [], swept: false, seq: 0 }
+}
+
+/// `png` of tab `target` (its JSON) written as `browser-<n>-<nonce>.png` (`writeScreenshot`): (status, body). Written
+/// beside it first (0600, in the folder only this user reads) and renamed into place.
+pub fn ClientControlShots::write(self : ClientControlShots, w : World, png : ImmBytes, target : String) -> (Int, String) {
+  if png.length() > CC_SHOT_MAX { return (413, cc_error("Screenshot exceeds artifact limit.")) }
+  if self.dir == "" || !fs_mkdir_private(self.dir) { return (500, cc_error("Client-control request failed.")) }
+  if !self.swept {
+    self.swept = true
+    for name in fs_list_dir(w, self.dir) {
+      if name.starts_with("browser-") && name.ends_with(".png") { let _ = fs_remove(w, self.dir + "/" + name) }
+    }
+  }
+  self.seq = self.seq + 1
+  let path = self.dir + "/browser-" + self.seq.to_string() + "-" + os_random_hex(8) + ".png"
+  let staged = path + ".tmp"
+  if !(fs_write_bytes(w, staged, png) is Ok(_)) || !fs_chmod(w, staged, 384) || !fs_rename(w, staged, path) {
+    let _ = fs_remove(w, staged)
+    return (500, cc_error("Client-control request failed."))
+  }
+  self.kept.push(path)
+  while self.kept.length() > CC_SHOTS_KEPT {
+    let _ = fs_remove(w, self.kept[0])
+    let _ = self.kept.remove(0)
+  }
+  let t = json::parse(target).unwrap_or(json::Json::null())
+  (200, comma_protocol::encode(json::Json::obj([("mimeType", json::Json::str("image/png")), ("path", json::Json::str(path)), ("size", json::Json::int(png.length().to_int64())), ("target", t)])))
+}
+
+/// Whether `s` is a UUID as zod's `z.string().uuid()` takes one: hyphenated, version 1 to 8 and the RFC variant, or the
+/// nil or max UUID.
+pub fn cc_uuid(s : String) -> Bool {
+  if s == "00000000-0000-0000-0000-000000000000" || s == "ffffffff-ffff-ffff-ffff-ffffffffffff" { return true }
+  if s.length() != 36 { return false }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    let hex = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+    let ok = match i {
+      8 | 13 | 18 | 23 => c == 0x2D
+      14 => c >= 0x31 && c <= 0x38
+      19 => [0x38, 0x39, 0x61, 0x62, 0x41, 0x42].contains(c)
+      _ => hex
+    }
+    if !ok { return false }
+  }
+  true
+}
+
+/// A new random (version 4) UUID.
+pub fn cc_new_uuid() -> String {
+  let h = os_random_hex(16)
+  let v = h.code_unit_at(16) % 4
+  h.slice(0, 8).to_string() + "-" + h.slice(8, 12).to_string() + "-4" + h.slice(13, 16).to_string() + "-" + "89ab".slice(v, v + 1).to_string() + h.slice(17, 20).to_string() + "-" + h.slice(20, 32).to_string()
+}
+
+// (a whole number from `lo` to `hi`: an integer, or a number of no fraction, as zod's `.int()` takes it)
+fn cc_int_in(v : Option[json::Json], lo : Int64, hi : Int64) -> Option[Int64] {
+  let n = match v {
+    Some(json::Json::Int(i)) => i
+    Some(json::Json::Float(f)) if f == f.floor() && f >= -9007199254740991.0 && f <= 9007199254740991.0 => f.to_int64()
+    _ => return None
+  }
+  if n >= lo && n <= hi { Some(n) } else { None }
+}
+
+/// An `airdrop` API's input checked as its schema (strict; `files`' `after` and `limit` given their defaults): None, a
+/// 400 `Invalid API input.`.
+pub fn cc_airdrop_input(api : String, input : json::Json) -> Option[json::Json] {
+  let o = match input.as_obj() { Some(o) => o; None => return None }
+  let only = fn(keys : Array[String]) {
+    for k in o.keys() { if !keys.contains(k) { return false } }
+    true
+  }
+  let uuid_at = fn(k : String) { match input.get_str(k) { Some(s) => cc_uuid(s); None => false } }
+  match api {
+    "status" | "find" => if o.keys().length() == 0 { Some(input) } else { None }
+    "operation" | "cancel" => if only(["operationId"]) && uuid_at("operationId") { Some(input) } else { None }
+    "send" => {
+      if !only(["requestId", "peerId", "paths"]) || !uuid_at("requestId") { return None }
+      let peer = input.get_str("peerId").unwrap_or("")
+      let paths = input.get_array("paths").unwrap_or([])
+      if comma_app_state::js_string_length(peer) < 1 || comma_app_state::js_string_length(peer) > 256 || paths.length() < 1 || paths.length() > 50 { return None }
+      for p in paths {
+        match p { json::Json::Str(s) if comma_app_state::js_string_length(s) >= 1 && comma_app_state::js_string_length(s) <= 8192 => (); _ => return None }
+      }
+      Some(input)
+    }
+    "files" => {
+      if !only(["receiverId", "after", "limit"]) || !uuid_at("receiverId") { return None }
+      let after = if o.contains_key("after") { cc_int_in(input.get("after"), 0L, 9007199254740991L) } else { Some(0L) }
+      let limit = if o.contains_key("limit") { cc_int_in(input.get("limit"), 1L, 100L) } else { Some(50L) }
+      match (after, limit) {
+        (Some(a), Some(l)) => Some(json::Json::obj([("receiverId", input.get("receiverId").unwrap_or(json::Json::null())), ("after", json::Json::int(a)), ("limit", json::Json::int(l))]))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}

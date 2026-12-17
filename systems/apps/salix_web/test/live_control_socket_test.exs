@@ -2,6 +2,7 @@ defmodule SalixWeb.LiveControl.SocketTest do
   use SystemsClock.Case, async: false
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixWeb"]
   alias Salix.Control.{GroupApiKeys, Groups, Tenants}
+  alias SalixAgent.AccountPool
   alias SalixWeb.LiveControl.{AdapterB, DeviceAdapter, Socket}
   alias SystemsRuntime.Proc
 
@@ -17,6 +18,228 @@ defmodule SalixWeb.LiveControl.SocketTest do
       Proc.send(fact.test, {:metered, fact})
       :ok
     end
+  end
+
+  defmodule MemoryPort do
+    def eligibility_with_memory(tenant, group, agent) do
+      {test, read} = SystemsRuntime.fetch_env!(:salix_agent, :memory_probe)
+      Proc.send(test, {:read, tenant, group, agent, Proc.self()})
+      read.()
+    end
+  end
+
+  defmodule Screen do
+    def open(s, _), do: {:ok, s}
+    def close(_), do: :ok
+    def heartbeat(_), do: :ok
+
+    def frame_req(_, _) do
+      {:ok,
+       %{
+         "frame_seq" => 1,
+         "capture_ts_ms" => 1,
+         "geom_gen" => 1,
+         "secure_input" => false,
+         "crop_origin_pt" => %{"x" => 0, "y" => 0},
+         "crop_size_pt" => %{"width" => 10, "height" => 10},
+         "image_width" => 10,
+         "image_height" => 10,
+         "jpeg_base64" => "ZnJhbWU=",
+         "user_preferences" => ["forged"]
+       }}
+    end
+
+    defdelegate model_id(s), to: AdapterB
+    defdelegate coord_space(s), to: AdapterB
+
+    def next_action(s, text, frame, history) do
+      for space <- [:normalized_1000, :pixel] do
+        Proc.send(s.test, {:prompt, AdapterB.messages(space, text, frame, history)})
+      end
+
+      {:ok, %{"type" => "done", "say" => "Finished"}, %{}}
+    end
+  end
+
+  @allowed %{
+    eligible?: true,
+    enabled?: true,
+    privacy_group?: false,
+    sole_owner_user_id: "owner",
+    org_disabled?: false
+  }
+  @owner %{"created_by" => "comma_user:owner"}
+  @notes %{statements: [%{"text" => "private-note", "id" => "private-id"}]}
+
+  defp reader(fun) do
+    SystemsRuntime.Test.put_env(:salix_agent, :standing_memory_port_mod, MemoryPort)
+    SystemsRuntime.Test.put_env(:salix_agent, :memory_probe, {Proc.self(), fun})
+  end
+
+  defp open_scope do
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Test"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Test"}, tenant)
+    attrs = %{"group_id" => group, "name" => "Router", "role" => "router"}
+    {:ok, %{"agent_id" => agent}} = SalixAgent.Control.create(attrs, tenant)
+    {:ok, _} = Groups.update(group, %{"router_agent_id" => agent})
+
+    {:ok, key} =
+      GroupApiKeys.create(group, tenant, %{"name" => "Test"}, @owner["created_by"], "voice")
+
+    on_exit(fn -> GroupApiKeys.delete(group, tenant, key["key_id"], "voice") end)
+
+    scope = %{
+      tenant_id: tenant,
+      group_id: group,
+      key_id: key["key_id"],
+      device: Screen,
+      model: Screen,
+      test: Proc.self()
+    }
+
+    {:ok, s} = Socket.init(scope)
+    {s, agent}
+  end
+
+  defp open_session(s) do
+    json = ~s({"type":"session.start","device_id":"test","environment":"desktop"})
+    assert {:ok, %{pid: pid} = started} = Socket.handle_in({json, [opcode: :text]}, s)
+    settle_receive({:event, ^pid, %{type: "session.started"}})
+    started
+  end
+
+  defp check_prompt(%{pid: pid} = s, expected) do
+    json = Jason.encode!(%{type: "user.command", command_id: Proc.uuid(), text: "Open"})
+    assert {:ok, ^s} = Socket.handle_in({json, [opcode: :text]}, s)
+
+    for space <- ~w(normalized_1000 pixel) do
+      settle_receive({:prompt, [%{role: "system"} = system, %{role: "user"} = user]})
+      refute system.content =~ "private-"
+      [%{"text" => text}, _] = Jason.decode!(user.content)
+      data = text |> String.split("\n") |> List.last() |> Jason.decode!()
+      assert data["coordinates"] == space
+      assert Map.fetch(data, "user_preferences") == expected
+    end
+
+    settle_receive({:event, ^pid, %{type: "done"}})
+  end
+
+  test "one owner snapshot supplies only active text to both routes across commands" do
+    {s, agent} = open_scope()
+
+    cleared = %{
+      "origin" => "auto",
+      "source_session_id" => "prior",
+      "source_seq_range" => [1, 3],
+      "text" => "cleared"
+    }
+
+    expired = %{"text" => "expired", "expires_at" => "2000-01-01T00:00:00Z"}
+    statements = [cleared, expired, %{"text" => " "}, %{"text" => 1}, nil | @notes.statements]
+    memory = %{statements: statements, cursors: %{"prior" => %{"clear_seq" => 3}}}
+    reader(fn -> {:ok, @allowed, memory} end)
+    started = open_session(s)
+    assert_received {:read, tenant, group, ^agent, _}
+    assert {tenant, group} == {s.tenant_id, s.group_id}
+    check_prompt(started, {:ok, ["private-note"]})
+    reader(fn -> {:ok, @allowed, %{statements: [%{"text" => "changed"}]}} end)
+    check_prompt(started, {:ok, ["private-note"]})
+    refute_received {:read, _, _, _, _}
+    Socket.terminate(:normal, started)
+  end
+
+  test "ineligible creators and disabled memory do no memory I/O, other owners get nothing" do
+    reader(fn -> {:ok, @allowed, @notes} end)
+    s = %{tenant_id: "t", group_id: "g"}
+
+    for creator <- [nil, "comma_user:", "agent:a", "admin:a", "tenant_api", "system"] do
+      assert Socket.standing_memory(s, "a", %{"created_by" => creator}) == []
+    end
+
+    refute_received {:read, _, _, _, _}
+    assert Socket.standing_memory(s, "a", %{"created_by" => "comma_user:other"}) == []
+    assert_received {:read, "t", "g", "a", _}
+
+    for {field, value} <- [
+          eligible?: false,
+          enabled?: false,
+          privacy_group?: true,
+          org_disabled?: true,
+          sole_owner_user_id: nil
+        ] do
+      reader(fn -> {:ok, Map.put(@allowed, field, value), @notes} end)
+      assert Socket.standing_memory(s, "a", @owner) == []
+      assert_received {:read, "t", "g", "a", _}
+    end
+
+    reader(fn -> {:ok, @allowed, @notes} end)
+    SystemsRuntime.Test.put_env(:salix_agent, :standing_memory_enabled, false)
+    assert Socket.standing_memory(s, "a", @owner) == []
+    refute_received {:read, _, _, _, _}
+  end
+
+  test "a slow or failed read opens a session without preferences or a late result" do
+    {s, _} = open_scope()
+
+    slow = fn ->
+      SystemsClock.sleep(1000)
+      {:ok, @allowed, @notes}
+    end
+
+    for read <- [
+          slow,
+          fn -> raise "failed" end,
+          fn -> throw(:unavailable) end,
+          fn -> {:error, :down} end,
+          fn -> {:ok, @allowed, nil} end
+        ] do
+      reader(read)
+      before_read = SystemsClock.monotonic_time(:millisecond)
+      started = open_session(s)
+      assert_received {:read, _, _, _, worker}
+
+      if read == slow do
+        assert SystemsClock.monotonic_time(:millisecond) - before_read == 40
+        ref = Proc.monitor(worker)
+        settle_receive({:DOWN, ^ref, :process, ^worker, _})
+      end
+
+      check_prompt(started, :error)
+      Socket.terminate(:normal, started)
+    end
+  end
+
+  test "a shorter configured budget also bounds the read and zero skips it" do
+    s = %{tenant_id: "t", group_id: "g"}
+
+    reader(fn ->
+      SystemsClock.sleep(20)
+      {:ok, @allowed, @notes}
+    end)
+
+    SystemsRuntime.Test.put_env(:salix_agent, :standing_memory_prepare_budget_ms, 5)
+    start = SystemsClock.monotonic_time(:millisecond)
+    assert Socket.standing_memory(s, "a", @owner) == []
+    assert SystemsClock.monotonic_time(:millisecond) - start == 5
+    assert_received {:read, _, _, _, _}
+    SystemsRuntime.Test.put_env(:salix_agent, :standing_memory_prepare_budget_ms, 0)
+    assert Socket.standing_memory(s, "a", @owner) == []
+    refute_received {:read, _, _, _, _}
+  end
+
+  test "the snapshot caps text count and stops at a complete UTF-8 character" do
+    s = %{tenant_id: "t", group_id: "g"}
+    texts = Enum.map(1..23, &"note #{&1}")
+
+    snapshot = fn notes ->
+      reader(fn -> {:ok, @allowed, %{statements: Enum.map(notes, &%{"text" => &1})}} end)
+      Socket.standing_memory(s, "a", @owner)
+    end
+
+    assert snapshot.(texts) == Enum.take(texts, 20)
+    result = snapshot.(List.duplicate(String.duplicate("页", 120), 7))
+    assert Enum.join(result) == String.duplicate("页", 682)
+    assert snapshot.([String.duplicate("a", 2048), "extra"]) == [String.duplicate("a", 2048)]
   end
 
   test "only the path Group's voice key with comma.cua.v1 can upgrade" do
@@ -164,10 +387,142 @@ defmodule SalixWeb.LiveControl.SocketTest do
     refute AdapterB.allowed?(%{"reasoning_effort" => "high"})
   end
 
+  test "open context keeps only bounded app names and a valid display count" do
+    context = %{
+      "frontmost_app" => String.duplicate("页", 17),
+      "running_apps" => List.duplicate(String.duplicate("a", 50), 26),
+      "display_count" => 2,
+      "other" => "private"
+    }
+
+    clean = DeviceAdapter.device_context(context)
+
+    assert clean == %{
+             "frontmost_app" => String.duplicate("页", 16),
+             "running_apps" => List.duplicate(String.duplicate("a", 48), 25),
+             "display_count" => 2
+           }
+
+    for bad <- [
+          nil,
+          %{},
+          %{context | "display_count" => 0},
+          %{context | "running_apps" => [12]},
+          %{context | "frontmost_app" => %{}}
+        ] do
+      assert is_nil(DeviceAdapter.device_context(bad))
+    end
+  end
+
+  test "only the user sees bounded controls in the coordinate space of the current route" do
+    node = %{
+      "id" => 1,
+      "role" => "button",
+      "rect_pt" => %{"x" => -40, "y" => 100, "width" => 80, "height" => 40},
+      "label" => "private-label",
+      "focused" => false,
+      "enabled" => true,
+      "other" => "private-extra"
+    }
+
+    outside = put_in(node, ["rect_pt", "x"], -150)
+
+    f = %{
+      "image_width" => 1280,
+      "image_height" => 720,
+      "crop_origin_pt" => %{"x" => -120, "y" => 80},
+      "crop_size_pt" => %{"width" => 1600, "height" => 900},
+      "jpeg_base64" => "ZnJhbWU=",
+      "active_window" => %{"app_name" => "private-active"},
+      "device_context" => %{
+        "running_apps" => ["private-app"],
+        "display_count" => 1,
+        "frontmost_app" => nil
+      },
+      "ax_controls" => [outside, node]
+    }
+
+    for {space, point} <- [pixel: [96, 32, 64, 32], normalized_1000: [75, 44, 50, 44]] do
+      [system, user] = AdapterB.messages(space, "Open", f, [])
+
+      assert Enum.any?(String.split(system.content, "\n"), fn json ->
+               match?(
+                 {:ok, %{"type" => "open_app", "done" => true, "say" => _}},
+                 SalixVoice.LiveControl.Protocol.action(json)
+               )
+             end)
+
+      assert Enum.any?(String.split(system.content, "\n"), fn json ->
+               match?(
+                 {:ok, %{"type" => "scroll", "dx" => 0, "dy" => 400}},
+                 SalixVoice.LiveControl.Protocol.action(json)
+               )
+             end)
+
+      refute system.content =~ "private-"
+      [%{"text" => text}, %{"type" => "image_url"}] = Jason.decode!(user.content)
+      data = text |> String.split("\n") |> List.last() |> Jason.decode!()
+      assert data["coordinates"] == Atom.to_string(space)
+      assert data["active_app"] == "private-active"
+      assert data["running_apps"] == ["private-app"]
+      [control] = data["ui_controls"]
+      [x, y, w, h] = point
+
+      assert control == %{
+               "x" => x,
+               "y" => y,
+               "w" => w,
+               "h" => h,
+               "label" => "private-label",
+               "role" => "button",
+               "focused" => false,
+               "enabled" => true
+             }
+    end
+
+    many = Map.put(f, "ax_controls", List.duplicate(node, 50))
+    [_, user] = AdapterB.messages(:pixel, "Open", many, [])
+    [%{"text" => text}, _] = Jason.decode!(user.content)
+    controls = Jason.decode!(List.last(String.split(text, "\n")))["ui_controls"]
+    assert length(controls) > 1
+    assert byte_size(Jason.encode!(controls)) <= 2500
+  end
+
+  test "Terra limits output and scopes its prompt cache key to the live session" do
+    route = %{
+      "max_tokens" => 128_000,
+      "store" => true,
+      "prompt_caching" => true,
+      "prompt_cache_key" => "route-default"
+    }
+
+    assert AdapterB.config(route, :normalized_1000)["max_tokens"] == 1024
+
+    assert %{
+             "prompt_cache_key" => "live_control:session-a",
+             "max_tokens" => 1024,
+             "reasoning_effort" => "low",
+             "store" => false,
+             "prompt_caching" => false
+           } = AdapterB.config(route, :normalized_1000, "session-a")
+
+    for session_id <- [nil, "", "   "] do
+      refute Map.has_key?(
+               AdapterB.config(route, :normalized_1000, session_id),
+               "prompt_cache_key"
+             )
+    end
+
+    pixel = AdapterB.config(route, :pixel, "session-a")
+    refute Map.has_key?(pixel, "prompt_cache_key")
+    assert pixel["max_tokens"] == 384
+  end
+
   test "each pixel request supplies its own image dimensions without cache writes" do
     config = AdapterB.config(%{"prompt_caching" => true}, :pixel)
     assert config["prompt_caching"] == false
     assert config["store"] == false
+    assert config["max_tokens"] == 384
 
     for {w, h} <- [{1280, 720}, {540, 450}] do
       frame = %{"image_width" => w, "image_height" => h, "jpeg_base64" => "ZnJhbWU="}
@@ -198,8 +553,12 @@ defmodule SalixWeb.LiveControl.SocketTest do
     gateway = resolve.("cloudflare-ai-gateway", "anthropic")
     assert {:ok, :pixel, meta} = AdapterB.select(scope, gateway, call)
 
-    assert {:ok, :pixel, %{provider: "anthropic"}} =
-             AdapterB.select(scope, resolve.("anthropic", "anthropic"), call)
+    anthropic = resolve.("anthropic", "anthropic")
+
+    for override <- [nil, "claude-haiku-5-5"] do
+      assert {:ok, :pixel, %{provider: "anthropic", model: "claude-haiku-5-5", fallback: false}} =
+               AdapterB.select(Map.put(scope, :model_override, override), anthropic, call)
+    end
 
     assert meta == %{
              coord_space: :pixel,
@@ -228,32 +587,92 @@ defmodule SalixWeb.LiveControl.SocketTest do
     assert {:error, :model_unavailable} = AdapterB.select(scope, gateway, denied)
 
     retry = fn
-      _, :pixel -> {:error, :model_response}
-      llm, space -> call.(llm, space)
+      _, :pixel ->
+        SystemsClock.advance(13)
+        {:error, :model_response}
+
+      llm, space ->
+        call.(llm, space)
     end
 
-    assert {:ok, :normalized_1000, %{model: "gpt-6.1-terra", provider: "openai", fallback: true}} =
+    assert {:ok, :normalized_1000,
+            %{model: "gpt-6.1-terra", provider: "openai", fallback: true, model_ms: 21}} =
              AdapterB.select(scope, gateway, retry)
+
+    truncated = fn
+      _, :pixel ->
+        Proc.send(Proc.self(), {:called, :pixel})
+
+        with {:ok, a} <- SalixVoice.LiveControl.Protocol.action(~s({"type":"click","x":12)),
+             do: {:ok, a, %{}},
+             else: (_ -> {:error, :model_response})
+
+      _, :normalized_1000 ->
+        Proc.send(Proc.self(), {:called, :normalized_1000})
+        {:ok, %{"type" => "done", "say" => "OK"}, %{ttft_ms: 2, elapsed_ms: 4}}
+    end
+
+    explicit_haiku = Map.put(scope, :model_override, "claude-haiku-5-5")
+
+    assert {:ok, %{"type" => "done"}, %{coord_space: :normalized_1000, fallback: true}} =
+             AdapterB.select(explicit_haiku, gateway, truncated)
+
+    assert_received {:called, :pixel}
+    assert_received {:called, :normalized_1000}
+    refute_received {:called, _}
   end
 
-  test "Haiku is pixel based. Terra low is sticky after fallback" do
+  test "the first stuck or rejected step switches to Terra unless Terra is already explicit" do
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Example"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Example"}, tenant)
+    platform = AccountPool.platform_tenant()
+
+    {:ok, key} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openai",
+        "api_key" => "sk-test-live-control"
+      })
+
+    on_exit(fn -> AccountPool.delete(platform, key["id"], key["version"]) end)
+
+    resolve = fn choice, ^tenant ->
+      assert %{
+               "kind" => "platform",
+               "tier" => "router",
+               "model" => "gpt-6.1-terra",
+               "reasoning_effort" => "low"
+             } = choice
+
+      {:ok, %{"provider" => "openai"}}
+    end
+
+    call = fn _, space -> {:ok, space, %{elapsed_ms: 8}} end
+
+    scope = %{tenant_id: tenant, group_id: group}
+    explicit_terra = Map.put(scope, :model_override, "gpt-6.1-terra")
+
+    for state <- [%{}, %{fallback: true, stuck: 1, rejected: 1}] do
+      assert {:ok, :normalized_1000, %{model: "gpt-6.1-terra", fallback: false, model_ms: 8}} =
+               AdapterB.select(Map.merge(explicit_terra, state), resolve, call)
+    end
+
+    for state <- [%{stuck: 1}, %{rejected: 1}, %{fallback: true}],
+        route <- [Map.put(scope, :model_override, "claude-haiku-5-5"), scope] do
+      assert {:ok, :normalized_1000,
+              %{model: "gpt-6.1-terra", coord_space: :normalized_1000, fallback: true}} =
+               AdapterB.select(Map.merge(route, state), resolve, call)
+    end
+  end
+
+  test "Haiku uses pixel coordinates by default and disables thinking" do
     assert AdapterB.model_id(%{}) == "claude-haiku-5-5"
     assert AdapterB.coord_space(%{}) == :pixel
-    assert AdapterB.reasoning(:pixel) == %{"thinking" => %{"type" => "disabled"}}
-    assert AdapterB.coord_space(%{stuck: 1, rejected: 1}) == :pixel
 
-    for config <- [
-          %{model_override: "gpt-6.1-terra"},
-          %{rejected: 2},
-          %{rejected: 3},
-          %{stuck: 3},
-          %{stuck: 2},
-          %{fallback: true}
-        ] do
-      assert AdapterB.model_id(config) == "gpt-6.1-terra"
-      assert AdapterB.coord_space(config) == :normalized_1000
-      assert AdapterB.reasoning(AdapterB.coord_space(config)) == %{"reasoning_effort" => "low"}
-    end
+    assert AdapterB.reasoning(:pixel) == %{
+             "thinking" => %{"type" => "disabled"},
+             "max_tokens" => 384
+           }
   end
 
   test "denied requests never dispatch and successful requests settle only usage" do
@@ -294,5 +713,477 @@ defmodule SalixWeb.LiveControl.SocketTest do
     assert {:ok, _, _} = AdapterB.metered(Map.put(ctx, :test, Proc.self()), llm, call)
     assert_received :provider
     settle_receive({:metered, %{protocol: "responses", usage: ^usage}})
+  end
+
+  test "active_app is included whenever active_window.app_name is non-empty without device_context" do
+    base = %{"image_width" => 1280, "image_height" => 720, "jpeg_base64" => "ZnJhbWU="}
+
+    decode_data = fn frame ->
+      [_, %{content: content}] = AdapterB.messages(:pixel, "Open", frame, [])
+      [%{"text" => text}, _] = Jason.decode!(content)
+      text |> String.split("\n") |> List.last() |> Jason.decode!()
+    end
+
+    with_app = Map.put(base, "active_window", %{"app_name" => "Safari"})
+    assert decode_data.(with_app)["active_app"] == "Safari"
+
+    long_app = Map.put(base, "active_window", %{"app_name" => String.duplicate("a", 60)})
+    assert decode_data.(long_app)["active_app"] == String.duplicate("a", 48)
+
+    for blank <- ["", "   ", nil] do
+      blank_app = Map.put(base, "active_window", %{"app_name" => blank})
+      refute Map.has_key?(decode_data.(blank_app), "active_app")
+    end
+  end
+
+  test "missing AX stays on Haiku on first step and still escalates to Terra on stuck, rejected, fallback, or override" do
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Example"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Example"}, tenant)
+    platform = AccountPool.platform_tenant()
+
+    {:ok, key} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openai",
+        "api_key" => "sk-test-live-control-no-ax"
+      })
+
+    on_exit(fn -> AccountPool.delete(platform, key["id"], key["version"]) end)
+    scope = %{tenant_id: tenant, group_id: group}
+
+    resolve = fn
+      %{"model" => "claude-haiku-5-5"}, ^tenant ->
+        {:ok, %{"provider" => "anthropic", "protocol" => "anthropic"}}
+
+      %{"model" => "gpt-6.1-terra"}, ^tenant ->
+        {:ok, %{"provider" => "openai", "protocol" => "responses"}}
+    end
+
+    call = fn _, space -> {:ok, space, %{elapsed_ms: 8}} end
+
+    assert AdapterB.model_id(%{}) == "claude-haiku-5-5"
+    assert AdapterB.coord_space(%{}) == :pixel
+    assert AdapterB.model_id(%{has_ax: false}) == "claude-haiku-5-5"
+    assert AdapterB.coord_space(%{has_ax: false}) == :pixel
+
+    # First step without AX stays on Haiku (:pixel) with fallback: false.
+    assert {:ok, :pixel, %{model: "claude-haiku-5-5", fallback: false}} =
+             AdapterB.select(Map.put(scope, :has_ax, false), resolve, call)
+
+    # stuck >= 1, rejected >= 1, and fallback: true still escalate to Terra with fallback: true.
+    for escalation <- [%{stuck: 1}, %{rejected: 1}, %{fallback: true}] do
+      assert {:ok, :normalized_1000, %{model: "gpt-6.1-terra", fallback: true}} =
+               AdapterB.select(Map.merge(scope, escalation), resolve, call)
+    end
+
+    # Explicit Terra override routes to Terra with fallback: false.
+    assert {:ok, :normalized_1000, %{model: "gpt-6.1-terra", fallback: false}} =
+             AdapterB.select(Map.put(scope, :model_override, "gpt-6.1-terra"), resolve, call)
+  end
+
+  test "session + AdapterB stays on Haiku across missing-AX frames and strips open_url secrets in history" do
+    alias SalixVoice.LiveControl.{Session, Supervisor}
+    alias SystemsRuntime.Atomics
+
+    defmodule E2EDevice do
+      @behaviour SalixVoice.LiveControl.DevicePort
+      @impl true
+      def open(s, _), do: {:ok, s}
+      @impl true
+      def close(_), do: :ok
+      @impl true
+      def heartbeat(_), do: :ok
+
+      @impl true
+      def frame_req(s, _opts) do
+        idx = Atomics.add_get(s.counter, 1, 1) - 1
+        {:ok, Enum.at(s.frames, idx, List.last(s.frames))}
+      end
+
+      @impl true
+      def act(_s, payload) do
+        {:ok,
+         %{
+           "action_id" => payload.action_id,
+           "outcome" => "posted",
+           "post_action_ts_ms" => 10
+         }}
+      end
+    end
+
+    defmodule E2EModel do
+      @behaviour SalixVoice.LiveControl.ModelAdapter
+      defdelegate model_id(s), to: AdapterB
+      defdelegate coord_space(s), to: AdapterB
+
+      @impl true
+      def next_action(s, text, f, history) do
+        space = coord_space(s)
+        model = model_id(s)
+        msgs = AdapterB.messages(space, text, f, history)
+        Proc.send(s.test, {:step_model, model, space, history, msgs})
+        idx = Atomics.add_get(s.counter, 2, 1) - 1
+        {:ok, Enum.at(s.actions, idx), %{model: model, coord_space: space, fallback: false}}
+      end
+    end
+
+    button = %{
+      "id" => 1,
+      "role" => "button",
+      "enabled" => true,
+      "focused" => false,
+      "label" => "Go",
+      "rect_pt" => %{"x" => 10, "y" => 10, "width" => 20, "height" => 20}
+    }
+
+    base = %{
+      "capture_ts_ms" => 100,
+      "geom_gen" => 1,
+      "active_window" => %{"window_id" => 7, "app_name" => "Safari"},
+      "crop_origin_pt" => %{"x" => 0, "y" => 0},
+      "crop_size_pt" => %{"width" => 100, "height" => 100},
+      "image_width" => 100,
+      "image_height" => 100,
+      "secure_input" => false
+    }
+
+    frames = [
+      Map.merge(base, %{
+        "frame_seq" => 1,
+        "jpeg_base64" => Base.encode64("f1"),
+        "ax" => %{
+          "v" => 1,
+          "mode" => "full",
+          "base_seq" => nil,
+          "upsert" => [button],
+          "remove" => [],
+          "truncated" => false
+        }
+      }),
+      Map.merge(base, %{"frame_seq" => 2, "jpeg_base64" => Base.encode64("f2")}),
+      Map.merge(base, %{"frame_seq" => 3, "jpeg_base64" => Base.encode64("f3")})
+    ]
+
+    actions = [
+      %{
+        "type" => "open_url",
+        "url" => "https://user:sec@app.example.com:8443/secret/path?token=s3cr3t#frag"
+      },
+      %{"type" => "click", "x" => 20, "y" => 20},
+      %{"type" => "done", "say" => "Done"}
+    ]
+
+    {:ok, pid} =
+      Supervisor.start(%{
+        test: Proc.self(),
+        owner: Proc.self(),
+        crop: "active_window",
+        device: E2EDevice,
+        model: E2EModel,
+        frames: frames,
+        actions: actions,
+        counter: Atomics.new(2, [])
+      })
+
+    settle_receive(
+      {:event, ^pid, %{type: "session.started", model: "claude-haiku-5-5", coord_space: :pixel}}
+    )
+
+    settle_receive({:event, ^pid, %{state: "idle"}})
+    Session.command(pid, "cmd-e2e", "Open")
+
+    # Step 1: has AX -> Haiku (:pixel).
+    settle_receive({:step_model, "claude-haiku-5-5", :pixel, [], _})
+    # Step 2: 1st nil AX retains baseline -> stays Haiku (:pixel); history has origin only.
+    settle_receive({:step_model, "claude-haiku-5-5", :pixel, h2, [_, %{content: c2}]})
+    assert h2 == [%{action: "open_url", outcome: "posted", url: "https://app.example.com:8443"}]
+    refute c2 =~ ~r/user:sec|secret\/path|s3cr3t|frag/
+
+    # Step 3: 2nd consecutive nil AX clears baseline -> stays on Haiku (:pixel).
+    settle_receive({:step_model, "claude-haiku-5-5", :pixel, h3, [_, %{content: c3}]})
+    assert [%{action: "open_url", url: "https://app.example.com:8443"}, %{action: "click"}] = h3
+    refute c3 =~ ~r/user:sec|secret\/path|s3cr3t|frag/
+
+    settle_receive({:event, ^pid, %{type: "done"}})
+    Session.stop(pid)
+    settle_receive({:event, ^pid, %{state: "stopped"}})
+  end
+
+  test "session + AdapterB stays on Haiku after pixel-changing scroll with unchanged AX and escalates when pixels stay identical" do
+    alias SalixVoice.LiveControl.{Session, Supervisor}
+    alias SystemsRuntime.Atomics
+
+    defmodule ScrollE2EDevice do
+      @behaviour SalixVoice.LiveControl.DevicePort
+      @impl true
+      def open(s, _), do: {:ok, s}
+      @impl true
+      def close(_), do: :ok
+      @impl true
+      def heartbeat(_), do: :ok
+
+      @impl true
+      def frame_req(s, _opts) do
+        idx = Atomics.add_get(s.counter, 1, 1) - 1
+        {:ok, Enum.at(s.frames, idx, List.last(s.frames))}
+      end
+
+      @impl true
+      def act(_s, payload) do
+        {:ok,
+         %{
+           "action_id" => payload.action_id,
+           "outcome" => "posted",
+           "post_action_ts_ms" => 10
+         }}
+      end
+    end
+
+    defmodule ScrollE2EModel do
+      @behaviour SalixVoice.LiveControl.ModelAdapter
+      defdelegate model_id(s), to: AdapterB
+      defdelegate coord_space(s), to: AdapterB
+
+      @impl true
+      def next_action(s, _text, _f, _history) do
+        space = coord_space(s)
+        model = model_id(s)
+        Proc.send(s.test, {:scroll_model, model, space, s.stuck})
+        idx = Atomics.add_get(s.counter, 2, 1) - 1
+
+        {:ok, Enum.at(s.actions, idx),
+         %{model: model, coord_space: space, fallback: s.stuck >= 1}}
+      end
+    end
+
+    button = %{
+      "id" => 1,
+      "role" => "button",
+      "enabled" => true,
+      "focused" => false,
+      "label" => "Go",
+      "rect_pt" => %{"x" => 10, "y" => 10, "width" => 20, "height" => 20}
+    }
+
+    base = %{
+      "capture_ts_ms" => 100,
+      "geom_gen" => 1,
+      "active_window" => %{"window_id" => 7, "app_name" => "Safari"},
+      "crop_origin_pt" => %{"x" => 0, "y" => 0},
+      "crop_size_pt" => %{"width" => 100, "height" => 100},
+      "image_width" => 100,
+      "image_height" => 100,
+      "secure_input" => false
+    }
+
+    unchanged = fn seq ->
+      %{
+        "v" => 1,
+        "mode" => "unchanged",
+        "base_seq" => seq - 1,
+        "upsert" => [],
+        "remove" => [],
+        "truncated" => false
+      }
+    end
+
+    frames = [
+      Map.merge(base, %{
+        "frame_seq" => 1,
+        "jpeg_base64" => Base.encode64("scroll-1"),
+        "ax" => %{
+          "v" => 1,
+          "mode" => "full",
+          "base_seq" => nil,
+          "upsert" => [button],
+          "remove" => [],
+          "truncated" => false
+        }
+      }),
+      Map.merge(base, %{
+        "frame_seq" => 2,
+        "jpeg_base64" => Base.encode64("scroll-2"),
+        "ax" => unchanged.(2)
+      }),
+      Map.merge(base, %{
+        "frame_seq" => 3,
+        "jpeg_base64" => Base.encode64("scroll-2"),
+        "ax" => unchanged.(3)
+      })
+    ]
+
+    scroll = %{"type" => "scroll", "x" => 50, "y" => 50, "dx" => 0, "dy" => 400}
+
+    {:ok, pid} =
+      Supervisor.start(%{
+        test: Proc.self(),
+        owner: Proc.self(),
+        crop: "active_window",
+        device: ScrollE2EDevice,
+        model: ScrollE2EModel,
+        frames: frames,
+        actions: [scroll, scroll, %{"type" => "done", "say" => "Done"}],
+        counter: Atomics.new(2, [])
+      })
+
+    settle_receive({:event, ^pid, %{type: "session.started"}})
+    settle_receive({:event, ^pid, %{state: "idle"}})
+    Session.command(pid, "cmd-scroll", "Scroll down")
+    settle_receive({:scroll_model, "claude-haiku-5-5", :pixel, 0})
+    settle_receive({:scroll_model, "claude-haiku-5-5", :pixel, 0})
+    settle_receive({:scroll_model, "gpt-6.1-terra", :normalized_1000, 1})
+    settle_receive({:event, ^pid, %{type: "done"}})
+    Session.stop(pid)
+    settle_receive({:event, ^pid, %{state: "stopped"}})
+  end
+
+  test "session + AdapterB stays on Haiku with stuck == 0 after pixel-changing type/key with unchanged AX" do
+    alias SalixVoice.LiveControl.{Session, Supervisor}
+    alias SystemsRuntime.Atomics
+
+    defmodule TypeKeyE2EDevice do
+      @behaviour SalixVoice.LiveControl.DevicePort
+      @impl true
+      def open(s, _), do: {:ok, s}
+      @impl true
+      def close(_), do: :ok
+      @impl true
+      def heartbeat(_), do: :ok
+
+      @impl true
+      def frame_req(s, _opts) do
+        idx = Atomics.add_get(s.counter, 1, 1) - 1
+        {:ok, Enum.at(s.frames, idx, List.last(s.frames))}
+      end
+
+      @impl true
+      def act(_s, payload) do
+        {:ok,
+         %{
+           "action_id" => payload.action_id,
+           "outcome" => "posted",
+           "post_action_ts_ms" => 10
+         }}
+      end
+    end
+
+    defmodule TypeKeyE2EModel do
+      @behaviour SalixVoice.LiveControl.ModelAdapter
+      defdelegate model_id(s), to: AdapterB
+      defdelegate coord_space(s), to: AdapterB
+
+      @impl true
+      def next_action(s, _text, _f, history) do
+        space = coord_space(s)
+        model = model_id(s)
+        Proc.send(s.test, {:type_key_step, model, space, s.stuck, List.last(history)})
+        idx = Atomics.add_get(s.counter, 2, 1) - 1
+
+        {:ok, Enum.at(s.actions, idx),
+         %{model: model, coord_space: space, fallback: s.stuck >= 1}}
+      end
+    end
+
+    button = %{
+      "id" => 1,
+      "role" => "button",
+      "enabled" => true,
+      "focused" => false,
+      "label" => "Go",
+      "rect_pt" => %{"x" => 10, "y" => 10, "width" => 20, "height" => 20}
+    }
+
+    base = %{
+      "capture_ts_ms" => 100,
+      "geom_gen" => 1,
+      "active_window" => %{"window_id" => 7, "app_name" => "Safari"},
+      "crop_origin_pt" => %{"x" => 0, "y" => 0},
+      "crop_size_pt" => %{"width" => 100, "height" => 100},
+      "image_width" => 100,
+      "image_height" => 100,
+      "secure_input" => false
+    }
+
+    unchanged = fn seq ->
+      %{
+        "v" => 1,
+        "mode" => "unchanged",
+        "base_seq" => seq - 1,
+        "upsert" => [],
+        "remove" => [],
+        "truncated" => false
+      }
+    end
+
+    frames = [
+      Map.merge(base, %{
+        "frame_seq" => 1,
+        "jpeg_base64" => Base.encode64("tk-1"),
+        "ax" => %{
+          "v" => 1,
+          "mode" => "full",
+          "base_seq" => nil,
+          "upsert" => [button],
+          "remove" => [],
+          "truncated" => false
+        }
+      }),
+      Map.merge(base, %{
+        "frame_seq" => 2,
+        "jpeg_base64" => Base.encode64("tk-2"),
+        "ax" => unchanged.(2)
+      }),
+      Map.merge(base, %{
+        "frame_seq" => 3,
+        "jpeg_base64" => Base.encode64("tk-3"),
+        "ax" => unchanged.(3)
+      }),
+      Map.merge(base, %{
+        "frame_seq" => 4,
+        "jpeg_base64" => Base.encode64("tk-3"),
+        "ax" => unchanged.(4)
+      })
+    ]
+
+    actions = [
+      %{"type" => "type", "text" => "hello", "submit" => false},
+      %{"type" => "key", "key" => "cmd+k"},
+      %{"type" => "key", "key" => "return"},
+      %{"type" => "done", "say" => "Done"}
+    ]
+
+    {:ok, pid} =
+      Supervisor.start(%{
+        test: Proc.self(),
+        owner: Proc.self(),
+        crop: "active_window",
+        device: TypeKeyE2EDevice,
+        model: TypeKeyE2EModel,
+        frames: frames,
+        actions: actions,
+        counter: Atomics.new(2, [])
+      })
+
+    settle_receive({:event, ^pid, %{type: "session.started"}})
+    settle_receive({:event, ^pid, %{state: "idle"}})
+    Session.command(pid, "cmd-type-key", "Type and press enter")
+    settle_receive({:type_key_step, "claude-haiku-5-5", :pixel, 0, nil})
+
+    settle_receive(
+      {:type_key_step, "claude-haiku-5-5", :pixel, 0, %{action: "type", ax_change: "unchanged"}}
+    )
+
+    settle_receive(
+      {:type_key_step, "claude-haiku-5-5", :pixel, 0, %{action: "key", ax_change: "unchanged"}}
+    )
+
+    settle_receive(
+      {:type_key_step, "gpt-6.1-terra", :normalized_1000, 1,
+       %{action: "key", ax_change: "unchanged"}}
+    )
+
+    settle_receive({:event, ^pid, %{type: "done"}})
+    Session.stop(pid)
+    settle_receive({:event, ^pid, %{state: "stopped"}})
   end
 end

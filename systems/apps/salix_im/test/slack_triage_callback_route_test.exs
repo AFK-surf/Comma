@@ -215,6 +215,9 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
       restore_env(:salix_im, :slack_message_mirror_outbox, previous.outbox)
       restore_env(:salix_im, :slack_api_base_url, previous.slack_api)
       restore_env(:salix_im, :triage_route_test_pid, previous.test_pid)
+      Repo.query!("DELETE FROM slack_group_triage_batches WHERE tenant_id = $1", [tenant_id])
+      Repo.query!("DELETE FROM slack_group_triage_chats WHERE tenant_id = $1", [tenant_id])
+      Repo.query!("DELETE FROM slack_group_triage_sources WHERE tenant_id = $1", [tenant_id])
     end)
 
     {:ok, connect: connect}

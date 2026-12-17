@@ -1,6 +1,6 @@
 defmodule Comma.ProactiveV2 do
   @moduledoc """
-  Default-off, strictly shadow-only state and tiered note store for personal
+  Always-on, strictly shadow-only state and tiered note store for personal
   Proactive V2 (`comma_proactive_v2_states`, `comma_proactive_v2_notes`).
 
   Notes are disposable caches anchored to immutable server-copied source
@@ -44,6 +44,10 @@ defmodule Comma.ProactiveV2 do
 
   @builtin_sources ["station_task"]
   @allowed_kinds ~w(preference decision open_question commitment observation reminder)
+  @allowed_occurrences ~w(once recurring)
+  @max_anchor_updates 3
+  @max_anchor_update_bytes 200
+  @anchor_max_pg_bytes 4_000
   @pref_cap 12
   @hot_cap 16
   @pref_ttl_days 90
@@ -52,8 +56,8 @@ defmodule Comma.ProactiveV2 do
   @archived_cap 500
   @closed_retention_days 30
   @invalidated_retention_days 90
-  @default_dream_interval_hours 24
-  @default_dream_min_dirty 1
+  @dream_interval_hours 24
+  @dream_min_dirty 1
   @daily_call_cap 30
   @daily_decision_cap 15
   @call_lease_seconds 180
@@ -92,61 +96,6 @@ defmodule Comma.ProactiveV2 do
     谢谢 觉得 感觉 希望 目前 最近 稍微
   ))
 
-  # --- Server-only configuration (never exposed to clients)
-
-  def mode do
-    case SystemsRuntime.get_env(:comma_core, :proactive_v2_mode, "off") do
-      :shadow -> :shadow
-      "shadow" -> :shadow
-      _ -> :off
-    end
-  end
-
-  def allowlisted_user_ids do
-    SystemsRuntime.get_env(:comma_core, :proactive_v2_user_ids, [])
-    |> List.wrap()
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
-  end
-
-  def shadow_enabled_for?(user_id) when is_binary(user_id) and user_id != "" do
-    mode() == :shadow and user_id in allowlisted_user_ids()
-  end
-
-  def shadow_enabled_for?(_), do: false
-
-  def notes_enabled? do
-    SystemsRuntime.get_env(:comma_core, :proactive_v2_notes_enabled, false) == true
-  end
-
-  def dream_enabled? do
-    notes_enabled?() and
-      SystemsRuntime.get_env(:comma_core, :proactive_v2_dream_enabled, true) != false
-  end
-
-  def dream_config do
-    interval =
-      case SystemsRuntime.get_env(
-             :comma_core,
-             :proactive_v2_dream_interval_hours,
-             @default_dream_interval_hours
-           ) do
-        n when is_integer(n) and n >= 1 and n <= 168 -> n
-        _ -> @default_dream_interval_hours
-      end
-
-    min_dirty =
-      case SystemsRuntime.get_env(
-             :comma_core,
-             :proactive_v2_dream_min_dirty,
-             @default_dream_min_dirty
-           ) do
-        n when is_integer(n) and n >= 0 and n <= 100 -> n
-        _ -> @default_dream_min_dirty
-      end
-
-    %{interval_hours: interval, min_dirty: min_dirty}
-  end
-
   def enabled_toolkits(%RecommendationProfile{sources: sources}) do
     for %{"enabled" => true} = s <- sources || [],
         tk = s["toolkit"] || s["appId"],
@@ -164,22 +113,25 @@ defmodule Comma.ProactiveV2 do
   def initial_lookback_hours, do: @initial_lookback_hours
   def dream_raw_lookback_hours, do: @dream_raw_lookback_hours
 
-  def dream_due?(state, %DateTime{} = now) do
-    if not dream_enabled?() do
-      false
-    else
-      %{interval_hours: interval_h, min_dirty: min_dirty} = dream_config()
-      dirty = (state && state.dirty_notes_count) || 0
+  def dream_dirty?(state), do: ((state && state.dirty_notes_count) || 0) >= @dream_min_dirty
 
-      if dirty < min_dirty do
-        false
-      else
-        case state && state.last_dream_at do
-          nil -> true
-          %DateTime{} = last -> DateTime.diff(now, last, :second) >= interval_h * 3600
-        end
-      end
+  def dream_due_at_ms(state) do
+    case state && state.last_dream_at do
+      %DateTime{} = last ->
+        Integer.floor_div(DateTime.to_unix(last, :microsecond) + 999, 1_000) +
+          @dream_interval_hours * 3_600_000
+
+      _ ->
+        nil
     end
+  end
+
+  def dream_due?(state, %DateTime{} = now) do
+    dream_dirty?(state) and
+      case state && state.last_dream_at do
+        nil -> true
+        %DateTime{} = last -> DateTime.diff(now, last, :second) >= @dream_interval_hours * 3600
+      end
   end
 
   @doc "Fixed UTC calendar date used for monotonic daily call and decision budgets."
@@ -288,24 +240,6 @@ defmodule Comma.ProactiveV2 do
     end
   end
 
-  def recent_owner_items(profile_id, enabled_source_ids, since, limit)
-      when is_binary(profile_id) and is_list(enabled_source_ids) and is_integer(limit) and
-             limit > 0 do
-    if enabled_source_ids == [] do
-      []
-    else
-      from(i in MemberSourceItem,
-        where:
-          i.profile_id == ^profile_id and i.source_id in ^enabled_source_ids and
-            i.relationship == "authored_by_you" and i.changed_at >= ^since,
-        order_by: [desc: i.changed_at, desc: i.id],
-        limit: ^limit
-      )
-      |> Repo.all()
-      |> Enum.reverse()
-    end
-  end
-
   def shadow_decisions(profile_id, limit \\ 50)
       when is_binary(profile_id) and is_integer(limit) and limit > 0 do
     with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
@@ -321,6 +255,69 @@ defmodule Comma.ProactiveV2 do
       _ -> []
     end
   end
+
+  @doc """
+  Returns `"recurring"` or `"once"` for a `hot` note (defaulting to `"once"`),
+  and `nil` for `pref` notes.
+  """
+  def note_occurrence(%ProactiveV2Note{lane: "hot", anchor: anchor}) do
+    if get_in(anchor || %{}, ["occurrence"]) == "recurring", do: "recurring", else: "once"
+  end
+
+  def note_occurrence(_), do: nil
+
+  @doc false
+  def normalize_event_id(id) when is_binary(id) do
+    if byte_size(id) <= 160 do
+      id
+    else
+      digest = :crypto.hash(:sha256, id) |> Base.encode16(case: :lower) |> binary_part(0, 24)
+      ProactiveText.slice_utf8(id, 134) <> "#" <> digest
+    end
+  end
+
+  def normalize_event_id(_), do: ""
+
+  @doc """
+  Returns up to `limit` newest shadow decisions from the last 7 days on `state`
+  whose non-empty `source_ids` and `toolkits` are all currently allowed and
+  whose `at_ms` is a valid non-future integer timestamp within the window.
+  """
+  def recent_shadow_decisions(
+        state,
+        allowed_sources,
+        allowed_toolkits,
+        now,
+        limit \\ 10
+      )
+
+  def recent_shadow_decisions(
+        %ProactiveV2State{shadow_decisions: list},
+        allowed_sources,
+        allowed_toolkits,
+        %DateTime{} = now,
+        limit
+      )
+      when is_list(list) and is_integer(limit) and limit > 0 do
+    with %MapSet{} = src_set <- to_mapset(allowed_sources),
+         %MapSet{} = tk_set <- to_mapset(allowed_toolkits) do
+      now_ms = DateTime.to_unix(now, :millisecond)
+      cutoff_ms = now_ms - @sent_digest_ttl_days * 86_400 * 1_000
+      {kept, _} = filter_allowed_entries(list, src_set, tk_set)
+
+      kept
+      |> Enum.filter(fn entry ->
+        ms = entry["at_ms"]
+        is_integer(ms) and ms >= cutoff_ms and ms <= now_ms
+      end)
+      |> Enum.reverse()
+      |> Enum.take(limit)
+    else
+      _ -> []
+    end
+  end
+
+  def recent_shadow_decisions(_, _, _, _, _), do: []
 
   def notes_summary(profile_id) when is_binary(profile_id) do
     rows =
@@ -557,31 +554,12 @@ defmodule Comma.ProactiveV2 do
       today = Map.get(payload, :local_date) || DateTime.to_date(now)
       b_date = budget_date(now)
 
-      note_stats =
-        if Map.get(payload, :apply_notes, true) == true do
-          apply_note_ops(
-            profile,
-            Map.get(payload, :note_ops, []),
-            Map.get(payload, :events_by_alias, %{}),
-            allowed_sources,
-            allowed_toolkits,
-            now,
-            today,
-            kind == :dream
-          )
-        else
-          empty_note_stats()
-        end
-
       existing_digests = if state, do: state.sent_digests || [], else: []
       existing_decisions = if state, do: state.shadow_decisions || [], else: []
+      raw_decisions = payload |> Map.get(:shadow_decisions, []) |> List.wrap()
 
       {allowed_decisions, dropped_revoked_decisions} =
-        filter_allowed_entries(
-          Map.get(payload, :shadow_decisions, []),
-          allowed_sources,
-          allowed_toolkits
-        )
+        filter_allowed_entries(raw_decisions, allowed_sources, allowed_toolkits)
 
       {allowed_digests, _} =
         filter_allowed_entries(
@@ -600,10 +578,68 @@ defmodule Comma.ProactiveV2 do
       accepted_digest_keys = MapSet.new(accepted_decisions, & &1["digest"])
 
       accepted_digests =
-        if Map.get(payload, :shadow_decisions, []) == [] do
+        if raw_decisions == [] do
           allowed_digests
         else
           Enum.filter(allowed_digests, &MapSet.member?(accepted_digest_keys, &1["digest"]))
+        end
+
+      # Decide accepted decisions before mutating notes so `once` retirement runs
+      # strictly on accepted target `note_ids` and blocks same-turn bypass/merge
+      # or accidental `close` when all referencing notifications were rejected.
+      accepted_target_ids = collect_decision_note_ids(accepted_decisions)
+
+      proposed_target_ids =
+        payload
+        |> Map.get(:proposed_target_note_ids, [])
+        |> List.wrap()
+        |> Enum.map(&to_string_opt/1)
+        |> Enum.reject(&is_nil/1)
+        |> MapSet.new()
+        |> MapSet.union(collect_decision_note_ids(raw_decisions))
+
+      blocked_close_ids = MapSet.difference(proposed_target_ids, accepted_target_ids)
+
+      note_stats =
+        if Map.get(payload, :apply_notes, true) == true do
+          {retired_ids, retired_count} =
+            retire_accepted_once_notes(
+              profile.id,
+              accepted_target_ids,
+              allowed_sources,
+              allowed_toolkits,
+              now
+            )
+
+          protected_once_ids = load_protected_once_ids(profile.id, blocked_close_ids)
+
+          op_ctx = %{
+            profile: profile,
+            events_by_alias: Map.get(payload, :events_by_alias, %{}),
+            allowed_sources: allowed_sources,
+            allowed_toolkits: allowed_toolkits,
+            now: now,
+            today: today,
+            from_dream?: kind == :dream,
+            retired_ids: retired_ids,
+            protected_once_ids: protected_once_ids,
+            redact_text:
+              case Map.get(payload, :redact_text) do
+                fun when is_function(fun, 1) -> fun
+                _ -> &Function.identity/1
+              end,
+            redact_url:
+              case Map.get(payload, :redact_url) do
+                fun when is_function(fun, 1) -> fun
+                _ -> &Function.identity/1
+              end
+          }
+
+          stats = apply_note_ops(Map.get(payload, :note_ops, []), op_ctx)
+
+          %{stats | retired: retired_count}
+        else
+          empty_note_stats()
         end
 
       next_digests =
@@ -629,8 +665,8 @@ defmodule Comma.ProactiveV2 do
         end
 
       dirty_delta =
-        note_stats.added + note_stats.corrected + note_stats.closed + note_stats.invalidated +
-          note_stats.merged + note_stats.overflowed
+        note_stats.added + note_stats.corrected + note_stats.closed + note_stats.retired +
+          note_stats.invalidated + note_stats.merged + note_stats.overflowed
 
       next_dirty =
         case kind do
@@ -715,10 +751,6 @@ defmodule Comma.ProactiveV2 do
 
     if is_integer(expected_src_rev) and profile.source_revision != expected_src_rev do
       Repo.rollback(:source_revoked)
-    end
-
-    if not shadow_enabled_for?(profile.user_id) do
-      Repo.rollback(:shadow_disabled)
     end
 
     profile
@@ -934,6 +966,7 @@ defmodule Comma.ProactiveV2 do
       added: 0,
       corrected: 0,
       closed: 0,
+      retired: 0,
       invalidated: 0,
       merged: 0,
       rejected: 0,
@@ -944,107 +977,114 @@ defmodule Comma.ProactiveV2 do
     }
   end
 
-  defp apply_note_ops(
-         profile,
-         ops,
-         events_by_alias,
-         allowed_sources,
-         allowed_toolkits,
-         now,
-         today,
-         from_dream?
-       ) do
-    raw_ops = List.wrap(ops)
-    truncated = max(length(raw_ops) - @max_note_ops, 0)
-
-    stats =
-      raw_ops
-      |> Enum.take(@max_note_ops)
-      |> Enum.reduce(%{empty_note_stats() | truncated: truncated}, fn op, acc ->
-        apply_one_op(
-          profile,
-          op,
-          events_by_alias,
-          allowed_sources,
-          allowed_toolkits,
-          now,
-          from_dream?,
-          acc
-        )
-      end)
-
-    {expired, overflowed} = enforce_ttl_and_caps(profile.id, now, today)
-    %{stats | expired: expired, overflowed: overflowed}
-  end
-
-  defp apply_one_op(
-         profile,
-         %{} = op,
-         events_by_alias,
-         allowed_sources,
-         allowed_toolkits,
-         now,
-         from_dream?,
-         stats
-       ) do
-    case to_string_opt(op["op"] || op[:op]) do
-      "add" ->
-        op_add(
-          profile,
-          op,
-          events_by_alias,
-          allowed_sources,
-          allowed_toolkits,
-          now,
-          from_dream?,
-          stats
-        )
-
-      "correct" ->
-        op_correct(
-          profile,
-          op,
-          events_by_alias,
-          allowed_sources,
-          allowed_toolkits,
-          now,
-          from_dream?,
-          stats
-        )
-
-      "close" ->
-        op_close(profile, op, now, stats)
-
-      "merge" ->
-        op_merge(
-          profile,
-          op,
-          events_by_alias,
-          allowed_sources,
-          allowed_toolkits,
-          now,
-          from_dream?,
-          stats
-        )
+  defp collect_decision_note_ids(decisions) do
+    decisions
+    |> List.wrap()
+    |> Enum.flat_map(fn
+      %{"cite_note_ids" => ids} when is_list(ids) ->
+        ids |> Enum.map(&to_string_opt/1) |> Enum.reject(&is_nil/1)
 
       _ ->
-        Map.update!(stats, :rejected, &(&1 + 1))
+        []
+    end)
+    |> MapSet.new()
+  end
+
+  defp retire_accepted_once_notes(
+         profile_id,
+         accepted_target_ids,
+         allowed_sources,
+         allowed_toolkits,
+         now
+       ) do
+    ids = MapSet.to_list(accepted_target_ids)
+
+    if ids == [] do
+      {MapSet.new(), 0}
+    else
+      retired_ids =
+        from(n in ProactiveV2Note,
+          where:
+            n.profile_id == ^profile_id and n.id in ^ids and n.lane == "hot" and
+              n.status in ["open", "archived"]
+        )
+        |> Repo.all()
+        |> Enum.filter(fn n ->
+          note_occurrence(n) == "once" and n.source_ids != [] and n.toolkits != [] and
+            all_allowed?(n.source_ids, allowed_sources) and
+            all_allowed?(n.toolkits, allowed_toolkits)
+        end)
+        |> Enum.map(& &1.id)
+
+      if retired_ids != [] do
+        from(n in ProactiveV2Note, where: n.profile_id == ^profile_id and n.id in ^retired_ids)
+        |> Repo.update_all(
+          set: [status: "closed", invalid_at: nil, invalid_reason: nil, updated_at: now]
+        )
+      end
+
+      {MapSet.new(retired_ids), length(retired_ids)}
     end
   end
 
-  defp apply_one_op(_profile, _op, _events, _as, _at, _now, _from_dream?, stats),
-    do: Map.update!(stats, :rejected, &(&1 + 1))
+  defp load_protected_once_ids(profile_id, blocked_close_ids) do
+    ids = MapSet.to_list(blocked_close_ids)
 
-  defp op_add(
-         profile,
-         op,
-         events_by_alias,
-         allowed_sources,
-         allowed_toolkits,
-         now,
-         from_dream?,
-         stats
-       ) do
+    if ids == [] do
+      MapSet.new()
+    else
+      from(n in ProactiveV2Note,
+        where:
+          n.profile_id == ^profile_id and n.id in ^ids and n.lane == "hot" and
+            n.status in ["open", "archived"]
+      )
+      |> Repo.all()
+      |> Enum.filter(&(note_occurrence(&1) == "once"))
+      |> Enum.map(& &1.id)
+      |> MapSet.new()
+    end
+  end
+
+  defp apply_note_ops(ops, ctx) do
+    raw_ops = List.wrap(ops)
+    truncated = max(length(raw_ops) - @max_note_ops, 0)
+
+    {stats, _seen_by_note} =
+      raw_ops
+      |> Enum.take(@max_note_ops)
+      |> Enum.reduce({%{empty_note_stats() | truncated: truncated}, %{}}, fn op, acc ->
+        apply_one_op(op, ctx, acc)
+      end)
+
+    {expired, overflowed} = enforce_ttl_and_caps(ctx.profile.id, ctx.now, ctx.today)
+    %{stats | expired: expired, overflowed: overflowed}
+  end
+
+  defp apply_one_op(%{} = op, ctx, acc) do
+    case to_string_opt(op["op"] || op[:op]) do
+      "add" -> op_add(op, ctx, acc)
+      "correct" -> op_correct(op, ctx, acc)
+      "close" -> op_close(op, ctx, acc)
+      "merge" -> op_merge(op, ctx, acc)
+      _ -> reject_op(acc)
+    end
+  end
+
+  defp apply_one_op(_op, _ctx, acc), do: reject_op(acc)
+
+  defp reject_op({stats, seen}), do: {Map.update!(stats, :rejected, &(&1 + 1)), seen}
+  defp drop_revoked_op({stats, seen}), do: {Map.update!(stats, :dropped_revoked, &(&1 + 1)), seen}
+
+  defp op_add(op, ctx, {stats, seen} = acc) do
+    %{
+      profile: profile,
+      events_by_alias: events_by_alias,
+      allowed_sources: allowed_sources,
+      allowed_toolkits: allowed_toolkits,
+      now: now,
+      from_dream?: from_dream?
+    } = ctx
+
     text = sanitize_text(op["text"] || op[:text], 1_024)
 
     cites =
@@ -1058,10 +1098,10 @@ defmodule Comma.ProactiveV2 do
 
     cond do
       is_nil(text) or cites == [] ->
-        Map.update!(stats, :rejected, &(&1 + 1))
+        reject_op(acc)
 
       not all_allowed?(sources, allowed_sources) or not all_allowed?(toolkits, allowed_toolkits) ->
-        Map.update!(stats, :dropped_revoked, &(&1 + 1))
+        drop_revoked_op(acc)
 
       true ->
         trust = combined_trust(Enum.map(cites, & &1.trust))
@@ -1079,10 +1119,11 @@ defmodule Comma.ProactiveV2 do
 
         case lane_result do
           :reject ->
-            Map.update!(stats, :rejected, &(&1 + 1))
+            reject_op(acc)
 
           {:ok, lane} ->
-            anchor = build_anchor(cites, lane)
+            occurrence = op["occurrence"] || op[:occurrence]
+            anchor = build_anchor(cites, lane, occurrence, ctx.redact_text, ctx.redact_url)
             kind = normalize_kind(op["kind"] || op[:kind], lane)
             check_at = parse_date(op["check_at"] || op[:check_at])
             when_to_act = sanitize_text(op["when_to_act"] || op[:when_to_act], 256)
@@ -1096,7 +1137,9 @@ defmodule Comma.ProactiveV2 do
                  do: 1,
                  else: 0
 
-            %ProactiveV2Note{id: new_note_id()}
+            note_id = new_note_id()
+
+            %ProactiveV2Note{id: note_id}
             |> Ecto.Changeset.change(%{
               profile_id: profile.id,
               workspace_id: profile.workspace_id,
@@ -1108,7 +1151,12 @@ defmodule Comma.ProactiveV2 do
               speaker_tag: speaker_tag,
               trust: trust,
               visibility: visibility,
-              cite_ids: cites |> Enum.map(& &1.id) |> Enum.uniq() |> Enum.take(@max_cite_ids),
+              cite_ids:
+                cites
+                |> Enum.map(& &1.id)
+                |> Enum.filter(&(is_binary(&1) and &1 != ""))
+                |> Enum.uniq_by(&normalize_event_id/1)
+                |> Enum.take(@max_cite_ids),
               source_ids: sources |> Enum.uniq() |> Enum.sort(),
               toolkits: toolkits |> Enum.uniq() |> Enum.sort(),
               anchor: anchor,
@@ -1123,23 +1171,26 @@ defmodule Comma.ProactiveV2 do
             })
             |> Repo.insert!()
 
-            stats
-            |> Map.update!(:added, &(&1 + 1))
-            |> Map.update!(:invalidated, &(&1 + invalidated_inc))
+            next_stats =
+              stats
+              |> Map.update!(:added, &(&1 + 1))
+              |> Map.update!(:invalidated, &(&1 + invalidated_inc))
+
+            {next_stats, Map.put(seen, note_id, event_id_set(cites))}
         end
     end
   end
 
-  defp op_correct(
-         profile,
-         op,
-         events_by_alias,
-         allowed_sources,
-         allowed_toolkits,
-         now,
-         from_dream?,
-         stats
-       ) do
+  defp op_correct(op, ctx, {stats, seen} = acc) do
+    %{
+      profile: profile,
+      events_by_alias: events_by_alias,
+      allowed_sources: allowed_sources,
+      allowed_toolkits: allowed_toolkits,
+      now: now,
+      from_dream?: from_dream?
+    } = ctx
+
     id = to_string_opt(op["id"] || op[:id] || op["note_id"] || op[:note_id])
     new_text = sanitize_text(op["text"] || op[:text], 1_024)
     extra_cites = resolve_events(op["cite_ids"] || op[:cite_ids] || [], events_by_alias)
@@ -1156,7 +1207,7 @@ defmodule Comma.ProactiveV2 do
 
       if not all_allowed?(merged_sources, allowed_sources) or
            not all_allowed?(merged_toolkits, allowed_toolkits) do
-        Map.update!(stats, :dropped_revoked, &(&1 + 1))
+        drop_revoked_op(acc)
       else
         trust = combined_trust([note.trust | Enum.map(extra_cites, & &1.trust)])
 
@@ -1170,10 +1221,14 @@ defmodule Comma.ProactiveV2 do
           combine_speaker_tags([note.speaker_tag | Enum.map(extra_cites, &event_speaker_tag/1)])
 
         requested_lane = to_string_opt(op["lane"] || op[:lane]) || note.lane
+        known = known_evidence_ids([note], seen)
+
+        has_new_pref_ev? = has_new_evidence?(known, extra_cites, &pref_eligible_event?/1)
+        has_new_rec_ev? = has_new_evidence?(known, extra_cites, &(&1.trust == "trusted"))
 
         lane =
           if requested_lane == "pref" and speaker_tag == "BY_OWNER" and trust == "trusted" and
-               visibility == "private",
+               visibility == "private" and (note.lane == "pref" or has_new_pref_ev?),
              do: "pref",
              else: "hot"
 
@@ -1187,10 +1242,35 @@ defmodule Comma.ProactiveV2 do
             do: sanitize_text(op["when_to_act"] || op[:when_to_act], 256),
             else: note.when_to_act
 
+        next_occurrence =
+          if lane == "hot" do
+            current_occ = note_occurrence(note)
+
+            if Map.has_key?(op, "occurrence") or Map.has_key?(op, :occurrence) do
+              requested_occ = normalize_occurrence(op["occurrence"] || op[:occurrence])
+
+              if requested_occ == "recurring" and current_occ != "recurring" and
+                   not has_new_rec_ev?,
+                 do: current_occ || "once",
+                 else: requested_occ
+            else
+              current_occ
+            end
+          else
+            nil
+          end
+
+        anchor =
+          note.anchor
+          |> Kernel.||(%{})
+          |> put_anchor_occurrence(lane, next_occurrence)
+          |> merge_anchor_updates(
+            Enum.map(extra_cites, &event_to_anchor_update(&1, ctx.redact_text)),
+            ctx.redact_text
+          )
+
         cite_ids =
-          (note.cite_ids ++ Enum.map(extra_cites, & &1.id))
-          |> Enum.uniq()
-          |> Enum.take(@max_cite_ids)
+          prioritize_cite_ids(anchor, note.cite_ids ++ Enum.map(extra_cites, & &1.id))
 
         note
         |> Ecto.Changeset.change(%{
@@ -1203,6 +1283,7 @@ defmodule Comma.ProactiveV2 do
           cite_ids: cite_ids,
           source_ids: merged_sources,
           toolkits: merged_toolkits,
+          anchor: anchor,
           check_at: check_at,
           when_to_act: when_to_act,
           from_dream: from_dream? or note.from_dream
@@ -1210,14 +1291,22 @@ defmodule Comma.ProactiveV2 do
         |> Ecto.Changeset.force_change(:updated_at, now)
         |> Repo.update!()
 
-        Map.update!(stats, :corrected, &(&1 + 1))
+        next_seen = Map.put(seen, note.id, MapSet.union(known, event_id_set(extra_cites)))
+        {Map.update!(stats, :corrected, &(&1 + 1)), next_seen}
       end
     else
-      _ -> Map.update!(stats, :rejected, &(&1 + 1))
+      _ -> reject_op(acc)
     end
   end
 
-  defp op_close(profile, op, now, stats) do
+  defp op_close(op, ctx, {stats, seen} = acc) do
+    %{
+      profile: profile,
+      now: now,
+      retired_ids: retired_ids,
+      protected_once_ids: protected_once_ids
+    } = ctx
+
     id = to_string_opt(op["id"] || op[:id] || op["note_id"] || op[:note_id])
     invalidate? = (op["invalidate"] || op[:invalidate]) == true
 
@@ -1227,47 +1316,53 @@ defmodule Comma.ProactiveV2 do
         256
       )
 
-    with id when is_binary(id) <- id,
-         %ProactiveV2Note{} = note <- get_profile_note(profile.id, id),
-         true <- note.status in ["open", "archived"] do
-      if invalidate? do
-        note
-        |> Ecto.Changeset.change(%{
-          status: "invalidated",
-          invalid_at: now,
-          invalid_reason: reason || "invalidated"
-        })
-        |> Ecto.Changeset.force_change(:updated_at, now)
-        |> Repo.update!()
-
-        Map.update!(stats, :invalidated, &(&1 + 1))
-      else
-        note
-        |> Ecto.Changeset.change(%{
-          status: "closed",
-          invalid_at: nil,
-          invalid_reason: nil
-        })
-        |> Ecto.Changeset.force_change(:updated_at, now)
-        |> Repo.update!()
-
-        Map.update!(stats, :closed, &(&1 + 1))
-      end
+    if is_binary(id) and not invalidate? and MapSet.member?(retired_ids, id) do
+      acc
     else
-      _ -> Map.update!(stats, :rejected, &(&1 + 1))
+      with id when is_binary(id) <- id,
+           %ProactiveV2Note{} = note <- get_profile_note(profile.id, id),
+           true <- note.status in ["open", "archived"],
+           false <- not invalidate? and MapSet.member?(protected_once_ids, id) do
+        if invalidate? do
+          note
+          |> Ecto.Changeset.change(%{
+            status: "invalidated",
+            invalid_at: now,
+            invalid_reason: reason || "invalidated"
+          })
+          |> Ecto.Changeset.force_change(:updated_at, now)
+          |> Repo.update!()
+
+          {Map.update!(stats, :invalidated, &(&1 + 1)), seen}
+        else
+          note
+          |> Ecto.Changeset.change(%{
+            status: "closed",
+            invalid_at: nil,
+            invalid_reason: nil
+          })
+          |> Ecto.Changeset.force_change(:updated_at, now)
+          |> Repo.update!()
+
+          {Map.update!(stats, :closed, &(&1 + 1)), seen}
+        end
+      else
+        _ -> reject_op(acc)
+      end
     end
   end
 
-  defp op_merge(
-         profile,
-         op,
-         events_by_alias,
-         allowed_sources,
-         allowed_toolkits,
-         now,
-         from_dream?,
-         stats
-       ) do
+  defp op_merge(op, ctx, {stats, seen} = acc) do
+    %{
+      profile: profile,
+      events_by_alias: events_by_alias,
+      allowed_sources: allowed_sources,
+      allowed_toolkits: allowed_toolkits,
+      now: now,
+      from_dream?: from_dream?,
+      protected_once_ids: protected_once_ids
+    } = ctx
+
     target_id = to_string_opt(op["target_id"] || op[:target_id] || op["id"] || op[:id])
 
     absorb_ids =
@@ -1281,6 +1376,7 @@ defmodule Comma.ProactiveV2 do
 
     with id when is_binary(id) <- target_id,
          true <- absorb_ids != [],
+         false <- Enum.any?(absorb_ids, &MapSet.member?(protected_once_ids, &1)),
          %ProactiveV2Note{} = target <- get_profile_note(profile.id, id),
          true <- target.status in ["open", "archived"] do
       absorbed =
@@ -1293,7 +1389,7 @@ defmodule Comma.ProactiveV2 do
         |> Repo.all()
 
       if length(absorbed) != length(absorb_ids) do
-        Map.update!(stats, :rejected, &(&1 + 1))
+        reject_op(acc)
       else
         all_notes = [target | absorbed]
 
@@ -1309,7 +1405,7 @@ defmodule Comma.ProactiveV2 do
 
         if not all_allowed?(merged_sources, allowed_sources) or
              not all_allowed?(merged_toolkits, allowed_toolkits) do
-          Map.update!(stats, :dropped_revoked, &(&1 + 1))
+          drop_revoked_op(acc)
         else
           trust =
             combined_trust(Enum.map(all_notes, & &1.trust) ++ Enum.map(extra_cites, & &1.trust))
@@ -1326,17 +1422,45 @@ defmodule Comma.ProactiveV2 do
             )
 
           requested_lane = to_string_opt(op["lane"] || op[:lane]) || target.lane
+          known = known_evidence_ids(all_notes, seen)
+          has_new_pref_ev? = has_new_evidence?(known, extra_cites, &pref_eligible_event?/1)
+          has_new_rec_ev? = has_new_evidence?(known, extra_cites, &(&1.trust == "trusted"))
 
           lane =
             if requested_lane == "pref" and speaker_tag == "BY_OWNER" and trust == "trusted" and
-                 visibility == "private",
+                 visibility == "private" and (target.lane == "pref" or has_new_pref_ev?),
                do: "pref",
                else: "hot"
 
+          next_occurrence =
+            if lane == "hot" do
+              explicit = to_string_opt(op["occurrence"] || op[:occurrence])
+
+              if Enum.any?(all_notes, &(note_occurrence(&1) == "recurring")) or
+                   (explicit == "recurring" and has_new_rec_ev?),
+                 do: "recurring",
+                 else: "once"
+            else
+              nil
+            end
+
+          incoming_updates =
+            Enum.flat_map(absorbed, fn n ->
+              a = n.anchor || %{}
+              [a | List.wrap(a["updates"])]
+            end) ++ Enum.map(extra_cites, &event_to_anchor_update(&1, ctx.redact_text))
+
+          anchor =
+            target.anchor
+            |> Kernel.||(%{})
+            |> put_anchor_occurrence(lane, next_occurrence)
+            |> merge_anchor_updates(incoming_updates, ctx.redact_text)
+
           merged_cites =
-            (Enum.flat_map(all_notes, & &1.cite_ids) ++ Enum.map(extra_cites, & &1.id))
-            |> Enum.uniq()
-            |> Enum.take(@max_cite_ids)
+            prioritize_cite_ids(
+              anchor,
+              Enum.flat_map(all_notes, & &1.cite_ids) ++ Enum.map(extra_cites, & &1.id)
+            )
 
           text = sanitize_text(op["text"] || op[:text], 1_024) || target.text
           earliest_valid = all_notes |> Enum.map(& &1.valid_at) |> Enum.min(DateTime)
@@ -1352,6 +1476,7 @@ defmodule Comma.ProactiveV2 do
             cite_ids: merged_cites,
             source_ids: merged_sources,
             toolkits: merged_toolkits,
+            anchor: anchor,
             valid_at: earliest_valid,
             from_dream: from_dream? or target.from_dream
           })
@@ -1361,11 +1486,12 @@ defmodule Comma.ProactiveV2 do
           from(n in ProactiveV2Note, where: n.profile_id == ^profile.id and n.id in ^absorb_ids)
           |> Repo.update_all(set: [status: "merged", updated_at: now])
 
-          Map.update!(stats, :merged, &(&1 + length(absorbed)))
+          next_seen = Map.put(seen, target.id, MapSet.union(known, event_id_set(extra_cites)))
+          {Map.update!(stats, :merged, &(&1 + length(absorbed))), next_seen}
         end
       end
     else
-      _ -> Map.update!(stats, :rejected, &(&1 + 1))
+      _ -> reject_op(acc)
     end
   end
 
@@ -1661,7 +1787,8 @@ defmodule Comma.ProactiveV2 do
         sources = entry |> Map.get("source_ids", []) |> List.wrap()
         toolkits = entry |> Map.get("toolkits", []) |> List.wrap()
 
-        if all_allowed?(sources, allowed_sources) and all_allowed?(toolkits, allowed_toolkits) do
+        if sources != [] and toolkits != [] and all_allowed?(sources, allowed_sources) and
+             all_allowed?(toolkits, allowed_toolkits) do
           {[entry | kept], dropped}
         else
           {kept, dropped + 1}
@@ -1723,7 +1850,7 @@ defmodule Comma.ProactiveV2 do
     end
   end
 
-  defp build_anchor(cites, lane) do
+  defp build_anchor(cites, lane, occurrence, redact_text, redact_url) do
     primary =
       case lane do
         "pref" ->
@@ -1737,22 +1864,193 @@ defmodule Comma.ProactiveV2 do
           Enum.find(cites, &(&1.trust == "trusted")) || hd(cites)
       end
 
+    safe_url =
+      if primary.trust == "trusted" and is_binary(primary.url) do
+        case redact_url.(primary.url) do
+          url when is_binary(url) -> ProactiveText.slice_utf8(url, 512)
+          _ -> nil
+        end
+      else
+        nil
+      end
+
     %{
-      "event_id" => ProactiveText.slice_utf8(primary.id, 160),
+      "event_id" => normalize_event_id(primary.id),
       "source_id" => ProactiveText.slice_utf8(primary.source_id, 128),
       "toolkit" => ProactiveText.slice_utf8(primary.toolkit, 64),
       "ts_ms" => primary.ts_ms,
-      "speaker" => ProactiveText.slice_utf8(primary.speaker || "", 80),
+      "speaker" =>
+        primary.speaker |> Kernel.||("") |> redact_text.() |> ProactiveText.slice_utf8(80),
       "owner" => primary.owner == true,
       "trust" => primary.trust,
       "visibility" => event_visibility(primary),
-      "url" =>
-        if(primary.trust == "trusted" and is_binary(primary.url),
-          do: ProactiveText.slice_utf8(primary.url, 512),
-          else: nil
-        ),
-      "quote" => ProactiveText.slice_utf8(primary.text || "", 240)
+      "url" => safe_url,
+      "quote" => primary.text |> Kernel.||("") |> redact_text.() |> ProactiveText.slice_utf8(240)
     }
+    |> put_anchor_occurrence(lane, occurrence)
+  end
+
+  defp put_anchor_occurrence(anchor, "hot", occurrence),
+    do: Map.put(anchor, "occurrence", normalize_occurrence(occurrence))
+
+  defp put_anchor_occurrence(anchor, _lane, _occurrence),
+    do: Map.delete(anchor, "occurrence")
+
+  defp pref_eligible_event?(ev),
+    do: ev.owner == true and ev.trust == "trusted" and event_visibility(ev) == "private"
+
+  defp known_evidence_ids(notes, seen_by_note) do
+    Enum.reduce(notes, MapSet.new(), fn n, acc ->
+      a = n.anchor || %{}
+      raw = n.cite_ids ++ [a["event_id"] | Enum.map(List.wrap(a["updates"]), & &1["event_id"])]
+
+      normalized =
+        raw
+        |> Enum.filter(&(is_binary(&1) and &1 != ""))
+        |> Enum.map(&normalize_event_id/1)
+        |> MapSet.new()
+
+      acc
+      |> MapSet.union(normalized)
+      |> MapSet.union(Map.get(seen_by_note, n.id, MapSet.new()))
+    end)
+  end
+
+  defp event_id_set(events) do
+    events
+    |> Enum.map(& &1.id)
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.map(&normalize_event_id/1)
+    |> MapSet.new()
+  end
+
+  defp has_new_evidence?(known, extra_cites, pred) do
+    Enum.any?(extra_cites, fn ev ->
+      pred.(ev) and is_binary(ev.id) and ev.id != "" and
+        not MapSet.member?(known, normalize_event_id(ev.id))
+    end)
+  end
+
+  defp normalize_occurrence(value) do
+    case to_string_opt(value) do
+      occ when occ in @allowed_occurrences -> occ
+      _ -> "once"
+    end
+  end
+
+  defp event_to_anchor_update(ev, redact_text) do
+    %{
+      "event_id" => normalize_event_id(ev.id),
+      "ts_ms" => ev.ts_ms,
+      "speaker" => ev.speaker |> Kernel.||("") |> redact_text.() |> ProactiveText.slice_utf8(80),
+      "owner" => ev.owner == true,
+      "trust" => ev.trust,
+      "visibility" => event_visibility(ev),
+      "quote" =>
+        ev.text
+        |> Kernel.||("")
+        |> redact_text.()
+        |> ProactiveText.slice_utf8(@max_anchor_update_bytes)
+    }
+  end
+
+  defp normalize_anchor_update(%{"event_id" => event_id} = entry, redact_text)
+       when is_binary(event_id) and event_id != "" do
+    %{
+      "event_id" => normalize_event_id(event_id),
+      "ts_ms" => if(is_integer(entry["ts_ms"]), do: entry["ts_ms"], else: nil),
+      "speaker" =>
+        entry["speaker"] |> Kernel.||("") |> redact_text.() |> ProactiveText.slice_utf8(80),
+      "owner" => entry["owner"] == true,
+      "trust" => entry["trust"] || "external_untrusted",
+      "visibility" => entry["visibility"] || "public",
+      "quote" =>
+        entry["quote"]
+        |> Kernel.||("")
+        |> redact_text.()
+        |> ProactiveText.slice_utf8(@max_anchor_update_bytes)
+    }
+  end
+
+  defp normalize_anchor_update(_, _), do: nil
+
+  defp merge_anchor_updates(base_anchor, incoming, redact_text) do
+    primary_id =
+      case base_anchor["event_id"] do
+        id when is_binary(id) and id != "" -> normalize_event_id(id)
+        _ -> nil
+      end
+
+    primary_ts = base_anchor["ts_ms"]
+
+    updates =
+      (List.wrap(base_anchor["updates"]) ++ List.wrap(incoming))
+      |> Enum.map(&normalize_anchor_update(&1, redact_text))
+      |> Enum.reject(&is_nil/1)
+      |> Enum.reject(fn u ->
+        is_binary(primary_id) and u["event_id"] == primary_id and u["ts_ms"] == primary_ts
+      end)
+      |> Enum.reduce(%{}, fn u, acc ->
+        Map.update(acc, u["event_id"], u, fn prev ->
+          prev_ts = prev["ts_ms"] || -1
+          next_ts = u["ts_ms"] || -1
+
+          if next_ts > prev_ts or (next_ts == prev_ts and u["quote"] != prev["quote"]),
+            do: u,
+            else: prev
+        end)
+      end)
+      |> Map.values()
+      |> Enum.sort_by(&{&1["ts_ms"] || 0, &1["event_id"]})
+      |> Enum.take(-@max_anchor_updates)
+
+    clamp_anchor_updates(base_anchor, updates)
+  end
+
+  defp clamp_anchor_updates(anchor, []), do: Map.delete(anchor, "updates")
+
+  defp clamp_anchor_updates(anchor, updates) do
+    candidate = Map.put(anchor, "updates", updates)
+
+    if pg_jsonb_bound(candidate) <= @anchor_max_pg_bytes,
+      do: candidate,
+      else: clamp_anchor_updates(anchor, tl(updates))
+  end
+
+  # Postgres `jsonb::text` inserts `": "` and `", "` separators that compact
+  # `Jason.encode!` omits, so bound against the expanded byte length.
+  defp pg_jsonb_bound(map) when is_map(map) do
+    case Map.to_list(map) do
+      [] ->
+        2
+
+      pairs ->
+        inner =
+          Enum.reduce(pairs, 0, fn {k, v}, acc ->
+            acc + byte_size(Jason.encode!(to_string(k))) + 2 + pg_jsonb_bound(v)
+          end)
+
+        2 + inner + 2 * (length(pairs) - 1)
+    end
+  end
+
+  defp pg_jsonb_bound(list) when is_list(list) do
+    case list do
+      [] -> 2
+      items -> 2 + Enum.reduce(items, 0, &(&2 + pg_jsonb_bound(&1))) + 2 * (length(items) - 1)
+    end
+  end
+
+  defp pg_jsonb_bound(val), do: byte_size(Jason.encode!(val))
+
+  defp prioritize_cite_ids(anchor, all_cite_ids) do
+    pinned =
+      ([anchor["event_id"]] ++ Enum.map(List.wrap(anchor["updates"]), & &1["event_id"]))
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+
+    (pinned ++ Enum.filter(all_cite_ids, &(is_binary(&1) and &1 != "")))
+    |> Enum.uniq_by(&normalize_event_id/1)
+    |> Enum.take(@max_cite_ids)
   end
 
   defp earliest_event_dt(cites, fallback) do

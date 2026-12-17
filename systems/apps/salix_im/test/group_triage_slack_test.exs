@@ -23,7 +23,11 @@ defmodule SalixIM.GroupTriageSlackTest do
     use Agent
 
     def start_link(_ \\ []),
-      do: Agent.start_link(fn -> %{routes: %{}, calls: []} end, name: __MODULE__)
+      do: Agent.start_link(&initial_state/0, name: __MODULE__)
+
+    defp initial_state, do: %{routes: %{}, calls: [], epoch: SystemsClock.system_time(:second)}
+
+    def epoch, do: Agent.get(__MODULE__, & &1.epoch, :infinity)
 
     def route(operation, fun),
       do: Agent.update(__MODULE__, &put_in(&1, [:routes, operation], fun))
@@ -181,9 +185,9 @@ defmodule SalixIM.GroupTriageSlackTest do
         {:ok, %{"is_shared" => true, "is_ext_shared" => true, "is_org_shared" => false}}
       end)
 
-  # A `ts` this many seconds after now, so a batch is never too old to answer.
+  # All messages in a test share one origin, including those returned by provider calls.
   defp ts(offset_s, us \\ 100) do
-    "#{SystemsClock.system_time(:second) + offset_s}." <>
+    "#{SlackApi.epoch() + offset_s}." <>
       String.pad_leading(Integer.to_string(us), 6, "0")
   end
 
@@ -2687,11 +2691,10 @@ defmodule SalixIM.GroupTriageSlackTest do
     test "bot-only operator_fork_reply counts toward count_recent_operator_bot_wakes rate limit",
          %{connect: connect, group: group} do
       owner = SystemsRuntime.Proc.self()
+      alerts = for i <- 0..1, do: {i, ts(80 + i)}
 
       on_exit(fn ->
-        for i <- 0..1 do
-          b_ts = ts(80 + i)
-
+        for {_i, b_ts} <- alerts do
           _ =
             SalixStore.S3.delete(
               Keys.ctl_im_slack_triage_fork_handback(group, connect["connect_id"], @channel, b_ts)
@@ -2715,9 +2718,7 @@ defmodule SalixIM.GroupTriageSlackTest do
         {:ok, %{"kind" => "reply", "text" => "Ack alert"}}
       end
 
-      for i <- 0..1 do
-        b_ts = ts(80 + i)
-
+      for {i, b_ts} <- alerts do
         b_ev =
           event(b_ts, %{
             "user" => "U0GHBOT",

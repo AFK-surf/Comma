@@ -17,7 +17,9 @@
 // macOS reads into a process once (screen recording) is read afresh by each, so no server is kept to start again for a
 // grant (Electron's `restartWhenIdle`). The recent calls are the calls this Mac served (`record`, kept in memory, the
 // newest 50): this app serves the Mac apps to no MCP client (it runs no connector), so they are a Mini App's calendar
-// reads (miniapp_calendar.pion). Only macOS has them: elsewhere nothing is said, and the pages show no Mac apps.
+// reads (miniapp_calendar.pion) and the calls the station's `client_mcp` makes through `POST /v1/mcp/mac-apps` (`handleMcp`:
+// `initialize`, `ping`, `tools/list` and `tools/call` of the apps turned on, a call's result with the chat cards it
+// makes, `cards.ts`). Only macOS has them: elsewhere nothing is said, and the pages show no Mac apps.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -247,6 +249,10 @@ pub enum MacCmd {
   MacSwitch(String, String, String, Bool, Int, Int)
   MacResetAndRead(String, String, Int)
   MacIconsRead(String)
+  // (an MCP call: the program, the switches' file, its method, its params, its tag, the Drive folder ("" none), the
+  // reset generation it was asked in, its caller's flag (1: let go) and when its time is up (`clock_now_ms`): any of
+  // them passed while it was queued, and no helper is run)
+  MacMcp(String, String, String, String, Int, String, Int, AtomicInt, Int64)
 }
 
 ///|
@@ -258,6 +264,8 @@ pub enum MacEv {
   MacReadDone(String, Bool, String, Bool, String, Int)
   MacSwitched(String, Bool, Bool, String, Int, Int)
   MacIconsDone(Bool, String)
+  // (an MCP call's tag, whether it answered, its result's JSON or why not)
+  MacMcpDone(Int, Bool, String)
 }
 
 fn said(r : Result[json::Json, String]) -> (Bool, String) {
@@ -281,6 +289,22 @@ pub fn mac_answer(ok : Bool, text : String) -> Result[json::Json, String] {
 
 fn mac_call(w : World, program : String, method : String, params : json::Json) -> Result[json::Json, String] {
   helper_rpc(w, program, ["serve"], method, params)
+}
+
+// (one MCP call, its JSON-RPC error kept whole (`McpRemoteError`): `{"remoteError":…}`)
+fn mac_call_raw(w : World, program : String, method : String, params : json::Json) -> Result[json::Json, String] {
+  let out = match proc_exec_capture(w, ["/bin/sh", "-c", helper_rpc_command(program, ["serve"], method, params)]) { Ok(o) => o; Err(e) => e }
+  for raw in out.split("\n") {
+    match json::parse(raw.trim(" \t\r").to_string()) {
+      Ok(v) if v.get_i64("id") == Some(2L) =>
+        return match v.get("error") {
+          Some(e) => Ok(comma_protocol::jobj([("remoteError", e)]))
+          None => Ok(v.get("result").unwrap_or(json::Json::null()))
+        }
+      _ => ()
+    }
+  }
+  Err("the helper did not answer " + method)
 }
 
 fn mac_read(w : World, program : String, path : String, gen : Int, emit : (MacEv) -> Unit) -> Unit {
@@ -386,6 +410,55 @@ pub fn mac_step(w : World, cmd : MacCmd, reset_gen : AtomicInt, emit : (MacEv) -
         }
       }
     }
+    MacCmd::MacMcp(program, path, method, params, tag, drive, gen, canceled, deadline) => {
+      if canceled.load() != 0 || clock_now_ms(w) >= deadline || reset_gen.load() != gen {
+        emit(MacEv::MacMcpDone(tag, false, "cancelled"))
+        return
+      }
+      let p = json::parse(params).unwrap_or(comma_protocol::jobj([]))
+      let on = mac_switches_of(fs_read(w, path).unwrap_or(""))
+      let r = match method {
+        // (the server's own `initialize` answer, as MacAppsEngine keeps it)
+        "initialize" =>
+          match proc_exec_capture(w, ["/bin/sh", "-c", helper_rpc_command(program, ["serve"], "ping", comma_protocol::jobj([]))]) {
+            Ok(out) => rpc_answer(out, 1, framed=true).unwrap_or(Err("the helper did not answer initialize"))
+            Err(e) => rpc_answer(e, 1, framed=true).unwrap_or(Err("the helper failed"))
+          }
+        "tools/list" =>
+          match mac_call_raw(w, program, "tools/list", comma_protocol::jobj([])) {
+            Ok(t) if t.get("remoteError") is Some(_) => Ok(t)
+            Ok(t) => {
+              let kept : Array[json::Json] = []
+              for x in t.get_array("tools").unwrap_or([]) {
+                let app = mac_app_of(x.get_str("name").unwrap_or(""))
+                if app != "" && on.contains(app) { kept.push(x) }
+              }
+              Ok(comma_protocol::jobj([("tools", json::Json::Array(kept))]))
+            }
+            Err(e) => Err(e)
+          }
+        _ => {
+          let name = p.get_str("name").unwrap_or("")
+          let app = mac_app_of(name)
+          let ran = app != "" && on.contains(app)
+          if !ran {
+            let e = comma_protocol::jobj([("error", comma_protocol::jobj([("code", comma_protocol::jstr("plugin_off")), ("message", comma_protocol::jstr("The user turned this app off in Comma > Plugins > Mac apps on this Mac. Ask them to turn it on to use it."))]))])
+            Ok(comma_protocol::jobj([("ran", json::Json::Bool(false)), ("result", comma_protocol::jobj([("content", json::Json::Array([comma_protocol::jobj([("type", comma_protocol::jstr("text")), ("text", comma_protocol::jstr(comma_protocol::encode(e)))])])), ("structuredContent", e), ("isError", json::Json::Bool(true))]))]))
+          } else {
+            let args = match p.get("arguments") { Some(json::Json::Object(o)) => json::Json::Object(o); _ => comma_protocol::jobj([]) }
+            // (the Drive folder this app sets: a client cannot point the server at another)
+            let meta = if drive == "" { comma_protocol::jobj([]) } else { comma_protocol::jobj([("comma/driveRoot", comma_protocol::jstr(drive))]) }
+            match mac_call_raw(w, program, "tools/call", comma_protocol::jobj([("name", comma_protocol::jstr(name)), ("arguments", args), ("_meta", meta)])) {
+              Ok(r) if r.get("remoteError") is Some(_) => Ok(r)
+              Ok(r) => Ok(comma_protocol::jobj([("ran", json::Json::Bool(true)), ("result", r)]))
+              Err(e) => Err(e)
+            }
+          }
+        }
+      }
+      let (ok, text) = said(r)
+      emit(MacEv::MacMcpDone(tag, ok, text))
+    }
     MacCmd::MacIconsRead(program) => {
       let (ok, text) = said(mac_call(w, program, "comma/appIcons", comma_protocol::jobj([])))
       emit(MacEv::MacIconsDone(ok, text))
@@ -413,6 +486,9 @@ pub struct MacAppsHost {
   activity : Array[comma_app_state::MacAppActivity]
   // (the snapshot last said, said again with the calls as one is made)
   mut last : Option[comma_app_state::MacAppsSnapshot]
+  // (the MCP calls on the worker, by tag: who is answered; an App Reset answers them all and forgets them)
+  mcp_waits : Map[Int, (Bool, String) -> Unit]
+  mut mcp_tag : Int
 }
 
 ///|
@@ -440,7 +516,7 @@ pub fn mac_outcome_of(result : json::Json) -> String {
 ///|
 /// The Mac apps of the bridge's app, their switches in the data directory `dir`; `on_mac` this is macOS.
 pub fn MacAppsHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[MacCmd, MacEv], dir : String, on_mac : Bool, reset_gen~ : AtomicInt = AtomicInt::new(0)) -> MacAppsHost {
-  let h = MacAppsHost::{ bridge, worker, path: mac_switches_path(dir), on_mac, reset_gen, program: "", revision: 0, switched: None, icons_read: false, reading: 0, activity: [], last: None }
+  let h = MacAppsHost::{ bridge, worker, path: mac_switches_path(dir), on_mac, reset_gen, program: "", revision: 0, switched: None, icons_read: false, reading: 0, activity: [], last: None, mcp_waits: Map::new(), mcp_tag: 0 }
   worker.bind(fn(ev : MacEv) { h.heard(ev) })
   h
 }
@@ -541,6 +617,12 @@ pub fn MacAppsHost::focused(self : MacAppsHost) -> Unit {
 pub fn MacAppsHost::begin_reset(self : MacAppsHost) -> Unit {
   self.reset_gen.store(self.reset_gen.load() + 1)
   self.switched = None
+  // (the MCP calls under way answered as cancelled, before the calls are forgotten: what they say later is no one's,
+  // so the recent calls stay empty)
+  let waits : Array[(Bool, String) -> Unit] = []
+  for tag in self.mcp_waits.keys() { match self.mcp_waits.get(tag) { Some(k) => waits.push(k); None => () } }
+  self.mcp_waits.clear()
+  for k in waits { k(false, "cancelled") }
   self.activity.clear()
   self.last = None
   self.act(comma_app_state::MacAppsAct::MacReset)
@@ -613,6 +695,14 @@ fn MacAppsHost::heard(self : MacAppsHost, ev : MacEv) -> Unit {
         _ => self.act(comma_app_state::MacAppsAct::MacSnapshot(snap))
       }
     }
+    MacEv::MacMcpDone(tag, ok, text) =>
+      match self.mcp_waits.get(tag) {
+        Some(k) => {
+          let _ = self.mcp_waits.remove(tag)
+          k(ok, text)
+        }
+        None => ()
+      }
     MacEv::MacIconsDone(ok, text) =>
     match mac_answer(ok, text) {
       Ok(v) => self.act(comma_app_state::MacAppsAct::MacIcons(mac_icons_of(v)))
@@ -624,4 +714,158 @@ fn MacAppsHost::heard(self : MacAppsHost, ev : MacEv) -> Unit {
       }
     }
   }
+}
+
+// --- The Mac apps' MCP (`MacAppsService.handleMcp`) ------------------------------------------------------------------
+
+fn mac_rpc(id : json::Json, key : String, v : json::Json) -> String {
+  comma_protocol::encode(comma_protocol::jobj([("jsonrpc", comma_protocol::jstr("2.0")), ("id", id), (key, v)]))
+}
+
+fn mac_rpc_error(id : json::Json, code : Int, message : String) -> String {
+  mac_rpc(id, "error", comma_protocol::jobj([("code", json::Json::Int(code.to_int64())), ("message", comma_protocol::jstr(message))]))
+}
+
+///|
+/// One request of `POST /v1/mcp/mac-apps` (its body as it came): `reply` with its HTTP status and body: 404 where this
+/// Mac has no Mac apps, 400 for a body that is not JSON, 202 for a notification, else the JSON-RPC answer. Only the
+/// tools of apps turned on are listed or run; none once `canceled` is set or `deadline` (`clock_now_ms`) has passed.
+pub fn MacAppsHost::mcp(self : MacAppsHost, body : String, reply : (Int, String) -> Unit, canceled~ : AtomicInt = AtomicInt::new(0), deadline~ : Int64 = 9223372036854775807L) -> Unit {
+  if !self.on_mac || self.program == "" { return reply(404, "{\"error\":\"Unknown MCP server.\"}") }
+  let m = match json::parse(body) { Ok(v) => v; Err(_) => return reply(400, "{\"error\":\"Invalid JSON body.\"}") }
+  if m.as_obj() is None || m.get_str("jsonrpc") != Some("2.0") { return reply(200, mac_rpc_error(json::Json::null(), -32600, "Invalid JSON-RPC message.")) }
+  let id = match m.get("id") { Some(json::Json::Null) | None => return reply(202, ""); Some(x) => x }
+  let method = match m.get_str("method") { Some(x) => x; None => return reply(202, "") }
+  let params = match m.get("params") { Some(json::Json::Object(o)) => json::Json::Object(o); _ => comma_protocol::jobj([]) }
+  if method == "ping" { return reply(200, mac_rpc(id, "result", comma_protocol::jobj([]))) }
+  if !["initialize", "tools/list", "tools/call"].contains(method) { return reply(200, mac_rpc_error(id, -32601, "Method not found: " + method)) }
+  self.mcp_tag += 1
+  let tag = self.mcp_tag
+  self.mcp_waits.set(tag, fn(ok : Bool, text : String) {
+    match mac_answer(ok, text) {
+      Err(e) => reply(200, mac_rpc_error(id, -32603, e))
+      // (the server's own error, its code and data kept)
+      Ok(r) if r.get("remoteError") is Some(_) => reply(200, mac_rpc(id, "error", r.get("remoteError").unwrap_or(json::Json::null())))
+      Ok(r) =>
+        match method {
+          "initialize" => {
+            let asked = params.get_str("protocolVersion").unwrap_or("")
+            let version = if ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(asked) { asked } else { r.get_str("protocolVersion").unwrap_or("") }
+            reply(200, mac_rpc(id, "result", comma_protocol::jobj([("protocolVersion", comma_protocol::jstr(version)), ("capabilities", comma_protocol::jobj([("tools", comma_protocol::jobj([("listChanged", json::Json::Bool(false))]))])), ("serverInfo", r.get("serverInfo").unwrap_or(json::Json::null()))])))
+          }
+          "tools/list" => reply(200, mac_rpc(id, "result", r))
+          _ => {
+            let name = params.get_str("name").unwrap_or("")
+            let result = r.get("result").unwrap_or(json::Json::null())
+            // (a call that ran is one of this Mac's recent calls; one refused as off is not)
+            if r.get_bool("ran") == Some(true) {
+              self.record(mac_app_of(name), name, result, hostapi::wall_ms().to_int64())
+              reply(200, mac_rpc(id, "result", mac_with_cards(name, result)))
+            } else {
+              reply(200, mac_rpc(id, "result", result))
+            }
+          }
+        }
+    }
+  })
+  if !self.worker.send(MacCmd::MacMcp(self.program, self.path, method, comma_protocol::encode(params), tag, local_drive_root(self.bridge.model), self.reset_gen.load(), canceled, deadline)) {
+    let _ = self.mcp_waits.remove(tag)
+    reply(200, mac_rpc_error(id, -32603, "The Mac apps are not available on this Mac."))
+  }
+}
+
+// --- A result's chat cards (cards.ts) -------------------------------------------------------------------------------
+
+// (text: a string with something in it, trimmed)
+fn card_text(v : Option[json::Json]) -> Option[String] {
+  match v {
+    Some(json::Json::Str(s)) if s.trim(" \t\r\n").to_string() != "" => Some(s.trim(" \t\r\n").to_string())
+    _ => None
+  }
+}
+
+// (a card of `app` titled `title`, with the fields that say something)
+fn mac_card(app : String, title : Option[String], fields : Array[(String, json::Json)]) -> Option[json::Json] {
+  let t = match title { Some(t) => t; None => return None }
+  let pairs = [("type", comma_protocol::jstr("mac_app_item")), ("app", comma_protocol::jstr(app)), ("title", comma_protocol::jstr(t))]
+  for f in fields {
+    match f.1 {
+      json::Json::Null | json::Json::Bool(false) => ()
+      json::Json::Str(x) if x == "" => ()
+      _ => pairs.push(f)
+    }
+  }
+  Some(comma_protocol::jobj(pairs))
+}
+
+fn card_of(tool_app : String, v : json::Json) -> Option[json::Json] {
+  if v.as_obj() is None { return None }
+  let t = fn(k : String) { match card_text(v.get(k)) { Some(s) => comma_protocol::jstr(s); None => json::Json::null() } }
+  let hex = fn(k : String) {
+    match card_text(v.get(k)) {
+      Some(c) if c.length() == 7 && c.starts_with("#") => {
+        let mut up = "#"
+        for i in 1..<7 {
+          let d = c.code_unit_at(i)
+          if d >= 0x30 && d <= 0x39 || d >= 0x41 && d <= 0x46 { up = up + c.slice(i, i + 1).to_string() } else if d >= 0x61 && d <= 0x66 { up = up + "ABCDEF".slice(d - 0x61, d - 0x60).to_string() } else { return json::Json::null() }
+        }
+        comma_protocol::jstr(up)
+      }
+      _ => json::Json::null()
+    }
+  }
+  let flag = fn(k : String) { json::Json::Bool(v.get_bool(k) == Some(true)) }
+  match tool_app {
+    "event" => mac_card("calendar", card_text(v.get("title")), [("item_id", t("id")), ("start", t("start")), ("end", t("end")), ("all_day", flag("all_day")), ("calendar", t("calendar")), ("color", hex("calendar_color")), ("location", t("location"))])
+    "reminder" => mac_card("reminders", card_text(v.get("title")), [("item_id", t("id")), ("due", t("due")), ("completed", flag("completed")), ("list", t("list")), ("color", hex("list_color"))])
+    "note" => mac_card("notes", card_text(v.get("name")), [("item_id", t("id")), ("folder", t("folder"))])
+    "contact" => {
+      let first = fn(k : String) { match v.get_array(k) { Some(xs) if xs.length() > 0 => card_text(xs[0].get("value")); _ => None } }
+      let detail = match first("phones") { Some(x) => Some(x); None => first("emails") }
+      mac_card("contacts", match card_text(v.get("name")) { Some(n) => Some(n); None => card_text(v.get("organization")) }, [("item_id", t("id")), ("detail", match detail { Some(d) => comma_protocol::jstr(d); None => json::Json::null() })])
+    }
+    _ => {
+      let num = fn(k : String) { match v.get(k) { Some(json::Json::Int(i)) => json::Json::Int(i); Some(json::Json::Float(f)) if f == f && f - f == 0.0 => json::Json::Float(f); _ => json::Json::null() } }
+      mac_card("maps", card_text(v.get("name")), [("address", t("address")), ("latitude", num("latitude")), ("longitude", num("longitude")), ("category", t("category"))])
+    }
+  }
+}
+
+///|
+/// The chat cards a Mac apps tool's result makes (`macAppCards`): what it made or found, at most five.
+pub fn mac_cards(tool : String, result : json::Json) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  if result.get_bool("isError") == Some(true) { return out }
+  let data = match result.get("structuredContent") { Some(d) if d.as_obj() is Some(_) => d; _ => return out }
+  let (kind, one, many) = match tool {
+    "calendar_create_event" | "calendar_update_event" => ("event", "event", "")
+    "calendar_list_events" => ("event", "", "events")
+    "reminders_create" | "reminders_update" | "reminders_complete" => ("reminder", "reminder", "")
+    "reminders_list" => ("reminder", "", "reminders")
+    "notes_create" | "notes_read" => ("note", ".", "")
+    "notes_search" => ("note", "", "notes")
+    "contacts_get" => ("contact", "contact", "")
+    "contacts_search" => ("contact", "", "contacts")
+    "maps_search_places" => ("place", "", "places")
+    _ => return out
+  }
+  let items = if one == "." { [data] } else if one != "" { [data.get(one).unwrap_or(json::Json::null())] } else { data.get_array(many).unwrap_or([]) }
+  for x in items {
+    match card_of(kind, x) { Some(c) => if out.length() < 5 { out.push(c) }; None => () }
+  }
+  out
+}
+
+///|
+/// The result with its chat cards and how to show them, for the Agent to read (`withCards`).
+pub fn mac_with_cards(tool : String, result : json::Json) -> json::Json {
+  let cards = mac_cards(tool, result)
+  let content = match result.get("content") { Some(json::Json::Array(xs)) => xs.copy(); _ => return result }
+  if cards.length() == 0 { return result }
+  content.push(comma_protocol::jobj([("type", comma_protocol::jstr("text")), ("text", comma_protocol::jstr("To show the user what this changed or found as cards like the Mac app draws them, put these blocks, unchanged, into the content of your reply message after its text (im_api.internal.send_message content), at most once per item:\n" + comma_protocol::encode(json::Json::Array(cards))))]))
+  let pairs : Array[(String, json::Json)] = []
+  for k in result.as_obj().unwrap_or(json::JsonObject::empty()).keys() {
+    pairs.push((k, if k == "content" { json::Json::Array(content) } else { result.get(k).unwrap_or(json::Json::null()) }))
+  }
+  comma_protocol::jobj(pairs)
 }

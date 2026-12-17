@@ -762,7 +762,7 @@ test "station new task: made with its first message once by its key, with its ti
   }
 }
 
-test "station new task: each profile's models' efforts as its check says them, else the runtime's, and a Task's effort goes with it (station-new-task.test.ts:186)" {
+test "station new task: each profile's models' efforts as its check says them, and a Task's effort goes with it (station-new-task.test.ts:186)" {
   let h = signed_in_host()
   h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
   linked(h)
@@ -771,10 +771,9 @@ test "station new task: each profile's models' efforts as its check says them, e
     Some(v) => v.profiles[0].efforts
     None => []
   }
-  debug_assert(comma_protocol::station_run_efforts("codex", "openai/gpt-6-astra", efforts) == ["low", "medium", "high", "xhigh", "max"], "its check's, by the model's key")
-  debug_assert(comma_protocol::station_run_efforts("codex", "gpt-5.6-sol", efforts).length() == 0, "none said: none")
-  debug_assert(comma_protocol::station_run_efforts("codex", "gpt-6-luna", efforts) == ["minimal", "low", "medium", "high", "xhigh"], "else the runtime's")
-  debug_assert(comma_protocol::station_run_efforts("hermes", "any", []).length() == 0, "a runtime with none")
+  debug_assert(efforts.contains(("codex", "gpt-6-astra", ["low", "medium", "high", "xhigh", "max"])), "its check's efforts")
+  debug_assert(efforts.contains(("codex", "gpt-5.6-sol", [])), "none said: none")
+  debug_assert(efforts.length() == 2, "only the models its check names")
   h.cmd(CoreCmd::StartStationTask("task-effort", "", "check carefully", "mac-1", "codex", "work", "gpt-6-astra", "xhigh", ""))
   debug_assert(last_ask(h).1.body == Some("{\"runtime\":\"codex\",\"profile\":\"work\",\"model\":\"gpt-6-astra\",\"effort\":\"xhigh\",\"clientKey\":\"task-effort\"}"), "its effort: " + last_ask(h).1.body.unwrap_or(""))
 }

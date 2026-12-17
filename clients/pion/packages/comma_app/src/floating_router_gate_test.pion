@@ -227,7 +227,6 @@ test "home desk: times said in words, the date line, the greeting's hour" {
   debug_assert(clock_in_text("no time here") == None, "none")
   debug_assert(greeting_date(comma_app_state::fixture_now_ms, false) == "Wed, Jul 3" && greeting_date(comma_app_state::fixture_now_ms, true) == "7月3日周三", "the date line")
   debug_assert(calendar_url("https://meet.google.com/abc") && !calendar_url("https://example.com"), "meeting links")
-  debug_assert(desk_columns(1440.0) == (304.0, 560.0, 64.0), "the wide grid")
 }
 
 test "astra6864 visible Router composer must send to Home over a Task" {
@@ -391,7 +390,6 @@ test "meetingR3 first Team meeting arrives after Home mounted" {
   })
   m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
   t.run_for(400.0)
-  debug_assert(daily_meetings(routine_rows(m.recommendations.get()), m.clock.get()).length() == 1, "arrived meeting projected")
   debug_assert(fr_shows(t, msg("home_daily_meetings")) && fr_shows(t, "15:00"), "NEW_TEAM_MEETING_NOT_SHOWN")
   t.dispose()
 }

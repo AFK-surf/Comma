@@ -258,7 +258,7 @@ let run_link_origins : Array[String] = ["http://127.0.0.1:5173", "https://app-st
 /// origin or this machine's, with no user, at the root, whose fragment is `#/apps/<workspace>/<app>/run`; None for any
 /// other address, which opens as a link does.
 pub fn parse_mini_app_run_link(url : String) -> Option[MiniAppRunLink] {
-  let lower = lower_ascii(url)
+  let lower = ascii_lower(url)
   let scheme_len = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return None }
   let body = url.slice(scheme_len, url.length())
   let mut end = body.length()
@@ -269,7 +269,7 @@ pub fn parse_mini_app_run_link(url : String) -> Option[MiniAppRunLink] {
       break
     }
   }
-  let authority = lower_ascii(body.slice(0, end))
+  let authority = ascii_lower(body.slice(0, end))
   if authority == "" || authority.contains("@") {
     return None
   }

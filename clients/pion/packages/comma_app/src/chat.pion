@@ -558,6 +558,7 @@ fn code_mono_run(s : String, color : Int64) -> text::Run {
     link: "",
     drawing: None,
     drawing_strokes: empty_inline_strokes,
+    drawing_image: None,
     tabular: None,
     diagonal_fractions: false,
   }
@@ -2023,6 +2024,24 @@ fn user_attached_text_card(parent : view::View, source : String, body : String, 
 pub let comma_chat_agent_bubble_max_width : Double = 600.0
 
 ///|
+/// The model a part made without one holds (a preview, a test): nothing of the fixture's (no account, tasks, threads,
+/// files, spaces, people, plugins or apps) and the time of day as the host has it, never the fixture's day.
+fn detached_model() -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(
+    tasks=[],
+    threads=[],
+    account=comma_app_state::Account::{ name: "", email: "", workspace: "" },
+    clock=signals::untracked(fn() { ui::wall_ms().to_int64() }),
+    unread=[],
+    files=[],
+    plugins=[],
+    apps=[],
+    spaces=[],
+    people=[],
+  )
+}
+
+///|
 /// A message's parts in `parent`, `tasks` the tasks its chips and cards name.
 /// `model` holds what was done to its cards (a card shows read-only without one). `words`: the words its last part, a
 /// Markdown one, has now (a reply streaming in): its blocks are made as they change, the rest of it kept. `other`: another
@@ -2380,7 +2399,7 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
           match c {
             comma_app_state::Card::MacAppItem(_) => ()
             _ => {
-              let holder = match model { Some(x) => x; None => comma_app_state::AppModel::new(tasks=[], threads=[]) }
+              let holder = match model { Some(x) => x; None => detached_model() }
               anchor(card_node(msg_box, holder, c))
             }
           }
@@ -2415,7 +2434,7 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
       }
     }
     if mac_items.length() > 0 {
-      let holder = match model { Some(x) => x; None => comma_app_state::AppModel::new(tasks=[], threads=[]) }
+      let holder = match model { Some(x) => x; None => detached_model() }
       let _ = outer.box(fn(list : view::View) -> Unit {
         let _ = list.gap(view::Live::Is(comma_tokens::space_sm)).margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::List, label="mac-app-items"))))
         for mi in mac_items {
@@ -6196,7 +6215,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
         if has_stamp {
           let _ = col.box(fn(st : view::View) -> Unit {
             let _ = st.lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::By(fn() { (-chat_gutter(st), 0.0, 0.0, comma_tokens::space_xl) }))
-            let now_clk = fn() { match model { Some(mdl) => mdl.clock.get(); None => comma_app_state::fixture_now_ms } }
+            let now_clk = fn() { match model { Some(mdl) => mdl.clock.get(); None => ui::wall_ms().to_int64() } }
             let _ = words_node(st, fn() { comma_app_state::message_stamp(read_msg().at_ms, now_clk(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
           })
         }
@@ -6608,7 +6627,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
                   Some(at) => {
                     let _ = one.box(fn(st : view::View) -> Unit {
                       let _ = st.lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::By(fn() { (-chat_gutter(st), 0.0, 0.0, comma_tokens::space_xl) }))
-                      let now = fn() { match model { Some(mdl) => mdl.clock.get(); None => comma_app_state::fixture_now_ms } }
+                      let now = fn() { match model { Some(mdl) => mdl.clock.get(); None => ui::wall_ms().to_int64() } }
                       let _ = words_node(st, fn() { comma_app_state::message_stamp(at, now(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
                     })
                   }
@@ -6756,7 +6775,7 @@ fn selection_quote_bar(frame : view::View, lane : view::View, m : comma_app_stat
 /// (false: what it sends to clears them, where it took them). The screens' selections staged with their pictures go
 /// folded after its words (`compose_with_screen_notes`).
 pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder~ : String = msg("chat_composer_placeholder"), model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, clears_on_send~ : Bool = true) -> view::View {
-  let m = match model { Some(x) => x; None => comma_app_state::AppModel::new(tasks=[], threads=[]) }
+  let m = match model { Some(x) => x; None => detached_model() }
   let drafts = model.is_some() && keeps_draft
   // (its mentions: each a token over its words, the label shown and what the Agent reads)
   let toks : signals::Signal[Array[ComposerToken]] = signals::signal([])
@@ -7072,8 +7091,8 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   })
   grown.push(inner)
   let menu = ComposerMenu::new(m, thread, field, toks, put)
-  // (its tokens set as links: the label in the link's ink, medium)
-  field.sets(fn(_w : String) { token_sets(toks.get(), comma_ui::colors().markdown_text_link, comma_tokens::weight_medium) })
+  // (its tokens as pills: the glyph and the label in the link's ink, medium, on brand-primary while picked)
+  field.inlines(fn(_w : String) { token_inlines(toks.get(), comma_ui::colors().markdown_text_link, comma_tokens::weight_medium, role.size, role.line, field.selection(), comma_ui::colors().bg_brand_primary) })
   let f = ui::field(
     inner,
     field,
@@ -7974,7 +7993,7 @@ fn dock_countdown(parent : view::View, at : Int64, now : () -> Int64) -> Unit {
 /// staying open across live task updates until 0 running tasks remain). `cards` are the conversation's cards waiting
 /// for the person (useChatAttentionCards.ts: its open questions): the first of them takes the focus bar before any
 /// Task, and its `+N` counts them with the Tasks to review; a press on one brings it into view (`reveal_card`).
-pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::TaskItem], open_task? : (String) -> Unit, archive_task? : (String) -> Unit, layer? : comma_ui::Layer, cards~ : () -> Array[AttentionCard] = fn() { [] }, reveal_card~ : (AttentionCard) -> Unit = fn(_c : AttentionCard) { () }, now~ : () -> Int64 = fn() { comma_app_state::fixture_now_ms }, dismissed~ : (String) -> Bool = fn(_id : String) { false }, dismiss_task? : (String) -> Unit, dismiss_all_tasks? : (Array[String]) -> Unit) -> view::View {
+pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::TaskItem], open_task? : (String) -> Unit, archive_task? : (String) -> Unit, layer? : comma_ui::Layer, cards~ : () -> Array[AttentionCard] = fn() { [] }, reveal_card~ : (AttentionCard) -> Unit = fn(_c : AttentionCard) { () }, now~ : () -> Int64 = fn() { ui::wall_ms().to_int64() }, dismissed~ : (String) -> Bool = fn(_id : String) { false }, dismiss_task? : (String) -> Unit, dismiss_all_tasks? : (Array[String]) -> Unit) -> view::View {
   // (a settled Task cleared out at the run it shows stays cleared until it runs again (useChatCreatedTasks.ts
   // `dismissed`): a running Task or a Loop always docks)
   let review_tasks = fn() {
@@ -8469,8 +8488,6 @@ let claimed_preparing_keys : signals::Signal[Array[String]] = signals::signal([]
 
 let preparing_cancelled : signals::Signal[(Int, String)] = signals::signal((0, ""))
 
-let preparing_outcomes : Map[String, PreparingOutcome] = Map::new()
-
 let preparing_outcome_sink : signals::Ref[(String, PreparingOutcome) -> Unit] = signals::ref_new(fn(_key : String, _outcome : PreparingOutcome) { () })
 
 let preparing_claimed_sink : signals::Ref[(Array[String]) -> Unit] = signals::ref_new(fn(_keys : Array[String]) { () })
@@ -8566,6 +8583,22 @@ fn register_composer_field(v : view::View, thread : String, field : ui::Field) -
       composer_fields.push(entry)
     }
   })
+}
+
+///|
+/// The keyboard to `thread`'s composer (the one mounted last, where two show it), so a reply chosen from a message's
+/// menu is typed at once (ConversationView.tsx `openReplyThread`: `setReplyThread(target); focusComposer()`).
+fn focus_composer_of(thread : String) -> Unit {
+  let mut found : Option[ui::Field] = None
+  for entry in composer_fields {
+    if entry.1 == thread {
+      found = Some(entry.2)
+    }
+  }
+  match found {
+    Some(field) => field.focus()
+    None => ()
+  }
 }
 
 ///|
@@ -10044,6 +10077,7 @@ pub fn message_menu(anchor : view::View, m : comma_app_state::AppModel, thread :
                 // (the message its row shows as it is pressed: a row is taken for another message as the list scrolls)
                 let msg_ = now()
                 m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread, excerpt: cut_words(outline_words(msg_), 139), from: msg_.from, message_id: msg_.id }))
+                focus_composer_of(thread)
               } else if what == "forward" {
                 open_send_to(m, now().id)
               }
@@ -11157,6 +11191,12 @@ fn stop_card(parent : view::View, label : String, notice : Option[StopNotice]) -
 /// fg-error-primary, one sentence (medium) over what to do (secondary) `xxs` apart, Retry at its end; the frame,
 /// insets and action as `stop_card`'s; read out as an alert.
 pub fn ui_failed_card(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card, load : Bool) -> view::View {
+  ui_failure_notice(parent, load, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) })
+}
+
+///|
+/// A generated UI's failure notice (WidgetFailureNotice.tsx): it never came (`load`) or could not show, with Retry.
+pub fn ui_failure_notice(parent : view::View, load : Bool, retry : () -> Unit) -> view::View {
   let copy = msg(if load { "chat_ui_load_failed" } else { "chat_ui_display_failed" })
   parent.box(fn(n : view::View) -> Unit {
     let _ = n
@@ -11175,7 +11215,7 @@ pub fn ui_failed_card(parent : view::View, m : comma_app_state::AppModel, c : co
       let _ = words_node(body, fn() { copy }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
       let _ = words_node(body, fn() { msg(if load { "chat_ui_load_failed_detail" } else { "chat_ui_display_failed_detail" }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
     })
-    let _ = notice_action_by(n, fn() { msg("common_retry") }, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) }, false)
+    let _ = notice_action_by(n, fn() { msg("common_retry") }, retry, false)
   })
 }
 
@@ -11488,26 +11528,6 @@ pub fn with_token_taken(s : String, pick : String) -> String {
     Some((at, _, _)) => s.slice(0, at).to_string() + pick + " "
     None => s + pick + " "
   }
-}
-
-///|
-/// The rows the composer's menu offers for `token`: the mention list (Tasks, then Drive files) or the skills whose
-/// name or words hold what is typed.
-pub fn composer_menu_rows(m : comma_app_state::AppModel, token : (String, String)) -> Array[(String, String, String)] {
-  let out : Array[(String, String, String)] = []
-  if token.0 == "@" {
-    for r in m.more.mentions.get() {
-      out.push((r.label, r.detail, if r.kind == comma_app_state::MentionKind::MentionTask { "task" } else { "file" }))
-    }
-  } else if token.0 == "/" {
-    let q = token.1
-    for k in m.more.skills.get() {
-      if q == "" || comma_app_state::title_matches(q, [k.name, k.id]) {
-        out.push((k.name, k.description, "skill"))
-      }
-    }
-  }
-  out
 }
 
 // --- The composer's menu (AiInput's `ai-input-menu`: `@` mentions, `/` commands and skills) ---------------------------

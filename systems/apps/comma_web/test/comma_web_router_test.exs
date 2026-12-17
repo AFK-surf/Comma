@@ -5994,6 +5994,73 @@ defmodule CommaWeb.RouterTest do
     refute body =~ "internal-gateway.example.test"
   end
 
+  defmodule RestrictedHostedModels do
+    @moduledoc "A hosted model allowance that runs only deepseek-flash for the accounts the test names."
+    def policy(account_id) do
+      if account_id in SystemsRuntime.get_env(:comma_web, :restricted_test_accounts, []),
+        do:
+          {:ok,
+           %{
+             "mode" => "allowlist",
+             "models" => ["deepseek-flash"],
+             "families" => [],
+             "default_model" => "deepseek-flash"
+           }},
+        else: {:ok, %{"mode" => "unrestricted"}}
+    end
+  end
+
+  test "a member on a restricted hosted model allowance reads its default models only as Comma; the unprojected read keeps the real ones" do
+    previous = SystemsRuntime.get_env(:salix_agent, :hosted_model_policy_mod)
+    SystemsRuntime.put_env(:salix_agent, :hosted_model_policy_mod, RestrictedHostedModels)
+
+    platform = SalixAgent.AccountPool.platform_tenant()
+
+    on_exit(fn ->
+      restore_env(:salix_agent, :hosted_model_policy_mod, previous)
+      SystemsRuntime.delete_env(:comma_web, :restricted_test_accounts)
+
+      SalixAgent.SubscriptionStore.query(
+        "DELETE FROM subscription_accounts WHERE tenant_id=$1",
+        [platform]
+      )
+    end)
+
+    # A platform key serves the allowance's model.
+    {:ok, _} =
+      SalixAgent.AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "deepseek",
+        "api_key" => "sk-platform-ds-0123456789"
+      })
+
+    login = email_login!("restricted-models@example.com")
+    workspace = create_ready_workspace!(login["user"])
+
+    SystemsRuntime.put_env(:comma_web, :restricted_test_accounts, [
+      workspace["billing_account_id"]
+    ])
+
+    # The unprojected read the Admin projection shares names the allowance's
+    # real default model.
+    assert {:ok, internal} = Comma.Salix.Client.get_workspace_agent_models(workspace)
+    assert get_in(internal, ["platform_defaults", "router", "model"]) == "deepseek-flash"
+
+    models =
+      :get
+      |> conn("/v1/comma/workspaces/#{workspace["id"]}/agent-models")
+      |> user_auth(login["token"])
+      |> call()
+      |> expect_json(200)
+
+    for role <- ~w(router worker) do
+      assert %{"model" => "Comma", "model_vendor" => "comma", "provider" => "comma"} =
+               models["platform_defaults"][role]
+    end
+
+    refute Jason.encode!(models["platform_defaults"]) =~ "deepseek"
+  end
+
   @tag :byok
   test "Agents choose a catalog model and effort or the built-in model, and can be renamed" do
     login = email_login!("catalog-agent-models@example.com")
@@ -7519,6 +7586,15 @@ defmodule CommaWeb.RouterTest do
     package_code = "comma_personal"
     package_version = "2026-12-monthly"
     {:ok, _} = BillingCommerce.sync_local_pricing_catalog(Comma.Billing.PricingV1.catalog())
+
+    # Another test file can commit a real mapping for this lookup key outside the
+    # sandbox; drop it inside this test's transaction so the mapping below is the
+    # only one.
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "DELETE FROM billing_provider_prices WHERE provider = 'stripe' AND provider_lookup_key = 'comma_personal_monthly_v1'",
+      []
+    )
 
     {:ok, _} =
       BillingCommerce.put_provider_price(%{

@@ -53,4 +53,111 @@ describe("the phone host page", () => {
     expect(await answered).toEqual({ type: "brand-icons", icons: { github: "" } });
     host.stop();
   });
+
+  it("sends what the app posted before the runtime started right after it starts, the last of each type", async () => {
+    stubProperty(HTMLIFrameElement.prototype, "sandbox", {
+      get(this: HTMLIFrameElement) {
+        return Object.defineProperty({}, "value", {
+          set: (tokens: string) => this.setAttribute("sandbox", tokens),
+        });
+      },
+    });
+    const host = installDynamicUiHost(() => {});
+    const frame = document.querySelector("iframe")!;
+    const posted = vi.spyOn(frame.contentWindow!, "postMessage");
+    host.post({ type: "theme", theme: { scheme: "light" } });
+    host.post({ type: "state", value: { step: 1 } });
+    host.post({ type: "theme", theme: { scheme: "dark" } });
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: frame.contentWindow,
+        data: { type: "comma-ui:ready" },
+      })
+    );
+    await host.start({ payload: {} });
+    const [, , transfer] = posted.mock.calls.at(-1) as unknown as [
+      unknown,
+      string,
+      MessagePort[],
+    ];
+    const runtime = transfer[0]!;
+    const got: unknown[] = [];
+    const two = new Promise<void>((resolve) => {
+      runtime.addEventListener("message", (event) => {
+        got.push(event.data);
+        if (got.length === 2) resolve();
+      });
+    });
+    runtime.start();
+    await two;
+    expect(got).toEqual([
+      { type: "state", value: { step: 1 } },
+      { type: "theme", theme: { scheme: "dark" } },
+    ]);
+    host.stop();
+  });
+
+  it("drops what waits when it stops before the runtime started", async () => {
+    stubProperty(HTMLIFrameElement.prototype, "sandbox", {
+      get(this: HTMLIFrameElement) {
+        return Object.defineProperty({}, "value", {
+          set: (tokens: string) => this.setAttribute("sandbox", tokens),
+        });
+      },
+    });
+    const host = installDynamicUiHost(() => {});
+    const frame = document.querySelector("iframe")!;
+    const posted = vi.spyOn(frame.contentWindow!, "postMessage");
+    host.post({ type: "state", value: 1 });
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: frame.contentWindow,
+        data: { type: "comma-ui:ready" },
+      })
+    );
+    host.stop();
+    await host.start({ payload: {} });
+    expect(
+      posted.mock.calls.some(
+        ([data]) => (data as { type?: string }).type === "comma-ui:init"
+      )
+    ).toBe(false);
+  });
+
+  it("fails the widget when a save is too big to reach the app", async () => {
+    stubProperty(HTMLIFrameElement.prototype, "sandbox", {
+      get(this: HTMLIFrameElement) {
+        return Object.defineProperty({}, "value", {
+          set: (tokens: string) => this.setAttribute("sandbox", tokens),
+        });
+      },
+    });
+    let resolveFailed: ((wire: string) => void) | undefined;
+    const failed = new Promise<string>((resolve) => {
+      resolveFailed = resolve;
+    });
+    const host = installDynamicUiHost((wire) => resolveFailed?.(wire));
+    const frame = document.querySelector("iframe")!;
+    const posted = vi.spyOn(frame.contentWindow!, "postMessage");
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: frame.contentWindow,
+        data: { type: "comma-ui:ready" },
+      })
+    );
+    await host.start({ payload: {} });
+    const [, , transfer] = posted.mock.calls.at(-1) as unknown as [
+      unknown,
+      string,
+      MessagePort[],
+    ];
+    const runtime = transfer[0]!;
+    runtime.start();
+    runtime.postMessage({ type: "save", value: "x".repeat(40_000) });
+    expect(JSON.parse(await failed)).toEqual({
+      type: "error",
+      reason: "UI state could not be saved",
+    });
+    host.stop();
+  });
 });

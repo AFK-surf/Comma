@@ -8,6 +8,13 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   Mirror-only facts belong on the response: `stale` on a message that has a
   newer undrained observation, and `incomplete` when the request reached a
   range that is not indexed yet.
+
+  `compact: true` turns a history or replies page into bounded metadata
+  (`compact_parameter/0`). A background Loop's history or replies read
+  (`"loop_id"` in the provider tool context, set only by
+  `SalixAgent.Loops.Capabilities`) first asks Slack whether the bot is still
+  a member of that non-archived channel, and fails closed otherwise, so a
+  stale mirror never serves a channel the bot left.
   """
 
   import SalixIM.Provider.Util
@@ -33,11 +40,23 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   @search_snippet_chars 360
   @search_snippet_lead 120
   @search_params ~w(query count cursor sort sort_dir)
+  @compact_page_size 30
+  # Measured as the JSON string a Loop receives, so the page stays whole
+  # inside the 16 KiB Loop tool reply (`SalixAgent.ScriptRun.bounded_envelope/4`).
+  @max_compact_page_bytes 14_000
+  @loop_channel_error "channel not available for loop read"
+
+  @doc "The `compact` parameter of the Slack history and replies reads."
+  def compact_parameter,
+    do:
+      "Optional boolean, default false. true returns each message as metadata only: ts, and when present thread_ts, user, bot_id, subtype, reply_count, edited_ts and stale, plus has_files, without text, blocks, files, tables, permalink or reactions, and a page of at most #{@compact_page_size} messages. A message is changed when its (ts, edited_ts) is new; read it without compact for its content. Mirror history and replies omit deleted messages and do not return deletion events. Paging (has_more, next_cursor) and incomplete stay as without compact."
 
   @spec history(term(), map(), map()) :: {:ok, map()} | {:error, String.t()}
   def history(_tenant, connect, params) when is_map(connect) and is_map(params) do
     with :ok <- require_fields(params, ["channel"]),
-         {:ok, page_opts} <- page_opts(params) do
+         {:ok, compact} <- compact_flag(params),
+         {:ok, page_opts} <- page_opts(params, compact),
+         :ok <- loop_channel_gate(connect, str(params["channel"])) do
       serve(:history, connect, str(params["channel"]), nil, params, page_opts)
     end
   end
@@ -49,7 +68,9 @@ defmodule SalixIM.Provider.Slack.MessageRead do
 
     with :ok <- require_fields(params, ["channel", "ts"]),
          :ok <- validate_thread_bounds(params, before_ts),
-         {:ok, page_opts} <- page_opts(params) do
+         {:ok, compact} <- compact_flag(params),
+         {:ok, page_opts} <- page_opts(params, compact),
+         :ok <- loop_channel_gate(connect, str(params["channel"])) do
       opts =
         page_opts
         |> Keyword.put(:cursor, cursor)
@@ -83,14 +104,16 @@ defmodule SalixIM.Provider.Slack.MessageRead do
 
   defp serve(kind, connect, channel, root_ts, params, opts) do
     limit = Keyword.fetch!(opts, :limit)
+    compact = Keyword.fetch!(opts, :compact)
 
-    with {:ok, envelope} <- fetch_page(kind, connect, channel, root_ts, opts) do
+    with {:ok, envelope} <- fetch_page(kind, connect, channel, root_ts, opts),
+         :ok <- check_compact_row_count(compact, envelope, limit) do
       exclude_ts =
         if kind == :replies and
              (params["root_already_preloaded"] == true or presence(str(params["cursor"]))),
            do: str(params["ts"])
 
-      base_url = Permalink.resolve_for_read(connect)
+      base_url = if(compact, do: nil, else: Permalink.resolve_for_read(connect))
 
       projected =
         ThreadHistory.result(envelope,
@@ -98,13 +121,72 @@ defmodule SalixIM.Provider.Slack.MessageRead do
           limit: limit,
           exclude_ts: exclude_ts,
           channel_id: channel,
-          base_url: base_url
+          base_url: base_url,
+          compact: compact
         )
 
       projected = annotate(kind, connect, channel, root_ts, projected, envelope, opts[:oldest])
 
-      {:ok, projected}
+      if compact, do: bound_compact(projected), else: {:ok, projected}
     end
+  end
+
+  # A compact page is refused whole, never cut: a cut page would lose rows
+  # its cursor already skips. Checked on the fetched page, before projection
+  # takes `limit` rows.
+  defp check_compact_row_count(true, envelope, limit) do
+    if length(List.wrap(envelope["messages"])) > limit,
+      do: {:error, "compact page has more than #{limit} messages"},
+      else: :ok
+  end
+
+  defp check_compact_row_count(false, _envelope, _limit), do: :ok
+
+  defp bound_compact(page) do
+    if byte_size(Jason.encode!(Jason.encode!(page))) > @max_compact_page_bytes,
+      do: {:error, "compact page too large; retry with a smaller limit"},
+      else: {:ok, page}
+  end
+
+  defp compact_flag(params) do
+    case params["compact"] do
+      flag when flag in [nil, false] -> {:ok, false}
+      true -> {:ok, true}
+      _other -> {:error, "compact must be a boolean"}
+    end
+  end
+
+  defp loop_channel_gate(connect, channel) do
+    context = SalixIM.Provider.current_tool_context()
+
+    loop? =
+      str(context["loop_id"]) != "" or
+        match?(%{"provider" => "loop"}, SalixStore.ActingPerson.origin(context))
+
+    if loop?, do: loop_channel_member(connect, channel), else: :ok
+  end
+
+  # Fails closed on any error or any missing or malformed fact: a Loop reads
+  # only a channel the bot is still in, never a DM, a group DM or an archived
+  # channel. Checked once before each page is read.
+  defp loop_channel_member(connect, channel) do
+    with {:ok, token} <- slack_token(connect),
+         %{
+           "id" => ^channel,
+           "is_member" => true,
+           "is_archived" => false,
+           "is_im" => false,
+           "is_mpim" => false
+         } = info <- API.conversation_info(token, channel),
+         true <- info["is_channel"] == true or info["is_group"] == true do
+      :ok
+    else
+      _other -> {:error, @loop_channel_error}
+    end
+  rescue
+    _error -> {:error, @loop_channel_error}
+  catch
+    _kind, _value -> {:error, @loop_channel_error}
   end
 
   defp fetch_page(kind, connect, channel, root_ts, opts) do
@@ -136,7 +218,11 @@ defmodule SalixIM.Provider.Slack.MessageRead do
 
         if function_exported?(reader, kind, arity) do
           scope = scope(connect, channel)
-          opts = Enum.reject(opts, fn {_key, value} -> is_nil(value) or value == "" end)
+
+          opts =
+            opts
+            |> Keyword.delete(:compact)
+            |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
 
           case kind do
             :history -> reader.history(scope, opts)
@@ -251,7 +337,7 @@ defmodule SalixIM.Provider.Slack.MessageRead do
     end
   end
 
-  defp page_opts(params) do
+  defp page_opts(params, compact) do
     limit =
       case int_or(params["limit"], 0) do
         n when n <= 0 -> @default_limit
@@ -259,9 +345,12 @@ defmodule SalixIM.Provider.Slack.MessageRead do
         n -> n
       end
 
+    limit = if(compact, do: min(limit, @compact_page_size), else: limit)
+
     {:ok,
      [
        limit: limit,
+       compact: compact,
        cursor: presence(str(params["cursor"])),
        oldest: presence(str(params["oldest"])),
        latest: presence(str(params["latest"])),

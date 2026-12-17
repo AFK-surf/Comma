@@ -1475,7 +1475,13 @@ fn org_usage_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       let member_exhausted = ta.exhaustion == "member_cap_exhausted"
       let console_base = if ta.console_url != "" { ta.console_url } else { t.console_url }
       let slug = if ta.slug != "" { ta.slug } else { t.slug }
-      let billing_url = team_billing_console_url(console_base, slug)
+      // (TeamSettingsUsageTab.tsx `poolAction`: a self-serve org adds to its pool by seats on the Members tab, shown
+      // only to whom may manage them; a CFT-managed (or unmanaged) org's billing is in the CFT console; an unknown tier
+      // offers neither)
+      let self_serve = t.billing_tier == "self_serve"
+      let console_tier = t.billing_tier == "managed" || t.billing_tier == "unmanaged"
+      let billing_url = if console_tier { team_billing_console_url(console_base, slug) } else { "" }
+      let seats_link = self_serve && t.seats_manage
       let p_start = format_team_day(ta.period_start, zh)
       let p_end = format_team_day(ta.period_end, zh)
 
@@ -1484,7 +1490,7 @@ fn org_usage_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
         section(s, msg("team_settings_pool"), fn(card : view::View) {
           let has_exp = t.pool_expiring.is_some()
           let has_pre = t.pool_prepaid.is_some()
-          let has_console = billing_url != ""
+          let has_console = billing_url != "" || seats_link
           row(card, msg("team_settings_pool_balance"), "", fn(x : view::View) {
             row_value(x, fn() {
               match t.pool_balance {
@@ -1504,7 +1510,11 @@ fn org_usage_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
             Some(n) => row(card, msg("team_settings_pool_prepaid"), "", fn(x : view::View) { row_value(x, fn() { usd_words(n) }) }, last=!has_console)
             None => ()
           }
-          if has_console {
+          if seats_link {
+            row(card, msg("team_settings_seats"), "", fn(x : view::View) {
+              row_button(x, fn() { msg("team_settings_seats_change") }, fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers)) })
+            }, last=true)
+          } else if billing_url != "" {
             let u = billing_url
             row(card, msg("team_settings_pool_console"), "", fn(x : view::View) {
               row_button(x, fn() { msg("team_settings_open_billing_console") }, fn() { open_url(u) })

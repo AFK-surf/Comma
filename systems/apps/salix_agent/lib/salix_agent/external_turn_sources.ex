@@ -143,21 +143,20 @@ defmodule SalixAgent.ExternalTurnSources do
   # A record not renewed for `@max_idle_ms` belongs to a lost machine.
   defp live_entry(agent_id, session_id, now) do
     case SystemsRuntime.ETS.lookup(@table, {agent_id, session_id}) do
-      [{_key, sources, origins, truncated?, touched_at}] when now - touched_at <= @max_idle_ms ->
-        {sources, origins, truncated?}
-
-      [{_key, sources, touched_at}] when now - touched_at <= @max_idle_ms ->
-        {sources, %{}, false}
-
-      [record] ->
-        SystemsRuntime.ETS.delete(@table, elem(record, 0))
-        {[], %{}, false}
-
-      _none ->
-        {[], %{}, false}
+      [record] -> resolve_entry(record, now)
+      _none -> {[], %{}, false}
     end
   rescue
     ArgumentError -> {[], %{}, false}
+  end
+
+  @doc false
+  def resolve_entry({_, s, o, t, at}, now) when now - at <= @max_idle_ms, do: {s, o, t}
+  def resolve_entry({_, s, at}, now) when now - at <= @max_idle_ms, do: {s, %{}, false}
+
+  def resolve_entry(record, _now) do
+    SystemsRuntime.ETS.delete_object(@table, record)
+    {[], %{}, false}
   end
 
   defp now_ms, do: SystemsClock.monotonic_time(:millisecond)

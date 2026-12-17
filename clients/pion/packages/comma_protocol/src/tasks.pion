@@ -27,11 +27,6 @@ pub fn bucket_eq(a : TaskBucket, b : TaskBucket) -> Bool {
   a.name() == b.name()
 }
 
-// In display order (`visibleTaskStatusBuckets`).
-pub fn visible_task_buckets() -> Array[TaskBucket] {
-  [TaskBucket::InProgress, TaskBucket::NeedsReview, TaskBucket::Done, TaskBucket::Cancelled, TaskBucket::Loops]
-}
-
 fn in_list(s : String, xs : Array[String]) -> Bool {
   for x in xs {
     if x == s {

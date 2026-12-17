@@ -33,15 +33,25 @@ defmodule SalixWeb.StationProfiles do
   configured for Codex (`SalixWeb.StationLLM`). A connection with an
   `owner_user_id` is a member's device station: it gets the accounts only,
   and none when its owner is not lent them.
+
+  The station replaces what it was lent with this list, so a profile left out
+  is taken away. When the connection's authorization, the accounts, the
+  platform model or its plan cannot be read, this returns `{:error, reason}`
+  and nothing is sent: the station keeps what it has. So does a member or
+  VMM Host approval (`SalixStore.StationMembers`) that cannot be read now.
   """
   def profiles(%{tenant_id: tenant} = connection) do
     case authorized(connection) do
       {:ok, owner} ->
         with {:ok, accounts} <- accounts(connection, owner),
-             do: {:ok, Enum.map(accounts, &share(tenant, &1)) ++ platform(connection)}
+             {:ok, platform} <- platform_lent(connection),
+             do: {:ok, Enum.map(accounts, &share(tenant, &1)) ++ platform}
 
-      {:error, _} ->
+      {:error, :not_lent} ->
         {:ok, []}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -94,23 +104,20 @@ defmodule SalixWeb.StationProfiles do
   # stable Device here: a later generation may have a different account.
   # Any Workload running on a member-owned Agent VMM Host (`provider: "agent_vmm"`)
   # or a `group_station` without an explicit platform provider MUST have explicit
-  # product approval (`vmm_host_accounts_allowed?/2`, fail-closed) before
-  # receiving tenant LLM accounts. Platform-hosted L4ES coding sandboxes
+  # product approval (`vmm_host_accounts/2`, fail-closed) before receiving
+  # tenant LLM accounts; an approval that cannot be read now is an error, not a
+  # refusal. Platform-hosted L4ES coding sandboxes
   # (`owner: "coding_task", provider: "l4es"`) retain their assigned account scope.
   defp accounts(%{tenant_id: tenant, group_id: group} = connection, owner)
        when is_binary(tenant) and is_binary(group) do
-    cond do
-      is_binary(Map.get(connection, :owner_user_id)) ->
-        do_accounts(tenant, owner)
-
-      platform_managed_workload?(owner) ->
-        do_accounts(tenant, owner)
-
-      SalixStore.StationMembers.vmm_host_accounts_allowed?(tenant, group) ->
-        do_accounts(tenant, owner)
-
-      true ->
-        {:ok, []}
+    if is_binary(Map.get(connection, :owner_user_id)) or platform_managed_workload?(owner) do
+      do_accounts(tenant, owner)
+    else
+      case SalixStore.StationMembers.vmm_host_accounts(tenant, group) do
+        {:ok, true} -> do_accounts(tenant, owner)
+        {:ok, false} -> {:ok, []}
+        {:error, _} = error -> error
+      end
     end
   end
 
@@ -144,7 +151,10 @@ defmodule SalixWeb.StationProfiles do
   @doc "What the station of `connection` asks of a profile it uses (`share.*`)."
   def handle(%{} = connection, "share." <> _ = method, %{"id" => id} = params)
       when is_binary(id) do
-    with {:ok, owner} <- authorized(connection), do: handle(connection, owner, method, params)
+    case authorized(connection) do
+      {:ok, owner} -> handle(connection, owner, method, params)
+      {:error, _} -> {:error, "this station is not lent the workspace's accounts"}
+    end
   end
 
   def handle(_connection, _method, _params), do: {:error, "bad share request"}
@@ -156,23 +166,24 @@ defmodule SalixWeb.StationProfiles do
       else: handle_account(connection, owner, method, id, params)
   end
 
+  # `{:error, :not_lent}`: the owner is not lent the accounts. Any other error:
+  # that cannot be read now, or the connection is not proved current now (it
+  # changed, or the read failed).
   defp authorized(%{owner_user_id: owner, tenant_id: tenant, group_id: group} = connection) do
-    if SalixStore.StationMembers.device_accounts_allowed?(tenant, group, owner),
-      do: SalixEnv.StationConnection.authorize(connection),
-      else: {:error, "this station is not lent the workspace's accounts"}
-  end
-
-  defp authorized(connection) do
-    case SalixEnv.StationConnection.authorize(connection) do
-      {:ok, record} -> {:ok, record}
-      _ -> {:error, "this station is not lent the workspace's accounts"}
+    case SalixStore.StationMembers.device_accounts(tenant, group, owner) do
+      {:ok, true} -> SalixEnv.StationConnection.authorize(connection)
+      {:ok, false} -> {:error, :not_lent}
+      {:error, _} = error -> error
     end
   end
 
+  defp authorized(connection), do: SalixEnv.StationConnection.authorize(connection)
+
   defp handle_platform(connection, method) do
-    case platform(connection) do
-      [shared] -> answer_platform(method, shared)
-      [] -> {:error, "this station does not share that"}
+    case platform_lent(connection) do
+      {:ok, [shared]} -> answer_platform(method, shared)
+      {:ok, []} -> {:error, "this station does not share that"}
+      {:error, _} -> {:error, "the platform model is unavailable"}
     end
   end
 
@@ -194,40 +205,56 @@ defmodule SalixWeb.StationProfiles do
   # token of this station's Workload generation: a reconnect keeps the key, so
   # the version changes only with the model or the generation. Only a
   # Workload's station is lent it.
-  defp platform(%{owner_user_id: _member}), do: []
+  #
+  # `{:ok, []}` only when it is not lent as configured (these reasons). Any
+  # other failure, such as a store or billing read that did not answer while
+  # nodes restart, is `{:error, reason}`: the station keeps the profile it has.
+  @platform_not_lent [
+    :platform_model_unconfigured,
+    :platform_model_unavailable,
+    :platform_model_not_responses,
+    :platform_model_not_in_plan,
+    :invalid_model_configuration,
+    :invalid_platform_models
+  ]
 
-  defp platform(%{tenant_id: tenant} = connection) do
+  defp platform_lent(%{owner_user_id: _member}), do: {:ok, []}
+
+  defp platform_lent(%{tenant_id: tenant} = connection) do
     with {:ok, %{"station_runtime" => runtime} = template} <-
            SalixWeb.StationLLM.tier(connection),
          {:ok, token} <-
            SalixWeb.StationLLM.token(connection) do
       name = template["name"]
 
-      [
-        %{
-          "id" => platform_id(tenant),
-          "version" =>
-            :erlang.phash2(
-              {template["model"], connection[:workload_id], connection[:workload_generation]}
-            ),
-          "name" => name,
-          "profile" => %{
-            "name" => name,
-            "runtime" => runtime,
-            "credential" => "api_key",
-            "source" => "custom",
-            "endpoint" =>
-              String.trim_trailing(SalixWeb.Application.public_base_url(), "/") <>
-                SalixWeb.StationLLM.base_path(),
-            "protocol" => template["provider_config"]["protocol"],
-            "model" => template["model"],
-            "models" => [template["model"]],
-            "key" => token
-          }
-        }
-      ]
+      {:ok,
+       [
+         %{
+           "id" => platform_id(tenant),
+           "version" =>
+             :erlang.phash2(
+               {template["model"], connection[:workload_id], connection[:workload_generation]}
+             ),
+           "name" => name,
+           "profile" => %{
+             "name" => name,
+             "runtime" => runtime,
+             "credential" => "api_key",
+             "source" => "custom",
+             "endpoint" =>
+               String.trim_trailing(SalixWeb.Application.public_base_url(), "/") <>
+                 SalixWeb.StationLLM.base_path(),
+             "protocol" => template["provider_config"]["protocol"],
+             "model" => template["model"],
+             "models" => [template["model"]],
+             "key" => token
+           }
+         }
+       ]}
     else
-      _ -> []
+      {:error, reason} when reason in @platform_not_lent -> {:ok, []}
+      {:error, _} = error -> error
+      {:ok, _template} -> {:ok, []}
     end
   end
 

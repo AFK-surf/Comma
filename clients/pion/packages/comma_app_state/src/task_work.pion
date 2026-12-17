@@ -464,7 +464,7 @@ pub fn doc_link_provider(text : String) -> String {
 
 // (doc-snapshots.ts `docProviderOfHost`: `feishu.cn` and `larkoffice.com` are Feishu, `larksuite.com` is Lark)
 fn doc_host_provider(host : String) -> String {
-  let low = lower(host)
+  let low = ascii_lower(host)
   for x in [("feishu.cn", "feishu"), ("larkoffice.com", "feishu"), ("larksuite.com", "lark")] {
     if low == x.0 || low.ends_with("." + x.0) {
       return x.1
@@ -577,7 +577,7 @@ pub fn snapshot_branch_problem(branch : String, base : String) -> String {
     }
   }
   let bare = if base.starts_with("refs/heads/") { base.slice(11, base.length()) } else { base }
-  if lower(branch) == lower(bare) { "base" } else { "" }
+  if ascii_lower(branch) == ascii_lower(bare) { "base" } else { "" }
 }
 
 ///|

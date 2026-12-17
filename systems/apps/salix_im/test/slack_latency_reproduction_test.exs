@@ -428,7 +428,23 @@ defmodule SalixIM.SlackLatencyReproductionTest do
     assert {:memory, job_memory} = Process.info(llm_pid, :memory)
     assert job_memory < 1_000_000, "provider job holds #{job_memory} bytes"
     assert started <= delivered and delivered <= requested
-    assert status >= delivered
+    assert started <= status
+
+    # The queued status can precede delivery while the Router holds the old source.
+    working =
+      if params["status"] == SalixIM.SlackStatusText.queued() do
+        %{"channel_id" => channel, "thread_ts" => thread} = params
+
+        SystemsRuntime.Proc.receive do
+          {:latency, :status_request, at,
+           %{"status" => @shown_status, "channel_id" => ^channel, "thread_ts" => ^thread}} ->
+            at
+        end
+      else
+        status
+      end
+
+    assert working >= delivered
     key = SalixAgent.InternalSessionActor.key(ctx.agent, ctx.session)
     assert [{owner, _}] = Registry.lookup(SalixAgent.Registry, key)
     state = :sys.get_state(owner)

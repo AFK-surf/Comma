@@ -267,6 +267,8 @@ pub fn WebViewsHost::mount(self : WebViewsHost, slot : view::View, what : comma_
     comma_app::WebSlot::MiniAppSlot(id) => self.mount_miniapp(slot, id)
     comma_app::WebSlot::DocumentSlot(id) => self.mount_document(slot, id)
     comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => self.mount_html_preview(slot, id, bytes)
+    // (the browser runs no generated UI: its summary shows)
+    comma_app::WebSlot::DynamicUiSlot(_) => false
   }
 }
 

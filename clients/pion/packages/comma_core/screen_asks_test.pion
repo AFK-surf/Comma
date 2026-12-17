@@ -1,0 +1,59 @@
+// A computer's station asked about its devices (station_duplex.pion `ask_screen_station`, `screen-views.ts`
+// `listScreens`, `startScreenDevice`, `chooseScreenPhones`): the device's station read, one plain ask, its answer kept,
+// a refusal in the station's words, and a close that gives it up.
+
+let SA_ME : String = "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"\"}"
+
+fn sa_view(h : FakeHost, key : String) -> StationDuplexView {
+  match h.core.station_duplex(key) { Some(v) => v; None => abort("an ask") }
+}
+
+/// Ask `key` up to its station asked: the device read, the mesh linked once. The mesh's id for it, and what it asked.
+fn sa_asked(h : FakeHost, key : String, method : String, path : String, body : String) -> (Int, MeshAskRequest) {
+  h.cmd(CoreCmd::AskScreenStation(key, "", "dev_1", method, path, body))
+  debug_assert(sa_view(h, key).phase == DuplexPhase::Resolving, "the device's station read first")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":\"mac-1\"}"), "the device read")
+  if h.mesh_opens.length() == 0 {
+    debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, SA_ME), "me")
+    h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "a credential")
+  }
+  h.mesh_asks[h.mesh_asks.length() - 1]
+}
+
+test "screen asks: the list, a start and a phones' change go as plain asks to the device's station, their answers kept" {
+  let h = signed_in_host()
+  let (list, req) = sa_asked(h, "l", "GET", "/screens?devices=1", "")
+  debug_assert(req.method == "GET" && req.path == "/screens?devices=1" && req.station == "mac-1" && req.body is None, "GET its list with its devices")
+  debug_assert(h.mesh_duplexes.length() == 0, "no stream")
+  h.mesh_done(list, MeshResult::MeshAnswered(200, [], "{\"screens\":[],\"avds\":[\"Pixel_9\"]}".to_bytes()))
+  let v = sa_view(h, "l")
+  debug_assert(v.phase == DuplexPhase::Ended && v.listed.get("avds") is Some(_), "answered: its JSON kept")
+  let (start, sreq) = sa_asked(h, "s", "POST", "/screens/start", "{\"avd\":\"Pixel_9\"}")
+  debug_assert(sreq.method == "POST" && sreq.path == "/screens/start" && sreq.body == Some("{\"avd\":\"Pixel_9\"}"), "POST /screens/start with what to start")
+  h.mesh_done(start, MeshResult::MeshAnswered(200, [], "{\"id\":\"android:emu-5554\"}".to_bytes()))
+  debug_assert(sa_view(h, "s").listed.get_str("id") == Some("android:emu-5554"), "its id")
+  let (phones, preq) = sa_asked(h, "p", "POST", "/screens/phones", "{\"usb\":true}")
+  debug_assert(preq.path == "/screens/phones" && preq.body == Some("{\"usb\":true}"), "POST /screens/phones with the change")
+  h.mesh_done(phones, MeshResult::MeshAnswered(200, [], "{\"usb\":true,\"list\":[]}".to_bytes()))
+  debug_assert(sa_view(h, "p").phase == DuplexPhase::Ended, "answered")
+}
+
+test "screen asks: a refusal is the station's code and words, out of reach is unreachable, a close gives it up, an ask not known goes nowhere" {
+  let h = signed_in_host()
+  let (a, _) = sa_asked(h, "a", "POST", "/screens/start", "{\"simulator\":\"B\"}")
+  h.mesh_done(a, MeshResult::MeshAnswered(409, [], "{\"error\":\"That simulator is booting.\"}".to_bytes()))
+  let va = sa_view(h, "a")
+  debug_assert(va.phase == DuplexPhase::Failed && va.error == "http_409" && va.message == "That simulator is booting.", "non-200: its code and words")
+  let (b, _) = sa_asked(h, "b", "GET", "/screens?devices=1", "")
+  h.mesh_done(b, MeshResult::MeshFailed("timeout", "The station did not answer in time."))
+  debug_assert(sa_view(h, "b").error == "unreachable", "timed out: unreachable")
+  let (c, _) = sa_asked(h, "c", "GET", "/screens?devices=1", "")
+  h.cmd(CoreCmd::DuplexClose("c"))
+  debug_assert(h.core.station_duplex("c") is None && h.mesh_cancels.contains(c), "closed: given up")
+  let asks = h.mesh_asks.length()
+  h.cmd(CoreCmd::AskScreenStation("d", "", "dev_1", "POST", "/screens/x/close", "{}"))
+  debug_assert(sa_view(h, "d").error == "invalid" && h.mesh_asks.length() == asks, "only the three asks")
+  h.cmd(CoreCmd::AskScreenStation("e", "", "dev_1", "POST", "/screens/start", ""))
+  debug_assert(sa_view(h, "e").error == "invalid", "a start with nothing to start")
+}

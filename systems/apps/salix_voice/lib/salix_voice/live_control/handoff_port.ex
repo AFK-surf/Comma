@@ -6,7 +6,10 @@ defmodule SalixVoice.LiveControl.HandoffPort do
     do: Regex.match?(~r/salix_(?:vk|conn|gk|ak)_|data:image\/|jpeg_base64/i, text)
 
   def notice(req) do
-    inputs = Enum.map(req[:typed_inputs] || [], &String.downcase(line(&1)))
+    inputs =
+      (req[:typed_inputs] || [])
+      |> Enum.map(&String.downcase(line(&1)))
+      |> Enum.reject(&(&1 == ""))
 
     %{
       command_id: req.command_id,

@@ -4,7 +4,7 @@
 # `<Comma|Comma-Staging>-<code>-x64-win.exe`). Prints the DLLs the program imports and the sizes.
 #
 #   pwsh clients/pion/packages/comma_desktop/scripts/package-win.ps1 -OutDir <dir> [-Channel staging|prod] [-Identity own|inherit]
-#     [-Version <version>] [-VersionCode <n>] [-Exe <comma_desktop.exe>] [-FontDir <dir>]
+#     [-Version <version>] [-VersionCode <n>] [-Exe <comma_desktop.exe>] [-FontDir <dir>] [-AudioDir <dir>]
 #
 # -Channel (COMMA_CHANNEL, default staging): the app's name, identity (MBUI_APP_ID), link scheme, icon
 # (clients/apps/electron/build/icons/<channel>), install folder and release feed: a staging build and a production
@@ -48,10 +48,13 @@ param(
   [string]$VelopackLibc = "",
   [switch]$DrillOnly,
   [switch]$StagingFull,
-  [switch]$RawSetup
+  [switch]$RawSetup,
+  [string]$AudioDir = ""
 )
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot "package-win-assets.ps1")
+if ($env:GITHUB_ACTIONS) { $packageStart = [DateTime]::UtcNow }
 
 $Here = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Clients = (Resolve-Path (Join-Path $Here "../../..")).Path
@@ -113,18 +116,6 @@ $Utf8 = New-Object System.Text.UTF8Encoding($false)
 # The Electron installer this replaces (Comma-1.0.23-staging.5517-Setup.exe), in MiB.
 $ElectronSetupMiB = 271.0
 
-function Invoke-Checked([string]$File, [string[]]$Arguments) {
-  & $File @Arguments
-  if ($LASTEXITCODE -ne 0) { throw "$File $($Arguments -join ' ') exited with $LASTEXITCODE" }
-}
-function SizeOf([string]$Path) { (Get-Item -LiteralPath $Path).Length }
-function Find-Tool([string]$Name, [string[]]$Candidates) {
-  $c = Get-Command $Name -ErrorAction SilentlyContinue
-  if ($c) { return $c.Source }
-  foreach ($p in $Candidates) { if ($p -and (Test-Path -LiteralPath $p)) { return $p } }
-  return ""
-}
-
 # The program: built here, or the one given.
 $Unstripped = Join-Path $OutDir "comma_desktop.unstripped.exe"
 if ($Exe) {
@@ -150,14 +141,13 @@ if ($Exe) {
       $Rc = [regex]::Replace($Rc, $pattern, $RcValues[$pattern].Replace('$', '$$'))
     }
     [System.IO.File]::WriteAllText($RcFile, $Rc, $Utf8)
-    # (an inheriting build: MBUI_DATA_DIR and no MBUI_SHADERS, which would win over it and keep the shaders apart; an own
-    # build: its shaders' folder, as before)
-    # (Invar's strict mode, once its host takes it (MBUI_DATA_DIR_ONLY=1: where the folder cannot be used, nothing written
-    # to the default one, the install folder): added beside MBUI_DATA_DIR here for an inheriting build. Until then the
-    # host's own log may land in the install folder when the folder cannot be used: src/host_data.pion)
-    $Where = if ($DataDir) { "MBUI_DATA_DIR=$DataDir" } else { "MBUI_SHADERS=%LOCALAPPDATA%\$InstallName\shaders" }
-    $Settings = @($EnvWas -split "`r?`n" | Where-Object { $_ -ne "" -and $_ -notmatch '^(MBUI_APP_ID|MBUI_APP_NAME|MBUI_SCHEMES|MBUI_BUILD|MBUI_SHADERS|MBUI_DATA_DIR)=' }) +
-      @("MBUI_APP_ID=$AppId", "MBUI_APP_NAME=$AppName", "MBUI_SCHEMES=$Scheme", "MBUI_BUILD=$VersionCode", $Where)
+    # (an inheriting build: MBUI_DATA_DIR and no MBUI_SHADERS, which would win over it and keep the shaders apart, in
+    # Invar's strict mode (INVAR_DATA_DIR_ONLY=1; MBUI_DATA_DIR_ONLY is its old name: where the folder cannot be used,
+    # nothing written to the default one, the install folder: src/host_data.pion); an own build: its shaders' folder, as
+    # before)
+    $Where = if ($DataDir) { @("MBUI_DATA_DIR=$DataDir", "INVAR_DATA_DIR_ONLY=1") } else { @("MBUI_SHADERS=%LOCALAPPDATA%\$InstallName\shaders") }
+    $Settings = @($EnvWas -split "`r?`n" | Where-Object { $_ -ne "" -and $_ -notmatch '^(MBUI|INVAR)_(APP_ID|APP_NAME|SCHEMES|BUILD|SHADERS|DATA_DIR|DATA_DIR_ONLY)=' }) +
+      @("MBUI_APP_ID=$AppId", "MBUI_APP_NAME=$AppName", "MBUI_SCHEMES=$Scheme", "MBUI_BUILD=$VersionCode") + $Where
     [System.IO.File]::WriteAllText($EnvFile, (($Settings -join "`n") + "`n"), $Utf8)
     Invoke-Checked $env:PIONC @("build", "--release", "-o", ($Unstripped -replace '\\', '/'), ($Here -replace '\\', '/'))
   } finally {
@@ -185,7 +175,9 @@ function Invoke-Program([string[]]$Arguments) {
   $psi.RedirectStandardOutput = $true
   foreach ($a in $Arguments) { $null = $psi.ArgumentList.Add($a) }
   foreach ($k in @("LOCALAPPDATA", "APPDATA", "USERPROFILE")) { $psi.Environment[$k] = $HookHome }
-  foreach ($k in @("MBUI_APP_ID", "MBUI_APP_NAME", "MBUI_SCHEMES", "MBUI_SHADERS", "MBUI_DATA_DIR")) { $null = $psi.Environment.Remove($k) }
+  foreach ($k in @("APP_ID", "APP_NAME", "SCHEMES", "SHADERS", "DATA_DIR", "DATA_DIR_ONLY")) {
+    foreach ($pre in @("INVAR_", "MBUI_")) { $null = $psi.Environment.Remove("$pre$k") }
+  }
   $p = [System.Diagnostics.Process]::Start($psi)
   $said = $p.StandardOutput.ReadToEndAsync()
   if (-not $p.WaitForExit(5000)) {
@@ -202,11 +194,12 @@ if (@(Get-ChildItem -LiteralPath $HookHome -Force).Count -ne 0) { throw "package
 # second launch finds the running one, and where it keeps its shaders. It must be this channel's, of -Identity.
 $said = Invoke-Program @("--build-identity")
 if ($said.Code -ne 0) { throw "package-win: comma_desktop --build-identity exited with $($said.Code)" }
-$SaidId = ""; $SaidShaders = ""; $SaidDataDir = ""
+$SaidId = ""; $SaidShaders = ""; $SaidDataDir = ""; $SaidDataDirOnly = ""
 foreach ($line in ($said.Said -split "`r?`n")) {
   if ($line.StartsWith("app_id=")) { $SaidId = $line.Substring(7) }
   if ($line.StartsWith("shaders=")) { $SaidShaders = $line.Substring(8) }
   if ($line.StartsWith("data_dir=")) { $SaidDataDir = $line.Substring(9) }
+  if ($line.StartsWith("data_dir_only=")) { $SaidDataDirOnly = $line.Substring(14) }
 }
 # (an own program given with -Exe keeps the committed assets' identity, the production one, whatever -Channel: as
 # before; an inheriting one must be this channel's)
@@ -216,14 +209,17 @@ $Packed = if ($SaidId -cin @("surf.comma.desktop.pion", "surf.comma.desktop.pion
 if ($Packed -cne $Identity) { throw "package-win: -Identity $Identity, but the program says it is '$SaidId' ($Packed)" }
 if ($Packed -ceq "inherit" -and $SaidId -cne $ElectronId) { throw "package-win: -Channel $Channel, but the program was built as '$SaidId'" }
 # (where the program itself says its host keeps its data, as packed: an inheriting program, made here or given with -Exe,
-# in the agreed folder for its channel and no MBUI_SHADERS keeping the shaders apart; an own program in its host's
-# default folder, no MBUI_DATA_DIR)
+# in the agreed folder for its channel, in Invar's strict mode and no MBUI_SHADERS keeping the shaders apart; an own
+# program in its host's default folder, no MBUI_DATA_DIR and no strict mode)
 if ($Packed -ceq "inherit") {
   if ($SaidShaders -ne "") { throw "package-win: the program keeps its shaders apart ('$SaidShaders'): no MBUI_SHADERS beside MBUI_DATA_DIR" }
   if ($SaidDataDir -cne $DataDir) { throw "package-win: the program keeps its data in '$SaidDataDir', not '$DataDir'" }
+  if ($SaidDataDirOnly -cne "1") { throw "package-win: the program is not packed with INVAR_DATA_DIR_ONLY=1 ('$SaidDataDirOnly'): its host could write to the install folder" }
   Test-DataDir $SaidDataDir "the program's"
 } elseif ($SaidDataDir -ne "") {
   throw "package-win: an own program names MBUI_DATA_DIR ('$SaidDataDir'): its host keeps its data in %LOCALAPPDATA%\$SaidId"
+} elseif ($SaidDataDirOnly -ne "") {
+  throw "package-win: an own program is packed in Invar's strict mode ('$SaidDataDirOnly'): its host keeps its data in %LOCALAPPDATA%\$SaidId"
 }
 Remove-Item -Recurse -Force -LiteralPath $HookHome
 # The name Windows shows for the program (the taskbar, Task Manager, the firewall prompt, "Open with"): its version
@@ -238,24 +234,16 @@ if ($Info.FileDescription -cne $SaidName -or $Info.ProductName -cne $SaidName) {
 }
 if (-not $Exe -and $Info.ProductVersion -cne $Version) { throw "package-win: the program's ProductVersion is '$($Info.ProductVersion)', not '$Version'" }
 
+$phase = [Diagnostics.Stopwatch]::StartNew()
 # Comma's fonts as TrueType, and their licence.
 $Fonts = Join-Path $OutDir "fonts"
 New-Item -ItemType Directory -Force -Path $Fonts | Out-Null
-foreach ($n in @("InterVariable", "GeistMono-Variable")) {
-  $ttf = Join-Path $Fonts "$n.ttf"
-  if ($FontDir -and (Test-Path -LiteralPath (Join-Path $FontDir "$n.ttf"))) {
-    Copy-Item -LiteralPath (Join-Path $FontDir "$n.ttf") -Destination $ttf -Force
-  } elseif (-not (Test-Path -LiteralPath $ttf)) {
-    $py = Find-Tool "python" @()
-    if (-not $py) { $py = Find-Tool "python3" @() }
-    Invoke-Checked $py @("-c", "import sys; from fontTools.ttLib import TTFont; f=TTFont(sys.argv[1]); f.flavor=None; f.save(sys.argv[2])",
-      (Join-Path $Clients "packages/ui/src/fonts/$n.woff2"), $ttf)
-  }
-}
+Write-PackageFonts $Clients $Fonts $FontDir
 Copy-Item -LiteralPath (Join-Path $Clients "packages/ui/src/fonts/LICENSE.txt") -Destination (Join-Path $Fonts "LICENSE.txt") -Force
 # (the installer's icon is the program's: a program given with -Exe carries the committed assets' prod icon)
 $Icon = Join-Path $Clients "apps/electron/build/icons/$(if ($Exe) { "prod" } else { $Channel })/icon.ico"
 
+if ($env:GITHUB_ACTIONS) { Write-Host "package fonts $($phase.ElapsedMilliseconds)ms" }
 # The build's identity (src/release.pion), beside the fonts.
 $BuildJson = Join-Path $OutDir "build.json"
 # (an inheriting build updates only from its official HTTPS feed base: one without it never updates, so it is not packed,
@@ -299,31 +287,9 @@ foreach ($n in @("notification", "request")) {
 # The onboarding's intro and click (OnboardingSound.tsx), the Electron app's Opus files made 48 kHz stereo 16-bit WAV,
 # played by src/onboarding_window.pion through the host's stream audio. Fail fast if ffmpeg or the source assets are
 # missing so a Windows package is never shipped silently without onboarding audio.
-$Ffmpeg = Find-Tool "ffmpeg" @()
-if (-not $Ffmpeg) {
-  $py = Find-Tool "python" @()
-  if (-not $py) { $py = Find-Tool "python3" @() }
-  if ($py) {
-    $cand = (& $py -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())" 2>$null | Select-Object -First 1)
-    if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path -LiteralPath $cand.Trim())) {
-      $Ffmpeg = $cand.Trim()
-    }
-  }
-}
-if (-not $Ffmpeg) {
-  throw "package-win: ffmpeg not found (install ffmpeg or imageio-ffmpeg to package onboarding sounds)"
-}
-foreach ($n in @("intro", "click")) {
-  $src = Join-Path $Clients "packages/app/src/components/onboarding/assets/onboarding-$n.webm"
-  $dst = Join-Path $Pkg "resources/sounds/onboarding-$n.wav"
-  if (-not (Test-Path -LiteralPath $src)) {
-    throw "package-win: missing onboarding sound source $src"
-  }
-  Invoke-Checked $Ffmpeg @("-v", "error", "-y", "-i", $src, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", $dst)
-  if (-not (Test-Path -LiteralPath $dst) -or (SizeOf $dst) -le 44) {
-    throw "package-win: packaged onboarding sound is missing or empty: $dst"
-  }
-}
+$phase = [Diagnostics.Stopwatch]::StartNew()
+Write-PackageAudio $Clients (Join-Path $Pkg "resources/sounds") $AudioDir
+if ($env:GITHUB_ACTIONS) { Write-Host "package audio $($phase.ElapsedMilliseconds)ms" }
 Copy-Item -LiteralPath $BuildJson -Destination (Join-Path $Pkg "resources/build.json")
 
 # Bundle headless background daemons (comma-station, synch.exe, cua-driver.exe) aligned with helpers_host.pion & local_station.pion.
@@ -388,6 +354,7 @@ if ($SynchBin) {
   throw "package-win: COMMA_SYNCH_REQUIRED / -StagingFull set but synch.exe not provided (-SynchBin / COMMA_SYNCH_BIN)"
 }
 
+$phase = [Diagnostics.Stopwatch]::StartNew()
 if (-not $MeshLib -and $env:COMMA_MESH_LIB) { $MeshLib = $env:COMMA_MESH_LIB }
 if (-not $MeshLib -and (Get-Command node -ErrorAction SilentlyContinue)) {
   $meshDir = & node (Join-Path $Clients "../systems/station/scripts/native.ts") fetch client-mesh win32-x64 2>$null
@@ -408,6 +375,7 @@ if ($MeshLib) {
   Write-Host "package-win: note: no mesh library (-MeshLib / COMMA_MESH_LIB): this build reaches no station"
 }
 
+if ($env:GITHUB_ACTIONS) { Write-Host "package mesh $($phase.ElapsedMilliseconds)ms" }
 if (-not $CuaDriverDir -and $env:COMMA_CUA_DRIVER_DIR) { $CuaDriverDir = $env:COMMA_CUA_DRIVER_DIR }
 $CuaBytes = [long]0
 if ($CuaDriverDir) {
@@ -798,10 +766,24 @@ if ($Installer -and $RawSetup) {
   $Procs += @{ Name = "makensis-raw"; Proc = (Start-Bg $MakeNsis @("/V2", "/DRAW_SETUP", $Nsi)) }
 }
 if ($Installer -and -not $TarExe) {
+  $phase = [Diagnostics.Stopwatch]::StartNew()
   Compress-Archive -Path $Pkg -DestinationPath $Zip -CompressionLevel Optimal
+  if ($env:GITHUB_ACTIONS) { Write-Host "package zip $($phase.ElapsedMilliseconds)ms" }
 }
 foreach ($item in $Procs) {
   $item.Proc.WaitForExit()
+  if ($env:GITHUB_ACTIONS) {
+    # Both processes run at once. The wait order does not give their durations.
+    $ms = [long]($item.Proc.ExitTime - $item.Proc.StartTime).TotalMilliseconds
+    Write-Host "package $($item.Name) ${ms}ms"
+    if ($item.Name -in @("makensis", "tar.zip")) {
+      try {
+        $start = [long]($item.Proc.StartTime.ToUniversalTime() - $packageStart).TotalMilliseconds
+        $cpu = [long]$item.Proc.TotalProcessorTime.TotalMilliseconds
+        Write-Host "package $($item.Name) cpu=${cpu}ms (+${start}..+$($start + $ms)ms)"
+      } catch { Write-Host "package $($item.Name) CPU timing unavailable: $_" }
+    }
+  }
   if ($item.Proc.ExitCode -ne 0) {
     throw "$($item.Name) exited with $($item.Proc.ExitCode)"
   }

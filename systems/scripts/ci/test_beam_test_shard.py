@@ -56,6 +56,47 @@ class BeamTestShardTest(unittest.TestCase):
         self.assertNotEqual(empty.returncode, 0)
         self.assertEqual(empty.stdout, "")
 
+    def batch_files(self, shards):
+        with tempfile.TemporaryDirectory() as temp:
+            batch = self.run_planner("--batch", temp, shards)
+            self.assertEqual(batch.returncode, 0, batch.stderr)
+            lists = []
+            for p, shard in enumerate(shards.split(";"), 1):
+                self.assertEqual(Path(temp, f"shard-{p}").read_bytes(), (shard + "\n").encode())
+                lists.append(Path(temp, f"files-{p}").read_bytes())
+            return lists
+
+    def check_batch(self, shards):
+        for shard, files in zip(shards.split(";"), self.batch_files(shards), strict=True):
+            single = self.run_planner(*shard.split())
+            self.assertEqual(single.returncode, 0, single.stderr)
+            self.assertEqual(files, single.stdout.encode())
+
+    def test_batch_with_missing_weights_and_dependents(self):
+        self.write_test("a", "")
+        self.write_test("b", "")
+        web = self.systems / "apps/comma_web"
+        (web / "test").mkdir(parents=True)
+        (web / "test/auth_abuse_client_chain_test.exs").touch()
+        (web / "mix.exs").write_text("[{:billing_core, in_umbrella: true}]")
+        changed = self.root / "changed"
+        for path in ["systems/apps/billing_core/test/a_test.exs", "systems/apps/billing_core/lib/a.ex"]:
+            changed.write_text(path)
+            plan = self.run_planner("--plan", str(changed))
+            self.assertEqual(plan.returncode, 0, plan.stderr)
+            [job] = json.loads(plan.stdout)["include"]
+            self.assertEqual("apps/comma_web/test" in job["shards"], "/lib/" in path)
+            self.check_batch(job["shards"])
+
+    def test_bad_batch_publishes_no_lists(self):
+        self.write_test("one", "")
+        first = "1 1 apps/billing_core/test"
+        for shards in ["", first + ";2 2 apps/billing_core/test", first + ";bad"]:
+            with tempfile.TemporaryDirectory() as temp:
+                result = self.run_planner("--batch", temp, shards)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(Path(temp).iterdir()), [])
+
     def test_shards_fill_whole_jobs(self):
         other = self.systems / "apps/bridge_for_teams_core/test"
         other.mkdir(parents=True)
@@ -74,6 +115,7 @@ class BeamTestShardTest(unittest.TestCase):
         # 8-CPU runner.
         [job] = json.loads(result.stdout)["include"]
         self.assertEqual(job["partitions"], 7)
+        self.check_batch(job["shards"])
         self.assertEqual(job["runner"], "blacksmith-8vcpu-ubuntu-2404")
         self.assertEqual(
             [shard.split(" ")[:2] for shard in job["shards"].split(";")],
@@ -105,13 +147,12 @@ class BeamTestShardTest(unittest.TestCase):
             load = 0.0
             groups = {}
             firsts = 0
-            for shard in shards:
+            for shard, data in zip(shards, self.batch_files(job["shards"]), strict=True):
                 args = shard.split(" ")
                 groups[" ".join(args[2:])] = groups.get(" ".join(args[2:]), 0) + 1
                 firsts += args[0] == "1"
-                listed = self.run_planner(*args)
-                self.assertEqual(listed.returncode, 0, listed.stderr)
-                files = listed.stdout.splitlines()
+                files = data.decode().splitlines()
+                self.assertTrue(files)
                 owners.extend(files)
                 load += sum(timings[file] for file in files)
             planned.append((load, groups, firsts))
@@ -123,6 +164,42 @@ class BeamTestShardTest(unittest.TestCase):
         for group in {group for _, groups, _ in planned for group in groups}:
             counts = [groups.get(group, 0) for _, groups, _ in planned]
             self.assertLessEqual(max(counts) - min(counts), 1, (group, counts))
+
+    def test_zero_duration_files_share_the_load(self):
+        timings = {self.write_test("slow", ""): 3.0}
+        self.write_app_tests("billing_core", "fast", 110, 0.0, timings)
+        (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+        shards = ";".join(f"{i} 4 apps/billing_core/test" for i in range(1, 5))
+        files = [data.decode().splitlines() for data in self.batch_files(shards)]
+        self.assertCountEqual([file for shard in files for file in shard], timings.keys())
+        counts = [len(shard) for shard in files]
+        self.assertGreater(min(counts), 0)
+        self.assertLessEqual(max(counts) - min(counts), 11, counts)
+
+    def test_file_overhead_preserves_shard_counts_and_balances_jobs(self):
+        timings = {}
+        self.write_app_tests("billing_core", "fast", 400, 0.0, timings)
+        changed = self.root / "changed"
+        changed.write_text("systems/apps/billing_core/test/fast0_test.exs")
+        for count, cpus in [(2, 2), (3, 4)]:
+            self.write_app_tests("billing_core", "slow", count, 80.0, timings)
+            (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+            result = self.run_planner("--plan", str(changed))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            [job] = json.loads(result.stdout)["include"]
+            self.assertEqual(job["partitions"], count)
+            self.assertEqual(job["runner"], f"blacksmith-{cpus}vcpu-ubuntu-2404")
+
+        # With file overhead, the 80s shards weigh about 120s each.
+        # Pair their extra shard with the 100s shard on the same runner.
+        self.write_app_tests("salix_web", "a", 3, 114.0, timings)
+        self.write_app_tests("salix_store", "b", 3, 108.0, timings)
+        self.write_app_tests("salix_calendar", "c", 3, 100.0, timings)
+        planned = self.planned_jobs(timings)
+        self.assertEqual([sum(groups.values()) for _, groups, _ in planned], [6, 6])
+        self.assert_groups_spread(planned)
+        for _, groups, _ in planned:
+            self.assertEqual(groups["apps/billing_core/test"], groups["apps/salix_calendar/test"])
 
     def test_jobs_share_long_and_short_shards(self):
         # Four 200-second files give four 200-second shards; ninety 10-second

@@ -2,11 +2,11 @@
 // useUsageBillingCategory.tsx, AppSettingsRoute.tsx, avatarImage.ts): prices by the locale, the plans' actions and
 // badge, the packs, the allowance meter, Comma for Teams, the errors' words, a name's limits and the avatar's picture.
 
-let pb_pro : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20000L, period: "month", package_code: "pro", package_version: "1" }
+let pb_pro : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20_000_000L, period: "month", package_code: "pro", package_version: "1" }
 
-let pb_max : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120000L, package_code: "max" }
+let pb_max : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120_000_000L, package_code: "max" }
 
-let pb_pack : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "credits-10", name: "10,000 credits", mode: "payment", amount_minor: 1000L, credits: 10000L, period: "", package_code: "credits10" }
+let pb_pack : comma_app_state::BillingPlanRow = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "credits-10", name: "10,000 credits", mode: "payment", amount_minor: 1000L, credits: 10_000_000L, period: "", package_code: "credits10" }
 
 fn pb_feed() -> comma_app_state::SettingsFeed {
   comma_app_state::SettingsFeed::{
@@ -19,8 +19,8 @@ fn pb_feed() -> comma_app_state::SettingsFeed {
       active: Some(pb_pro),
       package_code: "pro",
       package_version: "1",
-      credits: 12840L,
-      allowance: Some((64, 20000L)),
+      credits: 12_840_000L,
+      allowance: Some((64, 20_000_000L)),
       sub_expires_ms: comma_app_state::iso_ms("2026-12-31T12:00:00Z"),
       org: "Lin's workspace",
     }),
@@ -32,14 +32,26 @@ test "billing words: prices by the locale, the plan rows' details and actions (P
   debug_assert(price_words("usd", 2000L, false) == "$20.00" && price_words("usd", 2000L, true) == "US$20.00", "USD in English and Chinese")
   debug_assert(price_words("usd", 1000L, false) == "$10.00" && price_words("eur", 123456L, false) == "€1,234.56", "grouped, two decimals")
   set_locale(comma_i18n::Locale::En)
-  debug_assert(subscription_detail(pb_pro) == "$20.00 / month + tax · 20K credits ($0.02) every month", "English plan row: \{subscription_detail(pb_pro)}")
+  debug_assert(subscription_detail(pb_pro) == "$20.00 / month + tax · 20,000 credits ($20) every month", "English plan row: \{subscription_detail(pb_pro)}")
   let personal = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "comma_personal_monthly_v1", name: "Comma Personal", amount_minor: 990L, credits: 80000000L, package_code: "comma_personal" }
-  debug_assert(subscription_detail(personal) == "$9.90 / month + tax · 80M credits ($80) every month", "the monthly personal plan: \{subscription_detail(personal)}")
+  debug_assert(subscription_detail(personal) == "$9.90 / month + tax · 80,000 credits ($80) every month", "the monthly personal plan: \{subscription_detail(personal)}")
   debug_assert(plan_action_words(pb_max, Some(pb_pro)) == "Upgrade to Max" && plan_action_words(pb_pro, Some(pb_max)) == "Downgrade to Pro" && plan_action_words(pb_max, None) == "Subscribe", "the actions")
   set_locale(comma_i18n::Locale::ZhCn)
-  debug_assert(subscription_detail(pb_pro) == "US$20.00 / 月（不含税）· 每月到账 2万 credits（等值 $0.02）", "Chinese plan row: \{subscription_detail(pb_pro)}")
-  debug_assert(compact_credits(80000000L, true) == "8000万" && compact_credits(1500000L, false) == "1.5M" && compact_credits(999L, false) == "999", "credits said short")
+  debug_assert(subscription_detail(pb_pro) == "US$20.00 / 月（不含税）· 每月到账 20,000 credits（等值 $20）", "Chinese plan row: \{subscription_detail(pb_pro)}")
   set_locale(comma_i18n::Locale::En)
+}
+
+test "display credits: raw micro-credits as a person reads them, the vectors every client shares" {
+  let vectors : Array[(Int64, String)] = [
+    (0L, "0"), (1L, "<1"), (420L, "<1"), (999L, "<1"), (1_000L, "1"), (1_999L, "1"), (59_636_846L, "59,636"),
+    (2_000_000L, "2,000"), (5_000_000L, "5,000"), (20_000_000L, "20,000"), (80_000_000L, "80,000"),
+    (1_234_567_890L, "1,234,567"),
+  ]
+  for v in vectors {
+    let (raw, shown) = v
+    debug_assert(format_display_credits(raw) == shown, "\{raw}: \{format_display_credits(raw)}")
+  }
+  debug_assert(format_display_credits(-5_000L) == "0", "a negative balance")
 }
 
 test "billing words: refusals, Comma for Teams by channel, a plan change's quote (P2-240, P2-241, P2-357)" {
@@ -148,7 +160,7 @@ test "Usage & billing with only the monthly plan sold: no period switch and no p
   let personal = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "comma_personal_monthly_v1", name: "Comma Personal", amount_minor: 990L, credits: 80000000L, package_code: "comma_personal", package_version: "2026-12-monthly" }
   let fresh = comma_app_state::SettingsFeed::{ ..pb_feed(), billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, credits: 0L }), plans: [personal] }
   let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=fresh)
-  debug_assert(shows(t, "$9.90 / month + tax · 80M credits ($80) every month") && shows(t, "Subscribe"), "the plan on sale: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "$9.90 / month + tax · 80,000 credits ($80) every month") && shows(t, "Subscribe"), "the plan on sale: \{joined(drawn_words(t))}")
   debug_assert(!shows(t, msg("settings_billing_period")) && !shows(t, msg("settings_add_credits")) && !shows(t, msg("settings_billing_packs_empty")), "no switch, no packs")
   t.dispose()
   let annual = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "pro-annual", amount_minor: 19200L, period: "year" }
@@ -171,7 +183,7 @@ test "Usage & billing: a monthly subscriber to a plan no longer sold is offered 
 test "Usage & billing in Chinese: US$ and 每月到账 (P2-065)" {
   set_locale(comma_i18n::Locale::ZhCn)
   let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=pb_feed(), reset_locale=false)
-  debug_assert(shows(t, "US$20.00 / 月（不含税）· 每月到账 2万 credits（等值 $0.02）") && shows(t, "剩余 64%") && shows(t, "当前套餐"), "\{joined(drawn_words(t))}")
+  debug_assert(shows(t, "US$20.00 / 月（不含税）· 每月到账 20,000 credits（等值 $20）") && shows(t, "剩余 64%") && shows(t, "当前套餐"), "\{joined(drawn_words(t))}")
   t.dispose()
   set_locale(comma_i18n::Locale::En)
 }

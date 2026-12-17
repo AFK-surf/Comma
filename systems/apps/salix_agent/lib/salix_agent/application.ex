@@ -47,6 +47,8 @@ defmodule SalixAgent.Application do
       SalixAgent.DirectScreenComputerUse,
       # Owns the table of round configurations built ahead of session actors.
       SalixAgent.RoundConfigPrewarm,
+      # Bounded single-flight cache of static base inputs for external tool calls.
+      SalixAgent.ExternalToolConfigCache.Supervisor,
       # Core ownership/recovery work never shares admission with user-selected
       # providers, runtimes, or tools.
       {SystemsRuntime.TaskSupervisor, name: SalixAgent.TaskSup},

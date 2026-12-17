@@ -69,7 +69,11 @@ test "quick chat protocol: DictationSocketEvent, SpeechPause, SpeechText, Transc
 
 test "Quick CUA cuts only the opted-in socket and waits for a tagged completion" {
   let t = DictationTicket::{ url: "wss://example.com/d", ticket: "a+b", expires_at: 0L }
-  debug_assert(dictation_socket_url(t, utterances=true) == dictation_socket_url(t) + "&utterances=1", "opt in")
+  let base = dictation_socket_url(t)
+  debug_assert(!base.contains("utterances=1") && !base.contains("fast=1"), "Quick Chat default omits utterances and fast")
+  debug_assert(dictation_socket_url(t, utterances=true) == base + "&utterances=1", "utterances opt in")
+  debug_assert(dictation_socket_url(t, fast=true) == base + "&fast=1", "fast opt in")
+  debug_assert(dictation_socket_url(t, utterances=true, fast=true) == base + "&utterances=1&fast=1", "Quick CUA opts in to both")
   debug_assert(dictation_cut(3) == "{\"type\":\"cut\",\"utterance\":3}", "cut")
   debug_assert(parse_dictation_event("{\"type\":\"partial\",\"segment\":5,\"text\":\"hi\",\"utterance\":3}") == Some(DictationSocketEvent::Partial(5, "hi", Some(3))), "partial")
   debug_assert(parse_dictation_event("{\"type\":\"final\",\"segment\":6,\"text\":\"ok\",\"utterance\":3}") == Some(DictationSocketEvent::Final(6, "ok", Some(3))), "final")

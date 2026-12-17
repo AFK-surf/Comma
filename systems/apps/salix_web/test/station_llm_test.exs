@@ -98,6 +98,39 @@ defmodule SalixWeb.StationLLMTest do
     end
   end
 
+  defmodule Policy do
+    @moduledoc "The billing account's hosted model allowance, as the test sets it."
+    def policy(_account) do
+      case SystemsRuntime.fetch_env!(:salix_web, :station_llm_test_policy) do
+        answer when is_function(answer, 0) -> answer.()
+        answer -> answer
+      end
+    end
+  end
+
+  defmodule FlakyS3 do
+    @moduledoc """
+    The test S3 backend, except that in the test process the platform models
+    are read `:station_llm_test_reads` more times, then the reads fail.
+    """
+    alias SalixStore.S3.Fake
+
+    for {name, arity} <- Fake.__info__(:functions), {name, arity} != {:get, 2} do
+      args = Macro.generate_arguments(arity, __MODULE__)
+      def unquote(name)(unquote_splicing(args)), do: Fake.unquote(name)(unquote_splicing(args))
+    end
+
+    def get(key, opts) do
+      reads = SystemsRuntime.get_env(:salix_web, :station_llm_test_reads)
+
+      if key == SalixStore.Keys.ctl_system_platform_models() and is_reference(reads) and
+           self() == SystemsRuntime.get_env(:salix_web, :station_llm_test_pid) and
+           :atomics.sub_get(reads, 1, 1) < 0,
+         do: {:error, :timeout},
+         else: Fake.get(key, opts)
+    end
+  end
+
   defmodule Socket do
     use WebSockex
 
@@ -273,6 +306,61 @@ defmodule SalixWeb.StationLLMTest do
              SalixWeb.StationProfiles.handle(connection, "share.version", %{"id" => shared["id"]})
 
     assert version == shared["version"]
+  end
+
+  # The station replaces its lent profiles with the list it is sent: a list
+  # without the platform profile takes it away, and the station's Codex
+  # Sessions then cannot start ("no profile runs codex").
+  test "a plan that cannot be read now sends no profiles; a plan without the model takes it away",
+       %{connection: connection} do
+    {:ok, [shared]} = SalixWeb.StationProfiles.profiles(connection)
+    previous = SystemsRuntime.get_env(:salix_agent, :hosted_model_policy_mod)
+    SystemsRuntime.put_env(:salix_agent, :hosted_model_policy_mod, Policy)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_web, :station_llm_test_policy)
+
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :hosted_model_policy_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :hosted_model_policy_mod)
+    end)
+
+    # A billing store that does not answer, as while the nodes restart.
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_policy, {:error, :timeout})
+    assert {:error, _} = SalixWeb.StationProfiles.profiles(connection)
+
+    assert {:error, "the platform model is unavailable"} =
+             SalixWeb.StationProfiles.handle(connection, "share.version", %{"id" => shared["id"]})
+
+    SystemsRuntime.put_env(
+      :salix_web,
+      :station_llm_test_policy,
+      {:ok, %{"mode" => "allowlist", "models" => []}}
+    )
+
+    assert {:ok, []} = SalixWeb.StationProfiles.profiles(connection)
+
+    # A restricted plan reads the platform models again to find the tier's
+    # model. That read failing is no answer that the model is outside the plan.
+    previous_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    reads = :atomics.new(1, signed: true)
+    :atomics.put(reads, 1, 1)
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_reads, reads)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, FlakyS3)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_store, :s3_backend, previous_s3)
+      SystemsRuntime.delete_env(:salix_web, :station_llm_test_reads)
+    end)
+
+    assert {:error, _} = SalixWeb.StationProfiles.profiles(connection)
+  end
+
+  test "a connection that is not proved current is sent no profiles, not an empty list", %{
+    connection: connection
+  } do
+    _ = connect!(connection.tenant_id, connection.group_id, connection.device_id)
+    assert {:error, _} = SalixWeb.StationProfiles.profiles(connection)
   end
 
   test "Codex's request reaches the tier's endpoint with its model; the stream comes back and is metered",
@@ -643,6 +731,56 @@ defmodule SalixWeb.StationLLMTest do
              updated,
              &(&1["id"] == claude_share and &1["profile"]["runtime"] == "claude")
            )
+  end
+
+  test "a sandbox whose profiles could not be read as it connected is sent them once they can be",
+       %{connection: connection} do
+    previous = SystemsRuntime.get_env(:salix_agent, :hosted_model_policy_mod)
+    SystemsRuntime.put_env(:salix_agent, :hosted_model_policy_mod, Policy)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_web, :station_llm_test_policy)
+
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :hosted_model_policy_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :hosted_model_policy_mod)
+    end)
+
+    # The billing store does not answer for 12 s, longer than the sandbox's
+    # own attempts as it connects (about 3 s), as while the nodes restart.
+    until = SystemsClock.monotonic_time(:millisecond) + 12_000
+
+    SystemsRuntime.put_env(:salix_web, :station_llm_test_policy, fn ->
+      if SystemsClock.monotonic_time(:millisecond) < until,
+        do: {:error, :timeout},
+        else: {:ok, %{"mode" => "unrestricted"}}
+    end)
+
+    {:ok, workload} =
+      SalixStore.CodingSandboxes.create(%{
+        tenant_id: connection.tenant_id,
+        group_id: connection.group_id,
+        conversation_id: "coding-" <> SystemsRuntime.Proc.uuid(),
+        workspace: "comma:" <> connection.group_id,
+        repo: %{"owner" => "acme", "name" => "api"}
+      })
+
+    {:ok, workload} =
+      SalixStore.CodingSandboxes.update(workload.id, fn w ->
+        {:ok, Map.merge(w.spec, %{"state" => "ready", "invited" => true})}
+      end)
+
+    on_exit(fn -> delete_workload(workload) end)
+
+    {:ok, token} =
+      SalixStore.Compute.WorkloadCredential.issue_connect(workload.id, workload.generation)
+
+    {:ok, socket} = Socket.start(token, self())
+    on_exit(fn -> if Process.alive?(socket), do: Process.exit(socket, :kill) end)
+
+    settle_receive({:coding_profiles, ^socket, profiles})
+    assert Enum.any?(profiles, &(&1["profile"]["runtime"] == "codex"))
+    assert SystemsClock.monotonic_time(:millisecond) >= until
   end
 
   test "account changes during a starting sandbox's initial profile push coalesce into a follow-up push",

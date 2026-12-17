@@ -1,0 +1,522 @@
+// The client control's in-app browser commands (browser_agent.pion) over Invar's scripted host: a tab the agent opens
+// answered once its first load ended, its dialogs the agent's and a person's tabs not; snapshots heard only from the
+// top frame under the tab's nonce and request; navigate woken by a dialog; dialogs answered once and withdrawn; a
+// screenshot grabbed; every command answered once, its tab closed or its time up.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+struct BaRig {
+  t : ui::Tester
+  b : comma_bridge::Bridge
+  q : ui::EventQueue[ClientControlCall]
+  replies : Array[(Int, Int, json::Json)]
+  shots : Array[(Int, ImmBytes, json::Json)]
+  mut next : Int
+}
+
+fn ba_rep(c : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+fn ba_rig() -> BaRig {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=320.0, h=240.0, platform=3)
+  install_surfaces(b, [])
+  let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
+  let replies : Array[(Int, Int, json::Json)] = []
+  let shots : Array[(Int, ImmBytes, json::Json)] = []
+  let _ = install_browser_agent(b, q, fn(id, status, body) { replies.push((id, status, json::parse(body).unwrap_or(json::Json::null()))) }, fn(id, png, target) { shots.push((id, png, json::parse(target).unwrap_or(json::Json::null()))) })
+  BaRig::{ t, b, q, replies, shots, next: 0 }
+}
+
+// (an invocation handed over and a frame run: its id)
+fn BaRig::call(self : BaRig, api : String, input : String) -> Int {
+  let id = self.send(api, input, AtomicInt::new(0))
+  self.t.frame()
+  id
+}
+
+// (an invocation handed over with its flag, its time the call's from now, no frame run: its id)
+fn BaRig::send(self : BaRig, api : String, input : String, canceled : AtomicInt) -> Int {
+  self.next = self.next + 1
+  self.q.emit(ClientControlCall::{ id: self.next, module_id: "in-app-browser", api, input, deadline: ui::clock_now().to_int64() + CLIENT_CONTROL_CALL_MS.to_int64(), canceled })
+  self.next
+}
+
+// (the answer to `id`, taken: None while there is none)
+fn BaRig::reply(self : BaRig, id : Int) -> Option[(Int, json::Json)] {
+  for i, r in self.replies {
+    if r.0 == id {
+      let _ = self.replies.remove(i)
+      return Some((r.1, r.2))
+    }
+  }
+  None
+}
+
+// (what the page said is heard as a frame begins, after the commands' step: one frame more, at most, for its answer)
+fn BaRig::ok(self : BaRig, id : Int, why : String) -> json::Json {
+  let mut has = false
+  for r in self.replies {
+    if r.0 == id { has = true }
+  }
+  if !has {
+    self.t.frame()
+  }
+  match self.reply(id) {
+    Some((200, v)) => v
+    Some((s, v)) => abort(why + ": status " + s.to_string() + " " + comma_protocol::encode(v))
+    None => abort(why + ": no answer")
+  }
+}
+
+fn ba_view(tab : Int) -> ui::NativeView {
+  match browser_view_of(tab) {
+    Some(v) => v.view
+    None => abort("no view for tab " + tab.to_string())
+  }
+}
+
+fn ba_req(tab : Int) -> (String, Int) {
+  match ba_tab_of(tab) {
+    Some(t) => (t.nonce, match t.op { Some(op) => op.req; None => -1 })
+    None => ("", -1)
+  }
+}
+
+fn ba_refs_doc(tab : Int) -> Option[String] {
+  match ba_tab_of(tab) {
+    Some(t) => Some(t.refs_doc)
+    None => None
+  }
+}
+
+fn ba_word(nonce : String, req : Int, result : String, doc~ : String = "d1") -> String {
+  "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"" + doc + "\",\"req\":" + req.to_string() + ",\"result\":" + result + "}"
+}
+
+// (tab `tab`'s document `doc` at its start or ready, as its preload says it)
+fn BaRig::doc(self : BaRig, tab : Int, vid : Int, doc : String, state : String) -> Unit {
+  self.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"" + doc + "\",\"state\":\"" + state + "\"}")
+  self.t.frame()
+}
+
+// (the scripts the app ran in view `vid`'s page for its commands, the presence's and the aborts' left out)
+fn BaRig::scripts(self : BaRig, vid : Int) -> Array[String] {
+  let out : Array[String] = []
+  for s in self.t.view_scripts(vid) {
+    if !s.contains(",0,\"presence\",") && !s.contains(",0,\"abort\",") { out.push(s) }
+  }
+  out
+}
+
+// (how many there were)
+fn BaRig::asked(self : BaRig, vid : Int) -> Int { self.scripts(vid).length() }
+
+// (the last of them)
+fn BaRig::last_script(self : BaRig, vid : Int) -> String {
+  let all = self.scripts(vid)
+  if all.length() > 0 { all[all.length() - 1] } else { "" }
+}
+
+let ba_shot_result : String = "{\"url\":\"https://shop.example/a\",\"title\":\"Shop\",\"text\":\"- link \\\"Buy\\\" [e1]\",\"truncated\":false,\"next\":2,\"scrollY\":0,\"scrollX\":0,\"pageHeight\":2000,\"pageWidth\":320,\"viewportHeight\":240,\"viewportWidth\":320}"
+
+// (a tab opened by the agent and its first load seen to end: its number and its view's id)
+fn BaRig::open(self : BaRig, url : String) -> (Int, Int) {
+  let id = self.call("open-tab", "{\"url\":\"" + url + "\"}")
+  debug_assert(self.reply(id) is None, "open-tab waits for the first load")
+  let tab = signals::untracked(fn() { self.b.model.ui.browser_at.get() })
+  let vid = ba_view(tab).id()
+  self.t.frame()
+  debug_assert(self.reply(id) is None, "not ready before its document says so")
+  // (its first document ready: answered)
+  self.doc(tab, vid, "d1", "ready")
+  let v = self.ok(id, "open-tab")
+  let target = v.get("target").unwrap_or(json::Json::null())
+  debug_assert(target.get_str("tabId") == Some(tab.to_string()) && target.get_str("url") == Some(url), "the target: " + comma_protocol::encode(v))
+  (tab, vid)
+}
+
+test "browser agent: input checked as the Electron schemas are; only http(s) without a user name opens" {
+  let r = ba_rig()
+  for bad in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x"] {
+    let id = r.call("open-tab", "{\"url\":\"" + bad + "\"}")
+    debug_assert(r.reply(id) is Some((400, _)), "refused: " + bad)
+  }
+  debug_assert(r.reply(r.call("open-tab", "{\"url\":\"https://u:p@shop.example/\"}")) is Some((400, _)) && browser_views.length() == 0, "an address with a password opens nothing")
+  let spaced = r.ok(r.call("dialog", "{\"tabId\":\"1\",\"action\":\" accept \"}"), "spaced")
+  debug_assert(spaced.get_str("error") == Some("invalid_input"), "an enum matched as written, untrimmed")
+  let many = r.ok(r.call("snapshot", "{\"tabId\":\"1\",\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1,\"j\":1,\"k\":1,\"l\":1}"), "many")
+  debug_assert(many.get_array("issues").unwrap_or([]).length() == 10, "the first ten issues")
+  debug_assert(r.reply(r.call("list-targets", "null")) is Some((400, _)) && r.reply(r.call("close-tab", "{\"tabId\":\"\"}")) is Some((400, _)), "list-targets wants {}, close-tab a tab id")
+  let snap = r.ok(r.call("snapshot", "{\"tabId\":\"1\",\"scope\":\"page\",\"extra\":1}"), "bad snapshot")
+  debug_assert(snap.get_str("error") == Some("invalid_input") && snap.get_array("issues").unwrap_or([]).length() == 2, "two issues: " + comma_protocol::encode(snap))
+  let gone = r.ok(r.call("snapshot", "{\"tabId\":\"404\"}"), "no tab")
+  debug_assert(gone.get_str("error") == Some("browser_operation_failed"), "a tab that is none")
+  debug_assert(r.ok(r.call("list-targets", "{}"), "targets").get_array("targets").unwrap_or([json::Json::null()]).length() == 0, "no tabs yet")
+  r.t.dispose()
+}
+
+test "browser agent: open, list and snapshot; a forged, framed or oversized answer is never heard; a person's tab keeps its dialogs" {
+  let r = ba_rig()
+  let (tab, vid) = r.open("https://shop.example/a")
+  debug_assert(r.t.browser_tells_dialog(vid), "the agent's tab delegates its dialogs")
+  let mine = browser_view_at(r.b, 9001, "https://person.example/", browser_agent_files[0])
+  debug_assert(match mine { Some(v) => !r.t.browser_tells_dialog(v.view.id()); None => false }, "a person's tab keeps the web view's dialogs")
+  let targets = r.ok(r.call("list-targets", "{}"), "targets").get_array("targets").unwrap_or([])
+  debug_assert(targets.length() == 1 && targets[0].get_str("tabId") == Some(tab.to_string()), "the agent's tab listed (a view of no tab let go of)")
+  let id = r.call("snapshot", "{\"tabId\":\"" + tab.to_string() + "\",\"scope\":\"full\",\"includeLocators\":true}")
+  let (nonce, req) = ba_req(tab)
+  let scripts = r.scripts(vid)
+  debug_assert(req > 0 && scripts.length() > 0 && scripts[scripts.length() - 1].contains(nonce) && scripts[scripts.length() - 1].contains("\"includeLocators\":true"), "the page asked under the tab's nonce")
+  r.t.browser_page_says(vid, ba_word("0000", req, ba_shot_result))
+  r.t.browser_page_says(vid, ba_word(nonce, req + 1, ba_shot_result))
+  r.t.browser_page_says(vid, ba_word(nonce, req, ba_shot_result), main_frame=false)
+  r.t.browser_page_says(vid, ba_word(nonce, req, "\"" + ba_rep("x", 270000) + "\""))
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(id) is None, "a wrong nonce, request, frame or size is not heard")
+  r.t.browser_page_says(vid, ba_word(nonce, req, ba_shot_result))
+  r.t.frame()
+  let v = r.ok(id, "snapshot")
+  debug_assert(v.get_str("snapshot") == Some("- link \"Buy\" [e1]") && v.get_str("scope") == Some("full") && v.get("scroll") is None, "the snapshot: " + comma_protocol::encode(v))
+  // (the page never answers: the command ends at its limit)
+  let late = r.call("snapshot", "{\"tabId\":\"" + tab.to_string() + "\"}")
+  r.t.advance(10001.0)
+  r.t.frame()
+  debug_assert(r.ok(late, "late").get_str("error") == Some("browser_operation_failed"), "no answer in time")
+  r.t.dispose()
+}
+
+test "browser agent: a dialog reported, answered once and withdrawn; navigate woken by a dialog; a screenshot; closing answers what is pending" {
+  let r = ba_rig()
+  let (tab, vid) = r.open("https://shop.example/a")
+  let ts = tab.to_string()
+  let ask = r.t.browser_asks_dialog(vid, "prompt", "https://shop.example/a", "Name?", default_text="Lin")
+  r.t.frame()
+  let blocked = r.ok(r.call("snapshot", "{\"tabId\":\"" + ts + "\"}"), "blocked")
+  debug_assert(blocked.get_str("error") == Some("dialog_open") && blocked.get("dialog").unwrap_or(json::Json::null()).get_str("defaultPrompt") == Some("Lin"), "a snapshot says the dialog: " + comma_protocol::encode(blocked))
+  let id = r.call("dialog", "{\"tabId\":\"" + ts + "\",\"action\":\"accept\",\"promptText\":\"Ada\"}")
+  debug_assert(r.t.browser_dialog_answers(vid) == [(ask, true, "Ada")], "answered with the prompt's text")
+  let (nonce, req) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req, ba_shot_result))
+  r.t.frame()
+  let handled = r.ok(id, "dialog")
+  debug_assert(handled.get("handledDialog") is Some(_) && handled.get("scroll") is Some(_), "the receipt after it: " + comma_protocol::encode(handled))
+  let again = r.ok(r.call("dialog", "{\"tabId\":\"" + ts + "\",\"action\":\"dismiss\"}"), "again")
+  debug_assert(again.get_str("error") == Some("invalid_input") && again.get("closedDialog") is Some(_) && r.t.browser_dialog_answers(vid).length() == 1, "never answered twice")
+  debug_assert(r.ok(r.call("navigate", "{\"tabId\":\"" + ts + "\",\"url\":\"javascript:alert(1)\"}"), "bad url").get_str("error") == Some("invalid_url"), "navigate refuses what is not http(s)")
+  // (a dialog the new page opens wakes navigate at once)
+  // (to where it is: a load the address does not tell, only the page's own words)
+  let nav = r.call("navigate", "{\"tabId\":\"" + ts + "\",\"url\":\"https://shop.example/a\"}")
+  r.t.frame()
+  r.t.browser_page(vid, loading=true)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(nav) is None, "still loading: no receipt yet")
+  // (the page still loading as its dialog holds it)
+  let ask2 = r.t.browser_asks_dialog(vid, "alert", "https://shop.example/a", "Hi")
+  r.t.frame()
+  r.t.frame()
+  let woke = r.ok(nav, "navigate")
+  debug_assert(woke.get("dialog").unwrap_or(json::Json::null()).get_str("type") == Some("alert"), "the receipt says the dialog: " + comma_protocol::encode(woke))
+  r.t.browser_dialog_gone(vid, ask=ask2)
+  r.t.frame()
+  debug_assert(r.ok(r.call("dialog", "{\"tabId\":\"" + ts + "\",\"action\":\"accept\"}"), "withdrawn").get_str("error") == Some("invalid_input"), "a withdrawn dialog is not answered")
+  // (a screenshot: grabbed, handed over with its tab)
+  let shot = r.call("capture-screenshot", "{\"tabId\":\"" + ts + "\"}")
+  debug_assert(ba_view(tab).grabbing(), "grabbing")
+  let png = comma_app::png_of(4, 3, fn(_x, _y) { 0x336699 })
+  debug_assert(r.t.view_said("{\"still\":{\"view\":\{vid}},\"b\":\"\{bi_hex(png)}\"}"), "the frame said")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.shots.length() == 1 && r.shots[0].0 == shot && r.shots[0].1.to_bytes() == png && r.shots[0].2.get_str("tabId") == Some(ts), "the PNG and its tab")
+  // (a command under way when the person closes the tab: answered, never left hanging)
+  let pending = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CloseBrowserTab(tab)))
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.ok(pending, "pending").get_str("error") == Some("browser_operation_failed") && browser_view_of(tab) is None && ba_tab_of(tab) is None, "answered as its tab closed")
+  // (close-tab: answered once the tab is gone)
+  let (tab2, _) = r.open("https://shop.example/c")
+  let close = r.call("close-tab", "{\"tabId\":\"" + tab2.to_string() + "\"}")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.ok(close, "close").get("closed").unwrap_or(json::Json::null()).get_str("tabId") == Some(tab2.to_string()) && browser_view_of(tab2) is None, "closed")
+  r.t.dispose()
+}
+
+test "browser agent: open-tab fails with its first load's error; navigate ends on its new document ready; refs are of their document" {
+  let r = ba_rig()
+  let id = r.call("open-tab", "{\"url\":\"https://down.example/\"}")
+  let bad = signals::untracked(fn() { r.b.model.ui.browser_at.get() })
+  r.t.browser_fails(ba_view(bad).id(), "The server could not be found.")
+  r.t.frame()
+  r.t.frame()
+  let failed = r.ok(id, "failed open")
+  debug_assert(failed.get_str("error") == Some("browser_operation_failed") && failed.get_str("message") == Some("The server could not be found."), "its load's error: " + comma_protocol::encode(failed))
+  let (tab, vid) = r.open("https://shop.example/a")
+  let ts = tab.to_string()
+  // (a snapshot gives refs up to e3 on d1: the next one starts after them)
+  let snap = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  let (nonce, req) = ba_req(tab)
+  debug_assert(r.last_script(vid).contains("\"next\":1"), "the first refs from e1")
+  r.t.browser_page_says(vid, ba_word(nonce, req, "{\"url\":\"https://shop.example/a\",\"title\":\"Shop\",\"text\":\"- link [e3]\",\"next\":4}"))
+  r.t.frame()
+  let _ = r.ok(snap, "snapshot")
+  let sub = r.call("snapshot", "{\"tabId\":\"" + ts + "\",\"scope\":\"subtree\",\"ref\":\"@e3\"}")
+  debug_assert(r.last_script(vid).contains("\"next\":4") && r.last_script(vid).contains("\"root\":\"e3\""), "a ref of the document there, refs going on: " + r.last_script(vid))
+  let (_, req2) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req2, "{\"text\":\"- link [e3]\",\"next\":4}"))
+  r.t.frame()
+  let _ = r.ok(sub, "subtree")
+  // (the page went to another document of its own: d1's e3 names nothing there, the page not asked)
+  r.doc(tab, vid, "d2", "start")
+  let before = r.asked(vid)
+  let stale = r.ok(r.call("snapshot", "{\"tabId\":\"" + ts + "\",\"scope\":\"subtree\",\"ref\":\"e3\"}"), "stale")
+  debug_assert(stale.get_str("error") == Some("stale_element") && r.asked(vid) == before, "a ref of the document before: stale")
+  // (navigate: the page held loading; its new document ready ends it)
+  let scripts = r.asked(vid)
+  // (to where it is: a load the address does not tell, only the page's own words)
+  let nav = r.call("navigate", "{\"tabId\":\"" + ts + "\",\"url\":\"https://shop.example/a\"}")
+  r.t.frame()
+  r.t.browser_page(vid, loading=true)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(nav) is None && r.asked(vid) == scripts, "loading: no receipt asked")
+  r.doc(tab, vid, "d3", "start")
+  r.doc(tab, vid, "d3", "ready")
+  r.t.frame()
+  debug_assert(r.asked(vid) == scripts + 1 && r.last_script(vid).contains("\"next\":4"), "its receipt asked of the new document")
+  let (_, req3) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req3, ba_shot_result, doc="d3"))
+  r.t.frame()
+  debug_assert(r.ok(nav, "navigate").get_str("snapshot") == Some("- link \"Buy\" [e1]"), "the receipt")
+  // (visible only while the sidebar shows it)
+  browser_front[0] = tab
+  let hidden = r.ok(r.call("list-targets", "{}"), "hidden").get_array("targets").unwrap_or([])
+  r.b.model.right_sidebar_open.set(true)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectBrowserTab(tab)))
+  let shown = r.ok(r.call("list-targets", "{}"), "shown").get_array("targets").unwrap_or([])
+  let vis = fn(xs : Array[json::Json]) -> Option[Bool] {
+    for x in xs {
+      if x.get_str("tabId") == Some(ts) {
+        return x.get_bool("visible")
+      }
+    }
+    None
+  }
+  debug_assert(vis(hidden) == Some(false) && vis(shown) == Some(true), "visible as the sidebar shows it")
+  r.t.dispose()
+}
+
+test "browser agent: a capture waits for another's grab within its time, gives its own up at its time; a call whose time is up never runs" {
+  let r = ba_rig()
+  let (tab, vid) = r.open("https://shop.example/a")
+  let ts = tab.to_string()
+  let v = ba_view(tab)
+  // (another's grab under way: waited for, then the call's time up)
+  v.grab_frame(0.0)
+  let waits = r.call("capture-screenshot", "{\"tabId\":\"" + ts + "\"}")
+  r.t.advance(CLIENT_CONTROL_CALL_MS.to_double() + 1.0)
+  r.t.frame()
+  debug_assert(r.ok(waits, "waits").get_str("error") == Some("browser_operation_failed"), "another's grab: not waited for past the call's time")
+  v.give_up_grab()
+  // (its own grab never answered: given up at its time; the queue goes on)
+  let own = r.call("capture-screenshot", "{\"tabId\":\"" + ts + "\"}")
+  let after = r.call("list-targets", "{}")
+  debug_assert(v.grabbing() && r.reply(after) is Some((200, _)), "grabbing; list-targets needs no tab's turn")
+  let close_behind = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.t.advance(10001.0)
+  r.t.frame()
+  debug_assert(r.ok(own, "own").get_str("error") == Some("browser_operation_failed") && !v.grabbing(), "given up at its time")
+  // (its late frame is no one's: the snapshot behind it asked, no screenshot handed over)
+  let png = comma_app::png_of(4, 3, fn(_x, _y) { 0x336699 })
+  let _ = r.t.view_said("{\"still\":{\"view\":\{vid}},\"b\":\"\{bi_hex(png)}\"}")
+  r.t.frame()
+  debug_assert(r.shots.length() == 0 && r.last_script(vid).contains("__commaAgentHost"), "nothing handed over late; the next command runs")
+  // (a command queued behind one that never ends: its call's time up, it never runs)
+  let scripts = r.asked(vid)
+  let queued = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.t.advance(CLIENT_CONTROL_CALL_MS.to_double() + 1.0)
+  r.t.frame()
+  r.t.frame()
+  let _ = r.ok(close_behind, "first")
+  debug_assert(r.ok(queued, "queued").get_str("message") == Some("The call's time was up before it ran.") && r.asked(vid) == scripts, "expired in the queue: not run")
+  r.t.dispose()
+}
+
+test "browser agent: a call whose time is up or that was let go of never runs: still in the queue to the render thread or behind another" {
+  let r = ba_rig()
+  let (tab, vid) = r.open("https://shop.example/a")
+  let ts = tab.to_string()
+  let views = browser_views.length()
+  let tabs = signals::untracked(fn() { r.b.model.ui.browser_tabs.get() }).length()
+  // (time up before the render thread took them: answered so, nothing opened or closed)
+  let open = r.send("open-tab", "{\"url\":\"https://shop.example/late\"}", AtomicInt::new(0))
+  let close = r.send("close-tab", "{\"tabId\":\"" + ts + "\"}", AtomicInt::new(0))
+  r.t.advance(CLIENT_CONTROL_CALL_MS.to_double() + 1.0)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.ok(open, "open").get_str("message") == Some("The call's time was up before it ran.") && r.ok(close, "close").get_str("message") == Some("The call's time was up before it ran."), "both answered: time up")
+  debug_assert(browser_views.length() == views && signals::untracked(fn() { r.b.model.ui.browser_tabs.get() }).length() == tabs && browser_view_of(tab) is Some(_), "no tab opened, none closed")
+  // (let go of while still in the queue to the render thread: dropped, unanswered)
+  let gone = AtomicInt::new(0)
+  let dropped = r.send("close-tab", "{\"tabId\":\"" + ts + "\"}", gone)
+  gone.store(1)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(dropped) is None && browser_view_of(tab) is Some(_), "a call let go of before it was taken: nothing done")
+  let gone_open = AtomicInt::new(0)
+  let not_opened = r.send("open-tab", "{\"url\":\"https://shop.example/never\"}", gone_open)
+  gone_open.store(1)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(not_opened) is None && browser_views.length() == views && signals::untracked(fn() { r.b.model.ui.browser_tabs.get() }).length() == tabs, "an open let go of before it was taken: no tab")
+  // (let go of while queued behind a snapshot: dropped once its turn comes)
+  let first = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  let behind = AtomicInt::new(0)
+  let queued = r.send("close-tab", "{\"tabId\":\"" + ts + "\"}", behind)
+  r.t.frame()
+  behind.store(1)
+  let (nonce, req) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req, ba_shot_result))
+  r.t.frame()
+  let _ = r.ok(first, "first")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(queued) is None && browser_view_of(tab) is Some(_), "a queued call let go of: never run")
+  // (let go of under way: its next step not taken)
+  let scripts = r.asked(vid)
+  let flag = AtomicInt::new(0)
+  let nav = r.send("navigate", "{\"tabId\":\"" + ts + "\",\"url\":\"https://shop.example/a\"}", flag)
+  r.t.frame()
+  flag.store(1)
+  r.t.browser_page(vid, loading=true)
+  r.t.frame()
+  r.t.browser_page(vid, loading=false)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(nav) is None && r.asked(vid) == scripts, "no receipt asked for a call let go of")
+  r.t.dispose()
+}
+
+test "browser agent: a capture past its time drops a frame that came too late and lets the grab go; the queue goes on" {
+  let r = ba_rig()
+  let (tab, vid) = r.open("https://shop.example/a")
+  let ts = tab.to_string()
+  let v = ba_view(tab)
+  let shot = r.call("capture-screenshot", "{\"tabId\":\"" + ts + "\"}")
+  let next = r.send("snapshot", "{\"tabId\":\"" + ts + "\"}", AtomicInt::new(0))
+  let png = comma_app::png_of(4, 3, fn(_x, _y) { 0x336699 })
+  debug_assert(v.grabbing() && r.t.view_said("{\"still\":{\"view\":\{vid}},\"b\":\"\{bi_hex(png)}\"}"), "its frame said, too late")
+  r.t.advance(10001.0)
+  r.t.frame()
+  debug_assert(r.ok(shot, "late shot").get_str("error") == Some("browser_operation_failed") && r.shots.length() == 0 && !v.grabbing() && v.grabbed() is None, "its time up first: nothing handed over, the grab let go")
+  r.t.frame()
+  debug_assert(r.last_script(vid).contains("__commaAgentHost") && r.reply(next) is None, "the next command runs")
+  let (nonce, req) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req, ba_shot_result))
+  r.t.frame()
+  let _ = r.ok(next, "next")
+  let again = r.call("capture-screenshot", "{\"tabId\":\"" + ts + "\"}")
+  r.t.frame()
+  debug_assert(v.grabbing() && r.shots.length() == 0 && r.reply(again) is None, "a new capture grabs anew: the dropped frame is no one's")
+  r.t.dispose()
+}
+
+test "browser agent: a snapshot of a document gone is never taken nor its refs kept; the new one is asked once ready" {
+  let r = ba_rig()
+  let (tab, vid) = r.open("https://shop.example/a")
+  let ts = tab.to_string()
+  r.doc(tab, vid, "dA", "ready")
+  let full = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  let (nonce, req) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req, "{\"text\":\"- link [e1]\",\"next\":2}", doc="dA"))
+  r.t.frame()
+  let _ = r.ok(full, "full")
+  // (A's answer heard, then B's start, in one frame: a subtree of A's ref is stale, A's answer not given)
+  let sub = r.call("snapshot", "{\"tabId\":\"" + ts + "\",\"scope\":\"subtree\",\"ref\":\"e1\"}")
+  let (_, req1) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req1, "{\"text\":\"A-SUBTREE\",\"next\":2}", doc="dA"))
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"dB\",\"state\":\"start\"}")
+  r.t.frame()
+  let stale = r.ok(sub, "subtree")
+  debug_assert(stale.get_str("error") == Some("stale_element") && ba_refs_doc(tab) == Some("dA"), "stale; A's refs not taken as B's: " + comma_protocol::encode(stale))
+  r.doc(tab, vid, "dB", "ready")
+  // (B's start, then A's late answer under the same request: dropped; B asked once ready, its answer given)
+  let snap = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  let (_, req2) = ba_req(tab)
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"dC\",\"state\":\"start\"}")
+  r.t.browser_page_says(vid, ba_word(nonce, req2, "{\"text\":\"OLD-B\",\"next\":2}", doc="dB"))
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(snap) is None, "nothing given while C is not ready")
+  r.doc(tab, vid, "dC", "ready")
+  r.t.frame()
+  let (_, req3) = ba_req(tab)
+  debug_assert(req3 != req2, "C asked anew")
+  r.t.browser_page_says(vid, ba_word(nonce, req3, "{\"text\":\"- button [e2]\",\"next\":3}", doc="dC"))
+  r.t.frame()
+  let got = r.ok(snap, "snapshot")
+  debug_assert(got.get_str("snapshot") == Some("- button [e2]") && ba_refs_doc(tab) == Some("dC"), "C's snapshot, its refs C's")
+  // (a document gone that never gets ready: failed at its time)
+  let lost = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"dD\",\"state\":\"start\"}")
+  r.t.frame()
+  r.t.advance(10001.0)
+  r.t.frame()
+  debug_assert(r.ok(lost, "lost").get_str("error") == Some("browser_operation_failed"), "failed at its time")
+  r.t.dispose()
+}
+
+test "browser agent: navigate fails on a load error that comes at once, with no load seen or with a new document" {
+  let r = ba_rig()
+  let (tab, vid) = r.open("https://shop.example/a")
+  let ts = tab.to_string()
+  let nav = r.call("navigate", "{\"tabId\":\"" + ts + "\",\"url\":\"https://shop.example/a\"}")
+  r.t.browser_fails(vid, "The network connection was lost.")
+  r.t.frame()
+  r.t.frame()
+  let failed = r.ok(nav, "navigate")
+  debug_assert(failed.get_str("error") == Some("browser_operation_failed") && failed.get_str("message") == Some("The network connection was lost."), "failed at once: " + comma_protocol::encode(failed))
+  // (the same address again, its host saying the same words throughout, no load seen: failed, never "loading" at its
+  // time)
+  let _ = r.t.view_said("{\"sitestate\":{\"view\":\{vid},\"state\":{\"path\":\"https://shop.example/a\",\"loading\":false,\"title\":\"\",\"error\":\"The network connection was lost.\"}}}")
+  r.t.frame()
+  let again = r.call("navigate", "{\"tabId\":\"" + ts + "\",\"url\":\"https://shop.example/a\"}")
+  r.t.frame()
+  debug_assert(r.reply(again) is None, "the same words: not taken as new before its time")
+  r.t.advance(15001.0)
+  r.t.frame()
+  let twice = r.ok(again, "navigate again")
+  debug_assert(twice.get_str("error") == Some("browser_operation_failed") && twice.get_str("message") == Some("The network connection was lost."), "the same error again: failed: " + comma_protocol::encode(twice))
+  let (tab2, vid2) = r.open("https://shop.example/b")
+  let nav2 = r.call("navigate", "{\"tabId\":\"" + tab2.to_string() + "\",\"url\":\"https://shop.example/b\"}")
+  r.doc(tab2, vid2, "dN", "start")
+  r.t.browser_fails(vid2, "A server with the specified hostname could not be found.")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.ok(nav2, "navigate 2").get_str("error") == Some("browser_operation_failed"), "a new document, then its error: failed, not a receipt")
+  // (a move within the document (a hash): its page says so, the receipt asked)
+  let (tab3, vid3) = r.open("https://shop.example/c")
+  let scripts = r.asked(vid3)
+  let nav3 = r.call("navigate", "{\"tabId\":\"" + tab3.to_string() + "\",\"url\":\"https://shop.example/c#more\"}")
+  r.t.frame()
+  debug_assert(r.asked(vid3) == scripts && r.reply(nav3) is None, "no sign yet")
+  r.doc(tab3, vid3, "d1", "nav")
+  r.t.frame()
+  debug_assert(r.asked(vid3) == scripts + 1, "its receipt asked once the page moved")
+  r.t.dispose()
+}

@@ -49,7 +49,7 @@ defmodule Comma.Billing.PricingV1 do
           80_000_000,
           "current_period",
           990,
-          "Comma Personal: 80M credits per paid monthly period."
+          "Comma Personal: 80,000 credits per paid monthly period."
         )
         |> Map.merge(%{
           version: "2026-12-monthly",

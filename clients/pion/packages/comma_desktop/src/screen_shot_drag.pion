@@ -1,0 +1,211 @@
+// A screenshot of the sidebar's screen dragged out to the desktop as a file (ScreenShot.tsx's `new File([png], name)`,
+// comma_app's `screen_shot_file_port`): written as its thumbnail shows, on the debugging disk's thread
+// (remote_screen_debug.pion `ShotWrite`), under its name made safe into a folder made for it alone (only this user's:
+// browser_import.pion's `create_exclusive_temp_dir`) in the system's temporary folder, so a drag finds it there and
+// touches no disk. One dragged out and taken is kept `screen_shot_kept_ms` (what took it may still be copying it), the
+// `screen_shot_kept_most` latest of them; one let go of (its thumbnail gone, its drag refused) goes at once. Only
+// those exact folders are ever removed: one that would not go is tried again `screen_shot_retry_ms` later, at most
+// `screen_shot_tries` times; the times come on a clock of their own whether the app draws or not (`wake`), and what is
+// left goes with the disk's thread as the app ends. (What a killed run left is the system's temporary folder's.)
+
+import "comma_app"
+import "comma_app_state"
+import "signals"
+
+///|
+/// How long a screenshot taken by a drop is kept for it (ms), how many are kept at most, how long until a folder that
+/// would not go is tried again (ms), and how many times in all.
+pub let screen_shot_kept_ms : Double = 300000.0
+
+pub let screen_shot_kept_most : Int = 8
+
+pub let screen_shot_retry_ms : Double = 5000.0
+
+pub let screen_shot_tries : Int = 5
+
+///|
+/// `name` as one file's name on every desktop (comma_app_state's `download_safe_name`), ending `.png`.
+pub fn screen_shot_file_name(name : String) -> String {
+  let s = comma_app_state::download_safe_name(name)
+  if s.ends_with(".png") || s.ends_with(".PNG") { s } else { s + ".png" }
+}
+
+///|
+/// The render thread's side: each thumbnail's file by its number (the write's own number, its folder and path; ""
+/// while it is written), those kept for a drop (folder, path, until when), those to go (folder, path, when, tries
+/// made), how it asks the disk's thread (`send`, under `ticket`), its clock (`now`, ms) and its wake (`wake`: run
+/// `poll` once at that time, whether the app draws or not).
+pub struct ShotFiles {
+  send : (ScreenFileCmd) -> Bool
+  ticket : Int
+  temp : String
+  now : () -> Double
+  wake : (Double) -> Unit
+  shots : Map[Int, (Int, String, String)]
+  kept : Array[(String, String, Double)]
+  going : Array[(String, String, Double, Int)]
+  mut seq : Int
+  mut woken : Double
+}
+
+///|
+/// The screenshots' files under `temp`, asked of the disk's thread through `send` under `ticket`, on clock `now` (ms),
+/// `wake` asked for the next time something is due.
+pub fn ShotFiles::new(send : (ScreenFileCmd) -> Bool, ticket : Int, temp : String, now : () -> Double, wake : (Double) -> Unit) -> ShotFiles {
+  ShotFiles::{ send, ticket, temp, now, wake, shots: Map::new(), kept: [], going: [], seq: 0, woken: -1.0 }
+}
+
+///|
+/// Thumbnail `id`'s screenshot (`name`, `png`) written on the disk's thread, the one it had before let go of.
+pub fn ShotFiles::keep(self : ShotFiles, id : Int, name : String, png : Bytes) -> Unit {
+  self.drop(id)
+  self.seq += 1
+  self.shots.set(id, (self.seq, "", ""))
+  if !(self.send)(ScreenFileCmd::ShotWrite(self.ticket, id, self.seq, self.temp, screen_shot_file_name(name), png.to_imm())) {
+    self.shots.remove(id)
+  }
+  self.poll()
+}
+
+///|
+/// Thumbnail `id`'s file once it is written: never waited on.
+pub fn ShotFiles::ready(self : ShotFiles, id : Int) -> Option[String] {
+  match self.shots.get(id) {
+    Some((_, _, path)) if path != "" => Some(path)
+    _ => None
+  }
+}
+
+///|
+/// Thumbnail `id` done with: dragged out and taken (`taken`, its file kept a while), or let go of (its file goes now).
+pub fn ShotFiles::done(self : ShotFiles, id : Int, taken : Bool) -> Unit {
+  match self.shots.get(id) {
+    Some((_, folder, path)) if taken && folder != "" => {
+      self.shots.remove(id)
+      self.kept.push((folder, path, (self.now)() + screen_shot_kept_ms))
+    }
+    _ => self.drop(id)
+  }
+  self.poll()
+}
+
+///|
+/// What the disk's thread said of the screenshots: one written (its thumbnail's latest write's, else let go of at once),
+/// one that would not go (tried again a while later, so many times).
+pub fn ShotFiles::told(self : ShotFiles, ev : ScreenFileEv) -> Unit {
+  match ev {
+    ScreenFileEv::ShotWritten(_, id, seq, folder, path) =>
+    match self.shots.get(id) {
+      Some((s, "", "")) if s == seq => if folder != "" { self.shots.set(id, (seq, folder, path)) } else { self.shots.remove(id) }
+      _ => if folder != "" { self.going.push((folder, path, 0.0, 0)) }
+    }
+    ScreenFileEv::ShotRemoved(_, folder, path, ok) => {
+      // (its ask answered: gone, or tried again a while later while tries are left)
+      let mut tries = 0
+      let left : Array[(String, String, Double, Int)] = []
+      for x in self.going {
+        if x.0 == folder { tries = x.3 } else { left.push(x) }
+      }
+      self.going.clear()
+      for x in left { self.going.push(x) }
+      if !ok && tries + 1 < screen_shot_tries {
+        self.going.push((folder, path, (self.now)() + screen_shot_retry_ms, tries + 1))
+      }
+    }
+    _ => ()
+  }
+  self.poll()
+}
+
+// (thumbnail `id`'s file let go of now: written, it goes; still being written, it goes once it is (told))
+fn ShotFiles::drop(self : ShotFiles, id : Int) -> Unit {
+  match self.shots.get(id) {
+    Some((_, folder, path)) => {
+      self.shots.remove(id)
+      if folder != "" {
+        self.going.push((folder, path, 0.0, 0))
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// What is due now asked to go: a kept one past its while or past the latest so many, one let go of, one to try again;
+/// the clock asked to wake at the next that will be.
+pub fn ShotFiles::poll(self : ShotFiles) -> Unit {
+  let now = (self.now)()
+  let over = self.kept.length() - screen_shot_kept_most
+  let kept : Array[(String, String, Double)] = []
+  for i, x in self.kept {
+    if x.2 <= now || i < over { self.going.push((x.0, x.1, 0.0, 0)) } else { kept.push(x) }
+  }
+  self.kept.clear()
+  for x in kept { self.kept.push(x) }
+  let going : Array[(String, String, Double, Int)] = []
+  for x in self.going {
+    if x.2 <= now && (self.send)(ScreenFileCmd::ShotRemove(self.ticket, x.0, x.1)) {
+      // (asked: kept, due never, till the thread says what became of it)
+      going.push((x.0, x.1, shot_asked, x.3))
+    } else {
+      going.push(if x.2 <= now { (x.0, x.1, now + screen_shot_retry_ms, x.3) } else { x })
+    }
+  }
+  self.going.clear()
+  for x in going { self.going.push(x) }
+  let mut next = -1.0
+  for x in self.kept {
+    if next < 0.0 || x.2 < next { next = x.2 }
+  }
+  for x in self.going {
+    if x.2 < shot_asked && (next < 0.0 || x.2 < next) { next = x.2 }
+  }
+  if next >= 0.0 && next != self.woken {
+    self.woken = next
+    (self.wake)(next)
+  }
+}
+
+///|
+/// Keep the screenshots dragged out as files under `temp` (comma_store::temp_dir) on `files`' thread for comma_app's
+/// thumbnail, on the clock `now` (ms) woken by `wake_at`; its `poll` to run in each frame's hook.
+pub fn install_screen_shot_drag(files : ScreenFiles, temp : String, now : () -> Double, wake_at : (Double) -> Unit) -> ShotFiles {
+  let at : signals::Ref[Option[ShotFiles]] = signals::ref_new(None)
+  let ticket = files.ticket(fn(ev : ScreenFileEv) { match at.v { Some(s) => s.told(ev); None => () } })
+  let s = ShotFiles::new(fn(c : ScreenFileCmd) { files.worker.send(c) }, ticket, temp, now, wake_at)
+  at.v = Some(s)
+  comma_app::screen_shot_file_port.v = Some(comma_app::ScreenShotFiles::{
+    keep: fn(id, name, png) { s.keep(id, name, png) },
+    ready: fn(id) { s.ready(id) },
+    done: fn(id, taken) { s.done(id, taken) },
+  })
+  s
+}
+
+///|
+/// On the disk's thread: `png` written as `name` into a folder of its own under `temp`: its folder and path, and
+/// whether it was written (no folder: none could be made).
+pub fn shot_write(w : World, temp : String, name : String, png : Bytes) -> (String, String, Bool) {
+  match create_exclusive_temp_dir(temp, prefix="comma-screenshot-") {
+    Some(folder) => {
+      let path = join_path(folder, name)
+      (folder, path, fs_write_bytes(w, path, png) is Ok(_))
+    }
+    None => ("", "", false)
+  }
+}
+
+///|
+/// On the disk's thread: a screenshot's file and its folder gone (whether nothing of them is left).
+pub fn shot_remove(w : World, folder : String, path : String) -> Bool {
+  if path != "" && fs_exists(w, path) {
+    let _ = native_unlink_ok(path)
+  }
+  if fs_exists(w, folder) {
+    let _ = native_rmdir_ok(folder)
+  }
+  !(path != "" && fs_exists(w, path)) && !fs_exists(w, folder)
+}
+
+// (the time of one asked to go and not yet answered: never due again by itself)
+let shot_asked : Double = 1.0e300

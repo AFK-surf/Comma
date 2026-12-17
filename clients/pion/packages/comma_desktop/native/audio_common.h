@@ -8,6 +8,7 @@
  *   void comma_audio_close(int h)
  *   char *comma_audio_devices(long long *len)  the input devices' names, one a line (malloc'ed; comma_audio_free)
  *   void comma_audio_free(void *p)
+ *   int  comma_audio_system_access(void)  the system's grant to record its audio: COMMA_SYSTEM_ACCESS_*
  */
 #ifndef COMMA_AUDIO_COMMON_H
 #define COMMA_AUDIO_COMMON_H
@@ -27,11 +28,20 @@
 #define COMMA_AUDIO_DENIED (-2)
 #define COMMA_AUDIO_FAILED (-3)
 
+/* The system's answer for recording its audio (macOS "System Audio Recording Only"), read without asking the person:
+ * UNKNOWN where it cannot be read (Linux, Windows, macOS before 14.2, a process without a bundle id), and the capture's
+ * silence is left to guess it. */
+#define COMMA_SYSTEM_ACCESS_UNKNOWN 0
+#define COMMA_SYSTEM_ACCESS_GRANTED 1
+#define COMMA_SYSTEM_ACCESS_DENIED 2
+#define COMMA_SYSTEM_ACCESS_UNDECIDED 3
+
 /* At most this many seconds wait unread in a stream's ring (the reader keeps up: 4 s at 48 kHz stereo is 1.5 MB). */
 #define COMMA_AUDIO_RING_SECONDS 4
 
 int comma_audio_open(const char *device, int rate, int channels);
 int comma_audio_open_system(int rate, int channels);
+int comma_audio_system_access(void);
 void comma_audio_abort_open(void);
 int comma_audio_open_voice(const char *device, int rate, int channels);
 void comma_audio_abort_voice_open(void);

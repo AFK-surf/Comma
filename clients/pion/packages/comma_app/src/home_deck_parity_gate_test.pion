@@ -1,10 +1,8 @@
-// Home and its To decide deck held to HomeFirstPrinciples.tsx, HomeTaskReviewPreview.tsx, ChatTaskDock.tsx,
-// RouteScreens.tsx, reviewSnooze.ts, RoutinesCleared.tsx and home-desk.css: the cards and their buttons lit under the
-// pointer over 150ms (the card's lift eased, not stepped); a Task card's result read for the first eight cards, asked
-// for past them, with its skeleton, empty note and Retry; files held over Router Chat lighting its composer; only
-// `text-list@1` cards on the deck; the dock's `N running` only the Tasks Router Chat made; the Router chat's resolution
-// said with Retry and the words given back; the snooze times on this machine's clock, its offset that day, each at its
-// row's end; a card leaving as a fading copy while those under it glide, and the cleared note celebrating once.
+// Home and its decisions held to HomeFirstPrinciples.tsx, HomeTaskReviewPreview.tsx, ChatTaskDock.tsx,
+// RouteScreens.tsx and RoutinesCleared.tsx: a Task card's result read for the first eight cards, asked for past them,
+// with its skeleton, empty note and Retry; files held over Router Chat lighting its composer; only `text-list@1` cards
+// in HomeReel; the dock's `N running` only the Tasks Router Chat made; the Router chat's resolution said with Retry and
+// the words given back; the cleared note in HomeReel celebrating once, only for a card left by hand.
 
 import "comma_app_state"
 import "comma_i18n"
@@ -14,9 +12,9 @@ import "signals"
 import "ui"
 import "view"
 
-// (Tasks waiting for review are no part of Home's deck, which carries the briefing's rows alone (RouteScreens.tsx:
-// they wait in Router Chat's dock): their card, `deck_task_card`, drawn here in a column of its own right of the deck
-// (from x 800), the first eight reading their result at once as the deck read them, beside the deck itself)
+// (the cards HomeReel draws, side by side for the tests that read several at once: the briefing's rows as
+// `deck_routine_card_live` from x 0, 560 wide, and the Tasks waiting for review as `deck_task_card` in a column of
+// their own from x 800, the first eight reading their result at once)
 fn task_cards_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, dark~ : Bool = false) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(dark))
@@ -28,9 +26,18 @@ fn task_cards_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Dou
     follow_device_prefs(root, m)
     let layer = own_layer(root, None)
     let f = Frame::{ layer, model: m }
+    let local = DeckLocal::new(fn() { false })
     let _ = root.box(fn(row : view::View) -> Unit {
       let _ = row.fill().row(view::Live::Is(true))
-      let _ = deck_node(row, f, fn() { 560.0 }, open_task~)
+      let _ = row.box(fn(left : view::View) -> Unit {
+        let _ = left.width(view::Live::Is(Some(560.0))).shrink(view::Live::Is(0.0))
+        let _ = comma_ui::scroll_area_node(left, fn(col : view::View) {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_2xl))
+          col.each(fn() { deck_routines(m) }, fn(r : (String, comma_app_state::RoutineItem)) { r.1.id }, fn(c : view::View, item : signals::Signal[(String, comma_app_state::RoutineItem)]) {
+            let _ = deck_routine_card_live(c, f, fn() { item.get() }, local~)
+          })
+        })
+      })
       let _ = row.box(fn(g : view::View) -> Unit { let _ = g.width(view::Live::Is(Some(240.0))).shrink(view::Live::Is(0.0)) })
       let _ = row.box(fn(side : view::View) -> Unit {
         let _ = side.width(view::Live::Is(Some(560.0))).shrink(view::Live::Is(0.0))
@@ -105,18 +112,6 @@ fn hd_press(t : ui::Tester, label : String) -> Unit {
   t.run_for(300.0)
 }
 
-// (the grounds drawn within `r`)
-fn hd_grounds_in(t : ui::Tester, r : (Double, Double, Double, Double)) -> Array[Int64] {
-  let (x, y, w, h) = r
-  let out : Array[Int64] = []
-  for d in t.drawn() {
-    if d.w > 0.0 && d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 {
-      out.push(d.ground)
-    }
-  }
-  out
-}
-
 fn hd_task(id : String, title : String, state : comma_app_state::TaskState, report~ : String = "") -> comma_app_state::TaskItem {
   comma_app_state::TaskItem::{ id, title, state, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report }
 }
@@ -135,84 +130,15 @@ fn hd_row(id : String, title : String, url : String) -> comma_app_state::Routine
 }
 
 fn hd_feed(cards : Array[comma_app_state::RoutineCard]) -> comma_app_state::RoutinesFeed {
-  comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards, sources: [comma_app_state::RoutineSource::named("Slack")] }
+  hd_feed_in("w", cards)
+}
+
+fn hd_feed_in(workspace : String, cards : Array[comma_app_state::RoutineCard]) -> comma_app_state::RoutinesFeed {
+  comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace, state: "fresh", has_snapshot: true, cards, sources: [comma_app_state::RoutineSource::named("Slack")] }
 }
 
 fn hd_card(id : String, template : String, items : Array[comma_app_state::RoutineItem], fallback~ : String = "") -> comma_app_state::RoutineCard {
   comma_app_state::RoutineCard::{ id, title: "Today", template, fallback_text: fallback, items }
-}
-
-// --- P1-051: hover ------------------------------------------------------------------------------------------------
-
-test "home deck: each button and the card light under the pointer to React's tokens over 150ms, and let go as long" {
-  let mut long = "The migration moved every table to the new cluster."
-  for _i in 0..<8 {
-    long = long + " It kept the indexes and the replicas in step."
-  }
-  let m = comma_app_state::AppModel::new(tasks=[hd_task("t-hover", "Approve the migration", comma_app_state::TaskState::NeedsReview, report=long)])
-  let t = task_cards_page(m)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-1", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")])])))
-  t.run_shown(400.0)
-  let c = comma_ui::colors()
-  let away = fn() {
-    t.move_to(2.0, 890.0)
-    t.run_shown(160.0)
-  }
-  // (a ground the button wears only under the pointer: on after 150ms, gone 150ms after it leaves)
-  let lights = fn(label : String, ground : Int64) {
-    away()
-    let r = hd_rect(t, label)
-    debug_assert(!hd_grounds_in(t, r).contains(ground), label + ": unlit at rest")
-    let (x, y, w, h) = r
-    t.move_to(x + w / 2.0, y + h / 2.0)
-    t.run_shown(160.0)
-    debug_assert(hd_grounds_in(t, r).contains(ground), label + ": lit to \{ground} after 150ms")
-    away()
-    debug_assert(!hd_grounds_in(t, r).contains(ground), label + ": back 150ms after the pointer left")
-  }
-  lights(msg("home_review_action_approve_task"), c.bg_secondary_hover)
-  lights(msg("home_review_refresh_briefing"), c.bg_secondary_hover)
-  lights(msg("home_review_show_more"), c.sidebar_bg_item)
-  lights(msg("home_deck_action_done"), c.bg_secondary_hover)
-  // (words alone: Details and the source's name go to text-primary)
-  let inks = fn(label : String, words : String) {
-    away()
-    let (x, y, w, h) = hd_rect(t, label)
-    debug_assert(match hd_drawn(t, words) { Some(d) => d.ink != c.text_primary; None => false }, words + ": quiet at rest")
-    t.move_to(x + w / 2.0, y + h / 2.0)
-    t.run_shown(160.0)
-    debug_assert(match hd_drawn(t, words) { Some(d) => d.ink == c.text_primary; None => false }, words + ": text-primary under the pointer")
-  }
-  inks(msg("home_review_task_details"), msg("home_review_task_details"))
-  inks(en_zh("Open in Gmail", "在 Gmail 中打开"), "Gmail")
-  // (the card itself: shadow-xs lifting to shadow-sm over 150ms, eased: not there in a step; the deepest of its layers
-  // read (xs 0x0D, sm's second 0x1A, all of them #101828))
-  let sm_second = comma_tokens::shadow_sm()[1].color
-  let xs_alpha = comma_tokens::shadow_xs()[0].color & 0xFFL
-  let lifted = fn() {
-    let (_x, ty, _w, _h) = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => (d.x, d.y, d.w, d.h); None => (0.0, 0.0, 0.0, 0.0) }
-    let mut best = 0L
-    for s in t.drawn_shadows() {
-      let (_sx, sy, sw, _sh, _r, _b, col) = s
-      if sw > 300.0 && sy < ty && sy > ty - 60.0 && (col & 0xFFFFFF00L) == (sm_second & 0xFFFFFF00L) && (col & 0xFFL) > best {
-        best = col & 0xFFL
-      }
-    }
-    best
-  }
-  away()
-  debug_assert(lifted() == xs_alpha, "the card at rest wears shadow-xs: \{lifted()}")
-  let (bx, by) = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => (d.x + d.w / 2.0, d.y + d.h / 2.0); None => (0.0, 0.0) }
-  t.move_to(bx, by)
-  t.run_shown(30.0)
-  let early = lifted()
-  t.run_shown(140.0)
-  let full = lifted()
-  debug_assert(full == (sm_second & 0xFFL), "lifted to shadow-sm after 150ms: \{full}")
-  debug_assert(early < full, "not in one step: \{early} at 30ms of \{full}")
-  away()
-  debug_assert(lifted() == xs_alpha, "back to shadow-xs as the pointer leaves: \{lifted()}")
-  t.dispose()
 }
 
 // --- P1-226: a Task's result ---------------------------------------------------------------------------------------
@@ -306,9 +232,9 @@ test "home: files held over Router Chat light its composer (138 tall, the dashed
 
 // --- P2-200: only text-list cards decide -----------------------------------------------------------------------------
 
-test "to decide: a media-list card, or one of a template the app does not draw, makes no card; a text-list's rows do" {
+test "to decide: a media-list card, or one of a template the app does not draw, makes no card in HomeReel; a text-list's rows do" {
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = task_cards_page(m)
+  let t = hd_page(m)
   let media = comma_app_state::RoutineItem::{ ..hd_row("p-1", "Poster one", "https://example.com/p1"), image_url: "https://cdn.example.com/p1.png" }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([
     hd_card("c-m", "media-list@1", [media]),
@@ -316,13 +242,14 @@ test "to decide: a media-list card, or one of a template the app does not draw, 
     hd_card("c-t", "text-list@1", [hd_row("r-t", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")]),
   ])))
   t.run_for(400.0)
-  debug_assert(deck_routines(m).length() == 1 && hd_shows(t, "Reply to Dana"), "the text-list row")
+  debug_assert(deck_routines(m).length() == 1 && t.query(view::Role::Button, label=greeting_subtitle(m)) is Some(_), "one to decide: " + hd_words(t).join(" | "))
+  hd_open_reel(t, m)
+  debug_assert(t.query(view::Role::Status, label="1 / 1") is Some(_) && hd_shows(t, "Reply to Dana"), "the text-list row, alone in the reel: " + hd_words(t).join(" | "))
   debug_assert(!hd_shows(t, "Poster one") && !hd_shows(t, "3 launches shipped this week.") && t.query(view::Role::Image, label="Poster one") is None, "nothing of the others: " + hd_words(t).join(" | "))
-  debug_assert(hd_shows(t, "1"), "the count is the text-list's")
-  // (only those: the deck is cleared, never an empty card)
+  // (only those: the reel is cleared, never an empty card)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c-m", "media-list@1", [media])])))
-  t.run_for(400.0)
-  debug_assert(deck_routines(m).length() == 0 && hd_shows(t, msg("home_deck_cleared_title")), "cleared")
+  t.run_shown(400.0)
+  debug_assert(deck_routines(m).length() == 0 && hd_shows(t, msg("home_deck_cleared_title")), "cleared: " + hd_words(t).join(" | "))
   t.dispose()
 }
 
@@ -383,22 +310,17 @@ test "home: the workspace being made and the chat not read are said with Retry; 
   t.dispose()
 }
 
-// --- P2-319: snooze times ------------------------------------------------------------------------------------------
+// (the real Home's decisions reel, opened from the greeting's count)
+fn hd_open_reel(t : ui::Tester, m : comma_app_state::AppModel) -> Unit {
+  hd_press(t, greeting_subtitle(m))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("home_deck_decisions")) is Some(_), "HomeReel open: " + hd_words(t).join(" | "))
+}
 
-test "to decide: the snooze times on this machine's clock (Wednesday 14:10: 20:00, Thursday 09:00, Monday 09:00, the zone's offset that day), each at its row's end" {
-  set_locale(comma_i18n::Locale::En)
-  // (UTC+8, Wednesday 2026-12-09 14:10)
-  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
-  let wed = 1796796600000L
-  let p = snooze_presets(wed)
-  debug_assert(p[0].2 == 1796817600000L && p[1].2 == 1796864400000L && p[2].2 == 1797210000000L, "until: \{p[0].2} \{p[1].2} \{p[2].2}")
-  debug_assert(p[0].1 == "8:00 PM" && p[1].1 == "9:00 AM" && p[2].1 == "Mon, 9:00 AM", "times: \{p[0].1} | \{p[1].1} | \{p[2].1}")
-  // (US Eastern, Wednesday 2026-10-28 14:10 EDT; summer time ends Sunday 2026-11-01: next Monday 09:00 is EST)
-  comma_app_state::set_local_offset(fn(ms : Int64) { if ms < 1793512800000L { -240 } else { -300 } })
-  let q = snooze_presets(1793211000000L)
-  debug_assert(q[0].2 == 1793232000000L && q[1].2 == 1793278800000L, "today and tomorrow in EDT: \{q[0].2} \{q[1].2}")
-  debug_assert(q[2].2 == 1793628000000L, "next Monday 09:00 EST, not 08:00: \{q[2].2}")
-  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+// (Leave it on the reel's card)
+fn hd_leave(t : ui::Tester) -> Unit {
+  let (x, y, w, h) = hd_rect(t, msg("home_deck_action_done"))
+  t.tap(x + w / 2.0, y + h / 2.0)
 }
 
 // (the burst's pieces drawn now: shapes in its tones, seen)
@@ -424,71 +346,25 @@ fn hd_confetti(t : ui::Tester) -> Int {
   n
 }
 
-// --- P2-407: leaving, gliding, celebrating -------------------------------------------------------------------------
+// --- P2-407: celebrating -------------------------------------------------------------------------
 
-test "to decide: a card done leaves a fading copy over 180ms while the card under it glides up within 220ms; the last one cleared celebrates once" {
-  ui::set_reduced_motion(Some(false))
-  let m = comma_app_state::AppModel::new(tasks=[])
-  let t = task_cards_page(m)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [
-    hd_row("r-a", "First thing", "https://mail.google.com/mail/u/0/#inbox/a"),
-    hd_row("r-b", "Second thing", "https://mail.google.com/mail/u/0/#inbox/b"),
-    hd_row("r-c", "Third thing", "https://mail.google.com/mail/u/0/#inbox/c"),
-  ])])))
-  t.run_shown(600.0)
-  let y_of = fn(w : String) { match hd_drawn(t, w) { Some(d) => d.y; None => -1.0 } }
-  let alpha_of = fn(w : String) { match hd_drawn(t, w) { Some(d) => d.alpha; None => 0.0 } }
-  let second_y = y_of("Second thing")
-  let third_y = y_of("Third thing")
-  let done_lbl = msg("home_deck_action_done")
-  let marks = t.all(view::Role::Button, label=done_lbl)
-  let (x, y, w, h) = marks[1].rect
-  t.tap(x + w / 2.0, y + h / 2.0)
-  t.run_shown(60.0)
-  let a60 = alpha_of("Second thing")
-  let y60 = y_of("Third thing")
-  t.run_shown(60.0)
-  let a120 = alpha_of("Second thing")
-  debug_assert(a60 > 0.0 && a60 < 1.0 && a120 < a60, "the copy fades where it stood: \{a60} then \{a120}")
-  t.run_shown(120.0)
-  debug_assert(alpha_of("Second thing") == 0.0, "gone by 180ms")
-  // (where it rests: the place the second had, moved by the settled note now over the feed as all of the feed is)
-  let rest_y = y_of("Third thing")
-  debug_assert(rest_y < third_y && (y60 - rest_y).abs() > 1.0 && (y60 - third_y).abs() > 1.0, "the card under it on its way at 60ms: \{y60} from \{third_y} to \{rest_y}")
-  t.run_shown(200.0)
-  debug_assert(y_of("Third thing") == rest_y && (rest_y - second_y) < 80.0, "in its place by 220ms: \{rest_y} (the second's was \{second_y})")
-  // (the rest cleared by hand: one burst of paper over the rail)
-  let pieces = fn() { hd_confetti(t) }
-  for _i in 0..<2 {
-    let left = t.all(view::Role::Button, label=done_lbl)
-    let (x2, y2, w2, h2) = left[0].rect
-    t.tap(x2 + w2 / 2.0, y2 + h2 / 2.0)
-    t.run_shown(300.0)
-  }
-  debug_assert(hd_shows(t, msg("home_deck_cleared_title")), "cleared")
-  t.run_shown(300.0)
-  debug_assert(pieces() > 10, "the burst: \{pieces()} pieces")
-  t.run_shown(3200.0)
-  debug_assert(pieces() == 0, "once, then it rests")
-  t.dispose()
-  // (motion reduced: the card gone at once, no burst)
+test "to decide: with motion reduced, the last card left in HomeReel goes at once and the cleared note shows without a burst" {
   ui::set_reduced_motion(Some(true))
-  let m2 = comma_app_state::AppModel::new(tasks=[])
-  let t2 = task_cards_page(m2)
-  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
-  t2.run_shown(100.0)
-  m2.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-a", "First thing", "https://mail.google.com/mail/u/0/#inbox/a")])])))
-  t2.run_shown(400.0)
-  let only = t2.all(view::Role::Button, label=done_lbl)
-  let (x3, y3, w3, h3) = only[0].rect
-  t2.tap(x3 + w3 / 2.0, y3 + h3 / 2.0)
-  t2.run_shown(20.0)
-  debug_assert(match hd_drawn(t2, "First thing") { Some(d) => d.alpha == 0.0; None => true }, "gone at once")
-  t2.run_shown(300.0)
-  debug_assert(hd_shows(t2, msg("home_deck_cleared_title")) && hd_confetti(t2) == 0, "cleared without a burst")
-  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "false"))))
-  t2.run_shown(50.0)
-  t2.dispose()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-a", "First thing", "https://mail.google.com/mail/u/0/#inbox/a")])])))
+  t.run_shown(400.0)
+  hd_open_reel(t, m)
+  hd_leave(t)
+  t.run_shown(20.0)
+  debug_assert(match hd_drawn(t, "First thing") { Some(d) => d.alpha == 0.0; None => true }, "gone at once")
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) == 0, "cleared without a burst: " + hd_words(t).join(" | "))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "false"))))
+  t.run_shown(50.0)
+  t.dispose()
   ui::set_reduced_motion(None)
 }
 
@@ -512,75 +388,82 @@ test "to decide: the burst's throw is the same every time (mulberry32 seeded wit
   debug_assert(o2 > 0.0 && o2 < 0.3, "fading near its end: \{o2}")
 }
 
-test "to decide: revisiting Home, switching to an empty workspace, or losing a snapshot never triggers All caught up confetti; clearing the last card still celebrates once" {
+test "to decide: in HomeReel, switching to an empty workspace or losing a snapshot never triggers All caught up confetti; clearing the last card still celebrates once" {
   ui::set_reduced_motion(Some(false))
-  let m = comma_app_state::AppModel::new(tasks=[])
-  let t = task_cards_page(m)
-  let four = hd_feed([hd_card("c1", "text-list@1", [
-    hd_row("r-1", "Card one", "https://mail.google.com/mail/u/0/#inbox/1"),
-    hd_row("r-2", "Card two", "https://mail.google.com/mail/u/0/#inbox/2"),
-    hd_row("r-3", "Card three", "https://mail.google.com/mail/u/0/#inbox/3"),
-    hd_row("r-4", "Card four", "https://mail.google.com/mail/u/0/#inbox/4"),
-  ])])
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
-  t.run_shown(400.0)
-  debug_assert(deck_count(m) == 4 && hd_confetti(t) == 0, "4 cards shown, no confetti")
-  // 2) Same workspace revoked to no snapshot (state: "" or state: "empty" with has_snapshot: false): 0 confetti, never forced to All caught up.
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "" }))
-  t.run_shown(300.0)
-  debug_assert(hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "no envelope never forces All caught up or confetti")
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
-  t.run_shown(300.0)
-  // 2b) Same workspace background refresh returning 0-card fresh snapshot (no explicit user action): calm cleared, 0 confetti.
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards: [] }))
-  t.run_shown(350.0)
-  debug_assert(deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) == 0, "background 0-card fresh snapshot shows cleared calmly with 0 confetti")
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
-  t.run_shown(300.0)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty", has_snapshot: false }))
-  t.run_shown(350.0)
-  debug_assert(hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")) && hd_shows(t, msg("recommendations_empty")), "revokedToNoBriefing blocks confetti and shows empty state")
-  // 3) Workspace switch: WS A (4 cards) -> empty WS B: old cards cleared immediately, 0 confetti.
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
-  t.run_shown(300.0)
-  m.act(comma_app_state::AppAction::WorkspaceSwitched)
-  t.run_shown(300.0)
-  debug_assert(deck_count(m) == 0 && hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "workspace switch clears cards with 0 confetti")
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w2", state: "fresh", has_snapshot: true, cards: [] }))
-  t.run_shown(300.0)
-  debug_assert(deck_count(m) == 0 && hd_confetti(t) == 0 && hd_shows(t, msg("home_deck_cleared_title")), "empty WS B shows All caught up calmly with 0 confetti")
-  // 4) Home (1 card) -> Leave it: triggers 1 confetti burst.
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
-    ..comma_app_state::routines_none,
-    workspace: "w2",
-    state: "fresh",
-    has_snapshot: true,
-    cards: [hd_card("c1", "text-list@1", [hd_row("r-only", "Last card", "https://mail.google.com/mail/u/0/#inbox/last")])],
-  }))
-  t.run_shown(400.0)
-  let marks = t.all(view::Role::Button, label=msg("home_deck_action_done"))
-  let (mx, my, mw, mh) = marks[0].rect
-  t.tap(mx + mw / 2.0, my + mh / 2.0)
-  t.run_shown(300.0)
-  debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) > 10, "user clearing last card celebrates once")
-  t.run_shown(3200.0)
-  debug_assert(hd_confetti(t) == 0, "confetti settles")
-  t.dispose()
+  let one = hd_feed([hd_card("c1", "text-list@1", [hd_row("r-1", "Card one", "https://mail.google.com/mail/u/0/#inbox/1")])])
+  // (each case on a Home of its own, its reel open on its card)
+  let case = fn(then : (comma_app_state::AppModel, ui::Tester) -> Unit) {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = hd_page(m)
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(one))
+    t.run_shown(400.0)
+    hd_open_reel(t, m)
+    debug_assert(deck_count(m) == 1 && hd_confetti(t) == 0, "the card shown, no confetti")
+    then(m, t)
+    t.dispose()
+  }
+  // (the same workspace revoked to no snapshot: never forced to All caught up, no confetti)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "" }))
+    t.run_shown(300.0)
+    debug_assert(hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "no envelope never forces All caught up or confetti")
+    debug_assert(deck_count(m) == 0 && !hd_shows(t, "Card one"), "no envelope: the old card gone: " + hd_words(t).join(" | "))
+  })
+  // (a background refresh of the same workspace bringing a fresh snapshot of 0 cards: cleared calmly)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards: [] }))
+    t.run_shown(350.0)
+    debug_assert(deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) == 0, "background 0-card fresh snapshot shows cleared calmly with 0 confetti")
+  })
+  // (revoked to an empty envelope without a snapshot: no confetti, never All caught up)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty", has_snapshot: false }))
+    t.run_shown(350.0)
+    debug_assert(hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "revoked to no briefing: no confetti, never All caught up")
+    debug_assert(deck_count(m) == 0 && !hd_shows(t, "Card one") && hd_shows(t, msg("recommendations_empty")), "revoked to no briefing: the old card gone, the empty state said: " + hd_words(t).join(" | "))
+  })
+  // (a workspace switch from a card to an empty workspace: the old cards gone, no confetti; the last card of the new one
+  // left by hand: one burst)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::WorkspaceSwitched)
+    t.run_shown(300.0)
+    debug_assert(deck_count(m) == 0 && hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "workspace switch clears cards with 0 confetti")
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w2", state: "fresh", has_snapshot: true, cards: [] }))
+    t.run_shown(300.0)
+    debug_assert(deck_count(m) == 0 && hd_confetti(t) == 0, "empty workspace B: 0 confetti")
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed_in("w2", [hd_card("c2", "text-list@1", [hd_row("r-only", "Last card", "https://mail.google.com/mail/u/0/#inbox/last")])])))
+    t.run_shown(400.0)
+    debug_assert(deck_count(m) == 1 && hd_confetti(t) == 0, "workspace B's card arrives without confetti")
+    if t.query(view::Role::Dialog, label=msg("home_deck_decisions")) is None {
+      hd_open_reel(t, m)
+    }
+    hd_leave(t)
+    t.run_shown(300.0)
+    debug_assert(deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) > 10, "workspace B's last card left by hand celebrates once: \{hd_confetti(t)}")
+  })
+  case(fn(m, t) {
+    hd_leave(t)
+    t.run_shown(300.0)
+    debug_assert(deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) > 10, "user clearing the last card celebrates once: \{hd_confetti(t)}")
+    t.run_shown(3200.0)
+    debug_assert(hd_confetti(t) == 0, "confetti settles")
+  })
   ui::set_reduced_motion(None)
 }
 
-test "R2 review: explicit Open URL on the final visible recommendation celebrates" {
+test "R2 review: explicit Open URL on the final card in HomeReel celebrates" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = task_cards_page(m)
+  let t = hd_page(m)
   let url = "https://example.com/meeting/last"
   let base = hd_row("last-link", "Last link card", url)
   let row = comma_app_state::RoutineItem::{ ..base, action: Some(comma_app_state::RoutineAction::{ kind: "open_url", href: url, label: "Read agenda", prompt: "" }) }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [row])])))
   t.run_shown(400.0)
   debug_assert(deck_count(m) == 1, "last card present")
+  hd_open_reel(t, m)
   let buttons = t.all(view::Role::Button, label="Read agenda")
-  debug_assert(buttons.length() > 0, "explicit link action available")
+  debug_assert(buttons.length() > 0, "explicit link action available: " + hd_words(t).join(" | "))
   let (x, y, w, h) = buttons[0].rect
   t.tap(x + w / 2.0, y + h / 2.0)
   t.run_shown(300.0)
@@ -590,13 +473,14 @@ test "R2 review: explicit Open URL on the final visible recommendation celebrate
   ui::set_reduced_motion(None)
 }
 
-test "R2 review: workspace boundary removes old titles on the first visible frame" {
+test "R2 review: a workspace boundary removes old titles from HomeReel on the first visible frame" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = task_cards_page(m)
+  let t = hd_page(m)
   let row = hd_row("r1", "Private agenda in workspace A", "https://example.com/agenda")
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [row])])))
   t.run_shown(400.0)
+  hd_open_reel(t, m)
   debug_assert(hd_shows(t, "Private agenda in workspace A"), "A label initially visible")
   m.act(comma_app_state::AppAction::WorkspaceSwitched)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w2", state: "fresh", has_snapshot: true, cards: [] }))
@@ -607,18 +491,19 @@ test "R2 review: workspace boundary removes old titles on the first visible fram
   ui::set_reduced_motion(None)
 }
 
-test "R3 review: active Refresh and genuine last-card completion" {
+test "R3 review: active Refresh in HomeReel and genuine last-card completion" {
+  // (the reel's empty place goes from the briefing being made to cleared as the refresh lands: one known step)
+  ui::sizes_steady_known([("", 1)])
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = task_cards_page(m)
+  let t = hd_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [hd_row("r", "Last item", "https://example.com/1")])])))
   t.run_shown(400.0)
+  hd_open_reel(t, m)
   t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
   t.run_shown(100.0)
   debug_assert(m.recommendations.get().refreshing && deck_count(m) == 1, "refresh in progress, last card remains visible")
-  let marks = t.all(view::Role::Button, label=msg("home_deck_action_done"))
-  let (x, y, w, h) = marks[0].rect
-  t.tap(x + w / 2.0, y + h / 2.0)
+  hd_leave(t)
   t.run_shown(180.0)
   debug_assert(deck_count(m) == 0, "user cleared final card")
   let during = hd_confetti(t)
@@ -630,15 +515,15 @@ test "R3 review: active Refresh and genuine last-card completion" {
   ui::set_reduced_motion(None)
 }
 
-test "R4 review: refreshing an already celebrated empty deck cannot replay the burst" {
+test "R4 review: refreshing an already celebrated empty HomeReel cannot replay the burst" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = task_cards_page(m)
+  let t = hd_page(m)
   let item = hd_row("r-only", "Handle last card", "https://example.com/last")
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [item])])))
   t.run_shown(400.0)
-  let mark = t.get(view::Role::Button, label=msg("home_deck_action_done")).rect
-  t.tap(mark.0 + mark.2 / 2.0, mark.1 + mark.3 / 2.0)
+  hd_open_reel(t, m)
+  hd_leave(t)
   t.run_shown(300.0)
   debug_assert(deck_count(m) == 0 && hd_confetti(t) > 0, "one genuine clearance")
   t.run_shown(3200.0)
@@ -760,43 +645,5 @@ test "to-decide card header shows task last-changed relative time beside Details
       )
     }
   }
-  t.dispose()
-}
-
-test "home deck: a Task card stays lifted while the pointer moves from its body onto its Details and lets go over its footer" {
-  let m = comma_app_state::AppModel::new(tasks=[hd_task("t-lift", "Approve the migration", comma_app_state::TaskState::NeedsReview, report="Ready for review.")])
-  let t = task_cards_page(m)
-  t.run_shown(400.0)
-  let sm_second = comma_tokens::shadow_sm()[1].color
-  let xs_alpha = comma_tokens::shadow_xs()[0].color & 0xFFL
-  let lifted = fn() {
-    let ty = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => d.y; None => 0.0 }
-    let mut best = 0L
-    for s in t.drawn_shadows() {
-      let (_sx, sy, sw, _sh, _r, _b, col) = s
-      if sw > 300.0 && sy < ty && sy > ty - 60.0 && (col & 0xFFFFFF00L) == (sm_second & 0xFFFFFF00L) && (col & 0xFFL) > best {
-        best = col & 0xFFL
-      }
-    }
-    best
-  }
-  let (bx, by) = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => (d.x + d.w / 2.0, d.y + d.h / 2.0); None => (0.0, 0.0) }
-  t.move_to(bx, by)
-  t.run_shown(200.0)
-  debug_assert(lifted() == (sm_second & 0xFFL), "over its body: lifted to shadow-sm: \{lifted()}")
-  // (onto Details in its head: still the card's, every frame)
-  let (dx, dy, dw, dh) = hd_rect(t, msg("home_review_task_details"))
-  t.move_to(dx + dw / 2.0, dy + dh / 2.0)
-  let mut ms = 0.0
-  while ms < 200.0 {
-    t.run_shown(16.0)
-    ms += 16.0
-    debug_assert(lifted() == (sm_second & 0xFFL), "over Details at \{ms} ms: still lifted: \{lifted()}")
-  }
-  // (onto the footer's button: no longer lifted)
-  let (fx, fy, fw, fh) = hd_rect(t, msg("home_review_action_approve_task"))
-  t.move_to(fx + fw / 2.0, fy + fh / 2.0)
-  t.run_shown(200.0)
-  debug_assert(lifted() == xs_alpha, "over the footer's button: back to shadow-xs: \{lifted()}")
   t.dispose()
 }

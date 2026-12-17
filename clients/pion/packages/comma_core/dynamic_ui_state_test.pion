@@ -1,0 +1,136 @@
+// What a message's generated UI saves per account (dynamic-ui-state.ts, test/dynamic-ui-state.test.ts): the JSON and key
+// bounds, the 256 keys kept by when they were last saved, the same text again changing nothing, and the account's copy
+// gone with it at a sign-out. No network, no sleep.
+
+import "json"
+
+fn us_host(user~ : String = "u_1") -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("bearer-0", "s_0", user, "lin@example.com")
+  h.start()
+  debug_assert(h.core.lease().is_some(), "the lease open")
+  h
+}
+
+fn us_rep(c : String, n : Int) -> String {
+  let b = StringBuilder()
+  for _ in 0..<n {
+    b.write_string(c)
+  }
+  b.to_string()
+}
+
+fn us_state(h : FakeHost, key : String) -> Option[String] {
+  h.core.dynamic_ui_state(key).0
+}
+
+test "dynamic UI state: a save is read back by kind, each kind kept apart" {
+  let h = us_host()
+  let ver = h.core.dynamic_ui_state_ver()
+  h.cmd(CoreCmd::SaveDynamicUiState("k1", "state", "{\"step\":2}"))
+  h.cmd(CoreCmd::SaveDynamicUiState("k1", "cards", "[1,2]"))
+  debug_assert(h.core.dynamic_ui_state("k1") == (Some("{\"step\":2}"), Some("[1,2]")), "both kept")
+  debug_assert(h.core.dynamic_ui_state_ver() > ver, "the version moved")
+  debug_assert(h.core.dynamic_ui_state("k2") == (None, None), "another key has none")
+  debug_assert(!h.core.save_dynamic_ui_state("k1", "other", "1"), "another kind refused")
+}
+
+test "dynamic UI state: 32768 bytes of JSON are kept, 32769 refused; text that is not JSON refused" {
+  let h = us_host()
+  // (a JSON string of 32766 bytes between its quotes: 32768 in all)
+  let fits = "\"" + us_rep("a", 32766) + "\""
+  debug_assert(fits.to_bytes().length() == 32768, "fits is 32768 bytes")
+  debug_assert(h.core.save_dynamic_ui_state("k", "state", fits), "32768 kept")
+  let over = "\"" + us_rep("a", 32767) + "\""
+  debug_assert(!h.core.save_dynamic_ui_state("k", "state", over), "32769 refused")
+  debug_assert(us_state(h, "k") == Some(fits), "the last kept stays")
+  debug_assert(!h.core.save_dynamic_ui_state("k", "state", "{nope"), "not JSON refused")
+  debug_assert(!h.core.save_dynamic_ui_state("k", "state", ""), "empty refused")
+  debug_assert(us_state(h, "k") == Some(fits), "still the last kept")
+}
+
+test "dynamic UI state: a key of 1024 characters is kept, 1025 refused, an empty one refused" {
+  let h = us_host()
+  let k1024 = us_rep("k", 1024)
+  debug_assert(h.core.save_dynamic_ui_state(k1024, "state", "1"), "1024 kept")
+  debug_assert(us_state(h, k1024) == Some("1"), "read back")
+  debug_assert(!h.core.save_dynamic_ui_state(us_rep("k", 1025), "state", "1"), "1025 refused")
+  debug_assert(!h.core.save_dynamic_ui_state("", "state", "1"), "empty refused")
+}
+
+test "dynamic UI state: the same text again changes nothing" {
+  let h = us_host()
+  h.cmd(CoreCmd::SaveDynamicUiState("k", "state", "{\"a\":1}"))
+  let ver = h.core.dynamic_ui_state_ver()
+  let puts = h.store.length()
+  h.cmd(CoreCmd::SaveDynamicUiState("k", "state", "{\"a\":1}"))
+  debug_assert(h.core.dynamic_ui_state_ver() == ver, "the version stays")
+  debug_assert(h.store.length() == puts, "nothing written")
+}
+
+test "dynamic UI state: past 256 keys the least recently saved goes first" {
+  let h = us_host()
+  for i in 0..<256 {
+    h.cmd(CoreCmd::SaveDynamicUiState("k" + i.to_string(), "state", i.to_string()))
+  }
+  // (k0 saved again: k1 is now the least recently saved)
+  h.cmd(CoreCmd::SaveDynamicUiState("k0", "cards", "true"))
+  h.cmd(CoreCmd::SaveDynamicUiState("k256", "state", "256"))
+  debug_assert(us_state(h, "k1") == None, "k1 let go")
+  debug_assert(!h.store.contains("acct:u_1:dynamicUiState:k1"), "its document deleted")
+  debug_assert(us_state(h, "k0") == Some("0"), "k0 kept")
+  debug_assert(us_state(h, "k2") == Some("2") && us_state(h, "k256") == Some("256"), "the rest kept")
+}
+
+test "dynamic UI state: a sign-out forgets the account's saves; another account reads only its own" {
+  let h = us_host()
+  h.cmd(CoreCmd::SaveDynamicUiState("k", "state", "{\"secret\":1}"))
+  let ver = h.core.dynamic_ui_state_ver()
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.dynamic_ui_state("k") == (None, None), "gone at the sign-out")
+  debug_assert(h.core.dynamic_ui_state_ver() > ver, "the version moved")
+  debug_assert(!h.core.save_dynamic_ui_state("k", "state", "1"), "no account: refused")
+  for k in h.store.keys() {
+    debug_assert(!k.starts_with("acct:u_1:dynamicUiState"), "its documents deleted")
+  }
+  let other = us_host(user="u_2")
+  other.core.restore_cache([("acct:u_1:dynamicUiState:k", "{\"state\":\"{\\\"secret\\\":1}\",\"cards\":null}")])
+  debug_assert(other.core.dynamic_ui_state("k") == (None, None), "u_2 never reads u_1's")
+}
+
+test "dynamic UI state: a key is counted in characters as JavaScript counts them, not UTF-8 bytes" {
+  let h = us_host()
+  // (1024 Chinese characters: 3072 UTF-8 bytes, 1024 characters)
+  debug_assert(h.core.save_dynamic_ui_state(us_rep("键", 1024), "state", "1"), "1024 characters kept")
+  debug_assert(!h.core.save_dynamic_ui_state(us_rep("键", 1025), "state", "1"), "1025 refused")
+}
+
+test "dynamic UI state: an index that is not a list of keys is read as none, every document it lost let go" {
+  let h = us_host()
+  h.cmd(CoreCmd::SaveDynamicUiState("k1", "state", "1"))
+  h.cmd(CoreCmd::SaveDynamicUiState("k2", "state", "2"))
+  h.core.put_kept("dynamicUiState", json::Json::Str("broken"))
+  h.cmd(CoreCmd::SaveDynamicUiState("k3", "state", "3"))
+  debug_assert(us_state(h, "k1") == None && us_state(h, "k2") == None, "the documents no index counts let go")
+  debug_assert(!h.store.contains("acct:u_1:dynamicUiState:k1") && !h.store.contains("acct:u_1:dynamicUiState:k2"), "deleted")
+  debug_assert(us_state(h, "k3") == Some("3") && h.store.get("acct:u_1:dynamicUiState") == Some("[\"k3\"]"), "the index again, with the new key")
+}
+
+test "dynamic UI state: as the account opens again, documents its index does not count are let go" {
+  let h = us_host()
+  h.cmd(CoreCmd::SaveDynamicUiState("k1", "state", "1"))
+  h.cmd(CoreCmd::SaveDynamicUiState("k2", "state", "2"))
+  // (the index lost k1 (a crash between writes): k1's document left over)
+  h.store.set("acct:u_1:dynamicUiState", "[\"k2\"]")
+  let again = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    match h.store.get(k) {
+      Some(v) => again.store.set(k, v)
+      None => ()
+    }
+  }
+  again.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  again.start()
+  debug_assert(!again.store.contains("acct:u_1:dynamicUiState:k1"), "k1 let go")
+  debug_assert(us_state(again, "k2") == Some("2") && us_state(again, "k1") == None, "k2 kept")
+}

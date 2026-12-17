@@ -1,0 +1,166 @@
+// Add device's Guided setup with Comma (DeviceSettings.tsx `onGuided`, useDeviceSettingsCategory.tsx `openRouter`,
+// AppLayout.session.test.tsx): a tertiary button leading the dialog's actions, opposite Close, only where the Router can
+// be asked; pressed, the dialog and Settings close and the Router's composer holds the prompt (kept words kept, the
+// prompt once), focused, nothing sent; while the chat is resolved it is held; a chat that cannot be had is said on
+// Devices.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn ar_ws(m : comma_app_state::AppModel, id : String) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id, name: "Work", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], id)))
+}
+
+// (Settings › Devices over `route` in workspace `ws` ("" none), Home's Router chat said `status` ("" not yet), Add
+// device open)
+fn ar_opened(route~ : comma_app_state::Route = comma_app_state::Route::Place(comma_app_state::Nav::Inbox), ws~ : String = "ws_1", status~ : String = "ready", w~ : Double = 1440.0) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let m = comma_app_state::AppModel::new(route~, tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  if ws != "" {
+    ar_ws(m, ws)
+  }
+  if status != "" {
+    m.act(comma_app_state::AppAction::HomeChatSaid(status))
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::settings_feed_empty)))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  let t = page(m, w~)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: ws, loaded: true, loading: false })))
+  ar_add(m, t)
+  (m, t, fx)
+}
+
+fn ar_add(m : comma_app_state::AppModel, t : ui::Tester) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
+  t.run_for(600.0)
+}
+
+fn ar_guided(t : ui::Tester) -> Option[ui::SemNode] {
+  t.query(view::Role::Button, label=msg("settings_devices_router_help"))
+}
+
+fn ar_composer(t : ui::Tester) -> String {
+  match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
+    Some(f) => f.value
+    None => ""
+  }
+}
+
+fn ar_sent(fx : Array[comma_app_state::Effect]) -> Bool {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, _) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+test "Add device: Guided setup with Comma leads, opposite Close, on one line, wide and narrow; none without a workspace" {
+  set_locale(comma_i18n::Locale::En)
+  for w in [1440.0, 400.0] {
+    let (_, t, _) = ar_opened(w~)
+    let g = match ar_guided(t) { Some(s) => s.rect; None => { debug_assert(false, "no Guided setup at \{w}"); (0.0, 0.0, 0.0, 0.0) } }
+    let c = t.get(view::Role::Button, label=msg("common_close")).rect
+    let d = t.get(view::Role::Dialog, label=msg("settings_devices_add")).rect
+    debug_assert(g.0 + g.2 <= c.0 - 8.0, "Guided setup before Close, apart (\{w})")
+    debug_assert((g.1 + g.3 / 2.0 - (c.1 + c.3 / 2.0)).abs() < 0.5 && g.3 == c.3, "one line, one height (\{w})")
+    debug_assert(g.0 - d.0 < 24.1 && d.0 + d.2 - (c.0 + c.2) < 24.1, "Guided at the leading edge, Close at the trailing (\{w})")
+    debug_assert(g.0 >= d.0 && c.0 + c.2 <= d.0 + d.2 && c.0 + c.2 <= w, "nothing cut (\{w})")
+    t.dispose()
+  }
+  set_locale(comma_i18n::Locale::ZhCn)
+  let (_, z, _) = ar_opened(w=400.0)
+  let zg = z.get(view::Role::Button, label=msg("settings_devices_router_help")).rect
+  let zc = z.get(view::Role::Button, label=msg("common_close")).rect
+  debug_assert(zg.0 + zg.2 < zc.0 && zg.3 == zc.3, "Chinese, narrow: apart, one line")
+  z.dispose()
+  set_locale(comma_i18n::Locale::En)
+  let (_, n, _) = ar_opened(ws="")
+  debug_assert(ar_guided(n) is None && n.query(view::Role::Button, label=msg("common_close")) is Some(_), "no workspace: Close alone, no dead button")
+  n.dispose()
+}
+
+test "Guided setup: away from Home, Add device and Settings close and the floating Router holds the prompt, focused, unsent" {
+  let (m, t, fx) = ar_opened()
+  t.click(view::Role::Button, label=msg("settings_devices_router_help"))
+  t.run_for(800.0)
+  let want = msg("settings_devices_router_prompt")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ClearEnrollment)), "the enrollment let go")
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && m.settings.get() == None, "Add device and Settings closed")
+  debug_assert(m.draft_for("home") == want && ar_composer(t) == want, "the prompt in the draft and the composer: \{ar_composer(t)}")
+  debug_assert(!ar_sent(fx), "nothing sent")
+  debug_assert(m.router_open(), "the floating Router open")
+  match t.focused() {
+    Some(s) => debug_assert(s.role == view::Role::TextField && s.label == msg("chat_composer_placeholder"), "its composer focused: " + t.focus_said())
+    None => debug_assert(false, "nothing focused")
+  }
+  t.dispose()
+}
+
+test "Guided setup: on Home the embedded composer takes the prompt after the kept words; asked again adds nothing" {
+  let (m, t, fx) = ar_opened(route=comma_app_state::Route::Home)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "Ping Dana"))))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("settings_devices_router_help"))
+  t.run_for(800.0)
+  let both = "Ping Dana\n\n" + msg("settings_devices_router_prompt")
+  debug_assert(m.settings.get() == None && !m.router_open(), "Settings closed, no floating window on Home")
+  match t.focused() {
+    Some(f) => debug_assert(f.role == view::Role::TextField && f.label == msg("chat_composer_placeholder"), "Home's composer focused: " + t.focus_said())
+    None => debug_assert(false, "nothing focused")
+  }
+  debug_assert(m.draft_for("home") == both && ar_composer(t) == both, "kept, then the prompt: \{ar_composer(t)}")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  t.run_for(300.0)
+  ar_add(m, t)
+  t.click(view::Role::Button, label=msg("settings_devices_router_help"))
+  t.run_for(800.0)
+  debug_assert(m.draft_for("home") == both && ar_composer(t) == both, "the prompt once")
+  debug_assert(!ar_sent(fx), "nothing sent")
+  t.dispose()
+}
+
+test "Guided setup: held while the chat is resolved; a chat that cannot be had is said on Devices, gone in another workspace" {
+  let (m, t, _) = ar_opened(status="")
+  t.click(view::Role::Button, label=msg("settings_devices_router_help"))
+  t.run_for(600.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Devices) && m.draft_for("home") == "", "waiting: Settings stays, nothing written")
+  ar_add(m, t)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_devices_router_help"), disabled=true) is Some(_), "held while it waits")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_for(600.0)
+  m.act(comma_app_state::AppAction::HomeChatSaid("failed"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_devices_router_failed")) && m.settings.get() == Some(comma_app_state::SettingsTab::Devices), "said on Devices, Settings open")
+  // (the list's own failed read too: the ask's failure said in its place, as `actionError` comes first)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: "ws_1", loaded: true, loading: false, failed: true })))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_devices_router_failed")) && !shows(t, msg("settings_devices_unavailable")), "the ask's failure first")
+  ar_add(m, t)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_devices_router_help"), disabled=false) is Some(_), "pressable again")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_for(600.0)
+  // (Settings put away and opened again: the list's own failure, the ask's gone)
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_for(600.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  t.run_for(600.0)
+  debug_assert(!shows(t, msg("settings_devices_router_failed")) && shows(t, msg("settings_devices_unavailable")), "Settings again: only the list's failure")
+  ar_add(m, t)
+  t.click(view::Role::Button, label=msg("settings_devices_router_help"))
+  t.run_for(600.0)
+  debug_assert(!shows(t, msg("settings_devices_router_failed")) && m.router_ask_pending(), "asked again: the chat resolved again, waiting")
+  m.act(comma_app_state::AppAction::HomeChatSaid("loading"))
+  m.act(comma_app_state::AppAction::HomeChatSaid("failed"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_devices_router_failed")), "failed again: said again")
+  ar_ws(m, "ws_2")
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("settings_devices_router_failed")), "not said in another workspace")
+  t.dispose()
+}

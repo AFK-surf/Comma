@@ -1558,7 +1558,7 @@ function repeats(text: string, asked: string): boolean {
 const UNSPACED =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
-function localWorkingText(
+export function localWorkingText(
   app: LocalApp,
   locale: { locale: ReturnType<typeof readMainLocale> }
 ): string {
@@ -1577,7 +1577,7 @@ function localWorkingText(
   return zh ? "正在调节音量…" : "Adjusting volume…";
 }
 
-function localDoneText(
+export function localDoneText(
   app: LocalApp,
   locale: { locale: ReturnType<typeof readMainLocale> }
 ): string {

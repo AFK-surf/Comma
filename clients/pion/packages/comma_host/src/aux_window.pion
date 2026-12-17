@@ -3,13 +3,9 @@
 // what is under it, even for one frame. It is then closed through Invar's `ui::window_close_deferred` once the frame
 // or event under way ends, as the window may ask to close itself from its own handler.
 //
-// Invar runs that close as the first window's, so no other window that closes first in the same event or frame (the
-// tray's menu that stops a meeting) drops it. It closes only the window open as `wid` when it was asked (its
-// generation): one closed already, or a window opened since under the same id, is left as it is; asked twice, it is
-// closed once. Where windows cannot be switched now (mid-switch, or as a tree is let go of: a window's own teardown
-// closing another), Invar would close it at once and refuse; the close is asked at the next frame's start instead,
-// and dropped if the window closes before then (Invar's `ui::when_window_closed`), so one opened since under the
-// same id is never closed.
+// Invar runs that close as the first window's, after any window switch or tree teardown under way, and closes only
+// the window open as `wid` when it was asked (its generation): one closed already, or a window opened since under
+// the same id, is left as it is; asked twice, it is closed once.
 
 import "signals"
 import "ui"
@@ -29,54 +25,12 @@ pub fn aux_window_mouse(wid : Int, ignores : Bool) -> Unit {
   }
 }
 
-// The closes left for the next frame's start, each by a number of its own and the window's id; one whose window
-// closes before then is dropped. Told once of each window's close, for the whole run.
-let aux_waiting : Array[(Int, Int)] = []
-let aux_waiting_next : signals::Ref[Int] = signals::ref_new(0)
-let aux_told_of_closes : signals::Ref[Bool] = signals::ref_new(false)
-
-// (the closes left that `drop` says to drop, taken away: whether there was one)
-fn aux_waiting_drop_by(drop : ((Int, Int)) -> Bool) -> Bool {
-  let kept : Array[(Int, Int)] = []
-  for w in aux_waiting {
-    if !drop(w) {
-      kept.push(w)
-    }
-  }
-  let dropped = kept.length() != aux_waiting.length()
-  aux_waiting.clear()
-  for w in kept {
-    aux_waiting.push(w)
-  }
-  dropped
-}
-
 ///|
 /// Window `wid` (`> 0`) beside the first closed by the app: clicks let through now, closed as the frame or event under
 /// way ends, told as the first window's so that no other window closing first can drop it. One not open (closed
 /// already, or never) is left as it is.
 pub fn close_aux_window(wid : Int) -> Unit {
-  guard wid > 0 && ui::window_shows(wid) is Some(shows) else { return }
+  guard wid > 0 && ui::window_shows(wid) is Some(_) else { return }
   aux_window_mouse(wid, true)
-  if ui::window_lifecycle_guard_error("close_aux_window") is None {
-    ui::window_close_deferred(wid)
-    return
-  }
-  if !aux_told_of_closes.v {
-    aux_told_of_closes.v = true
-    ui::when_window_closed(fn(closed : Int) { aux_waiting_drop_by(fn(w) { w.1 == closed }) |> ignore })
-  }
-  aux_waiting_next.v = aux_waiting_next.v + 1
-  let n = aux_waiting_next.v
-  aux_waiting.push((n, wid))
-  let hook : signals::Ref[Int] = signals::ref_new(-1)
-  hook.v = ui::on_before_frame(fn() {
-    if ui::window_lifecycle_guard_error("close_aux_window") is None {
-      ui::remove_before_frame(hook.v)
-      if aux_waiting_drop_by(fn(w) { w.0 == n }) && ui::window_shows(wid) == Some(shows) {
-        ui::window_close_deferred(wid)
-      }
-    }
-  })
-  ui::wake_now()
+  ui::window_close_deferred(wid)
 }

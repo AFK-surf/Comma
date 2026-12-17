@@ -233,6 +233,7 @@ defmodule SalixAgent.Loops.Sdk do
   poll, command, or report uses the reference without changing its C code.
 
   Call `loop.build(source_path: "/.runtime/skills/loop-tasks/scripts/poll.c", path: ...)`.
+  Slack sources use `poll_slack.c` in the same directory.
   Pass the ELF path and JSON `config` to `loop.create`. For a Loop Task
   the host already has the cadence. Keep the ELF file while the Loop exists.
 

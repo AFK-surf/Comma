@@ -146,6 +146,74 @@ test "tasks: filters, newest first, board columns in bucket order, view switch" 
   debug_assert(short_date(fixture_now_ms) == "Jul 3" && stamp(fixture_now_ms) == "Jul 3, 9:46 AM", "dates: \{stamp(fixture_now_ms)}")
 }
 
+// (what an insertion sort by `before` gives: the order filter_tasks keeps)
+fn by_insertion(ts : Array[TaskItem]) -> Array[TaskItem] {
+  let out = ts.copy()
+  let mut i = 1
+  while i < out.length() {
+    let cur = out[i]
+    let mut j = i - 1
+    while j >= 0 && before(cur, out[j]) {
+      out[j + 1] = out[j]
+      j -= 1
+    }
+    out[j + 1] = cur
+    i += 1
+  }
+  out
+}
+
+test "tasks: many in any order come newest first, ties by priority then title, equal ones as they came" {
+  for n in [0, 1, 2, 3, 17, 64, 257, 1000] {
+    let ts : Array[TaskItem] = []
+    for i in 0..<n {
+      // (scattered; equal ones are the next test's)
+      let k = (i * 7919) % (if n > 0 { n } else { 1 })
+      ts.push(TaskItem::{ id: "t-\{i}", title: "Task \{k % 5}", state: if k % 3 == 0 { TaskState::Done } else { TaskState::InProgress }, assignee: "", priority: k % 2, updated_ms: fixture_now_ms - (k / 4).to_int64() * 60000L, report: "" })
+    }
+    debug_assert(ids(filter_tasks(ts, None)) == ids(by_insertion(ts)), "\{n} Tasks in any order")
+    let sorted = filter_tasks(ts, None)
+    debug_assert(ids(filter_tasks(sorted, None)) == ids(sorted), "\{n} Tasks already in order stay so")
+    let rev : Array[TaskItem] = []
+    let mut r = sorted.length() - 1
+    while r >= 0 {
+      rev.push(sorted[r])
+      r -= 1
+    }
+    debug_assert(ids(filter_tasks(rev, None)) == ids(by_insertion(rev)), "\{n} Tasks oldest first")
+    let done : Array[TaskItem] = []
+    for t in ts {
+      if t.state == TaskState::Done { done.push(t) }
+    }
+    debug_assert(ids(filter_tasks(ts, Some(TaskState::Done))) == ids(by_insertion(done)), "\{n} Tasks, Done only")
+  }
+}
+
+// (a Task `ago` minutes old, its priority and title the same as every other one's)
+fn same_task(id : String, ago : Int) -> TaskItem {
+  TaskItem::{ id, title: "Same", state: TaskState::InProgress, assignee: "", priority: 1, updated_ms: fixture_now_ms - ago.to_int64() * 60000L, report: "" }
+}
+
+test "tasks: equal ones keep the order they came in, across merged runs too" {
+  let small = [same_task("a", 1), same_task("c", 0), same_task("b", 1)]
+  debug_assert(ids(filter_tasks(small, None)) == ["c", "a", "b"], "newer first, then the equal two as they came: \{ids(filter_tasks(small, None)).join(",")}")
+  debug_assert(ids(small) == ["a", "c", "b"], "the list given is left as it was")
+  // (600 Tasks at three moments, interleaved: every merge meets equal ones on both sides)
+  let ts : Array[TaskItem] = []
+  for i in 0..<600 {
+    ts.push(same_task("t-\{i}", (i * 7) % 3))
+  }
+  let given = ids(ts)
+  let want : Array[String] = []
+  for g in 0..<3 {
+    for i in 0..<600 {
+      if (i * 7) % 3 == g { want.push("t-\{i}") }
+    }
+  }
+  debug_assert(ids(filter_tasks(ts, None)) == want, "each moment's Tasks as they came")
+  debug_assert(ids(ts) == given, "the list given is left as it was")
+}
+
 test "sign-in: the address checked, the code normalized and sent at six, refusals, the security check" {
   let m = AppModel::new(route=Route::Login)
   debug_assert(m.login.get() == LoginStage::Email, "starts at the address")

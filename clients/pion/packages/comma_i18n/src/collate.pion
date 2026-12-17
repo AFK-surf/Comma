@@ -2,16 +2,31 @@
 
 import "utf16"
 
+// (the host's own collation (Invar's `ui::locale_compare`: the system's, as `localeCompare()` with no locale), set by
+// each app as it starts; none (tests, a host without one): the weight table below)
+let name_order : Array[Option[(String, String) -> Int]] = [None]
+
+///|
+/// Order names by `compare` (-1, 0 or 1) from now on, or by the weight table again (None): each app's, at its start,
+/// before anything is ordered by name.
+pub fn set_name_order(compare : Option[(String, String) -> Int]) -> Unit {
+  name_order[0] = compare
+}
+
 ///|
 /// Whether the name `a` comes after `b` (People's order, comma_app `people_sorted`; a Requests page's people with the same
 /// recency, comma_core). (Moved from comma_app people.pion as it was.)
 // (whether `a` comes after `b` by the name shown. Electron sorts with `localeCompare()` and no arguments, so the
-// runtime's default locale decides; this weight table is a stopgap that approximates it until a host collation
-// primitive lands. As approximated here: by its
+// runtime's default locale decides: the host's collation where the app set it (`set_name_order`), else this weight
+// table, which approximates it: by its
 // letters with no accent and in any case first (`Émile` with the `e`s), then by its accents (`e` before `é`), then by
 // its case (lower before upper: `alice` before `Alice`, `émile` before `Émile`); a name written decomposed (`E` +
 // U+0301) is the composed one, so two such names keep the order they came in)
 pub fn name_after(a : String, b : String) -> Bool {
+  match name_order[0] {
+    Some(compare) => return compare(a, b) > 0
+    None => ()
+  }
   let x = sort_units(a)
   let y = sort_units(b)
   for level in 0..<3 {

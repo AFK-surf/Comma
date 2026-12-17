@@ -54,13 +54,13 @@ let controller = QuickChatController(
 // Quick Control Computer (QuickCuaController): its own overlay, with the same live dictation. The person's pointer
 // stays theirs and shows throughout.
 let cua = QuickCuaController(emit: write, makeSource: { draft in
-    // Quick CUA waits 0.75 s of quiet so mid-sentence pauses do not clip words, explicitly cuts each utterance on the
-    // server (`utterances=1`), and keeps Salix's second-pass transcription (`fast: false`).
+    // Quick CUA ends short commands sooner and explicitly cuts each utterance on the server (`utterances=1`).
     // It stays open in silence: silence never goes to the clip transcriber, which may write words for it.
     LiveDictation(
         draft: draft, ticket: tickets.ticket, transcribe: transcripts.transcribe,
-        pauseLength: QuickCuaController.pauseLength, fast: false,
-        requireSpeechForClips: true
+        pauseLength: QuickCuaController.pauseLength, prewarmLength: QuickCuaController.prewarmLength,
+        shortPauseLength: QuickCuaController.shortPauseLength, shortSpeechLimit: QuickCuaController.shortSpeechLimit,
+        fast: true, requireSpeechForClips: true
     )
 })
 // The computer-use daemon's own pointer on the person's screens, by daemon process: Comma's steps aside meanwhile. The

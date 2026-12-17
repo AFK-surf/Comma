@@ -56,12 +56,6 @@ pub fn parse_voice_ws_url(url : String) -> Result[(Origin, String), String] {
   Ok((ep.origin, ep.target))
 }
 
-///|
-/// Strict RFC 3629 UTF-8 byte sequence validator (delegates to `ws_is_valid_utf8`).
-pub fn is_valid_utf8(b : Bytes) -> Bool {
-  ws_is_valid_utf8(b)
-}
-
 fn voice_ws_client_parser(initial : Bytes) -> WsParser {
   WsParser::new(
     initial~,
@@ -93,9 +87,16 @@ fn find_header_end(buf : Array[Byte]) -> Int {
 }
 
 ///|
-/// Returns true when `COMMA_LIVE_CONTROL=1` is set in the process environment.
-pub fn live_control_enabled(w : World) -> Bool {
-  env_get(w, "COMMA_LIVE_CONTROL") == Some("1")
+pub fn live_control_enabled(w : World, channel~ : comma_protocol::CommaChannel = comma_protocol::CommaChannel::Prod) -> Bool {
+  live_control_for(channel, env_get(w, "COMMA_LIVE_CONTROL"))
+}
+
+fn live_control_for(channel : comma_protocol::CommaChannel, value : Option[String]) -> Bool {
+  match value {
+    Some("1") => true
+    Some("0") => false
+    _ => channel == comma_protocol::CommaChannel::Staging
+  }
 }
 
 fn ws_ev_opened(id : Int, sub : String) -> NetEvent {
@@ -168,12 +169,6 @@ fn VoiceOutboundQueue::new(intr : comma_tls::Interrupt) -> VoiceOutboundQueue {
 
 fn VoiceOutboundQueue::mark_established(self : VoiceOutboundQueue) -> Unit {
   self.mu.with_lock(fn(s : OutboundState) -> Unit { s.established = true })
-}
-
-fn VoiceOutboundQueue::is_established(self : VoiceOutboundQueue) -> Bool {
-  let mut out = false
-  self.mu.with_lock(fn(s : OutboundState) -> Unit { out = s.established })
-  out
 }
 
 fn VoiceOutboundQueue::push_control(self : VoiceOutboundQueue, msg : VoiceOutMsg) -> Bool {

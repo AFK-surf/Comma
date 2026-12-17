@@ -1,0 +1,282 @@
+// A Comma icon drawn within words (a composer token's pill glyph, `.comma-ai-input-token-icon`): its SVG's paths and
+// circles flattened into Invar's `text::InlineDrawing`, in the words' ink as the pill's glyph rides the token's text
+// colour (ai-input-menu.css: fills and strokes tinted to currentColor, `fill="none"` and white knockouts kept as
+// they are). Central's glyphs and the brands' logos Comma names in words are absolute and relative M, L, H, V, C and Z
+// over `<path>` and `<circle>`: nothing else is drawn.
+
+import "comma_icons"
+import "text"
+
+// (Inter's cap height in ems: a glyph centred on the label's capitals, the pill's `self-center` with its label on the
+// baseline)
+let inline_icon_cap : Double = 0.727
+
+// (a Bézier's flattening: segments a curve)
+let inline_icon_curve_steps : Int = 8
+
+///|
+/// `icon` `side` across within words `size` high, in `ink`: a run of no words holding it as a drawing, its fills the
+/// drawing's paths and its strokes at Comma's width on the screen (`icon_stroke_on_screen`); `gap` after it, before what
+/// follows on its line.
+pub fn icon_inline_run(icon : comma_icons::Icon, side : Double, size : Double, ink : Int64, gap~ : Double = 0.0) -> text::Run {
+  svg_inline_run(icon.svg, side, size, ink, gap~)
+}
+
+///|
+/// An SVG document (an icon's, a brand's logo) as `icon_inline_run` draws one: scaled from its view box (none, or one
+/// not a positive finite size, draws nothing, nor do words of no positive finite size), what `<defs>`, `<clipPath>` and
+/// `<mask>` hold left out, each fill but `none` and white (its own, else the root `<svg>`'s) in `ink`.
+pub fn svg_inline_run(svg : String, side : Double, size : Double, ink : Int64, gap~ : Double = 0.0) -> text::Run {
+  let nothing = text::span("", color=ink)
+  let parts = svg.split("<")
+  let mut root = ""
+  for p in parts {
+    if svg_tag(p) == "svg" {
+      root = svg_start(p)
+      break
+    }
+  }
+  let vb : Array[Double] = []
+  for part in svg_attr(root, "viewBox").split(" ") {
+    for x in part.split(",") {
+      match x.trim(" \t\r\n").to_double() {
+        Some(v) => vb.push(v)
+        None => ()
+      }
+    }
+  }
+  if vb.length() != 4 || !svg_positive(vb[2]) || !svg_positive(vb[3]) || !svg_positive(side) || !svg_positive(size) {
+    return nothing
+  }
+  let em = side / size
+  let k = em / (if vb[2] > vb[3] { vb[2] } else { vb[3] })
+  let root_fill = svg_attr(root, "fill")
+  let fills : Array[Array[(Array[Double], Bool)]] = []
+  let strokes : Array[text::InlineStroke] = []
+  let mut hidden = 0
+  for p in parts {
+    let tag = svg_tag(p)
+    let el = svg_start(p)
+    if tag == "defs" || tag == "clipPath" || tag == "mask" {
+      if !el.ends_with("/") { hidden += 1 }
+      continue
+    }
+    if tag == "/defs" || tag == "/clipPath" || tag == "/mask" {
+      hidden = if hidden > 0 { hidden - 1 } else { 0 }
+      continue
+    }
+    if hidden > 0 {
+      continue
+    }
+    let shapes = if tag == "path" {
+      svg_path_outlines(svg_attr(el, "d"), k)
+    } else if tag == "circle" {
+      match (svg_attr(el, "cx").to_double(), svg_attr(el, "cy").to_double(), svg_attr(el, "r").to_double()) {
+        (Some(cx), Some(cy), Some(r)) => {
+          let pts : Array[Double] = []
+          let n = inline_icon_curve_steps * 4
+          for i in 0..<n {
+            let a = i.to_double() * 6.283185307179586 / n.to_double()
+            pts.push((cx + r * a.cos()) * k)
+            pts.push((cy + r * a.sin()) * k)
+          }
+          [(pts, true)]
+        }
+        _ => []
+      }
+    } else {
+      []
+    }
+    if shapes.is_empty() {
+      continue
+    }
+    let own = svg_attr(el, "fill")
+    let fill = if own != "" { own } else { root_fill }
+    if !["none", "white", "#fff", "#FFF", "#ffffff", "#FFFFFF"].contains(fill) {
+      fills.push(shapes)
+    }
+    let stroke = svg_attr(el, "stroke")
+    if stroke != "" && stroke != "none" {
+      let w = svg_attr(el, "stroke-width").to_double().unwrap_or(1.0)
+      strokes.push(text::inline_stroke(shapes, icon_stroke_on_screen(w) / size))
+    }
+  }
+  let drawing = text::InlineDrawing::{ width: em + gap / size, height: em, baseline: em / 2.0 + inline_icon_cap / 2.0, paths: fills, words: [] }
+  text::span("", color=ink, drawing=Some(drawing), drawing_strokes=strokes)
+}
+
+// (a positive finite number)
+fn svg_positive(x : Double) -> Bool {
+  x > 0.0 && x - x == 0.0
+}
+
+// (what follows a `<`: its tag's name, to the first white space, `/` past its first place, or `>`)
+fn svg_tag(p : String) -> String {
+  let n = p.length()
+  let mut i = 0
+  while i < n {
+    let c = p.code_unit_at(i)
+    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x3E || (c == 0x2F && i > 0) {
+      break
+    }
+    i += 1
+  }
+  p.view(0, i).to_string()
+}
+
+// (what follows a `<`: its start tag alone, to its `>`, a closing `/` kept)
+fn svg_start(p : String) -> String {
+  let end = p.index_of(">")
+  if end < 0 { p } else { p.view(0, end).to_string().trim(" \t\r\n").to_string() }
+}
+
+// (attribute `name`'s value in a start tag, after white space; "" where it has none)
+fn svg_attr(el : String, name : String) -> String {
+  let key = name + "=\""
+  let mut from = 0
+  while from < el.length() {
+    let at = el.view(from, el.length()).to_string().index_of(key)
+    if at < 0 {
+      return ""
+    }
+    let i = from + at
+    let before = if i > 0 { el.code_unit_at(i - 1) } else { 0 }
+    if before == 0x20 || before == 0x09 || before == 0x0A || before == 0x0D {
+      let rest = el.view(i + key.length(), el.length()).to_string()
+      let end = rest.index_of("\"")
+      return if end < 0 { "" } else { rest.view(0, end).to_string() }
+    }
+    from = i + key.length()
+  }
+  ""
+}
+
+// (a path's `d` as polylines in ems, `k` an em of the view box: each subpath and whether it closes)
+fn svg_path_outlines(d : String, k : Double) -> Array[(Array[Double], Bool)] {
+  let out : Array[(Array[Double], Bool)] = []
+  let mut pts : Array[Double] = []
+  let mut cmd = ""
+  let mut x = 0.0
+  let mut y = 0.0
+  let mut sx = 0.0
+  let mut sy = 0.0
+  let nums : Array[Double] = []
+  let flush = fn(closed : Bool) {
+    if pts.length() >= 4 {
+      out.push((pts, closed))
+    }
+  }
+  // (the numbers after each command letter, the letter's own repeats in turn)
+  let n = d.length()
+  let mut i = 0
+  while i <= n {
+    let c = if i < n { d.code_unit_at(i) } else { 0x5A }
+    let letter = i == n || (c >= 0x41 && c <= 0x5A && c != 0x45) || (c >= 0x61 && c <= 0x7A && c != 0x65)
+    if !letter {
+      // (a number: a sign, digits, one point, an exponent)
+      let start = i
+      let num = fn(u : Int) { (u >= 0x30 && u <= 0x39) }
+      if c == 0x2D || c == 0x2B || c == 0x2E || num(c) {
+        let mut dot = c == 0x2E
+        i += 1
+        while i < n {
+          let u = d.code_unit_at(i)
+          if num(u) {
+            i += 1
+          } else if u == 0x2E && !dot {
+            dot = true
+            i += 1
+          } else if (u == 0x65 || u == 0x45) && i + 1 < n {
+            i += 2
+          } else {
+            break
+          }
+        }
+        match d.view(start, i).to_string().to_double() {
+          Some(v) => nums.push(v)
+          None => ()
+        }
+      } else {
+        i += 1
+      }
+      continue
+    }
+    // (the command before, with its numbers)
+    let rel = cmd != "" && cmd.code_unit_at(0) >= 0x61
+    let mut j = 0
+    match cmd {
+      "M" | "m" => {
+        while j + 1 < nums.length() {
+          let (bx, by) = if rel { (x, y) } else { (0.0, 0.0) }
+          x = bx + nums[j]
+          y = by + nums[j + 1]
+          if j == 0 {
+            flush(false)
+            pts = []
+            sx = x
+            sy = y
+          }
+          pts.push(x * k)
+          pts.push(y * k)
+          j += 2
+        }
+      }
+      "L" | "l" => {
+        while j + 1 < nums.length() {
+          x = (if rel { x } else { 0.0 }) + nums[j]
+          y = (if rel { y } else { 0.0 }) + nums[j + 1]
+          pts.push(x * k)
+          pts.push(y * k)
+          j += 2
+        }
+      }
+      "H" | "h" => {
+        while j < nums.length() {
+          x = (if rel { x } else { 0.0 }) + nums[j]
+          pts.push(x * k)
+          pts.push(y * k)
+          j += 1
+        }
+      }
+      "V" | "v" => {
+        while j < nums.length() {
+          y = (if rel { y } else { 0.0 }) + nums[j]
+          pts.push(x * k)
+          pts.push(y * k)
+          j += 1
+        }
+      }
+      "C" | "c" => {
+        while j + 5 < nums.length() {
+          let bx = if rel { x } else { 0.0 }
+          let by = if rel { y } else { 0.0 }
+          let (x1, y1, x2, y2, x3, y3) = (bx + nums[j], by + nums[j + 1], bx + nums[j + 2], by + nums[j + 3], bx + nums[j + 4], by + nums[j + 5])
+          for s in 1..=inline_icon_curve_steps {
+            let t = s.to_double() / inline_icon_curve_steps.to_double()
+            let u = 1.0 - t
+            pts.push((u * u * u * x + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3) * k)
+            pts.push((u * u * u * y + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3) * k)
+          }
+          x = x3
+          y = y3
+          j += 6
+        }
+      }
+      "Z" | "z" => {
+        flush(true)
+        pts = []
+        x = sx
+        y = sy
+      }
+      _ => ()
+    }
+    nums.clear()
+    if i < n {
+      cmd = d.view(i, i + 1).to_string()
+    } else {
+      flush(false)
+    }
+    i += 1
+  }
+  out
+}

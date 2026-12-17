@@ -52,6 +52,8 @@ import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import type { StorePorts, StoreTransaction } from "./host.ts";
 import type { Workspaces } from "./workspaces.ts";
 
+export { DISPLAY_CREDITS_DIVISOR, formatDisplayCredits } from "./billing-display.ts";
+
 const PLANS_DOC = "billingPlans";
 const summaryDoc = (workspace: string) => `billingSummary:${workspace}`;
 const dismissalKey = (billingAccount: string) => `creditWarning:${billingAccount}`;

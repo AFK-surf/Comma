@@ -40,9 +40,9 @@ pub fn decode_dictation_ticket(v : json::Json, path : String) -> Result[Dictatio
 
 ///|
 /// The full WebSocket URL for live dictation (`<url>?ticket=<encoded-ticket>`).
-pub fn dictation_socket_url(t : DictationTicket, utterances~ : Bool = false) -> String {
+pub fn dictation_socket_url(t : DictationTicket, utterances~ : Bool = false, fast~ : Bool = false) -> String {
   let sep = if t.url.contains("?") { "&" } else { "?" }
-  t.url + sep + "ticket=" + enc(t.ticket) + (if utterances { "&utterances=1" } else { "" })
+  t.url + sep + "ticket=" + enc(t.ticket) + (if utterances { "&utterances=1" } else { "" }) + (if fast { "&fast=1" } else { "" })
 }
 
 pub fn dictation_cut(u : Int) -> String {

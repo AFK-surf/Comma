@@ -50,7 +50,7 @@ defmodule SalixAgent.Tools.TeamWorkspaceAdmin do
     "invalid_email" => "The email address is not valid.",
     "invalid_role" => "The role must be member, admin, or owner.",
     "invalid_cap" =>
-      "The cap must be a whole number of credits of 0 or more, or reset_to_default.",
+      "The cap must be a whole number of raw credits (1,000,000 = US$1) of 0 or more, or reset_to_default.",
     "invalid_params" => "A required argument is missing or not valid.",
     "invalid_page" => "limit, offset, query, role, or binding_status is not valid.",
     "update_failed" => "The change could not be saved. Nothing changed.",
@@ -222,7 +222,8 @@ defmodule SalixAgent.Tools.TeamWorkspaceAdmin do
         "cap_credits" => %{
           "type" => "integer",
           "minimum" => 0,
-          "description" => "Monthly credit cap; the organization default when absent."
+          "description" =>
+            "Monthly credit cap in raw micro-credits (1,000,000 = US$1; people see it in US dollars); the organization default when absent."
         }
       },
       ["email"]
@@ -236,7 +237,12 @@ defmodule SalixAgent.Tools.TeamWorkspaceAdmin do
     object(
       %{
         "bft_user_id" => member_ref(),
-        "cap_credits" => %{"type" => "integer", "minimum" => 0},
+        "cap_credits" => %{
+          "type" => "integer",
+          "minimum" => 0,
+          "description" =>
+            "Monthly credit cap in raw micro-credits (1,000,000 = US$1; people see it in US dollars)."
+        },
         "reset_to_default" => %{
           "type" => "boolean",
           "description" => "true to use the organization default cap instead of cap_credits."

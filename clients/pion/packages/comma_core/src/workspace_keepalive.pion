@@ -21,6 +21,15 @@ fn Core::ws_ka_gen(self : Core, ws : String) -> Int {
   self.live.keepalive_gen.get(ws).unwrap_or(0)
 }
 
+// (a Task's own keepalive generation, by its `ws/task` key: each of its changes answered steps it)
+fn Core::task_ka_gen(self : Core, k : String) -> Int {
+  self.live.keepalive_gen.get("task:" + k).unwrap_or(0)
+}
+
+fn Core::bump_task_ka_gen(self : Core, k : String) -> Unit {
+  self.live.keepalive_gen.set("task:" + k, self.task_ka_gen(k) + 1)
+}
+
 fn Core::bump_ws_ka_gen(self : Core, ws : String) -> Unit {
   self.live.keepalive_gen.set(ws, self.ws_ka_gen(ws) + 1)
 }

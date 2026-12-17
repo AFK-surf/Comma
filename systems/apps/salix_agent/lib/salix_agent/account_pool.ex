@@ -1567,9 +1567,16 @@ defmodule SalixAgent.AccountPool do
   defp authorization_code(_, _), do: {:error, :invalid_input}
 
   def dispatch(opts, call, started? \\ fn -> false end, identity \\ []) do
-    if catalog_route?(opts),
-      do: dispatch_catalog(opts, call, started?, identity),
-      else: opts |> dispatch_pool(call, started?, identity) |> report_model_not_found(opts)
+    cond do
+      platform_record_only?(opts) and not platform_record_route_allowed?(opts) ->
+        platform_record_only_error("non_platform_route")
+
+      catalog_route?(opts) ->
+        dispatch_catalog(opts, call, started?, identity)
+
+      true ->
+        opts |> dispatch_pool(call, started?, identity) |> report_model_not_found(opts)
+    end
   end
 
   # `llm_model_not_found` for a route that is not a catalog route (a catalog
@@ -1624,7 +1631,7 @@ defmodule SalixAgent.AccountPool do
     base =
       config
       |> Map.drop(
-        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_admit platform_override_from)
+        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_admit platform_override_from platform_record_only)
       )
       |> Map.put("model", model)
       |> put_route_session(identity)
@@ -1635,24 +1642,33 @@ defmodule SalixAgent.AccountPool do
              {:ok, attempts} <- catalog_attempts(tenant, base, model, config) do
           Log.emit("catalog_candidates", candidate_count: length(attempts))
 
-          if attempts == [] do
-            not_served(tenant, model, config)
-          else
-            # Output started, or a pool worker already received response bytes:
-            # either way no other Profile may take the request over.
-            received = SystemsRuntime.Atomics.new(1, [])
-            on_received = fn -> SystemsRuntime.Atomics.put(received, 1, 1) end
-            started? = fn -> started?.() or SystemsRuntime.Atomics.get(received, 1) == 1 end
+          cond do
+            attempts == [] and config["platform_record_only"] == true ->
+              platform_record_only_error("platform_record_unavailable")
 
-            run_attempts(
-              attempts,
-              {call, on_received, model},
-              started?,
-              identity,
-              unavailable(model)
-            )
+            attempts == [] ->
+              not_served(tenant, model, config)
+
+            true ->
+              # Output started, or a pool worker already received response bytes:
+              # either way no other Profile may take the request over.
+              received = SystemsRuntime.Atomics.new(1, [])
+              on_received = fn -> SystemsRuntime.Atomics.put(received, 1, 1) end
+              started? = fn -> started?.() or SystemsRuntime.Atomics.get(received, 1) == 1 end
+
+              run_attempts(
+                attempts,
+                {call, on_received, model},
+                started?,
+                identity,
+                unavailable(model)
+              )
           end
         else
+          {:error, reason}
+          when reason in ["platform_deduct_route", "platform_record_unavailable"] ->
+            platform_record_only_error(reason)
+
           {:error, :not_configured} ->
             SalixAgent.LLM.Error.http("catalog", 400, error_message(:not_configured))
 
@@ -1672,12 +1688,28 @@ defmodule SalixAgent.AccountPool do
   # A QCC turn the Router serves as the QCC model in place of the recorded one
   # (`platform_override_from`) is settled as that record says, while it still
   # names that model.
+  defp catalog_attempts(
+         tenant,
+         base,
+         model,
+         %{"platform" => true, "platform_record_only" => true} = config
+       ) do
+    serving_model = platform_serving_model(model, config)
+
+    case SalixAgent.PlatformRouter.serving(tenant, serving_model) do
+      %{"billing" => "record"} ->
+        platform_attempts(base, model, "record", config["platform_admit"])
+
+      %{"billing" => "deduct"} ->
+        {:error, "platform_deduct_route"}
+
+      _ ->
+        {:error, "platform_record_unavailable"}
+    end
+  end
+
   defp catalog_attempts(tenant, base, model, %{"platform" => true} = config) do
-    serving_model =
-      if model == SalixAgent.VoiceCuaModel.model_id() and
-           is_binary(config["platform_override_from"]),
-         do: config["platform_override_from"],
-         else: model
+    serving_model = platform_serving_model(model, config)
 
     case SalixAgent.PlatformRouter.serving(tenant, serving_model) do
       nil ->
@@ -3143,6 +3175,87 @@ defmodule SalixAgent.AccountPool do
 
   def platform_route?(_), do: false
 
+  @route_control_keys MapSet.new(~w(
+    platform platform_record_only credential_scope catalog_tenant catalog_model
+    base_url account_pool_tenant protocol platform_override_from platform_admit
+  ))
+
+  @doc """
+  Whether a resolved route may execute a platform-only `record` request: either
+  a platform-marked catalog route (whose `PlatformRouter` billing is still
+  checked at dispatch) or a direct platform-scoped model outside catalog and
+  tenant subscription pools. Conflicting duplicate route-control keys fail closed.
+  """
+  def platform_record_route_allowed?(opts) when is_map(opts) or is_list(opts) do
+    if conflicting_route_keys?(opts) do
+      false
+    else
+      config = Map.new(opts, fn {key, value} -> {to_string(key), value} end)
+
+      cond do
+        catalog_route?(config) -> config["platform"] == true
+        owns_route?(config) -> false
+        true -> config["credential_scope"] == "platform"
+      end
+    end
+  end
+
+  def platform_record_route_allowed?(_), do: false
+
+  defp conflicting_route_keys?(opts) do
+    opts
+    |> Enum.reduce_while(%{}, fn
+      {key, value}, seen ->
+        sk = to_string(key)
+
+        if MapSet.member?(@route_control_keys, sk) do
+          case Map.fetch(seen, sk) do
+            {:ok, prev} when prev != value -> {:halt, :conflict}
+            _ -> {:cont, Map.put(seen, sk, value)}
+          end
+        else
+          {:cont, seen}
+        end
+
+      _other, _seen ->
+        {:halt, :conflict}
+    end)
+    |> Kernel.==(:conflict)
+  end
+
+  defp platform_serving_model(model, config) do
+    if model == SalixAgent.VoiceCuaModel.model_id() and
+         is_binary(config["platform_override_from"]),
+       do: config["platform_override_from"],
+       else: model
+  end
+
+  defp platform_record_only?(opts) when is_map(opts) or is_list(opts) do
+    Enum.any?(opts, fn
+      {key, value} -> to_string(key) == "platform_record_only" and value == true
+      _ -> false
+    end)
+  end
+
+  defp platform_record_only?(_), do: false
+
+  defp drop_platform_record_only(opts) when is_map(opts),
+    do: Map.drop(opts, [:platform_record_only, "platform_record_only"])
+
+  defp drop_platform_record_only(opts) when is_list(opts),
+    do: Enum.reject(opts, fn {key, _} -> to_string(key) == "platform_record_only" end)
+
+  defp drop_platform_record_only(opts), do: opts
+
+  defp platform_record_only_error(reason) do
+    {:error,
+     %{
+       "error_class" => "billing_unavailable",
+       "reason" => reason,
+       "retryable" => false
+     }}
+  end
+
   # A pinned account is the only candidate, whatever its rank in the pool. It
   # still passes the pool's filter: its plan, enabled and active, and quota
   # left for this model. Otherwise the request is cleanly unavailable.
@@ -3275,7 +3388,7 @@ defmodule SalixAgent.AccountPool do
         end)
       end)
     else
-      call.(opts)
+      call.(drop_platform_record_only(opts))
     end
   end
 

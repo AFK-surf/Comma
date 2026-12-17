@@ -1593,6 +1593,7 @@ pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_a
     comma_app_state::Card::MiniApp(mc) => mini_app_message_card(parent, m, mc)
     comma_app_state::Card::MacAppItem(mi) => mac_app_item_card(parent, m, mi)
     comma_app_state::Card::UiFailed(_, kind) => ui_failed_card(parent, m, c, kind == "load")
+    comma_app_state::Card::UiWidget(w) => ui_widget_node(parent, m, w)
   }
 }
 

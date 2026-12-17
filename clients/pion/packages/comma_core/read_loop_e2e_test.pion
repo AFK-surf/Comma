@@ -176,17 +176,19 @@ test "read loop: Home's empty whole read where messages are held changes nothing
   debug_assert(nt_batches(h) == [["a2: New"]], "the new reply notified")
 }
 
-test "read loop: Home's stream failing again and again: out of date from an 8 s wait, not once the next round begins" {
+test "read loop: Home's stream failing again and again: out of date from an 8 s wait, through its next tries, till it reads" {
   let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
   let mut wait = 1000L
-  while wait <= 8000L {
+  while wait <= 16000L {
     debug_assert(h.stream_end(NT_HOME_EVENTS, Some("offline")), "the stream lost")
     debug_assert(rl_view(h, "r_1").sync_warning == (if wait >= 8000L { "stale" } else { "" }), "after a failure waiting \{wait} ms: \{rl_view(h, "r_1").sync_warning}")
     h.advance(wait + 250L)
     debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "opened again after \{wait} ms")
+    debug_assert(rl_view(h, "r_1").sync_warning == (if wait >= 8000L { "stale" } else { "" }), "trying again after \{wait} ms: still as it was")
     wait = wait * 2L
   }
-  debug_assert(rl_view(h, "r_1").sync_warning == "", "a round begun: no longer said out of date")
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "the stream read through")
+  debug_assert(rl_view(h, "r_1").sync_warning == "", "read: no longer said out of date")
 }
 
 test "read loop: Home's stream ended cleanly opens again in 250 ms while a reply is awaited, in 3 s otherwise, in 3 s past 150 s" {
@@ -596,4 +598,115 @@ test "read loop: the connection review, a Task local submission provides its rep
   h.cmd(CoreCmd::Send("t1"))
   debug_assert(h.find("POST", "/v1/comma/groups/g_1/conversations/t1/messages").is_some(), "actual task POST")
   debug_assert(h.core.reply_turn("t1").is_some(), "Task pending send has no turn for first visible")
+}
+
+test "read loop: a conversation opened on what the device kept is not said out of date before a read fails long" {
+  let h = wx_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.answer_detail("g_1", "t1", "{\"data\":[{\"message_id\":\"m1\",\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"created_at\":1}],\"has_more\":false}", kind="agent_task"), "history")
+  // (a new core starts on what the device kept)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    match h.store.get(k) {
+      Some(v) => h2.store.set(k, v)
+      None => ()
+    }
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  let _ = h2.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  h2.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let v = rl_view(h2, "t1")
+  debug_assert(v.rows.length() == 1 && v.history_known, "the kept transcript shown at once")
+  debug_assert(v.sync_warning == "", "restored: not out of date (old behavior: seeded \"stale\")")
+}
+
+// (Home's stream lost again and again until a wait of 8 s: out of date)
+fn rl_home_stale(h : FakeHost) -> Unit {
+  let mut wait = 1000L
+  while wait <= 4000L {
+    debug_assert(h.stream_end(NT_HOME_EVENTS, Some("offline")), "the stream lost")
+    h.advance(wait + 250L)
+    debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "opened again after \{wait} ms")
+    wait = wait * 2L
+  }
+  debug_assert(h.stream_end(NT_HOME_EVENTS, Some("offline")), "lost after a 4 s wait")
+  debug_assert(rl_view(h, "r_1").sync_warning == "stale", "out of date from an 8 s wait")
+}
+
+test "read loop: out of date stays so through a refusal's reset wait, and goes once the loop stops on a second refusal" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  rl_home_stale(h)
+  h.advance(8250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused once")
+  debug_assert(rl_view(h, "r_1").sync_warning == "stale", "asked again in 1 s: still out of date")
+  h.advance(1250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "opened again")
+  debug_assert(h.stream_end(NT_HOME_EVENTS, Some("offline")), "lost again: a 2 s wait")
+  debug_assert(rl_view(h, "r_1").sync_warning == "stale", "not read yet: still out of date (old behavior: let go at a 2 s wait)")
+  h.advance(2250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused again")
+  let v = rl_view(h, "r_1")
+  debug_assert(v.error == Some("forbidden") && v.sync_warning == "", "the loop stopped: no longer said reconnecting: \{v.sync_warning}")
+}
+
+test "read loop: content in doubt stays in doubt when the loop stops" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  nt_snapshot(h, [])
+  debug_assert(rl_view(h, "r_1").sync_warning == "suspect-empty", "in doubt")
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly")
+  h.advance(3250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 404, "{\"error\":{\"code\":\"not_found\"}}"), "refused once")
+  h.advance(1250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 404, "{\"error\":{\"code\":\"not_found\"}}"), "refused again")
+  let v = rl_view(h, "r_1")
+  debug_assert(v.error == Some("not_found") && v.sync_warning == "suspect-empty", "stopped, still in doubt: \{v.sync_warning}")
+}
+
+test "read loop: a stream ended cleanly after an 8 s wait starts the wait over: the next loss waits 1 s and says nothing" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  rl_home_stale(h)
+  h.advance(8250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "opened again")
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly")
+  debug_assert(rl_view(h, "r_1").sync_warning == "", "read through: not out of date")
+  h.advance(3250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "opened again in 3 s")
+  debug_assert(h.stream_end(NT_HOME_EVENTS, Some("offline")), "lost")
+  debug_assert(rl_view(h, "r_1").sync_warning == "", "a 1 s wait says nothing (old behavior: a 16 s wait, out of date at once)")
+  h.advance(999L)
+  debug_assert(!h.stream_open(NT_HOME_EVENTS), "not before 1 s")
+  h.advance(251L)
+  debug_assert(h.stream_open(NT_HOME_EVENTS), "opened again after 1 s")
+}
+
+test "read loop: a conversation closed and let go no longer says it is reconnecting" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  rl_home_stale(h)
+  h.cmd(CoreCmd::CloseChat("r_1"))
+  h.advance(1000L)
+  debug_assert(rl_view(h, "r_1").sync_warning == "stale", "closed: its read goes on for 30 s, still trying")
+  h.advance(30000L)
+  debug_assert(rl_view(h, "r_1").sync_warning == "", "let go: nothing reconnects")
+}
+
+test "read loop: the stream's handshake refused by the session ends out of date at once, before the session is asked again" {
+  for refusal in [(409, "session_changed"), (409, "session_product_lease_unavailable"), (401, "unauthorized")] {
+    let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+    rl_home_stale(h)
+    h.advance(8250L)
+    // (the store slow to forget the credential: the session not over yet, its conversations still shown)
+    h.vault_slow = true
+    debug_assert(h.stream_accept(NT_HOME_EVENTS, refusal.0, "{\"error\":{\"code\":\"" + refusal.1 + "\"}}"), "refused: \{refusal.1}")
+    debug_assert(rl_view(h, "r_1").sync_warning == "", "the loop ended with the session: no longer said reconnecting (\{refusal.1})")
+  }
+}
+
+test "read loop: content in doubt stays in doubt when the session refuses the stream's handshake" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "Held")])
+  nt_snapshot(h, [])
+  debug_assert(h.stream_end(NT_HOME_EVENTS, None), "ended cleanly")
+  h.advance(3250L)
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "refused by the session")
+  debug_assert(rl_view(h, "r_1").sync_warning == "suspect-empty", "still in doubt")
 }

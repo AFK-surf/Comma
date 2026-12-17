@@ -18,6 +18,11 @@ defmodule Salix.Bindings.IMSessionActivity do
           owner_snapshot["draft"]
         )
 
+      snapshot =
+        if get_in(owner_snapshot, ["activity", "runtime_kind"]) == "external",
+          do: Map.put(snapshot, "recheck_liveness", true),
+          else: snapshot
+
       {:ok, snapshot}
     end
   end

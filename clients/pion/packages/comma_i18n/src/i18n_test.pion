@@ -126,3 +126,11 @@ test "P2 a plural message given its count takes the form it calls for: 1 member,
   debug_assert(format(Locale::En, k, [("count", "1,000")]) == "1,000 members", "a formatted count is other")
   debug_assert(plural(Locale::En, k, 1, []) == "1 member", "plural() as before")
 }
+
+test "name order: a host's collation set is used as it says, the table again once let go of" {
+  debug_assert(!name_after("alice", "Bob") && name_after("Zoe", "émile"), "the table")
+  set_name_order(Some(fn(a : String, b : String) { if a < b { 1 } else if a > b { -1 } else { 0 } }))
+  debug_assert(name_after("alice", "bob") && !name_after("bob", "alice") && !name_after("x", "x"), "the host's: here reversed")
+  set_name_order(None)
+  debug_assert(!name_after("alice", "Bob"), "the table again")
+}

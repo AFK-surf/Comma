@@ -17,7 +17,6 @@ pub let MESH_CLOSE_UNAUTHORIZED : Int = 1
 pub let MESH_CLOSE_PROTOCOL : Int = 2
 /// Application codes a stream is reset or stopped with.
 pub let MESH_STREAM_CANCELLED : Int = 1
-pub let MESH_STREAM_PROTOCOL : Int = 2
 
 ///|
 /// What went wrong, as the mesh says it: `code` is stable (`unauthorized`, `credential_expired`, `internal`,

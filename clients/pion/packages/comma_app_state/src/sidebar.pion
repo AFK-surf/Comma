@@ -1317,6 +1317,8 @@ pub struct ScreenChoice {
   pub closable : Bool
   pub buttons : Array[String]
   pub poses : Array[String]
+  // A person's phone (the station's `phone`), not an emulator: it boots by no model.
+  pub phone : Bool
 }
 
 pub fn ScreenChoice::actions(self : ScreenChoice, control : Bool, pose : String) -> Array[String] {

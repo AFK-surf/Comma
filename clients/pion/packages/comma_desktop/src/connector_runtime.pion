@@ -18,7 +18,6 @@ pub let CONNECTOR_TOKEN_TTL_SECONDS : Int64 = 7200L
 pub let RENEW_AT_LIFE_FRACTION : Double = 0.75
 pub let CONNECTOR_REVOKE_TIMEOUT_MS : Int64 = 5000L
 pub let CREDENTIAL_WATCH_MS : Int64 = 2000L
-pub let SYSTEM_PROXY_TIMEOUT_MS : Int64 = 3000L
 pub let MINT_RETRY_MS : ImmArray[Int64] = ImmArray::from_array([500L, 2000L, 8000L, 30000L])
 
 // --- System proxy rules (`system-proxy.ts`) --------------------------------------------------------------------------

@@ -393,10 +393,6 @@ defmodule CommaWeb.MemberSourceIngest do
             if has_enabled_slack?(profile),
               do: CommaWeb.OpenThreads.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
 
-            CommaWeb.ProactiveAttentionV2.maybe_enqueue(profile,
-              bypass_billing_cooldown: bypass_billing?
-            )
-
             if enabled != [] and
                  (MemberSourceItems.pending?(profile.id) or
                     CommaWeb.ProactiveMeetingPrep.due?(profile.id)) do

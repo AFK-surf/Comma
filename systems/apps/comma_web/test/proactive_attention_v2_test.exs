@@ -9,6 +9,7 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
   alias Comma.Data.{
     MemberSourceItem,
     ProactiveV2Note,
+    ProactiveV2State,
     RecommendationProfile,
     Workspace,
     WorkspaceMembership
@@ -31,12 +32,6 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
 
     env_keys = [
       {:salix_store, :s3_backend},
-      {:comma_core, :proactive_v2_mode},
-      {:comma_core, :proactive_v2_user_ids},
-      {:comma_core, :proactive_v2_notes_enabled},
-      {:comma_core, :proactive_v2_dream_enabled},
-      {:comma_core, :proactive_v2_dream_interval_hours},
-      {:comma_core, :proactive_v2_dream_min_dirty},
       {:comma_web, :proactive_v2_runner}
     ]
 
@@ -125,23 +120,6 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
       |> Repo.update!()
 
     {:ok, %{user: user, workspace: workspace, group: group, profile: profile}}
-  end
-
-  defp enable_shadow!(user_id, opts) do
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_mode, "shadow")
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_user_ids, [user_id])
-
-    SystemsRuntime.put_env(
-      :comma_core,
-      :proactive_v2_notes_enabled,
-      Keyword.get(opts, :notes, true)
-    )
-
-    SystemsRuntime.put_env(
-      :comma_core,
-      :proactive_v2_dream_enabled,
-      Keyword.get(opts, :dream, true)
-    )
   end
 
   defp insert_item!(profile, opts) do
@@ -383,22 +361,19 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
     end
 
     test "decode_wake_response and decode_dream_response reject missing or non-list required keys" do
-      assert {:error, :invalid_response_shape} = Guards.decode_wake_response(%{}, false)
+      assert {:error, :invalid_response_shape} = Guards.decode_wake_response(%{})
 
       assert {:error, :invalid_response_shape} =
-               Guards.decode_wake_response(%{"notifications" => []}, true)
+               Guards.decode_wake_response(%{"notifications" => []})
 
       assert {:ok, %{notifications: [], note_ops: []}} =
-               Guards.decode_wake_response(%{"notifications" => []}, false)
-
-      assert {:ok, %{notifications: [], note_ops: []}} =
-               Guards.decode_wake_response(%{"notifications" => [], "note_ops" => []}, true)
+               Guards.decode_wake_response(%{"notifications" => [], "note_ops" => []})
 
       assert {:error, :invalid_response_shape} =
-               Guards.decode_wake_response(%{"notifications" => [nil]}, false)
+               Guards.decode_wake_response(%{"notifications" => [nil], "note_ops" => []})
 
       assert {:error, :invalid_response_shape} =
-               Guards.decode_wake_response(%{"notifications" => [], "note_ops" => [nil]}, true)
+               Guards.decode_wake_response(%{"notifications" => [], "note_ops" => [nil]})
 
       assert {:error, :invalid_response_shape} = Guards.decode_dream_response(%{})
 
@@ -409,38 +384,235 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
     end
   end
 
-  test "maybe_enqueue is an O(1) no-op when off or not allowlisted", %{profile: profile} do
-    assert :ok = ProactiveAttentionV2.maybe_enqueue(profile)
+  test "maybe_enqueue skips empty sources and non-personal workspaces without enqueueing", %{
+    profile: profile,
+    user: user
+  } do
+    empty = Map.put(profile, :sources, [])
+    assert {:ok, :no_sources} = ProactiveAttentionV2.maybe_enqueue(empty)
     assert all_enqueued(worker: ProactiveAttentionV2) == []
 
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_mode, "shadow")
-    SystemsRuntime.put_env(:comma_core, :proactive_v2_user_ids, ["someone_else"])
-    assert :ok = ProactiveAttentionV2.maybe_enqueue(profile)
+    team_ws = %{
+      "owner_user_id" => user["id"],
+      "kind" => "team",
+      "members" => [%{"user_id" => user["id"]}]
+    }
+
+    multi_ws = %{
+      "owner_user_id" => user["id"],
+      "kind" => "standard",
+      "members" => [%{"user_id" => user["id"]}, %{"user_id" => "other_member"}]
+    }
+
+    personal_ws = %{
+      "owner_user_id" => user["id"],
+      "kind" => "standard",
+      "members" => [%{"user_id" => user["id"]}]
+    }
+
+    assert {:ok, :not_personal_owner} =
+             ProactiveAttentionV2.maybe_enqueue(profile, workspace: team_ws)
+
+    assert {:ok, :not_personal_owner} =
+             ProactiveAttentionV2.maybe_enqueue(profile, workspace: multi_ws)
+
     assert all_enqueued(worker: ProactiveAttentionV2) == []
+
+    assert {:ok, %Oban.Job{conflict?: false}} =
+             ProactiveAttentionV2.maybe_enqueue(profile, workspace: personal_ws)
   end
 
-  test "maybe_enqueue coalesces active hours to the top of the hour and schedules dream in quiet hours",
+  test "maybe_enqueue coalesces active hours with low priority and deterministic stagger and schedules dream in quiet hours",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"], notes: true, dream: true)
-    # 11:30 Asia/Shanghai -> next hour 12:00 Asia/Shanghai (04:00Z).
+    stagger = ProactiveAttentionV2.stagger_ms(profile.id)
+    assert stagger >= 0 and stagger < 600_000
+    assert ProactiveAttentionV2.stagger_ms(profile.id) == stagger
+
+    # 11:30 Asia/Shanghai -> next hour 12:00 Asia/Shanghai (04:00Z) + stagger.
     assert {:ok, _} = ProactiveAttentionV2.maybe_enqueue(profile)
     assert {:ok, _} = ProactiveAttentionV2.maybe_enqueue(profile)
 
     assert [job] = all_enqueued(worker: ProactiveAttentionV2)
     assert job.queue == "comma_recommendations"
+    assert job.priority == 3
     assert job.args == %{"profile_id" => profile.id}
-    assert job.scheduled_at == ~U[2026-12-16 04:00:00.000000Z]
 
-    # Advance to 22:30 Asia/Shanghai (14:30Z): quiet hours with dream enabled -> 03:00 Asia/Shanghai (19:00Z).
+    assert job.scheduled_at ==
+             DateTime.add(~U[2026-12-16 04:00:00.000000Z], stagger, :millisecond)
+
+    # Advance to 22:30 Asia/Shanghai (14:30Z): quiet hours -> 03:00 Asia/Shanghai (19:00Z) + stagger.
     SystemsClock.advance(DateTime.diff(~U[2026-12-16 14:30:00Z], @active_utc, :millisecond))
     assert {:ok, _} = ProactiveAttentionV2.maybe_enqueue(profile)
 
     jobs = all_enqueued(worker: ProactiveAttentionV2)
     dream_job = Enum.find(jobs, &(&1.args["phase"] == "dream"))
-    assert dream_job.scheduled_at == ~U[2026-12-16 19:00:00.000000Z]
+    assert dream_job.priority == 3
+
+    assert dream_job.scheduled_at ==
+             DateTime.add(~U[2026-12-16 19:00:00.000000Z], stagger, :millisecond)
+  end
+
+  test "dream scheduling stays anchored to fixed 03:00 plus stagger across days, 1s drift, and late quiet hours",
+       %{profile: profile, user: user, workspace: workspace} do
+    high_id =
+      Stream.iterate(1, &(&1 + 1))
+      |> Stream.map(fn n ->
+        suffix = n |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(12, "0")
+        "00000000-0000-4000-8000-" <> suffix
+      end)
+      |> Enum.find(&(ProactiveAttentionV2.stagger_ms(&1) >= 300_000))
+
+    Repo.update_all(
+      from(p in RecommendationProfile, where: p.id == ^profile.id),
+      set: [id: high_id]
+    )
+
+    profile = Repo.get!(RecommendationProfile, high_id)
+    stagger = ProactiveAttentionV2.stagger_ms(profile.id)
+    assert stagger >= 300_000 and stagger < 600_000
+
+    # Day 1 & Day 2 fixed 03:00 Asia/Shanghai + stagger (UTC = CST - 8h).
+    base_day1 = DateTime.add(~U[2026-12-15 19:00:00.000000Z], stagger, :millisecond)
+    base_day2 = DateTime.add(~U[2026-12-16 19:00:00.000000Z], stagger, :millisecond)
+
+    set_state = fn last_dream_at, dirty ->
+      Repo.delete_all(from(s in ProactiveV2State, where: s.profile_id == ^profile.id))
+
+      Repo.insert!(%ProactiveV2State{
+        profile_id: profile.id,
+        workspace_id: workspace.id,
+        user_id: user["id"],
+        last_dream_at: last_dream_at,
+        dirty_notes_count: dirty
+      })
+    end
+
+    clear_jobs = fn -> Repo.delete_all(Oban.Job) end
+    dream_jobs = fn -> all_enqueued(worker: ProactiveAttentionV2, args: %{"phase" => "dream"}) end
+
+    advance_to = fn dt ->
+      SystemsClock.advance(DateTime.diff(dt, SystemsClock.utc_now(), :millisecond))
+    end
+
+    test_pid = self()
+
+    SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, ep ->
+      send(test_pid, {:llm_called, ep})
+      {:ok, %{"notifications" => [], "note_ops" => []}}
+    end)
+
+    # 1. Cross-day exact stagger: daytime wake (11:30 CST) schedules tonight's 03:00 + stagger.
+    set_state.(base_day1, 1)
+    insert_item!(profile, excerpt: "cross-day ping")
+    assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+    assert_received {:llm_called, "comma_proactive_v2_shadow"}
+    assert [%{scheduled_at: ^base_day2}] = dream_jobs.()
+
+    # Delayed regular wake landing at 22:05 CST also hands off to 03:00 + stagger.
+    clear_jobs.()
+    advance_to.(~U[2026-12-16 14:05:00.000000Z])
+    assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+    assert [%{scheduled_at: ^base_day2}] = dream_jobs.()
+
+    # 2. Yesterday delayed by 1s: enqueue & handoff shift to base_day2 + 1s; early arrival snoozes 1s.
+    delayed_day1 = DateTime.add(base_day1, 1_000, :millisecond)
+    delayed_day2 = DateTime.add(base_day2, 1_000, :millisecond)
+    set_state.(delayed_day1, 1)
+    clear_jobs.()
+
+    assert {:ok, %Oban.Job{}} = ProactiveAttentionV2.maybe_enqueue(profile)
+    assert [%{scheduled_at: ^delayed_day2}] = dream_jobs.()
+
+    clear_jobs.()
+    assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+    assert [%{scheduled_at: ^delayed_day2}] = dream_jobs.()
+
+    # force_dream before 24h elapsed skips without reserving or calling LLM.
+    handler_id = {:pv2_dream_schedule_test, SystemsRuntime.Proc.unique_integer([:positive])}
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    :telemetry.attach(
+      handler_id,
+      [:comma_product, :proactive_v2, :outcome],
+      fn _ev, _meas, %{outcome: outcome}, pid -> send(pid, {:pv2_outcome, outcome}) end,
+      test_pid
+    )
+
+    assert :ok =
+             ProactiveAttentionV2.perform(%Oban.Job{
+               args: %{"profile_id" => profile.id, "phase" => "dream", "force_dream" => true}
+             })
+
+    refute_received {:llm_called, _}
+    assert_received {:pv2_outcome, "skipped_gate"}
+    refute_received {:pv2_outcome, "dream_started"}
+
+    # Arriving on the old 03:00 + stagger slot (1s early) snoozes 1s, then runs at delayed_day2.
+    advance_to.(base_day2)
+
+    assert {:snooze, 1} =
+             ProactiveAttentionV2.perform(%Oban.Job{
+               args: %{"profile_id" => profile.id, "phase" => "dream"}
+             })
+
+    refute_received {:llm_called, _}
+
+    advance_to.(delayed_day2)
+
+    assert :ok =
+             ProactiveAttentionV2.perform(%Oban.Job{
+               args: %{"profile_id" => profile.id, "phase" => "dream"}
+             })
+
+    assert_received {:llm_called, "comma_proactive_v2_dream"}
+
+    # Already ran tonight -> next due is tomorrow (outside tonight's window), so enqueue skips.
+    clear_jobs.()
+    assert {:ok, :outside_dream_window} = ProactiveAttentionV2.maybe_enqueue(profile)
+    assert dream_jobs.() == []
+
+    # 3. 08:55 CST (00:55Z) with stagger >= 300s schedules at 00:55Z, NOT 09:00 CST (01:00Z).
+    late_quiet = ~U[2026-12-17 00:55:00.000000Z]
+    advance_to.(late_quiet)
+    set_state.(nil, 1)
+    clear_jobs.()
+
+    assert {:ok, %Oban.Job{}} = ProactiveAttentionV2.maybe_enqueue(profile)
+    assert [%{scheduled_at: ^late_quiet}] = dream_jobs.()
+
+    # Sub-millisecond last_dream_at rounds up so dream_due?/2 holds at the scheduled instant.
+    set_state.(~U[2026-12-16 00:58:00.000123Z], 1)
+    clear_jobs.()
+    expected_ceil = ~U[2026-12-17 00:58:00.001000Z]
+    assert {:ok, %Oban.Job{}} = ProactiveAttentionV2.maybe_enqueue(profile)
+    assert [%{scheduled_at: ^expected_ceil}] = dream_jobs.()
+    assert ProactiveV2.dream_due?(ProactiveV2.get_state(profile.id), expected_ceil)
+
+    # Due exactly at 09:00 CST (open-ended quiet boundary) is outside tonight's window.
+    set_state.(~U[2026-12-16 01:00:00.000000Z], 1)
+    clear_jobs.()
+    assert {:ok, :outside_dream_window} = ProactiveAttentionV2.maybe_enqueue(profile)
+    assert dream_jobs.() == []
+
+    assert :ok =
+             ProactiveAttentionV2.perform(%Oban.Job{
+               args: %{"profile_id" => profile.id, "phase" => "dream"}
+             })
+
+    refute_received {:llm_called, _}
+
+    # Within the final second before 09:00 CST, do not snooze across the boundary.
+    set_state.(~U[2026-12-16 00:59:59.900000Z], 1)
+    advance_to.(~U[2026-12-17 00:59:59.500000Z])
+
+    assert :ok =
+             ProactiveAttentionV2.perform(%Oban.Job{
+               args: %{"profile_id" => profile.id, "phase" => "dream"}
+             })
+
+    refute_received {:llm_called, _}
   end
 
   test "shadow wake writes shadow decisions only, leaving Home, MailInteraction, and item.attention untouched",
@@ -450,8 +622,6 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
          workspace: workspace,
          group: group
        } do
-    enable_shadow!(user["id"], notes: true, dream: true)
-
     item =
       insert_item!(profile,
         relationship: "authored_by_you",
@@ -567,11 +737,9 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
     refute_received {:llm_called, _, _}
   end
 
-  test "notes_enabled false keeps 0 notes and billing cooldown skips shadow run", %{
-    profile: profile,
-    user: user
+  test "always records notes on wake and billing cooldown skips shadow run", %{
+    profile: profile
   } do
-    enable_shadow!(user["id"], notes: false, dream: true)
     insert_item!(profile, excerpt: "New PR comment")
 
     test_pid = self()
@@ -583,14 +751,14 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
        %{
          "notifications" => [],
          "note_ops" => [
-           %{"op" => "add", "lane" => "hot", "text" => "ignored", "cite_ids" => ["e1"]}
+           %{"op" => "add", "lane" => "hot", "text" => "recorded", "cite_ids" => ["e1"]}
          ]
        }}
     end)
 
     assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
     assert_received {:llm_called, "comma_proactive_v2_shadow"}
-    assert Repo.all(from(n in ProactiveV2Note, where: n.profile_id == ^profile.id)) == []
+    assert length(Repo.all(from(n in ProactiveV2Note, where: n.profile_id == ^profile.id))) == 1
 
     # Active billing cooldown from ProactiveCheck blocks both enqueue and perform.
     Repo.insert!(%Oban.Job{
@@ -621,10 +789,8 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
 
   test "empty {} JSON does not advance cursor or reset dirty, pre-reserves 30/day cap across failures, and skips delayed daytime dream",
        %{
-         profile: profile,
-         user: user
+         profile: profile
        } do
-    enable_shadow!(user["id"], notes: true, dream: true)
     insert_item!(profile, excerpt: "Needs review")
     test_pid = self()
 
@@ -686,11 +852,8 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
   test "concurrent Dream reservation, posted_where_your_work_is public visibility, half-hour timezone, and multi-member rejection",
        %{
          profile: profile,
-         workspace: workspace,
-         user: user
+         workspace: workspace
        } do
-    enable_shadow!(user["id"], notes: true, dream: true)
-
     item =
       insert_item!(profile,
         relationship: "posted_where_your_work_is",
@@ -800,5 +963,1082 @@ defmodule CommaWeb.ProactiveAttentionV2Test do
              })
 
     assert_received {:llm_called, "comma_proactive_v2_dream"}
+  end
+
+  test "redacts credentials before truncation/persistence while allowing ordinary password mentions",
+       %{profile: profile} do
+    secret_item =
+      insert_item!(profile,
+        title: "Tokyo CI",
+        excerpt: String.duplicate("x", 900) <> " password: s3cr3tValue",
+        url: "https://example.test/file?token=tok_secret_123",
+        facts: %{"author" => "密码：Admin123!", "channelName" => "密码：ChanSecret"}
+      )
+
+    ev_secret = ProactiveAttentionV2.item_to_event(secret_item)
+    refute String.contains?(ev_secret.text, "s3cr3tValue")
+    assert String.contains?(ev_secret.text, "Tokyo CI")
+    refute String.contains?(ev_secret.speaker, "Admin123")
+    refute String.contains?(ev_secret.channel, "ChanSecret")
+    assert ev_secret.url == nil
+
+    # Defensive redaction of channel and speaker during format_events even on raw events.
+    raw_am =
+      Guards.build_alias_map([%{ev_secret | channel: "密码：RawChan", speaker: "passwd=RawSpk"}])
+
+    formatted_raw = Guards.format_events(raw_am.ordered, "Asia/Shanghai")
+    refute String.contains?(formatted_raw, "RawChan")
+    refute String.contains?(formatted_raw, "RawSpk")
+
+    benign_item =
+      insert_item!(profile,
+        title: "Security",
+        excerpt: "Please remember to reset your password soon",
+        url: "https://example.test/docs/security"
+      )
+
+    ev_benign = ProactiveAttentionV2.item_to_event(benign_item)
+    assert String.contains?(ev_benign.text, "reset your password")
+    assert ev_benign.url == "https://example.test/docs/security"
+
+    clean_ev = %{ev_benign | id: "e_clean", owner: true}
+    am = Guards.build_alias_map([clean_ev])
+
+    ctx = %{
+      events_by_alias: am.by_alias,
+      notes_by_id: %{},
+      allowed_sources: MapSet.new(["src_slack"]),
+      allowed_toolkits: MapSet.new(["slack"]),
+      sent_digests: [],
+      today: ~D[2026-12-16],
+      timezone: "Asia/Shanghai",
+      now_ms: DateTime.to_unix(@active_utc, :millisecond),
+      today_accepted_count: 0
+    }
+
+    for bad <- [
+          %{
+            "message" => String.duplicate("a", 1_100) <> " sk-live-secret12345",
+            "cite_ids" => ["e1"]
+          },
+          %{"message" => "See https://user:pass@example.test/x", "cite_ids" => ["e1"]},
+          %{"title" => "密码：Admin123!", "message" => "check host", "cite_ids" => ["e1"]},
+          %{"message" => "check host", "why" => "passwd=topsecret", "cite_ids" => ["e1"]}
+        ] do
+      assert {:reject, :credential_detected} = Guards.validate_notification(bad, ctx)
+    end
+
+    # Signed URL in note anchor is dropped from resolved_trusted_urls.
+    note_with_signed_url = %ProactiveV2Note{
+      id: "pv2n_url",
+      lane: "hot",
+      status: "open",
+      trust: "trusted",
+      visibility: "private",
+      speaker_tag: "BY_OWNER",
+      source_ids: ["src_slack"],
+      toolkits: ["slack"],
+      text: "Check report",
+      anchor: %{
+        "url" => "https://example.test/dl?signature=sig123",
+        "quote" => "密码：LegacySecret",
+        "owner" => true
+      }
+    }
+
+    assert {:ok, decision, _} =
+             Guards.validate_notification(
+               %{"message" => "Check report", "note_ids" => ["pv2n_url"]},
+               Map.put(ctx, :notes_by_id, %{"pv2n_url" => note_with_signed_url})
+             )
+
+    assert decision["urls"] == []
+
+    {kept_ops, dropped} =
+      Guards.sanitize_note_ops([
+        %{"op" => "add", "lane" => "hot", "text" => "password=secret", "cite_ids" => ["e1"]},
+        %{
+          "op" => "add",
+          "lane" => "hot",
+          "text" => "ok",
+          "when_to_act" => "Bearer abc.def",
+          "cite_ids" => ["e1"]
+        },
+        %{"op" => "close", "id" => "pv2n_1", "reason" => "密码：xyz"},
+        %{
+          "op" => "add",
+          "lane" => "hot",
+          "text" => "Rotate the deploy token",
+          "cite_ids" => ["e1"]
+        }
+      ])
+
+    assert dropped == 3
+    assert length(kept_ops) == 1
+
+    # Defensive redaction when rendering legacy credential-bearing note quotes and recent decisions.
+    [_sys, user_msg] =
+      Guards.wake_messages(%{
+        locale: "en-US",
+        timezone: "Asia/Shanghai",
+        now: @active_utc,
+        local_date: ~D[2026-12-16],
+        new_events: [],
+        open_notes: [note_with_signed_url],
+        recalled_archived: [],
+        recalled_invalidated: [],
+        recent_decisions: [
+          %{
+            "at_ms" => DateTime.to_unix(@active_utc, :millisecond),
+            "title" => "passwd=leak",
+            "message" => "safe"
+          }
+        ]
+      })
+
+    refute String.contains?(user_msg.content, "LegacySecret")
+    refute String.contains?(user_msg.content, "passwd=leak")
+  end
+
+  test "excludes current event version from rendered anchors and date grounding, separates context_note_ids, and bounds recent decisions" do
+    now_ms = DateTime.to_unix(@active_utc, :millisecond)
+
+    current_ev = %{
+      id: "msi:cur_1",
+      source_id: "src_slack",
+      toolkit: "slack",
+      channel: "#eng",
+      speaker: "Alice",
+      owner: false,
+      trust: "trusted",
+      public: false,
+      ts_ms: now_ms,
+      url: "https://example.test/cur",
+      text: "Moved to 2026-12-28"
+    }
+
+    note = %ProactiveV2Note{
+      id: "pv2n_hist",
+      lane: "hot",
+      status: "open",
+      trust: "trusted",
+      visibility: "private",
+      speaker_tag: "BY_OTHER",
+      source_ids: ["src_slack"],
+      toolkits: ["slack"],
+      text: "Release milestone",
+      anchor: %{
+        "event_id" => "msi:old_1",
+        "ts_ms" => now_ms - 86_400_000,
+        "speaker" => "Bob",
+        "owner" => false,
+        "quote" => "Originally 2026-12-20",
+        "updates" => [
+          %{
+            "event_id" => "msi:old_2",
+            "ts_ms" => now_ms - 3_600_000,
+            "speaker" => "Carol",
+            "owner" => false,
+            "quote" => "Shifted to 2026-12-24"
+          },
+          %{
+            "event_id" => "msi:cur_1",
+            "ts_ms" => now_ms,
+            "speaker" => "Alice",
+            "owner" => false,
+            "quote" => "CURRENT_SECRET_DATE 2026-12-28"
+          }
+        ]
+      }
+    }
+
+    ctx_note = %{note | id: "pv2n_ctx", anchor: %{"quote" => "background", "owner" => false}}
+    current_versions = MapSet.new([{"msi:cur_1", now_ms}])
+    am = Guards.build_alias_map([current_ev])
+
+    ctx = %{
+      events_by_alias: am.by_alias,
+      notes_by_id: %{"pv2n_hist" => note, "pv2n_ctx" => ctx_note},
+      allowed_sources: MapSet.new(["src_slack"]),
+      allowed_toolkits: MapSet.new(["slack"]),
+      sent_digests: [],
+      current_event_versions: current_versions,
+      today: ~D[2026-12-16],
+      timezone: "Asia/Shanghai",
+      now_ms: now_ms,
+      today_accepted_count: 0
+    }
+
+    # Uncited current event's date in anchor.updates cannot ground the notification.
+    assert {:reject, :ungrounded_date} =
+             Guards.validate_notification(
+               %{"message" => "Release is 2026-12-28", "note_ids" => ["pv2n_hist"]},
+               ctx
+             )
+
+    # Historical update date DOES ground it, and context_note_ids is kept separate from cite_note_ids.
+    assert {:ok, decision, _} =
+             Guards.validate_notification(
+               %{
+                 "message" => "Release is 2026-12-24",
+                 "note_ids" => ["pv2n_hist"],
+                 "context_note_ids" => ["pv2n_ctx", "pv2n_hist"]
+               },
+               ctx
+             )
+
+    assert decision["cite_note_ids"] == ["pv2n_hist"]
+    assert decision["context_note_ids"] == ["pv2n_ctx"]
+
+    # Rendered wake message excludes the current event version from updates and caps recent decisions to 2048 bytes.
+    many_decisions =
+      for i <- 1..10 do
+        %{
+          "at_ms" => now_ms,
+          "title" => "T#{i} " <> String.duplicate("x", 90),
+          "message" => "M#{i} " <> String.duplicate("y", 200),
+          "cite_note_ids" => ["pv2n_hist"]
+        }
+      end
+
+    [_sys, user_msg] =
+      Guards.wake_messages(%{
+        locale: "en-US",
+        timezone: "Asia/Shanghai",
+        now: @active_utc,
+        local_date: ~D[2026-12-16],
+        new_events: [],
+        recent_decisions: many_decisions,
+        current_event_versions: current_versions,
+        open_notes: [note],
+        recalled_archived: [],
+        recalled_invalidated: []
+      })
+
+    assert String.contains?(user_msg.content, "Shifted to 2026-12-24")
+    refute String.contains?(user_msg.content, "CURRENT_SECRET_DATE")
+    assert String.contains?(user_msg.content, "[occ=once]")
+
+    recent_section = Guards.format_recent_decisions(many_decisions, "Asia/Shanghai")
+    assert byte_size(recent_section) <= 2_048
+    assert String.contains?(recent_section, "T1 ")
+    refute String.contains?(recent_section, "T10 ")
+  end
+
+  test "Dream merge redacts legacy 214-byte credential URL before 200-byte update truncation",
+       %{profile: profile, user: user} do
+    legacy_quote = String.duplicate("a", 185) <> " https://u:DEMO@host.example"
+    assert byte_size(legacy_quote) > 200 and byte_size(legacy_quote) <= 240
+
+    target =
+      Repo.insert!(%ProactiveV2Note{
+        id: "pv2n_leg_t",
+        profile_id: profile.id,
+        workspace_id: profile.workspace_id,
+        user_id: user["id"],
+        lane: "hot",
+        kind: "observation",
+        status: "open",
+        text: "target note",
+        speaker_tag: "BY_OTHER",
+        trust: "trusted",
+        visibility: "private",
+        cite_ids: ["e_t"],
+        source_ids: ["src_slack"],
+        toolkits: ["slack"],
+        anchor: %{"event_id" => "e_t", "ts_ms" => 1_000, "quote" => "safe", "owner" => false},
+        valid_at: @active_utc,
+        inserted_at: @active_utc,
+        updated_at: @active_utc
+      })
+
+    absorbed =
+      Repo.insert!(%ProactiveV2Note{
+        id: "pv2n_leg_a",
+        profile_id: profile.id,
+        workspace_id: profile.workspace_id,
+        user_id: user["id"],
+        lane: "hot",
+        kind: "observation",
+        status: "open",
+        text: "absorbed note",
+        speaker_tag: "BY_OTHER",
+        trust: "trusted",
+        visibility: "private",
+        cite_ids: ["e_a"],
+        source_ids: ["src_slack"],
+        toolkits: ["slack"],
+        anchor: %{
+          "event_id" => "e_a",
+          "ts_ms" => 2_000,
+          "speaker" => "密码：SpkSec",
+          "quote" => legacy_quote,
+          "owner" => false
+        },
+        valid_at: @active_utc,
+        inserted_at: @active_utc,
+        updated_at: @active_utc
+      })
+
+    assert {:ok, _} =
+             ProactiveV2.commit_dream(
+               profile.id,
+               %{
+                 redact_text: &Guards.redact_text/1,
+                 redact_url: &Guards.redact_url/1,
+                 note_ops: [
+                   %{
+                     "op" => "merge",
+                     "target_id" => target.id,
+                     "merge_ids" => [absorbed.id]
+                   }
+                 ]
+               },
+               @active_utc
+             )
+
+    [upd] = Repo.get!(ProactiveV2Note, target.id).anchor["updates"]
+    refute String.contains?(upd["quote"], "DEMO")
+    refute String.contains?(upd["speaker"], "SpkSec")
+  end
+
+  test "maps shadow route ineligibility and plan-policy rejections cleanly and releases leases on skip",
+       %{profile: profile} do
+    assert {:error, {:shadow_route_ineligible, :non_platform_route}} =
+             CommaWeb.RecommendationRenderer.content(
+               {:error,
+                %{"error_class" => "billing_unavailable", "reason" => "non_platform_route"}}
+             )
+
+    assert {:error, {:shadow_route_ineligible, :platform_deduct_route}} =
+             CommaWeb.RecommendationRenderer.content(
+               {:error,
+                %{"error_class" => "billing_unavailable", "reason" => "platform_deduct_route"}}
+             )
+
+    assert {:error, {:shadow_route_ineligible, :platform_record_unavailable}} =
+             CommaWeb.RecommendationRenderer.content(
+               {:error,
+                %{
+                  "error_class" => "billing_unavailable",
+                  "reason" => "platform_record_unavailable"
+                }}
+             )
+
+    assert ProactiveAttentionV2.error_tag({:shadow_route_ineligible, :non_platform_route}) ==
+             "non_platform_route"
+
+    assert ProactiveAttentionV2.error_tag({:shadow_route_ineligible, :platform_deduct_route}) ==
+             "platform_deduct_route"
+
+    assert ProactiveAttentionV2.error_tag(
+             {:shadow_route_ineligible, :platform_record_unavailable}
+           ) ==
+             "platform_record_unavailable"
+
+    assert ProactiveAttentionV2.error_tag({:billing_unavailable, "model_not_in_plan"}) ==
+             "model_not_in_plan"
+
+    assert ProactiveAttentionV2.error_tag({:provider_unavailable, "model_not_in_plan", nil}) ==
+             "model_not_in_plan"
+
+    assert ProactiveAttentionV2.error_tag(
+             {:provider_unavailable, "hosted_model_policy_conflict", nil}
+           ) == "hosted_model_policy_conflict"
+
+    assert ProactiveAttentionV2.error_tag(
+             {:provider_unavailable, "hosted_model_policy_unavailable", nil}
+           ) == "hosted_model_policy_unavailable"
+
+    assert ProactiveAttentionV2.error_tag({:billing_unavailable, "account_inactive"}) ==
+             "account_inactive"
+
+    assert ProactiveAttentionV2.error_tag({:billing_unavailable, "missing_account"}) ==
+             "missing_account"
+
+    assert ProactiveAttentionV2.error_tag({:billing_unavailable, "sandbox_restricted"}) ==
+             "sandbox_restricted"
+
+    insert_item!(profile, excerpt: "ping")
+
+    SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+      {:error, {:shadow_route_ineligible, :platform_deduct_route}}
+    end)
+
+    assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+    st = ProactiveV2.get_state(profile.id)
+    assert st.wake_locked_until == nil
+    assert st.cursor_at == nil
+
+    # Dream skip sets the 1-hour backoff lease.
+    st |> Ecto.Changeset.change(dirty_notes_count: 1) |> Repo.update!()
+    SystemsClock.advance(DateTime.diff(@dream_utc, @active_utc, :millisecond))
+
+    SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+      {:error, {:billing_unavailable, "model_not_in_plan"}}
+    end)
+
+    assert :ok =
+             ProactiveAttentionV2.perform(%Oban.Job{
+               args: %{"profile_id" => profile.id, "phase" => "dream"}
+             })
+
+    assert ProactiveV2.get_state(profile.id).dream_locked_until != nil
+  end
+
+  defmodule ShadowBillingStubLLM do
+    def complete_stream(_messages, _tools, _on_delta, _opts) do
+      {:final, ~s({"notifications": [], "note_ops": []}), %{}}
+    end
+  end
+
+  def record_v2_outcome(_event, measurements, metadata, _config) do
+    Process.put(
+      :pv2_telemetry_events,
+      [{measurements, metadata} | Process.get(:pv2_telemetry_events, [])]
+    )
+  end
+
+  def fail_v2_outcome(_event, _measurements, _metadata, _config) do
+    Process.put(:pv2_telemetry_failed, true)
+    raise "telemetry handler boom"
+  end
+
+  defp take_outcomes do
+    :pv2_telemetry_events
+    |> Process.delete()
+    |> List.wrap()
+    |> Enum.reverse()
+    |> Enum.map(fn {%{count: 1}, %{outcome: outcome}} -> outcome end)
+  end
+
+  describe "Proactive V2 outcome telemetry" do
+    @v2_event [:comma_product, :proactive_v2, :outcome]
+    @expected_zero_outcomes ~w(
+      entry_no_sources
+      enqueue_disabled
+      enqueue_skipped
+      enqueued
+      coalesced
+      enqueue_failed
+      skipped_gate
+      wake_started
+      wake_skipped_idle
+      wake_skipped_policy
+      wake_committed_empty
+      wake_committed_all_rejected
+      wake_committed_accepted
+      wake_failed
+      dream_started
+      dream_skipped
+      dream_committed
+      dream_failed
+      discarded
+    )
+
+    setup do
+      handler_id = {__MODULE__, :v2_outcomes, SystemsRuntime.Proc.unique_integer([:positive])}
+
+      :ok =
+        SystemsRuntime.Telemetry.attach(
+          handler_id,
+          @v2_event,
+          &__MODULE__.record_v2_outcome/4,
+          nil
+        )
+
+      on_exit(fn -> SystemsRuntime.Telemetry.detach(handler_id) end)
+      Process.delete(:pv2_telemetry_events)
+      Process.delete(:pv2_telemetry_failed)
+      :ok
+    end
+
+    test "metric passes observability allowlist, seeds 19 zero_series, stays within 20 series, and collapses hostile inputs" do
+      metrics = SystemsObservability.Metrics.enabled_metrics([:comma_product])
+
+      metric =
+        Enum.find(metrics, fn m ->
+          m.name == [:comma, :product, :proactive_v2, :outcomes, :total]
+        end)
+
+      assert %Telemetry.Metrics.Counter{} = metric
+      assert metric.event_name == @v2_event
+      assert metric.tags == [:outcome]
+
+      zero_series = Keyword.fetch!(metric.reporter_options, :zero_series)
+      assert Enum.sort(Enum.map(zero_series, & &1.outcome)) == Enum.sort(@expected_zero_outcomes)
+      assert length(zero_series) == 19
+      refute Enum.any?(zero_series, &(&1.outcome == "other"))
+
+      reporter =
+        Module.concat(__MODULE__, "PV2Prom#{SystemsRuntime.Proc.unique_integer([:positive])}")
+
+      start_supervised!(%{
+        id: {:pv2_prom, reporter},
+        start:
+          {SystemsObservability.Runtime, :start_prometheus, [[name: reporter, metrics: [metric]]]}
+      })
+
+      initial_scrape = TelemetryMetricsPrometheus.Core.scrape(reporter)
+
+      for outcome <- @expected_zero_outcomes do
+        assert initial_scrape =~
+                 ~s(comma_product_proactive_v2_outcomes_total{outcome="#{outcome}"} 0)
+      end
+
+      CommaProduct.Telemetry.emit_proactive_v2_outcome(:wake_committed_accepted)
+      CommaProduct.Telemetry.emit_proactive_v2_outcome("usr_secret_123?token=xyz")
+      CommaProduct.Telemetry.emit_proactive_v2_outcome(nil)
+
+      assert take_outcomes() == ["wake_committed_accepted", "other", "other"]
+
+      after_scrape = TelemetryMetricsPrometheus.Core.scrape(reporter)
+
+      assert after_scrape =~
+               ~s(comma_product_proactive_v2_outcomes_total{outcome="wake_committed_accepted"} 1)
+
+      assert after_scrape =~ ~s(comma_product_proactive_v2_outcomes_total{outcome="other"} 2)
+      refute after_scrape =~ "usr_secret_123"
+      refute after_scrape =~ "token=xyz"
+
+      scraped_outcomes =
+        Regex.scan(
+          ~r/comma_product_proactive_v2_outcomes_total\{outcome="([^"]+)"\}/,
+          after_scrape
+        )
+        |> Enum.map(fn [_, value] -> value end)
+        |> Enum.uniq()
+
+      assert length(scraped_outcomes) == 20
+    end
+
+    test "does not enqueue or emit from MemberSourceIngest and emits enqueued, coalesced, and enqueue_skipped",
+         %{
+           profile: profile,
+           user: user,
+           workspace: workspace
+         } do
+      empty_profile = profile |> Ecto.Changeset.change(sources: []) |> Repo.update!()
+
+      assert {:ok, %{new: 0, changed: 0}} =
+               CommaWeb.MemberSourceIngest.ingest(%{"id" => workspace.id}, user["id"],
+                 proactive: true
+               )
+
+      assert take_outcomes() == []
+      assert all_enqueued(worker: ProactiveAttentionV2) == []
+
+      assert {:ok, :no_sources} = ProactiveAttentionV2.maybe_enqueue(empty_profile)
+      assert take_outcomes() == ["enqueue_skipped"]
+
+      _ =
+        empty_profile
+        |> Ecto.Changeset.change(sources: profile.sources)
+        |> Repo.update!()
+
+      assert {:ok, %{new: 0, changed: 0}} =
+               CommaWeb.MemberSourceIngest.ingest(
+                 %{
+                   "id" => workspace.id,
+                   "owner_user_id" => user["id"],
+                   "kind" => "standard",
+                   "members" => []
+                 },
+                 user["id"],
+                 proactive: true,
+                 source_ids: []
+               )
+
+      assert take_outcomes() == []
+      assert all_enqueued(worker: ProactiveAttentionV2) == []
+
+      assert {:ok, :not_personal_owner} =
+               ProactiveAttentionV2.maybe_enqueue(profile,
+                 workspace: %{"owner_user_id" => user["id"], "kind" => "team", "members" => []}
+               )
+
+      assert take_outcomes() == ["enqueue_skipped"]
+
+      assert {:ok, %Oban.Job{conflict?: false}} = ProactiveAttentionV2.maybe_enqueue(profile)
+      assert {:ok, %Oban.Job{conflict?: true}} = ProactiveAttentionV2.maybe_enqueue(profile)
+      assert take_outcomes() == ["enqueued", "coalesced"]
+
+      Repo.insert!(%Oban.Job{
+        state: "cancelled",
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => profile.id},
+        attempt: 1,
+        max_attempts: 3,
+        errors: [
+          %{
+            "at" => DateTime.to_iso8601(@active_utc),
+            "attempt" => 1,
+            "error" => "insufficient_credits"
+          }
+        ],
+        meta: %{"billing_streak" => 1},
+        cancelled_at: @active_utc,
+        inserted_at: @active_utc,
+        scheduled_at: @active_utc
+      })
+
+      assert {:ok, :billing_cooldown} = ProactiveAttentionV2.maybe_enqueue(profile)
+      assert take_outcomes() == ["enqueue_skipped"]
+    end
+
+    test "emits wake and dream lifecycle outcomes only after commit and keeps failing handlers isolated",
+         %{profile: profile} do
+      # Missing profile, empty-source profile, and invalid args -> skipped_gate.
+      assert :ok =
+               ProactiveAttentionV2.perform(%Oban.Job{
+                 args: %{"profile_id" => SystemsRuntime.Proc.uuid()}
+               })
+
+      empty_profile = profile |> Ecto.Changeset.change(sources: []) |> Repo.update!()
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      empty_profile |> Ecto.Changeset.change(sources: profile.sources) |> Repo.update!()
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{}})
+      assert take_outcomes() == ["skipped_gate", "skipped_gate", "skipped_gate"]
+
+      # Delayed daytime dream -> skipped_gate.
+      assert :ok =
+               ProactiveAttentionV2.perform(%Oban.Job{
+                 args: %{"profile_id" => profile.id, "phase" => "dream"}
+               })
+
+      assert take_outcomes() == ["skipped_gate"]
+
+      # Idle wake.
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "wake_skipped_idle"]
+
+      # Empty commit.
+      insert_item!(profile, excerpt: "First item")
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:ok, %{"notifications" => [], "note_ops" => []}}
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "wake_committed_empty"]
+
+      # All rejected commit (unknown alias).
+      insert_item!(profile, at: DateTime.add(@active_utc, 10, :second), excerpt: "Second item")
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:ok,
+         %{
+           "notifications" => [
+             %{
+               "urgency" => "normal",
+               "title" => "Bad cite",
+               "message" => "Unreferenced item",
+               "cite_ids" => ["e999"]
+             }
+           ],
+           "note_ops" => []
+         }}
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "wake_committed_all_rejected"]
+
+      # Accepted commit + failing telemetry handler leaves return value and commit intact.
+      insert_item!(profile,
+        at: DateTime.add(@active_utc, 20, :second),
+        relationship: "authored_by_you",
+        facts: %{"author" => "Peng", "channel" => "#eng"},
+        excerpt: "Using TraceBox; deadline 2026-12-20"
+      )
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:ok,
+         %{
+           "notifications" => [
+             %{
+               "urgency" => "normal",
+               "title" => "TraceBox",
+               "message" => "你此前提到在用 TraceBox，截止 2026-12-20",
+               "cite_ids" => ["e1"],
+               "owner_said" => ["e1"]
+             }
+           ],
+           "note_ops" => [
+             %{
+               "op" => "add",
+               "lane" => "hot",
+               "text" => "TraceBox deadline 2026-12-20",
+               "cite_ids" => ["e1"]
+             }
+           ]
+         }}
+      end)
+
+      fail_id = {__MODULE__, :v2_fail, SystemsRuntime.Proc.unique_integer([:positive])}
+
+      :ok =
+        SystemsRuntime.Telemetry.attach(fail_id, @v2_event, &__MODULE__.fail_v2_outcome/4, nil)
+
+      on_exit(fn -> SystemsRuntime.Telemetry.detach(fail_id) end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert Process.get(:pv2_telemetry_failed)
+      assert length(ProactiveV2.shadow_decisions(profile.id)) == 1
+      # Note op dirtied state, so tonight's dream is enqueued after wake_committed_accepted.
+      assert take_outcomes() == ["wake_started", "wake_committed_accepted", "enqueued"]
+
+      # Fencing discard must NOT emit wake_committed_*.
+      insert_item!(profile, at: DateTime.add(@active_utc, 30, :second), excerpt: "Third item")
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        Repo.get!(RecommendationProfile, profile.id)
+        |> Ecto.Changeset.change(proactive_reset_generation: 99)
+        |> Repo.update!()
+
+        {:ok, %{"notifications" => [], "note_ops" => []}}
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "discarded"]
+
+      # Policy skip (shadow route ineligible).
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:error, {:shadow_route_ineligible, :non_platform_route}}
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "wake_skipped_policy"]
+
+      # Explicit error and raised exception -> wake_failed.
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:error, :model_timed_out}
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        raise "unexpected runner crash"
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "wake_failed", "wake_started", "wake_failed"]
+
+      # Quiet hours: delayed wake handoff (already queued -> coalesced) + snooze -> skipped_gate.
+      SystemsClock.advance(DateTime.diff(~U[2026-12-16 14:30:00Z], @active_utc, :millisecond))
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+
+      assert {:snooze, _} =
+               ProactiveAttentionV2.perform(%Oban.Job{
+                 args: %{"profile_id" => profile.id, "phase" => "dream"}
+               })
+
+      assert take_outcomes() == ["coalesced", "skipped_gate", "skipped_gate"]
+
+      # Dream slot: failed, backoff dream_skipped, then committed, then not_due skipped_gate.
+      SystemsClock.advance(DateTime.diff(@dream_utc, ~U[2026-12-16 14:30:00Z], :millisecond))
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:error, :model_request_failed}
+      end)
+
+      assert :ok =
+               ProactiveAttentionV2.perform(%Oban.Job{
+                 args: %{"profile_id" => profile.id, "phase" => "dream"}
+               })
+
+      assert :ok =
+               ProactiveAttentionV2.perform(%Oban.Job{
+                 args: %{"profile_id" => profile.id, "phase" => "dream"}
+               })
+
+      assert take_outcomes() == [
+               "dream_started",
+               "dream_failed",
+               "dream_started",
+               "dream_skipped"
+             ]
+
+      # Advance past 1h dream backoff and commit dream.
+      SystemsClock.advance(3_700 * 1_000)
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:ok, %{"note_ops" => []}}
+      end)
+
+      assert :ok =
+               ProactiveAttentionV2.perform(%Oban.Job{
+                 args: %{"profile_id" => profile.id, "phase" => "dream"}
+               })
+
+      assert :ok =
+               ProactiveAttentionV2.perform(%Oban.Job{
+                 args: %{"profile_id" => profile.id, "phase" => "dream"}
+               })
+
+      assert take_outcomes() == ["dream_started", "dream_committed", "skipped_gate"]
+    end
+
+    test "post-commit dream scheduling exception keeps commit intact, emits no wake_failed, and emits enqueue_failed once",
+         %{profile: profile} do
+      Repo.query!("""
+      CREATE OR REPLACE FUNCTION pg_temp.pv2_fail_dream_insert()
+      RETURNS trigger AS $$
+      BEGIN
+        IF NEW.worker = 'CommaWeb.ProactiveAttentionV2'
+           AND NEW.args->>'phase' = 'dream' THEN
+          RAISE EXCEPTION 'simulated oban dream insert failure';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+      """)
+
+      Repo.query!("""
+      CREATE TRIGGER pv2_fail_dream_insert_trg
+      BEFORE INSERT ON oban_jobs
+      FOR EACH ROW EXECUTE FUNCTION pg_temp.pv2_fail_dream_insert();
+      """)
+
+      insert_item!(profile,
+        relationship: "authored_by_you",
+        facts: %{"author" => "Peng", "channel" => "#eng"},
+        excerpt: "Using TraceBox; deadline 2026-12-20"
+      )
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:ok,
+         %{
+           "notifications" => [
+             %{
+               "urgency" => "normal",
+               "title" => "TraceBox",
+               "message" => "你此前提到在用 TraceBox，截止 2026-12-20",
+               "cite_ids" => ["e1"],
+               "owner_said" => ["e1"]
+             }
+           ],
+           "note_ops" => [
+             %{
+               "op" => "add",
+               "lane" => "hot",
+               "text" => "TraceBox deadline 2026-12-20",
+               "cite_ids" => ["e1"]
+             }
+           ]
+         }}
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "wake_committed_accepted", "enqueue_failed"]
+      assert length(ProactiveV2.shadow_decisions(profile.id)) == 1
+      assert ProactiveV2.get_state(profile.id).dirty_notes_count == 1
+      assert ProactiveV2.get_state(profile.id).wake_locked_until == nil
+      assert all_enqueued(worker: ProactiveAttentionV2) == []
+
+      # Idle wake scheduling preserves raise semantics and still emits wake_skipped_idle + enqueue_failed without wake_failed.
+      assert_raise Postgrex.Error, ~r/simulated oban dream insert failure/, fn ->
+        ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      end
+
+      assert take_outcomes() == ["wake_started", "wake_skipped_idle", "enqueue_failed"]
+
+      # Direct maybe_enqueue during quiet hours reraises and emits enqueue_failed once.
+      SystemsClock.advance(DateTime.diff(~U[2026-12-16 14:30:00Z], @active_utc, :millisecond))
+
+      assert_raise Postgrex.Error, ~r/simulated oban dream insert failure/, fn ->
+        ProactiveAttentionV2.maybe_enqueue(profile)
+      end
+
+      assert take_outcomes() == ["enqueue_failed"]
+    end
+
+    test "preparation-stage DB exceptions before try emit paired failed outcomes and reraise", %{
+      profile: profile
+    } do
+      Repo.transaction(fn ->
+        Repo.query!("""
+        ALTER TABLE comma_proactive_v2_states RENAME TO comma_proactive_v2_states_hidden
+        """)
+
+        assert_raise Postgrex.Error, fn ->
+          ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+        end
+
+        assert take_outcomes() == ["wake_started", "wake_failed"]
+        Repo.rollback(:restored)
+      end)
+
+      # Seed dirty state and verify dream reserve_call preparation exception emits dream_started + dream_failed and reraises.
+      ev = ProactiveAttentionV2.item_to_event(insert_item!(profile, excerpt: "dirty note"))
+
+      assert {:ok, _} =
+               ProactiveV2.commit_wake(
+                 profile.id,
+                 %{
+                   note_ops: [
+                     %{
+                       "op" => "add",
+                       "lane" => "hot",
+                       "text" => "dirty note",
+                       "cite_ids" => ["e1"]
+                     }
+                   ],
+                   events_by_alias: %{"e1" => ev}
+                 },
+                 @active_utc
+               )
+
+      Repo.query!("""
+      CREATE OR REPLACE FUNCTION pg_temp.pv2_fail_state_update()
+      RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'simulated state update failure';
+      END;
+      $$ LANGUAGE plpgsql;
+      """)
+
+      Repo.query!("""
+      CREATE TRIGGER pv2_fail_state_update_trg
+      BEFORE UPDATE ON comma_proactive_v2_states
+      FOR EACH ROW EXECUTE FUNCTION pg_temp.pv2_fail_state_update();
+      """)
+
+      SystemsClock.advance(DateTime.diff(@dream_utc, @active_utc, :millisecond))
+
+      assert_raise Postgrex.Error, ~r/simulated state update failure/, fn ->
+        ProactiveAttentionV2.perform(%Oban.Job{
+          args: %{"profile_id" => profile.id, "phase" => "dream"}
+        })
+      end
+
+      assert take_outcomes() == ["dream_started", "dream_failed"]
+    end
+
+    test "skips legacy groups with missing or mismatched billing_owner before model dispatch", %{
+      workspace: workspace,
+      group: group,
+      profile: profile
+    } do
+      SalixAgent.TestSupport.configure_platform_models!()
+      model = %{"kind" => "platform", "tier" => "router"}
+
+      ws_map = %{
+        "id" => workspace.id,
+        "billing_account_id" => workspace.billing_owner_id,
+        "salix_tenant_id" => workspace.salix_tenant_id,
+        "default_group_id" => group,
+        "router_agent_id" => workspace.salix_router_agent_id
+      }
+
+      # Fixture group omits billing_owner -> billing_owner_missing.
+      assert {:error, {:shadow_route_ineligible, :billing_owner_missing}} =
+               CommaWeb.RecommendationRenderer.proactive_attention_v2(
+                 ws_map,
+                 model,
+                 [],
+                 1_024,
+                 5_000
+               )
+
+      assert ProactiveAttentionV2.error_tag({:shadow_route_ineligible, :billing_owner_missing}) ==
+               "billing_owner_missing"
+
+      assert ProactiveAttentionV2.error_tag({:shadow_route_ineligible, :billing_owner_mismatch}) ==
+               "billing_owner_mismatch"
+
+      for bad_owner <- [
+            %{"billing_account_id" => "acct_other"},
+            %{
+              "billing_account_id" => workspace.billing_owner_id,
+              "product_owner_id" => "wsp_other"
+            },
+            %{
+              "billing_account_id" => workspace.billing_owner_id,
+              "product_owner_type" => "organization"
+            },
+            %{
+              "billing_account_id" => workspace.billing_owner_id,
+              "salix_tenant_id" => "tnt_other"
+            },
+            %{
+              "billing_account_id" => workspace.billing_owner_id,
+              "salix_group_id" => "grp_other"
+            },
+            %{"billing_account_id" => workspace.billing_owner_id, "surface" => "bft"},
+            %{"billing_account_id" => workspace.billing_owner_id, "product_owner_id" => ""}
+          ] do
+        SalixAgent.TestSupport.create_control_group!(group, %{
+          "router_agent_id" => workspace.salix_router_agent_id,
+          "billing_owner" => bad_owner
+        })
+
+        assert {:error, {:shadow_route_ineligible, :billing_owner_mismatch}} =
+                 CommaWeb.RecommendationRenderer.proactive_attention_v2(
+                   ws_map,
+                   model,
+                   [],
+                   1_024,
+                   5_000
+                 )
+      end
+
+      # Blank workspace billing_account_id also fails closed.
+      SalixAgent.TestSupport.create_control_group!(group, %{
+        "router_agent_id" => workspace.salix_router_agent_id,
+        "billing_owner" => %{"billing_account_id" => workspace.billing_owner_id}
+      })
+
+      assert {:error, {:shadow_route_ineligible, :billing_owner_mismatch}} =
+               CommaWeb.RecommendationRenderer.proactive_attention_v2(
+                 Map.put(ws_map, "billing_account_id", ""),
+                 model,
+                 [],
+                 1_024,
+                 5_000
+               )
+
+      # Matching billing_owner passes the billing_owner gate (not rejected as missing/mismatch).
+      SalixAgent.TestSupport.create_control_group!(group, %{
+        "router_agent_id" => workspace.salix_router_agent_id,
+        "billing_owner" => %{
+          "billing_account_id" => workspace.billing_owner_id,
+          "surface" => "comma",
+          "product_owner_type" => "workspace",
+          "product_owner_id" => workspace.id,
+          "salix_tenant_id" => workspace.salix_tenant_id,
+          "salix_group_id" => group
+        }
+      })
+
+      old_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+
+      on_exit(fn ->
+        if is_nil(old_llm),
+          do: SystemsRuntime.delete_env(:salix_agent, :llm),
+          else: SystemsRuntime.put_env(:salix_agent, :llm, old_llm)
+      end)
+
+      SystemsRuntime.put_env(:salix_agent, :llm, __MODULE__.ShadowBillingStubLLM)
+
+      assert {:ok, %{"notifications" => [], "note_ops" => []}} =
+               CommaWeb.RecommendationRenderer.proactive_attention_v2(
+                 ws_map,
+                 model,
+                 [],
+                 1_024,
+                 5_000
+               )
+
+      # Runner returning billing_owner_missing emits wake_skipped_policy (not wake_failed).
+      insert_item!(profile, excerpt: "legacy group ping")
+
+      SystemsRuntime.put_env(:comma_web, :proactive_v2_runner, fn _ws, _msgs, _mt, _ep ->
+        {:error, {:shadow_route_ineligible, :billing_owner_missing}}
+      end)
+
+      assert :ok = ProactiveAttentionV2.perform(%Oban.Job{args: %{"profile_id" => profile.id}})
+      assert take_outcomes() == ["wake_started", "wake_skipped_policy"]
+    end
   end
 end

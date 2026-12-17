@@ -96,7 +96,7 @@ test "browser_view_at: the picker in every web view; its words reach it from the
     None => abort("no web view")
   }
   let id = v.view.id()
-  debug_assert(t.browser_preload(id) == Some(browser_page_preload(3)) && t.browser_bridged(id), "the picker and the guard, bridged")
+  debug_assert(t.browser_preload(id) == Some(browser_page_preload(3, agent=browser_agent_nonce(7))) && t.browser_bridged(id), "the agent's page side, the picker and the guard, bridged")
   let said : Array[String] = []
   let start = ins.start(7, fn(r) { said.push(bi_said(r)) })
   v.view.script(start)

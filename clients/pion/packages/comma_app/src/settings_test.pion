@@ -196,7 +196,7 @@ test "Settings: Archived and Shared tasks show the host's rows; Unarchive and St
 test "Settings: Privacy holds its two rows, Usage & billing's portal and Profile's dialogs act" {
   let feed = comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, plan: "Pro", status: "active", subscribed: true, credits: 12840L }),
+    billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, plan: "Pro", status: "active", subscribed: true, credits: 12_840_000L }),
   }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Privacy, feed~)
   // DeleteAccount dialog fades in over Profile's sign-in email text during `dialog-enter`, matching :453 & :625.

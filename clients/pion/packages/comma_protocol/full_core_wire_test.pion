@@ -20,37 +20,13 @@ fn sk(id : String, name : String, d : String) -> Skill {
   Skill::{ skill_id: id, name, description: Some(d), location: "/.runtime/skills/" + id + "/SKILL.md", source: None, activation: None }
 }
 
-test "mentions: a slash trigger only at a token boundary; ranked, excluded and capped; inserted; each skill derived once" {
+test "mentions: each skill derived once" {
   let skills = [
     sk("weekly-summary", "Weekly Summary", "Summarize meetings"),
     sk("code-review", "Code Review", "Review pull requests"),
     sk("code_review", "Code Review Underscore", "Underscore ids"),
     sk("task-cleanup", "Task Cleanup", "Clean old tasks"),
   ]
-  debug_assert(detect_mention_trigger("/", 1) == Some(MentionTrigger::{ query: "", start: 0 }), "alone")
-  debug_assert(detect_mention_trigger("hello /cod", 10) == Some(MentionTrigger::{ query: "cod", start: 6 }), "after a space")
-  debug_assert(detect_mention_trigger("a/b", 3).is_none() && detect_mention_trigger("https://", 8).is_none(), "inside a word")
-  debug_assert(detect_mention_trigger("hello /code review", 18).is_none(), "a space after it ends it")
-  debug_assert(detect_mention_trigger("hello /code then", 11) == Some(MentionTrigger::{ query: "code", start: 6 }), "at the caret")
-  let ids = fn(xs : Array[Skill]) -> Array[String] {
-    let out : Array[String] = []
-    for x in xs {
-      out.push(x.skill_id)
-    }
-    out
-  }
-  debug_assert(ids(filter_skills("co", skills, [])) == ["code-review", "code_review"], "prefix")
-  debug_assert(ids(filter_skills("pull", skills, [])) == ["code-review"], "in the description")
-  debug_assert(ids(filter_skills("summary", skills, [skills[0].location])) == [], "excluded once mentioned")
-  let many : Array[Skill] = []
-  for i in 0..<12 {
-    many.push(sk("skill-" + i.to_string(), "Skill " + i.to_string(), "many"))
-  }
-  debug_assert(filter_skills("skill", many, []).length() == 8, "at most 8")
-  match detect_mention_trigger("please /cod soon", 11) {
-    Some(t) => debug_assert(insert_mention("please /cod soon", t, 11, skills[1]) == ("please /code-review  soon", 20), "inserted")
-    None => debug_assert(false, "trigger")
-  }
   debug_assert(
     derive_mentioned_skills("/weekly-summary, then /CODE-REVIEW and /code_review /unknown /weekly-summary", skills) ==
     ["/.runtime/skills/weekly-summary/SKILL.md", "/.runtime/skills/code-review/SKILL.md", "/.runtime/skills/code_review/SKILL.md"],
@@ -179,9 +155,8 @@ test "channels: the attempt shapes decode, a state this client does not know rea
   }
 }
 
-test "team: slugs as the server makes them, the create body, member and cap bodies, keepalive days, document pages" {
+test "team: the slug format, the create body, member and cap bodies, keepalive days, document pages" {
   debug_assert(team_slug_valid("acme") && team_slug_valid("a-b-c") && !team_slug_valid("ab") && !team_slug_valid("a--b") && !team_slug_valid("-ab") && !team_slug_valid("Acme"), "format")
-  debug_assert(team_slug_from_name("--Acme--") == "acme" && team_slug_input("-Acme Labs") == "acme-labs", "from a name, as typed")
   debug_assert(create_team_body("A", "", "k").is_err(), "a name of at least 2")
   match create_team_body(" Acme ", " ACME ", "k1") {
     Ok(b) => debug_assert(encode(b) == "{\"name\":\"Acme\",\"slug\":\"acme\",\"idempotency_key\":\"k1\"}", "trimmed, lowercased")

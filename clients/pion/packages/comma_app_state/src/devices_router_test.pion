@@ -1,0 +1,233 @@
+// Add device's Guided setup with Comma (useDeviceSettingsCategory.tsx `openRouter`, DraftEditor.ts `prefill`): only
+// where the Router can be asked; the prompt put in the workspace's Router draft (never sent), kept text kept and asked
+// twice added once; Settings closed and the Router's composer opened and focused once its chat is ready; a chat that
+// cannot be had said on Devices with Settings left open; another workspace or a sign-out lets the ask go.
+
+let dr_prompt : String = "Help me add a device to this workspace."
+
+fn dr_ws(m : AppModel, id : String) -> Unit {
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([WorkspaceRef::{ id, name: "Work", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], id)))
+}
+
+// (signed in to `ws_a`, Settings › Devices open over `route`, Home's Router chat said `status` ("" none yet))
+fn dr_model(route~ : Route = Route::Place(Nav::Inbox), status~ : String = "ready") -> AppModel {
+  let m = AppModel::new(route~, tasks=[])
+  dr_ws(m, "ws_a")
+  if status != "" {
+    let _ = m.dispatch(AppAction::HomeChatSaid(status))
+  }
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  m
+}
+
+fn dr_ask(m : AppModel) -> Array[Effect] {
+  m.dispatch(AppAction::Settings(SettingsAction::AskRouter(dr_prompt)))
+}
+
+fn dr_sends(fx : Array[Effect]) -> Bool {
+  for e in fx {
+    match e {
+      Effect::SendMessage(_, _) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+test "router draft: blank takes the prompt, kept text keeps it before a blank line, the prompt once" {
+  debug_assert(router_draft_with("", dr_prompt) == dr_prompt, "empty: the prompt")
+  debug_assert(router_draft_with("  \n\t", dr_prompt) == dr_prompt, "blank: the prompt")
+  let once = router_draft_with("Ping Dana", dr_prompt)
+  debug_assert(once == "Ping Dana\n\n" + dr_prompt, "kept, then a blank line, then the prompt")
+  debug_assert(router_draft_with(once, dr_prompt) == once, "asked again: nothing added")
+  debug_assert(router_draft_with("x " + dr_prompt + " y", dr_prompt) == "x " + dr_prompt + " y", "holding it already: as it is")
+}
+
+test "router ask: only signed in to a workspace" {
+  let m = AppModel::new(tasks=[])
+  debug_assert(!m.can_ask_router(), "no workspace: none")
+  let fx = m.dispatch(AppAction::Settings(SettingsAction::AskRouter(dr_prompt)))
+  debug_assert(fx.length() == 0 && m.draft_for("home") == "" && m.devices_router.get() == RouterAsk::AskIdle, "asked anyway: nothing")
+  dr_ws(m, "ws_a")
+  debug_assert(m.can_ask_router(), "in a workspace: yes")
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(!m.can_ask_router(), "signed out: none")
+}
+
+test "router ask: an empty draft takes the prompt, unsent; Settings closes and the floating Router opens focused" {
+  let m = dr_model()
+  let focus = m.ui.router_focus_req.get()
+  let fx = dr_ask(m)
+  debug_assert(m.draft_for("home") == dr_prompt, "the draft is the prompt")
+  debug_assert(fx.contains(Effect::More(MoreCmd::SetDraft("home", dr_prompt))), "kept by the core")
+  debug_assert(!dr_sends(fx), "nothing sent")
+  debug_assert(m.ui.draft.get().1 == dr_prompt, "a composer shown takes it")
+  debug_assert(m.settings.get() == None, "Settings closed")
+  debug_assert(m.router_open() && m.ui.router_focus_req.get() == focus + 1, "the floating Router open, its composer focused")
+  debug_assert(m.devices_router.get() == RouterAsk::AskIdle && !m.router_ask_pending(), "done")
+}
+
+test "router ask: on Home the embedded composer is focused, no floating window" {
+  let m = dr_model(route=Route::Home)
+  let focus = m.ui.router_focus_req.get()
+  let _ = dr_ask(m)
+  debug_assert(m.draft_for("home") == dr_prompt && m.settings.get() == None, "prefilled, Settings closed")
+  debug_assert(!m.router_open() && m.ui.router_focus_req.get() == focus + 1, "Home's composer focused")
+}
+
+test "router ask: kept words stay with the prompt after a blank line; asked again adds nothing" {
+  let m = dr_model()
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft("home", "Ping Dana"))))
+  let _ = dr_ask(m)
+  let both = "Ping Dana\n\n" + dr_prompt
+  debug_assert(m.draft_for("home") == both, "kept, then the prompt")
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  let fx = dr_ask(m)
+  debug_assert(m.draft_for("home") == both, "the prompt once")
+  for e in fx {
+    match e {
+      Effect::More(MoreCmd::SetDraft(_, _)) => debug_assert(false, "no draft written again")
+      _ => ()
+    }
+  }
+  debug_assert(m.settings.get() == None && m.router_open(), "Settings closed, the Router opened again")
+}
+
+test "router ask: waits while the chat is resolved, held from a second press, done once it is ready" {
+  let m = dr_model(status="")
+  let fx = dr_ask(m)
+  debug_assert(fx.length() == 0 && m.router_ask_pending(), "waiting")
+  debug_assert(m.settings.get() == Some(SettingsTab::Devices) && m.draft_for("home") == "", "Settings still open, no draft yet")
+  let retries = m.home_retries.get()
+  let again = m.dispatch(AppAction::Settings(SettingsAction::AskRouter("Other prompt")))
+  debug_assert(again.length() == 0 && m.router_ask_pending() && m.draft_for("home") == "" && m.home_retries.get() == retries, "a second press does nothing")
+  let _ = m.dispatch(AppAction::HomeChatSaid("loading"))
+  debug_assert(m.router_ask_pending(), "still waiting while it loads")
+  let done = m.dispatch(AppAction::HomeChatSaid("ready"))
+  debug_assert(done.contains(Effect::More(MoreCmd::SetDraft("home", dr_prompt))) && !dr_sends(done), "prefilled, unsent")
+  debug_assert(!m.router_ask_pending() && m.settings.get() == None && m.router_open(), "Settings closed, the Router open")
+}
+
+test "router ask: a chat that cannot be had is said on Devices, Settings stays; asking again clears it" {
+  let m = dr_model(status="")
+  let _ = dr_ask(m)
+  let _ = m.dispatch(AppAction::HomeChatSaid("failed"))
+  debug_assert(m.router_ask_failed() && !m.router_ask_pending(), "failed")
+  debug_assert(m.settings.get() == Some(SettingsTab::Devices) && m.draft_for("home") == "" && !m.router_open(), "Settings stays, nothing written")
+  let p = dr_model(status="provisioning")
+  let _ = dr_ask(p)
+  debug_assert(p.router_ask_failed() && p.settings.get() == Some(SettingsTab::Devices), "a workspace still being made: failed at once")
+  let _ = m.dispatch(AppAction::HomeChatSaid("ready"))
+  let _ = dr_ask(m)
+  debug_assert(!m.router_ask_failed() && m.draft_for("home") == dr_prompt && m.settings.get() == None, "asked again: done, the failure gone")
+}
+
+test "router ask: another workspace or a sign-out lets a waiting ask and a failure go" {
+  let m = dr_model(status="")
+  let _ = dr_ask(m)
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  dr_ws(m, "ws_b")
+  debug_assert(!m.router_ask_pending(), "let go")
+  let late = m.dispatch(AppAction::HomeChatSaid("ready"))
+  debug_assert(late.length() == 0 && m.draft_for("home") == "" && m.settings.get() == Some(SettingsTab::Devices), "the old ask never lands in the new workspace")
+  let f = dr_model(status="hidden")
+  let _ = dr_ask(f)
+  debug_assert(f.router_ask_failed(), "failed")
+  dr_ws(f, "ws_b")
+  debug_assert(!f.router_ask_failed(), "not said in another workspace")
+  let _ = f.dispatch(AppAction::SignedOut)
+  debug_assert(f.devices_router.get() == RouterAsk::AskIdle, "signed out: gone")
+  let o = dr_model(status="")
+  let _ = dr_ask(o)
+  let _ = o.dispatch(AppAction::SignedOut)
+  let late_out = o.dispatch(AppAction::HomeChatSaid("ready"))
+  debug_assert(late_out.length() == 0 && o.draft_for("home") == "" && !o.router_open(), "a waiting ask signed out: the chat ready later writes nothing, opens nothing")
+}
+
+test "router ask: Settings put away lets a waiting ask go, and the failure it said" {
+  let m = dr_model(status="")
+  let _ = dr_ask(m)
+  let _ = m.dispatch(AppAction::CloseSettings)
+  debug_assert(!m.router_ask_pending(), "let go")
+  let late = m.dispatch(AppAction::HomeChatSaid("ready"))
+  debug_assert(late.length() == 0 && m.draft_for("home") == "" && !m.router_open(), "the chat ready later: nothing written, no Router opened")
+  let f = dr_model(status="hidden")
+  let _ = dr_ask(f)
+  debug_assert(f.router_ask_failed(), "failed")
+  let _ = f.dispatch(AppAction::CloseSettings)
+  let _ = f.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  debug_assert(!f.router_ask_failed(), "Devices again: no old failure")
+}
+
+test "router ask: a chat that failed before is resolved again for the ask, then done" {
+  let m = dr_model(status="failed")
+  let retries = m.home_retries.get()
+  let _ = dr_ask(m)
+  debug_assert(m.router_ask_pending() && !m.router_ask_failed() && m.home_retries.get() == retries + 1, "resolved again, waiting")
+  let _ = m.dispatch(AppAction::HomeChatSaid("loading"))
+  let _ = m.dispatch(AppAction::HomeChatSaid("ready"))
+  debug_assert(m.draft_for("home") == dr_prompt && m.settings.get() == None && m.router_open(), "done")
+  let p = dr_model(status="provisioning")
+  let pr = p.home_retries.get()
+  let _ = dr_ask(p)
+  debug_assert(p.router_ask_failed() && p.home_retries.get() == pr, "still being made: failed at once, nothing asked again")
+}
+
+test "router ask: a queued copy of the kept draft is not joined again; words still queued for the composer stay, once" {
+  let m = dr_model()
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft("home", "Ping Dana"))))
+  m.ui.draft_queue.push("Ping Dana")
+  let _ = dr_ask(m)
+  let next = "Ping Dana\n\n" + dr_prompt
+  debug_assert(m.draft_for("home") == next && m.ui.draft_queue.length() == 1 && m.ui.draft_queue[0] == next && m.ui.draft.get().1 == next, "the kept draft once, then the prompt")
+  let l = dr_model()
+  let _ = l.dispatch(AppAction::OpenLink(AppLink::LinkCompose("Summarize the launch")))
+  let _ = l.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  let fx = dr_ask(l)
+  let both = "Summarize the launch\n\n" + dr_prompt
+  debug_assert(l.draft_for("home") == both && fx.contains(Effect::More(MoreCmd::SetDraft("home", both))), "the link's words kept, the prompt after, in the model and the core")
+  debug_assert(l.ui.draft_queue.length() == 1 && l.ui.draft_queue[0] == both && l.ui.draft.get().1 == both, "one whole draft queued, nothing lost or doubled")
+}
+
+// (an ask waiting, Settings moved by `leave`: the chat ready later changes nothing of what is shown)
+fn dr_left_alone(leave : (AppModel) -> Unit) -> Unit {
+  let m = dr_model(status="")
+  let _ = dr_ask(m)
+  leave(m)
+  let tab = m.settings.get()
+  let route = m.route.get()
+  let open = m.router_open()
+  let focus = m.ui.router_focus_req.get()
+  let late = m.dispatch(AppAction::HomeChatSaid("ready"))
+  debug_assert(late.length() == 0 && !m.router_ask_pending(), "let go")
+  debug_assert(m.draft_for("home") == "" && m.ui.draft.get().1 == "", "no draft")
+  debug_assert(m.settings.get() == tab && m.route.get() == route && m.router_open() == open && m.ui.router_focus_req.get() == focus, "the page, the Router and the focus as they were")
+}
+
+test "router ask: leaving Devices any way lets a waiting ask go" {
+  dr_left_alone(fn(m : AppModel) { let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General)) })
+  dr_left_alone(fn(m : AppModel) { let _ = m.dispatch(AppAction::NoticeOpened("note-1")) })
+  dr_left_alone(fn(m : AppModel) { let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws_a", "g_1", "t_1"))) })
+  dr_left_alone(fn(m : AppModel) {
+    let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+    let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  })
+}
+
+test "router ask: kept words with a composed link's whole draft queued after them: each once, then the prompt" {
+  let m = dr_model()
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft("home", "A"))))
+  let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkCompose("B")))
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  let fx = m.dispatch(AppAction::Settings(SettingsAction::AskRouter("P")))
+  let want = "A\n\nB\n\nP"
+  debug_assert(m.draft_for("home") == want && fx.contains(Effect::More(MoreCmd::SetDraft("home", want))), "the model and the core: " + m.draft_for("home"))
+  debug_assert(m.ui.draft_queue.length() == 1 && m.ui.draft_queue[0] == want && m.ui.draft.get().1 == want, "one whole draft queued")
+  let n = dr_model()
+  let _ = n.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft("home", "A"))))
+  n.ui.draft_queue.push("A\n\nB")
+  n.ui.draft_queue.push("C")
+  let _ = n.dispatch(AppAction::Settings(SettingsAction::AskRouter("P")))
+  let all = "A\n\nB\n\nC\n\nP"
+  debug_assert(n.draft_for("home") == all && n.ui.draft_queue.length() == 1 && n.ui.draft_queue[0] == all && n.ui.draft.get().1 == all, "every queued draft once: " + n.draft_for("home"))
+}

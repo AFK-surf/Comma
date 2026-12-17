@@ -212,15 +212,3 @@ pub fn DropHost::take_into_drive(self : DropHost, files : Array[(String, Bytes)]
   self.attached = self.attached + 1
   self.bridge.picked(comma_app_state::PickFor::PickUpload, these)
 }
-
-///|
-/// A drop the app did not take (`pick`, the host's id for it) let go unread.
-pub fn forget_drop(pick : Int) -> Unit {
-  hostapi::forget_dropped(pick)
-}
-
-///|
-/// The words of a drop's hint ("" none while nothing is held over the window).
-pub fn drop_hint(holding : Bool) -> String {
-  if holding { comma_app::msg("chat_drop_to_attach") } else { "" }
-}

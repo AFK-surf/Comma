@@ -251,6 +251,17 @@ defmodule SalixIM.TaskSessionSlots do
           router_pid: router_pid
         }
 
+      station_turn_notice?(message) ->
+        # A station's word about its own Session's turn (failed, could not
+        # start, stopped) is status, not work for a peer. Woken, Sessions that
+        # all fail the same way (no credits) answer with notices of their own
+        # and wake each other without end.
+        %{
+          wake_targets: non_worker_base,
+          metadata_updates: %{},
+          router_pid: router_pid
+        }
+
       true ->
         route_group_message(
           sender,
@@ -384,6 +395,17 @@ defmodule SalixIM.TaskSessionSlots do
 
   defp worker_sender?(%{"actor_type" => "agent", "role_label" => "worker"}), do: true
   defp worker_sender?(_), do: false
+
+  # Marked by `SalixWeb.StationTasks.post/2` (`put_cannot_start`,
+  # `put_turn_failed`, `put_station_notice`).
+  @station_turn_notices ~w(task_turn_failed task_run_blocked task_turn_stopped)
+
+  defp station_turn_notice?(%{"metadata" => %{} = metadata}),
+    do:
+      metadata["message_type"] in @station_turn_notices or
+        Map.has_key?(metadata, "station_notice")
+
+  defp station_turn_notice?(_message), do: false
 
   defp eligible_non_workers(base, worker_pids, memberships, explicit_mentions) do
     base

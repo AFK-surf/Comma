@@ -1,8 +1,8 @@
-// Proactivity context sensors, file probes, Spotlight prewarm, authorized companion local docs,
+// Proactivity context sensors, file probes, the Spotlight name probe, authorized companion local docs,
 // `#7498` `desktop_note` local writing trigger, and `#7496` + `#7512` clipboard screenshot
 // admission epoch + Vision OCR coordinator.
 // 1:1 with `clients/apps/electron/src/main/proactivity/`:
-//   `file-intent-watchers.ts`, `file-probes.ts`, `spotlight-prewarm.ts`, `companion-context.ts`,
+//   `file-intent-watchers.ts`, `file-probes.ts`, `companion-context.ts`,
 //   `tr-orchestrator.ts` (`desktop_note`), `proactivity-service.ts`, and `file-card-host-bridge.ts`.
 
 import "comma_protocol"
@@ -18,12 +18,8 @@ pub let STAT_PROBE_TIMEOUT_MS : Int64 = 100L
 pub let SPOTLIGHT_TIMEOUT_MS : Int64 = 80L
 pub let SPOTLIGHT_MAX_RESULTS : Int = 4
 pub let THUMBNAIL_TIMEOUT_MS : Int64 = 200L
-pub let THUMBNAIL_SIZE : Int = 144
 pub let THUMBNAIL_MAX_CONCURRENT : Int = 2
 pub let THUMBNAIL_MAX_SOURCE_BYTES : Int64 = 20971520L // 20 MiB
-
-pub let PREWARM_DEADLINE_MS : Int64 = 2000L
-pub let PREWARM_MAX_FILES : Int = 500
 
 pub let COMPANION_MAX_ENTRIES : Int = 8
 pub let COMPANION_WINDOW_MS : Int64 = 600000L // 10 minutes
@@ -376,7 +372,7 @@ pub fn ScreenshotIntentWatch::stop(self : ScreenshotIntentWatch) -> Unit {
 }
 
 // ============================================================================
-// 2. File Probes & Spotlight Prewarm (1:1 with file-probes.ts + spotlight-prewarm.ts)
+// 2. File Probes & the Spotlight name probe (1:1 with file-probes.ts)
 // ============================================================================
 
 ///|
@@ -435,77 +431,6 @@ pub fn ThumbnailGate::active(self : ThumbnailGate) -> Int {
   self.running
 }
 
-#derive(Eq)
-pub struct PrewarmedFile {
-  pub path : String
-  pub opened_at_ms : Option[Int64]
-  pub modified_at_ms : Option[Int64]
-}
-
-fn parse_uint_slice(b : Bytes, start : Int, len : Int) -> Option[Int64] {
-  if start < 0 || start + len > b.length() || len <= 0 {
-    return None
-  }
-  let mut acc = 0L
-  for i in 0..<len {
-    let c = b[start + i].to_int() & 0xFF
-    if c < 48 || c > 57 {
-      return None
-    }
-    acc = acc * 10L + (c - 48).to_int64()
-  }
-  Some(acc)
-}
-
-fn days_from_civil(year : Int64, month : Int64, day : Int64) -> Int64 {
-  let y = if month <= 2L { year - 1L } else { year }
-  let era = (if y >= 0L { y } else { y - 399L }) / 400L
-  let yoe = y - era * 400L
-  let mp = month + (if month > 2L { -3L } else { 9L })
-  let doy = (153L * mp + 2L) / 5L + day - 1L
-  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
-  era * 146097L + doe - 719468L
-}
-
-/// Parses Spotlight `mdfind` timestamp: `YYYY-MM-DD HH:MM:SS +HHMM` (or `-HHMM`) into Unix epoch ms.
-pub fn parse_mdfind_timestamp_ms(raw : String) -> Option[Int64] {
-  let s = raw.trim().to_string()
-  let b = s.to_bytes()
-  if b.length() != 25 {
-    return None
-  }
-  if (b[4].to_int() & 0xFF) != 45 ||
-    (b[7].to_int() & 0xFF) != 45 ||
-    (b[10].to_int() & 0xFF) != 32 ||
-    (b[13].to_int() & 0xFF) != 58 ||
-    (b[16].to_int() & 0xFF) != 58 ||
-    (b[19].to_int() & 0xFF) != 32 {
-    return None
-  }
-  let sign_c = b[20].to_int() & 0xFF
-  let tz_sign = if sign_c == 43 {
-    1L
-  } else if sign_c == 45 {
-    -1L
-  } else {
-    return None
-  }
-  let year = match parse_uint_slice(b, 0, 4) { Some(v) => v; None => return None }
-  let month = match parse_uint_slice(b, 5, 2) { Some(v) => v; None => return None }
-  let day = match parse_uint_slice(b, 8, 2) { Some(v) => v; None => return None }
-  let hour = match parse_uint_slice(b, 11, 2) { Some(v) => v; None => return None }
-  let min = match parse_uint_slice(b, 14, 2) { Some(v) => v; None => return None }
-  let sec = match parse_uint_slice(b, 17, 2) { Some(v) => v; None => return None }
-  let tz_h = match parse_uint_slice(b, 21, 2) { Some(v) => v; None => return None }
-  let tz_m = match parse_uint_slice(b, 23, 2) { Some(v) => v; None => return None }
-  if month < 1L || month > 12L || day < 1L || day > 31L || hour > 23L || min > 59L || sec > 59L {
-    return None
-  }
-  let days = days_from_civil(year, month, day)
-  let utc_sec = days * 86400L + hour * 3600L + min * 60L + sec - tz_sign * (tz_h * 3600L + tz_m * 60L)
-  Some(utc_sec * 1000L)
-}
-
 fn last_index_of_str(haystack : String, needle : String) -> Int {
   let hb = haystack.to_bytes()
   let nb = needle.to_bytes()
@@ -529,116 +454,6 @@ fn last_index_of_str(haystack : String, needle : String) -> Int {
     i = i - 1
   }
   -1
-}
-
-/// Parses one line of `mdfind -attr kMDItemLastUsedDate -attr kMDItemFSContentChangeDate ...`.
-pub fn parse_mdfind_line(line : String, attributes : Array[String]) -> Option[PrewarmedFile] {
-  let markers : Array[(String, Int)] = []
-  for attr in attributes {
-    let marker = "   " + attr + " = "
-    let at = last_index_of_str(line, marker)
-    if at >= 0 {
-      markers.push((attr, at))
-    }
-  }
-  // Insertion sort markers ascending by byte offset
-  for i in 1..<markers.length() {
-    let key = markers[i]
-    let mut j = i - 1
-    while j >= 0 && key.1 < markers[j].1 {
-      markers[j + 1] = markers[j]
-      j = j - 1
-    }
-    markers[j + 1] = key
-  }
-  let b = line.to_bytes()
-  let path_end = if markers.length() == 0 { b.length() } else { markers[0].1 }
-  let path_bytes = Bytes::new(path_end)
-  for i in 0..<path_end {
-    path_bytes[i] = b[i]
-  }
-  let path = path_bytes.to_string().trim().to_string()
-  if !path.starts_with("/") {
-    return None
-  }
-  let mut opened_at_ms : Option[Int64] = None
-  let mut modified_at_ms : Option[Int64] = None
-  for idx in 0..<markers.length() {
-    let (attr, at) = markers[idx]
-    let prefix_len = ("   " + attr + " = ").to_bytes().length()
-    let val_start = at + prefix_len
-    let val_end = if idx + 1 < markers.length() { markers[idx + 1].1 } else { b.length() }
-    if val_end > val_start {
-      let vb = Bytes::new(val_end - val_start)
-      for k in 0..<(val_end - val_start) {
-        vb[k] = b[val_start + k]
-      }
-      match parse_mdfind_timestamp_ms(vb.to_string()) {
-        Some(ms) =>
-          if attr == "kMDItemLastUsedDate" {
-            opened_at_ms = Some(ms)
-          } else if attr == "kMDItemFSContentChangeDate" {
-            modified_at_ms = Some(ms)
-          }
-        None => ()
-      }
-    }
-  }
-  Some(PrewarmedFile::{ path, opened_at_ms, modified_at_ms })
-}
-
-fn prewarm_recorded_at(f : PrewarmedFile) -> Int64 {
-  match f.opened_at_ms {
-    Some(ms) => ms
-    None => f.modified_at_ms.unwrap_or(0L)
-  }
-}
-
-/// Filters, deduplicates, caps at `PREWARM_MAX_FILES` (500), and sorts oldest-first
-/// so the most recent files end up as the hot pool's most recent entries.
-pub fn prewarm_collect_lines(
-  home_directory : String,
-  tmp_directories : Array[String],
-  channel_outputs : Array[(Array[String], Array[String])], // (attributes, lines)
-) -> Array[PrewarmedFile] {
-  let seen : Map[String, Bool] = Map::new()
-  let found : Array[PrewarmedFile] = []
-  for ch in channel_outputs {
-    let (attrs, lines) = ch
-    for line in lines {
-      if found.length() >= PREWARM_MAX_FILES {
-        break
-      }
-      match parse_mdfind_line(line, attrs) {
-        Some(file) => {
-          if seen.get(file.path) is Some(_) {
-            continue
-          }
-          if hot_file_rejection(file.path, home_directory, tmp_directories) is Some(_) {
-            continue
-          }
-          seen.set(file.path, true)
-          found.push(file)
-        }
-        None => ()
-      }
-    }
-    if found.length() >= PREWARM_MAX_FILES {
-      break
-    }
-  }
-  // Sort oldest-first
-  for i in 1..<found.length() {
-    let key = found[i]
-    let key_ts = prewarm_recorded_at(key)
-    let mut j = i - 1
-    while j >= 0 && key_ts < prewarm_recorded_at(found[j]) {
-      found[j + 1] = found[j]
-      j = j - 1
-    }
-    found[j + 1] = key
-  }
-  found
 }
 
 /// Concatenates raw byte chunks into a single `Bytes` buffer before UTF-8 decoding
@@ -1002,23 +817,6 @@ pub struct LocalDocFsPort {
   pub read_utf8_no_follow : (String, Int64) -> Option[(LocalDocStat, String)]
 }
 
-pub fn authorized_doc_folder(path : Option[String], home : String, fs : LocalDocFsPort) -> Option[String] {
-  let p = match path {
-    Some(s) => s
-    None => return None
-  }
-  if !allowed_doc_root(p, home) {
-    return None
-  }
-  if (fs.realpath)(p) != Some(p) {
-    return None
-  }
-  match (fs.lstat)(p) {
-    Some(st) => if st.is_dir { Some(p) } else { None }
-    None => None
-  }
-}
-
 fn is_sensitive_doc_name(name : String) -> Bool {
   let lower = proactivity_ascii_lower(name)
   contains_any(lower, [".env", "secret", "token", "key", "credential", "password", ".pem", ".p12"])
@@ -1325,10 +1123,10 @@ pub fn is_excluded_writing_bundle(bundle_id : String) -> Bool {
   if bundle_id == "" || bundle_id.starts_with("com.jetbrains.") {
     return true
   }
-  list_has(lane_f_chat_apps(), bundle_id) ||
-    list_has(lane_f_mail_apps(), bundle_id) ||
-    list_has(lane_f_browser_apps(), bundle_id) ||
-    list_has(excluded_writing_extra_apps(), bundle_id)
+  chat_bundle_ids().contains(bundle_id) ||
+    mail_bundle_ids().contains(bundle_id) ||
+    browser_bundle_ids().contains(bundle_id) ||
+    excluded_writing_extra_apps().contains(bundle_id)
 }
 
 /// Replaces `\r\n\t` with spaces, strips control characters, clips to `max_bytes` UTF-8 safely, and trims.
@@ -1766,7 +1564,7 @@ pub fn screenshot_blocked(
     Some(b) => if b == "" { return true } else { b }
     None => return true
   }
-  if is_built_in_blocked_bundle_id(bid) || list_has(blocked_app_bundle_ids, bid) {
+  if is_built_in_blocked_bundle_id(bid) || blocked_app_bundle_ids.contains(bid) {
     return true
   }
   let title = window_title.unwrap_or("")

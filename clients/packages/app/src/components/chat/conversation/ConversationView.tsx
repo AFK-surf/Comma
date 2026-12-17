@@ -67,6 +67,7 @@ import { OverlayBoundaryProvider } from "@comma/ui/components/portal";
 import { uiClock } from "@comma/ui/clock";
 import { cx, isImeKeyEvent } from "@comma/ui/components/utils";
 import { ContentHeader } from "@comma/ui/components/content-header";
+import { LoadingCircleIcon } from "@comma/ui/components/icons";
 import { useFileDrop } from "@comma/ui/components/ai-input/files/useFileDrop";
 import { TitleSwap } from "@comma/ui/components/title-swap";
 import { CommaLogoAnimation } from "@comma/ui/components/comma-mascot";
@@ -866,37 +867,47 @@ export const ConversationView = memo(function ConversationView({
   const unboundSubmitDisabled =
     isArchived ||
     (!hasCanonicalConversation && composerPresentation?.submitDisabled === true);
-  // Sync degradation is transient channel state, not conversation content, so
-  // it surfaces as a persistent toast that dismisses itself once sync recovers.
+  // Content the server may have lost is worth interrupting for: a persistent
+  // toast that dismisses itself once sync recovers. A dropped connection
+  // retries by itself, so it is only a quiet status beside the title.
   const syncWarning = surfaceActive ? state.syncWarning : undefined;
-  const syncWarningShown = Boolean(syncWarning);
+  const syncWarningShown = syncWarning === "suspect-empty";
   const refresh = actions.refresh;
   // Raising the same id again updates the toast in place, so a change of
-  // wording or retry callback must not dismiss it first: that dismissal lands
-  // a couple of frames later and would take the re-raised toast with it.
+  // retry callback must not dismiss it first: that dismissal lands a couple
+  // of frames later and would take the re-raised toast with it.
   useEffect(() => {
-    if (!syncWarning) return undefined;
+    if (!syncWarningShown) return undefined;
     const retrySync = createSyncWarningRetry(refresh, syncWarningToastId);
-    toast.warning(
-      syncWarning === "suspect-empty"
-        ? messages.chat_suspect_empty()
-        : messages.chat_stale(),
-      {
-        actions: [{ label: messages.chat_retry_sync(), onPress: retrySync.onPress }],
-        id: syncWarningToastId,
-        testId: "chat-sync-warning",
-      }
-    );
+    toast.warning(messages.chat_suspect_empty(), {
+      actions: [{ label: messages.chat_retry_sync(), onPress: retrySync.onPress }],
+      id: syncWarningToastId,
+      testId: "chat-sync-warning",
+    });
     return () => {
       retrySync.deactivate();
     };
-  }, [messages, refresh, syncWarning, syncWarningToastId]);
+  }, [messages, refresh, syncWarningShown, syncWarningToastId]);
   useEffect(() => {
     if (!syncWarningShown) return undefined;
     return () => {
       toast.dismiss(syncWarningToastId);
     };
   }, [syncWarningShown, syncWarningToastId]);
+  const syncPausedStatus =
+    syncWarning === "stale" ? (
+      <output
+        aria-label={messages.chat_stale()}
+        className="flex shrink-0 items-center gap-xs whitespace-nowrap text-sm text-secondary"
+        data-testid="chat-sync-paused"
+      >
+        <LoadingCircleIcon
+          aria-hidden="true"
+          className="size-4 motion-safe:animate-spin"
+        />
+        {variant === "rail" ? null : <span>{messages.chat_stale()}</span>}
+      </output>
+    ) : null;
   // A browser cannot decode HEIC/HEIF and the runtime cannot read it either,
   // so without a host transcoder the file is turned away with guidance
   // instead of parked in the draft as a failed row.
@@ -3317,6 +3328,7 @@ export const ConversationView = memo(function ConversationView({
                     />
                   </h1>
                 )}
+                {syncPausedStatus}
                 {isTask &&
                 !connecting &&
                 variant === "route" &&
@@ -3380,11 +3392,12 @@ export const ConversationView = memo(function ConversationView({
             <HomeLayout>
               {leadingPanel}
               <div className="comma-home-chat">
-                {browserTrigger ? (
+                {browserTrigger || syncPausedStatus ? (
                   <div
                     data-agent-browser-header=""
                     className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl"
                   >
+                    {syncPausedStatus}
                     {browserTrigger}
                   </div>
                 ) : null}

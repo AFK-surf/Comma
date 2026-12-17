@@ -773,7 +773,13 @@ export class ConversationChannel {
       workerSessions: undefined,
       boundWorker: undefined,
       taskRun: undefined,
+      syncWarning: this.syncWarningUnlessStale(),
     });
+  }
+
+  /** What sync says once its read stops trying: never still reconnecting; content in doubt stays in doubt. */
+  private syncWarningUnlessStale(): ChatSyncWarning | undefined {
+    return this.state.syncWarning === "stale" ? undefined : this.state.syncWarning;
   }
 
   acceptTaskReview(reviewVersion: number): Effect.Effect<void, Error> {
@@ -2131,8 +2137,6 @@ export class ConversationChannel {
               ? "live"
               : "connecting",
         status: this.state.conversation ? "ready" : "loading",
-        syncWarning:
-          this.state.syncWarning === "suspect-empty" ? "suspect-empty" : undefined,
       });
 
       return Effect.gen({ self: this }, function* () {
@@ -3329,6 +3333,7 @@ export class ConversationChannel {
         boundWorker: undefined,
         taskRun: undefined,
         status: "error",
+        syncWarning: this.syncWarningUnlessStale(),
       });
       return "fatal";
     }
@@ -3342,12 +3347,11 @@ export class ConversationChannel {
       errorKind,
       lastBackoffMs: nextBackoffMs,
       status: this.state.conversation ? "ready" : "error",
+      // (once out of date it stays so until a read goes live or the loop stops, whatever wait a refusal reset)
       syncWarning:
         this.state.conversation && nextBackoffMs >= STALE_WARNING_BACKOFF_MS
           ? "stale"
-          : this.state.syncWarning === "suspect-empty"
-            ? "suspect-empty"
-            : undefined,
+          : this.state.syncWarning,
     });
     return nextBackoffMs + this.env.jitterMs(nextBackoffMs);
   }
@@ -3485,6 +3489,12 @@ export class ConversationChannel {
 
   private setState(patch: Partial<ConversationChannelState>) {
     this.state = { ...this.state, ...patch };
+    // Out of date lasts through the retries themselves, so its quiet status
+    // never blinks off for a try: a read gone live again ends it (as does the
+    // loop stopping: `syncWarningUnlessStale`).
+    if (patch.lastBackoffMs === 0 && this.state.syncWarning === "stale") {
+      this.state = { ...this.state, syncWarning: undefined };
+    }
     this.rebuildState({ emit: false });
     this.emit();
   }

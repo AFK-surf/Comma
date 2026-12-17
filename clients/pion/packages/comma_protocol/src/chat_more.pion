@@ -754,83 +754,13 @@ pub fn decode_skill_file(v : json::Json, path : String) -> Result[String, Decode
   req_str(v, "content", path)
 }
 
-// The `/` typed before the caret, and what follows it (`detectMentionTrigger`: `(^|\s)\/([^\s/]*)$`).
-#derive(Eq)
-pub struct MentionTrigger {
-  pub query : String
-  pub start : Int
-}
-
 fn is_space(c : Int) -> Bool {
   c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C || c == 0xA0 || c == 0x3000 ||
   c == 0x2028 || c == 0x2029 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F
 }
 
-pub fn detect_mention_trigger(text : String, caret : Int) -> Option[MentionTrigger] {
-  let end = if caret < 0 { 0 } else if caret > text.length() { text.length() } else { caret }
-  let mut i = end - 1
-  while i >= 0 {
-    let c = text.code_unit_at(i)
-    if c == 0x2F {
-      if i == 0 || is_space(text.code_unit_at(i - 1)) {
-        return Some(MentionTrigger::{ query: text.slice(i + 1, end), start: i })
-      }
-      return None
-    }
-    if is_space(c) {
-      return None
-    }
-    i = i - 1
-  }
-  None
-}
-
-// `maxMenuItems`, `maxMentions` (mentions.ts).
-pub let MENTION_MENU_MAX : Int = 8
+// `maxMentions` (mentions.ts).
 pub let MENTIONS_MAX : Int = 10
-
-fn skill_rank(s : Skill, q : String) -> Int {
-  if q == "" {
-    return 0
-  }
-  let id = ascii_lower(s.skill_id)
-  let name = ascii_lower(s.name)
-  let d = ascii_lower(s.description.unwrap_or(""))
-  if id.starts_with(q) || name.starts_with(q) {
-    0
-  } else if id.contains(q) || name.contains(q) {
-    1
-  } else if d.contains(q) {
-    2
-  } else {
-    -1
-  }
-}
-
-// `filterSkills`: the skills matching `query` (prefix, then contained, then in the description), in catalog order
-// within a rank, at most 8, none already mentioned (`excluded` locations).
-pub fn filter_skills(query : String, skills : Array[Skill], excluded : Array[String]) -> Array[Skill] {
-  let q = ascii_lower(query.trim())
-  let out : Array[Skill] = []
-  for rank in 0..<3 {
-    for s in skills {
-      if out.length() >= MENTION_MENU_MAX {
-        return out
-      }
-      if skill_rank(s, q) == rank && !excluded.contains(s.location) {
-        out.push(s)
-      }
-    }
-  }
-  out
-}
-
-// `insertMention`: the text with `/<skill_id> ` in place of the trigger, and the caret after it.
-pub fn insert_mention(text : String, trigger : MentionTrigger, caret : Int, skill : Skill) -> (String, Int) {
-  let inserted = "/" + skill.skill_id + " "
-  let end = if caret > text.length() { text.length() } else { caret }
-  (text.slice(0, trigger.start) + inserted + text.slice(end, text.length()), trigger.start + inserted.length())
-}
 
 fn skill_id_unit(c : Int, first : Bool) -> Bool {
   let lower = c | 0x20

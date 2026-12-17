@@ -1,0 +1,601 @@
+// The client control's in-app browser actions and the agent's presence (browser_agent_actions.pion) over Invar's
+// scripted host, held to the Electron app's agent/index.ts: targets and chords read as it reads them, every action's
+// input checked strictly, a target still coming looked for again and a settled one failed at once, a batch stopped at
+// its first local failure, a wait polled, a dialog a change handler opened taken as the choice, the receipt with or
+// without its snapshot; the tab shown as the agent's while it works and 30 s after, and taken by the person from the
+// strip or by their own input in the page: every command failing then, its refs stale once handed back.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+fn baa_enc(v : json::Json) -> String { comma_protocol::encode(v) }
+
+fn baa_target(s : String) -> String {
+  match ba_parse_target(s) {
+    Ok(v) => baa_enc(v)
+    Err(e) => "!" + e
+  }
+}
+
+fn baa_chord(s : String, mac : Bool) -> String {
+  match ba_parse_chord(s, mac) {
+    Ok(v) => v.get_str("key").unwrap_or("") + "|" + v.get_str("code").unwrap_or("") + "|" + v.get_i64("keyCode").unwrap_or(-1L).to_string() + "|" + (if v.get_bool("alt") == Some(true) { "A" } else { "" }) + (if v.get_bool("ctrl") == Some(true) { "C" } else { "" }) + (if v.get_bool("meta") == Some(true) { "M" } else { "" }) + (if v.get_bool("shift") == Some(true) { "S" } else { "" })
+    Err(e) => "!" + e
+  }
+}
+
+// (what the page answers to the request under way, heard: two frames, the step after the hearing)
+fn BaRig::says(self : BaRig, tab : Int, vid : Int, result : String) -> Unit {
+  let (nonce, req) = ba_req(tab)
+  self.t.browser_page_says(vid, ba_word(nonce, req, result))
+  self.t.frame()
+  self.t.frame()
+}
+
+fn baa_control(r : BaRig, tab : Int) -> Option[comma_app_state::BrowserControl] {
+  signals::untracked(fn() { r.b.model.browser_control(tab) })
+}
+
+// (the presence scripts run in view `vid`'s page)
+fn baa_presence(r : BaRig, vid : Int) -> Array[String] {
+  let out : Array[String] = []
+  for s in r.t.view_scripts(vid) {
+    if s.contains(",0,\"presence\",") { out.push(s) }
+  }
+  out
+}
+
+// (a tab opened and snapshot once: its refs of document d1, the next 2)
+fn BaRig::opened(self : BaRig) -> (Int, Int, String) {
+  let (tab, vid) = self.open("https://shop.example/a")
+  let ts = tab.to_string()
+  let id = self.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  self.says(tab, vid, ba_shot_result)
+  let _ = self.ok(id, "snapshot")
+  (tab, vid, ts)
+}
+
+test "browser agent actions: targets and chords read as the Electron app reads them" {
+  for c in [
+    ("@12", "{\"ref\":\"e12\"}"), ("@e12", "{\"ref\":\"e12\"}"), ("[e12]", "{\"ref\":\"e12\"}"), (" e7 ", "{\"ref\":\"e7\"}"), ("@[e3]", "{\"ref\":\"e3\"}"),
+    ("12", "{\"selector\":\"12\"}"), ("e1234567890", "{\"selector\":\"e1234567890\"}"), ("#buy .now", "{\"selector\":\"#buy .now\"}"),
+    ("css=.item", "{\"selector\":\".item\"}"), ("loc=css: #id", "{\"selector\":\" #id\"}"), ("loc=href: /cart ", "{\"href\":\"/cart\"}"),
+    ("text=Save", "{\"exact\":false,\"text\":\"Save\"}"), ("text=\"Save changes\"", "{\"exact\":true,\"text\":\"Save changes\"}"), ("loc=text:'Hi'", "{\"exact\":true,\"text\":\"Hi\"}"),
+    ("role=button", "{\"role\":\"button\"}"), ("role=button[name=\"Sign in\"]", "{\"name\":\"Sign in\",\"role\":\"button\"}"), ("role=button[name='Go']", "{\"name\":\"Go\",\"role\":\"button\"}"),
+    ("role=text-box[name= Email ]", "{\"name\":\"Email\",\"role\":\"text-box\"}"), ("role=link:Home", "{\"role\":\"link\",\"name\":\"Home\"}"), ("role=link: \"Home page\" ", "{\"role\":\"link\",\"name\":\"Home page\"}"),
+    ("loc=role:button:Save", "{\"role\":\"button\",\"name\":\"Save\"}"), ("role=button[name=a]b]", "!invalid_input"), ("role= button", "!invalid_input"), ("loc=xpath://a", "!invalid_input"), ("   ", "!invalid_input"),
+  ] {
+    debug_assert(baa_target(c.0) == c.1, c.0 + " read as " + baa_target(c.0))
+  }
+  for c in [
+    ("Enter", false, "Enter|Enter|13|"), ("a", false, "a|KeyA|65|"), ("Shift+a", false, "A|KeyA|65|S"), ("KeyQ", false, "q|KeyQ|81|"), ("7", false, "7|Digit7|55|"),
+    ("F12", false, "F12|F12|123|"), ("Space", false, " |Space|32|"), ("ControlOrMeta+a", true, "a|KeyA|65|M"), ("ControlOrMeta+a", false, "a|KeyA|65|C"),
+    ("Alt+Shift+Tab", false, "Tab|Tab|9|AS"), ("+", false, "+||0|"), ("é", false, "é||0|"), ("F13", false, "!invalid_input"), ("Hyper+a", false, "!invalid_input"), ("Shift+", false, "!invalid_input"),
+  ] {
+    debug_assert(baa_chord(c.0, c.1) == c.2, c.0 + " read as " + baa_chord(c.0, c.1))
+  }
+}
+
+test "browser agent actions: every action's input checked strictly, its schema listed, a failure said as a result" {
+  let r = ba_rig()
+  let bad = fn(api : String, input : String) -> json::Json {
+    let v = r.ok(r.call(api, input), api)
+    debug_assert(v.get_str("error") == Some("invalid_input"), api + " " + input + ": " + baa_enc(v))
+    v
+  }
+  let _ = bad("click", "{\"tabId\":\"1\",\"x\":10001,\"y\":1}")
+  let _ = bad("click", "{\"tabId\":\"1\",\"ref\":\"   \"}")
+  let _ = bad("fill", "{\"tabId\":\"1\",\"ref\":\"e1\"}")
+  let _ = bad("press", "{\"tabId\":\"1\",\"key\":\"" + ba_rep("k", 129) + "\"}")
+  let _ = bad("scroll", "{\"tabId\":\"1\",\"y\":-4001}")
+  let _ = bad("scroll", "{\"tabId\":\"1\",\"y\":true}")
+  let _ = bad("select", "{\"tabId\":\"1\",\"value\":\"x\",\"extra\":1}")
+  let _ = bad("wait", "{\"tabId\":\"1\",\"timeoutMs\":10001}")
+  let _ = bad("wait", "{\"tabId\":\"1\",\"timeoutMs\":1.5}")
+  let _ = bad("actions", "{\"tabId\":\"1\",\"steps\":[]}")
+  let eleven = bad("actions", "{\"tabId\":\"1\",\"steps\":[" + ba_rep("{\"op\":\"wait\",\"text\":\"a\"},", 10) + "{\"op\":\"wait\",\"text\":\"a\"}]}")
+  debug_assert(eleven.get_array("issues").unwrap_or([]).length() == 1, "too many steps: one issue")
+  let steps = bad("actions", "{\"tabId\":\"1\",\"steps\":[{\"op\":\"click\",\"ref\":\"e1\",\"text\":\"x\"},{\"op\":\"hover\"},{\"op\":\"navigate\"},7]}")
+  let paths : Array[String] = []
+  for i in steps.get_array("issues").unwrap_or([]) { paths.push(i.get_str("path").unwrap_or("")) }
+  debug_assert(paths == ["steps.0.text", "steps.1.op", "steps.2.url", "steps.3.op"], "each step by its own op, strictly: " + paths.join(","))
+  // (the module lists each action's schema, made from the same fields)
+  let actions = browser_agent_schema("actions")
+  let items = actions.get("properties").unwrap_or(json::Json::null()).get("steps").unwrap_or(json::Json::null())
+  debug_assert(items.get_i64("maxItems") == Some(10L) && items.get("items").unwrap_or(json::Json::null()).get_array("oneOf").unwrap_or([]).length() == 7 && actions.get_bool("additionalProperties") == Some(false), "actions' schema: " + baa_enc(actions))
+  let click = baa_enc(browser_agent_schema("click"))
+  debug_assert(click.contains("\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":10000}") && click.contains("\"required\":[\"tabId\"]"), "click's schema: " + click)
+  // (well-formed, on no tab: a result, never a 400)
+  debug_assert(r.ok(r.call("press", "{\"tabId\":\"9\",\"key\":\"Enter\"}"), "no tab").get_str("error") == Some("browser_operation_failed"), "no tab")
+  r.t.dispose()
+}
+
+test "browser agent actions: a click by ref, the agent's presence on the tab, the receipt with its snapshot or without" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let c = r.call("click", "{\"tabId\":\"" + ts + "\",\"ref\":\"@e1\"}")
+  debug_assert(r.last_script(vid).contains(",\"click\",") && r.last_script(vid).contains("\"target\":{\"ref\":\"e1\"}") && r.last_script(vid).contains("\"refs\":{\"next\":2,\"reset\":false}"), "the page asked: " + r.last_script(vid))
+  // (the agent's since it opened the tab: its edge came in once, then held steady)
+  let shown = baa_presence(r, vid)
+  debug_assert(shown[0].contains("\"on\":true") && shown[0].contains("\"mode\":\"enter\"") && shown[0].contains("\"holdMs\":30000") && !shown[shown.length() - 1].contains("\"enter\"") && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "the agent's: " + shown.join(" "))
+  r.says(tab, vid, "{\"ref\":\"e1\",\"next\":2,\"x\":10,\"y\":20}")
+  debug_assert(r.last_script(vid).contains(",\"snapshot\",") && r.last_script(vid).contains("\"scope\":\"viewport\""), "its receipt asked")
+  r.says(tab, vid, ba_shot_result)
+  let v = r.ok(c, "click")
+  debug_assert(v.get_str("snapshot") == Some("- link \"Buy\" [e1]") && v.get_str("tabId") == Some(ts) && v.get_str("error") is None, "the receipt: " + baa_enc(v))
+  // (its cursor kept where the click was; the presence renewed steady as the command ends)
+  r.t.frame()
+  let again = baa_presence(r, vid)
+  debug_assert(again.length() == shown.length() + 1 && again[again.length() - 1].contains("\"mode\":\"steady\"") && again[again.length() - 1].contains("\"at\":{\"x\":10"), "renewed: " + again.join(" "))
+  let quiet = r.call("click", "{\"tabId\":\"" + ts + "\",\"x\":5,\"y\":6,\"observe\":false}")
+  debug_assert(r.last_script(vid).contains("\"x\":5") && !r.last_script(vid).contains("\"target\""), "a click at a point")
+  let before = r.asked(vid)
+  r.says(tab, vid, "{\"x\":5,\"y\":6}")
+  let q = r.ok(quiet, "observe false")
+  debug_assert(q.get_str("snapshot") is None && q.get_str("url") == Some("https://shop.example/a") && q.get_str("tabId") == Some(ts) && r.asked(vid) == before, "no snapshot taken: " + baa_enc(q))
+  // (30 s after its last command the tab is no one's, its edge gone)
+  r.t.advance(29000.0)
+  r.t.frame()
+  debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "still the agent's")
+  r.t.advance(1500.0)
+  r.t.frame()
+  let off = baa_presence(r, vid)
+  debug_assert(baa_control(r, tab) is None && off[off.length() - 1].contains("\"on\":false"), "let go of at 30 s")
+  r.t.dispose()
+}
+
+test "browser agent actions: a target still coming looked for again; one settled fails at once; a stale ref never asked" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let f = r.call("fill", "{\"tabId\":\"" + ts + "\",\"target\":\"role=textbox[name=Email]\",\"text\":\"lin@example.com\"}")
+  debug_assert(r.last_script(vid).contains(",\"fill\",") && r.last_script(vid).contains("\"target\":{\"name\":\"Email\",\"role\":\"textbox\"}") && r.last_script(vid).contains("\"text\":\"lin@example.com\""), "fill asked")
+  let n = r.asked(vid)
+  r.says(tab, vid, "{\"error\":\"target_not_found\",\"next\":2,\"idleMs\":120,\"readyState\":\"complete\"}")
+  debug_assert(r.reply(f) is None && r.asked(vid) == n, "still changing: waited on")
+  r.t.advance(60.0)
+  r.t.frame()
+  debug_assert(r.asked(vid) == n + 1, "asked again after 50 ms")
+  r.says(tab, vid, "{\"error\":\"target_not_found\",\"next\":2,\"idleMs\":30,\"readyState\":\"loading\"}")
+  r.t.advance(60.0)
+  r.t.frame()
+  r.says(tab, vid, "{\"error\":\"target_not_found\",\"next\":2,\"idleMs\":900,\"readyState\":\"complete\"}")
+  let v = r.ok(f, "settled")
+  debug_assert(v.get_str("error") == Some("target_not_found") && v.get_str("tabId") == Some(ts) && r.asked(vid) == n + 2, "quiet for 500 ms: failed at once: " + baa_enc(v))
+  // (one always changing: failed after 3 s)
+  let g = r.call("select", "{\"tabId\":\"" + ts + "\",\"target\":\"#size\",\"value\":\"L\"}")
+  let mut tries = 0
+  let from = ui::clock_now()
+  while r.reply(g) is None {
+    r.says(tab, vid, "{\"error\":\"target_not_found\",\"next\":2,\"idleMs\":10,\"readyState\":\"interactive\"}")
+    r.t.advance(51.0)
+    r.t.frame()
+    tries = tries + 1
+    if tries > 70 { abort("never given up") }
+  }
+  debug_assert(ui::clock_now() - from >= 3000.0 && ui::clock_now() - from < 3300.0, "looked for 3 s: " + (ui::clock_now() - from).to_string())
+  // (an ambiguous target says its candidates)
+  let a = r.call("click", "{\"tabId\":\"" + ts + "\",\"target\":\"text=Buy\"}")
+  r.says(tab, vid, "{\"error\":\"ambiguous_target\",\"count\":2,\"candidates\":[{\"ref\":\"e4\"},{\"ref\":\"e5\"}],\"next\":6}")
+  let amb = r.ok(a, "ambiguous")
+  debug_assert(amb.get_i64("count") == Some(2L) && amb.get_array("candidates").unwrap_or([]).length() == 2, "candidates: " + baa_enc(amb))
+  // (a new document: the refs before it are stale, never asked of the page)
+  r.doc(tab, vid, "d2", "ready")
+  let m = r.asked(vid)
+  let s = r.ok(r.call("press", "{\"tabId\":\"" + ts + "\",\"ref\":\"e1\",\"key\":\"Enter\"}"), "stale")
+  debug_assert(s.get_str("error") == Some("stale_element") && r.asked(vid) == m, "stale: " + baa_enc(s))
+  debug_assert(r.ok(r.call("press", "{\"tabId\":\"" + ts + "\",\"key\":\"Hyper+x\"}"), "bad chord").get_str("error") == Some("invalid_input"), "a chord unread")
+  debug_assert(r.ok(r.call("scroll", "{\"tabId\":\"" + ts + "\",\"x\":5}"), "no y").get_str("error") == Some("invalid_input"), "a scroll without y nor target")
+  r.t.dispose()
+}
+
+test "browser agent actions: a batch stopped at its first local failure; another fails the call; a dialog a change opened is the choice" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let b = r.call("actions", "{\"tabId\":\"" + ts + "\",\"steps\":[{\"op\":\"fill\",\"ref\":\"e1\",\"text\":\"milk\"},{\"op\":\"press\",\"key\":\"ControlOrMeta+a\"},{\"op\":\"click\",\"target\":\"text=Go\"},{\"op\":\"wait\",\"text\":\"Done\"}]}")
+  r.says(tab, vid, "{\"ref\":\"e1\",\"next\":2,\"point\":{\"x\":3,\"y\":4}}")
+  debug_assert(r.last_script(vid).contains(",\"press\",") && r.last_script(vid).contains("\"key\":{\"key\":\"a\",\"code\":\"KeyA\",\"keyCode\":65"), "the next step asked: " + r.last_script(vid))
+  r.says(tab, vid, "{\"next\":0}")
+  r.says(tab, vid, "{\"error\":\"target_not_found\",\"next\":2,\"idleMs\":2000,\"readyState\":\"complete\"}")
+  r.says(tab, vid, ba_shot_result)
+  let v = r.ok(b, "batch")
+  let failed = v.get("failedStep").unwrap_or(json::Json::null())
+  debug_assert(v.get_i64("stepsCompleted") == Some(2L) && failed.get_i64("index") == Some(2L) && failed.get_str("op") == Some("click") && failed.get_str("error") == Some("target_not_found") && v.get_str("snapshot") is Some(_), "its failed step and receipt: " + baa_enc(v))
+  // (a failure after input may have reached the page fails the whole call)
+  let c = r.call("actions", "{\"tabId\":\"" + ts + "\",\"steps\":[{\"op\":\"scroll\",\"y\":300},{\"op\":\"fill\",\"target\":\"#q\",\"text\":\"x\"}]}")
+  r.says(tab, vid, "{\"scrollX\":0,\"scrollY\":300}")
+  r.says(tab, vid, "{\"error\":\"browser_operation_failed\",\"ref\":\"e9\",\"next\":10}")
+  let w = r.ok(c, "not local")
+  debug_assert(w.get_str("error") == Some("browser_operation_failed") && w.get("stepsCompleted") is None, "the call failed: " + baa_enc(w))
+  // (select: its change handler's dialog holds the page; the option counts as chosen, the receipt says the dialog)
+  let s = r.call("select", "{\"tabId\":\"" + ts + "\",\"ref\":\"e1\",\"value\":\"Large\"}")
+  let _ = r.t.browser_asks_dialog(vid, "alert", "https://shop.example/a", "Size changed")
+  r.t.frame()
+  r.t.frame()
+  let sv = r.ok(s, "select with a dialog")
+  debug_assert(sv.get_str("error") is None && sv.get("dialog").unwrap_or(json::Json::null()).get_str("message") == Some("Size changed"), "chosen, the dialog said: " + baa_enc(sv))
+  // (with the dialog open, a step fails dialog_open as its batch's failed step)
+  let d = r.ok(r.call("actions", "{\"tabId\":\"" + ts + "\",\"steps\":[{\"op\":\"scroll\",\"y\":1}]}"), "dialog open")
+  debug_assert(d.get("failedStep").unwrap_or(json::Json::null()).get_str("error") == Some("dialog_open") && d.get_i64("stepsCompleted") == Some(0L), "dialog_open: " + baa_enc(d))
+  r.t.dispose()
+}
+
+test "browser agent actions: wait polls its condition and times out; a batch's steps start within its 20 s" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let w = r.call("wait", "{\"tabId\":\"" + ts + "\",\"text\":\"Order placed\",\"observe\":false}")
+  debug_assert(r.last_script(vid).contains(",\"check\",") && r.last_script(vid).contains("{\"condition\":{\"text\":\"Order placed\"},\"controlGen\":1,\"expectDoc\":\"d1\"}"), "checked: " + r.last_script(vid))
+  r.says(tab, vid, "false")
+  let n = r.asked(vid)
+  r.t.advance(101.0)
+  r.t.frame()
+  debug_assert(r.asked(vid) == n + 1, "polled every 100 ms")
+  r.says(tab, vid, "true")
+  debug_assert(r.ok(w, "wait").get_str("error") is None, "held")
+  let u = r.call("wait", "{\"tabId\":\"" + ts + "\",\"urlContains\":\"/done\",\"timeoutMs\":300}")
+  let m = r.asked(vid)
+  for _i in 0..<4 {
+    r.t.advance(100.0)
+    r.t.frame()
+  }
+  debug_assert(r.ok(u, "url").get_str("error") == Some("wait_timeout") && r.asked(vid) == m, "the address never held: no page asked")
+  // (two navigations that never end: 15 s, then the batch's last 5 s; the third step starts too late)
+  let b = r.call("actions", "{\"tabId\":\"" + ts + "\",\"steps\":[{\"op\":\"navigate\",\"url\":\"https://shop.example/b\"},{\"op\":\"navigate\",\"url\":\"https://shop.example/c\"},{\"op\":\"scroll\",\"y\":10}],\"observe\":false}")
+  r.t.browser_page(vid, loading=true)
+  r.t.frame()
+  r.t.advance(15001.0)
+  r.t.frame()
+  r.t.advance(5001.0)
+  r.t.frame()
+  r.t.browser_page(vid, loading=false)
+  r.t.frame()
+  let bv = r.ok(b, "batch timeout")
+  debug_assert(bv.get_i64("stepsCompleted") == Some(2L) && bv.get("failedStep").unwrap_or(json::Json::null()).get_str("error") == Some("batch_timeout"), "batch_timeout: " + baa_enc(bv))
+  r.t.dispose()
+}
+
+test "browser agent actions: the person takes the tab from the strip or in the page; every command fails; handed back, its refs stale" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let take = fn(a : comma_app_state::SidebarAct) { r.b.act(comma_app_state::AppAction::Sidebar(a)) }
+  let c = r.call("click", "{\"tabId\":\"" + ts + "\",\"ref\":\"e1\"}")
+  let queued = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  take(comma_app_state::SidebarAct::TakeControl(tab))
+  r.t.frame()
+  for id in [c, queued] {
+    let v = r.ok(id, "taken")
+    debug_assert(v.get_str("error") == Some("user_took_control") && v.get_str("message") == Some(BROWSER_AGENT_TOOK_CONTROL) && v.get_str("tabId") == Some(ts), "failed: " + baa_enc(v))
+  }
+  let off = baa_presence(r, vid)
+  debug_assert(off[off.length() - 1].contains("\"on\":false") && ba_refs_doc(tab) == Some(""), "its edge gone, its refs let go of")
+  for api in ["snapshot", "close-tab", "capture-screenshot", "scroll"] {
+    let v = r.ok(r.call(api, "{\"tabId\":\"" + ts + "\"" + (if api == "scroll" { ",\"y\":5" } else { "" }) + "}"), api)
+    debug_assert(v.get_str("error") == Some("user_took_control"), api + " refused: " + baa_enc(v))
+  }
+  debug_assert(r.ok(r.call("list-targets", "{}"), "list").get_array("targets").unwrap_or([]).length() == 1, "list-targets still answers")
+  // (handed back: a ref from before is stale; a snapshot gives new ones)
+  take(comma_app_state::SidebarAct::ReturnControl(tab))
+  r.t.frame()
+  let stale = r.ok(r.call("click", "{\"tabId\":\"" + ts + "\",\"ref\":\"e1\"}"), "stale")
+  debug_assert(stale.get_str("error") == Some("stale_element") && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "stale after: " + baa_enc(stale))
+  let sid = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.says(tab, vid, ba_shot_result)
+  debug_assert(r.ok(sid, "snapshot").get_str("snapshot") is Some(_) && ba_refs_doc(tab) == Some("d1"), "snapshot again")
+  // (the person's own input in the page while the agent is present: theirs; a forged word from no nonce is not)
+  let p = r.call("press", "{\"tabId\":\"" + ts + "\",\"key\":\"Enter\"}")
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"0000\",\"doc\":\"d1\",\"takeover\":true}")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(p) is None && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "a forged takeover not heard")
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"d1\",\"takeover\":true}")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.ok(p, "takeover").get_str("error") == Some("user_took_control") && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "taken in the page")
+  r.t.dispose()
+}
+
+test "browser agent actions r2: an action let go of, out of time or taken is told to the page; asked only of its document" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let aborts = fn() {
+    let out : Array[String] = []
+    for s in r.t.view_scripts(vid) { if s.contains(",0,\"abort\",") { out.push(s) } }
+    out
+  }
+  // (let go of by the serving thread while the page resolves its click)
+  let flag = AtomicInt::new(0)
+  let id = r.send("click", "{\"tabId\":\"" + ts + "\",\"target\":\"#far\"}", flag)
+  r.t.frame()
+  let (_, req) = ba_req(tab)
+  debug_assert(r.last_script(vid).contains("\"budgetMs\":") && r.last_script(vid).contains("\"expectDoc\":\"d1\""), "its time and document sent: " + r.last_script(vid))
+  flag.store(1)
+  r.t.frame()
+  debug_assert(r.reply(id) is None && aborts().length() == 1 && aborts()[0].contains("{\"req\":" + req.to_string() + ",\"controlGen\":1,\"taken\":false}"), "the page told to drop it: " + aborts().join(" "))
+  // (the page never answers: out of time, dropped)
+  let late = r.call("fill", "{\"tabId\":\"" + ts + "\",\"target\":\"#q\",\"text\":\"x\"}")
+  r.t.advance(10001.0)
+  r.t.frame()
+  debug_assert(r.ok(late, "late").get_str("error") == Some("browser_operation_failed") && aborts().length() == 2, "dropped at its time")
+  // (taken while it runs: the presence off and the command dropped)
+  let c = r.call("click", "{\"tabId\":\"" + ts + "\",\"target\":\"#go\"}")
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::TakeControl(tab)))
+  r.t.frame()
+  let off = baa_presence(r, vid)
+  debug_assert(r.ok(c, "taken").get_str("error") == Some("user_took_control") && aborts().length() == 3 && off[off.length() - 1].contains("\"on\":false"), "taken: dropped, its edge gone")
+  r.t.dispose()
+}
+
+test "browser agent actions r2: handed back, nothing acts before a snapshot of the document, which resets the page's refs" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let act = fn(a : comma_app_state::SidebarAct) { r.b.act(comma_app_state::AppAction::Sidebar(a)) }
+  let _ = r.call("scroll", "{\"tabId\":\"" + ts + "\",\"y\":1}")
+  act(comma_app_state::SidebarAct::TakeControl(tab))
+  r.t.frame()
+  act(comma_app_state::SidebarAct::ReturnControl(tab))
+  r.t.frame()
+  let n = r.asked(vid)
+  for c in [("click", ",\"x\":5,\"y\":5"), ("fill", ",\"target\":\"#q\",\"text\":\"x\""), ("press", ",\"key\":\"Enter\""), ("actions", ",\"steps\":[{\"op\":\"scroll\",\"y\":5}]"), ("wait", ",\"text\":\"x\"")] {
+    let v = r.ok(r.call(c.0, "{\"tabId\":\"" + ts + "\"" + c.1 + "}"), c.0)
+    debug_assert(v.get_str("error") == Some("stale_element") && v.get_str("message") == Some("Control was returned; call snapshot before acting."), c.0 + " refused: " + baa_enc(v))
+  }
+  debug_assert(r.asked(vid) == n && ba_refs_doc(tab) == Some(""), "nothing asked of the page, no refs kept")
+  let s = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  debug_assert(r.last_script(vid).contains("\"reset\":true"), "the page's refs reset: " + r.last_script(vid))
+  r.says(tab, vid, ba_shot_result)
+  let _ = r.ok(s, "snapshot")
+  let c = r.call("click", "{\"tabId\":\"" + ts + "\",\"x\":5,\"y\":5,\"observe\":false}")
+  debug_assert(r.asked(vid) == n + 2 && r.last_script(vid).contains(",\"click\","), "acting again after it")
+  r.says(tab, vid, "{\"x\":5,\"y\":5}")
+  debug_assert(r.ok(c, "click").get_str("error") is None, "clicked")
+  r.t.dispose()
+}
+
+test "browser agent actions r2: a document gone mid-step fails the batch; a link's click answered before its page goes is done" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let b = r.call("actions", "{\"tabId\":\"" + ts + "\",\"steps\":[{\"op\":\"click\",\"target\":\"#go\"},{\"op\":\"fill\",\"target\":\"#q\",\"text\":\"x\"}]}")
+  let n = r.asked(vid)
+  r.doc(tab, vid, "d2", "start")
+  r.t.frame()
+  let v = r.ok(b, "gone")
+  debug_assert(v.get_str("error") == Some("browser_operation_failed") && v.get_str("message") == Some("The page navigated while the action was running.") && r.asked(vid) == n, "failed, its next step never asked: " + baa_enc(v))
+  r.doc(tab, vid, "d2", "ready")
+  // (the click's answer, then its new document: done, the receipt of the new one)
+  let c = r.call("click", "{\"tabId\":\"" + ts + "\",\"target\":\"text=Next\",\"observe\":false}")
+  let (nonce, req) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req, "{\"ref\":\"e9\",\"next\":10,\"x\":1,\"y\":1}", doc="d2"))
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d3\",\"state\":\"start\"}")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(c) is None, "settling while the new document comes")
+  r.doc(tab, vid, "d3", "ready")
+  let cv = r.ok(c, "link")
+  debug_assert(cv.get_str("error") is None && cv.get_bool("loading") is None, "done: " + baa_enc(cv))
+  r.t.dispose()
+}
+
+test "browser agent actions r2: a retry never asked past a dialog or its 3 s; a wait's late answer not taken" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let f = r.call("fill", "{\"tabId\":\"" + ts + "\",\"target\":\"#q\",\"text\":\"x\"}")
+  r.says(tab, vid, "{\"error\":\"target_not_found\",\"next\":2,\"idleMs\":10,\"readyState\":\"complete\"}")
+  let n = r.asked(vid)
+  let _ = r.t.browser_asks_dialog(vid, "alert", "https://shop.example/a", "Hi")
+  r.t.frame()
+  r.t.advance(60.0)
+  r.t.frame()
+  r.t.frame()
+  let fv = r.ok(f, "dialog")
+  debug_assert(fv.get_str("error") == Some("dialog_open") && r.asked(vid) == n, "a dialog: failed, not asked again: " + baa_enc(fv))
+  r.t.browser_dialog_gone(vid)
+  r.t.frame()
+  // (told to look again just before 3 s: past them by its next look, failed unasked)
+  let g = r.call("fill", "{\"tabId\":\"" + ts + "\",\"target\":\"#q\",\"text\":\"x\"}")
+  r.t.advance(2930.0)
+  r.says(tab, vid, "{\"error\":\"target_not_found\",\"next\":2,\"idleMs\":10,\"readyState\":\"complete\"}")
+  let m = r.asked(vid)
+  r.t.advance(60.0)
+  r.t.frame()
+  debug_assert(r.ok(g, "3 s").get_str("error") == Some("target_not_found") && r.asked(vid) == m, "past 3 s: failed, not asked again")
+  let w = r.call("wait", "{\"tabId\":\"" + ts + "\",\"text\":\"Done\",\"timeoutMs\":200}")
+  r.t.advance(250.0)
+  r.says(tab, vid, "true")
+  debug_assert(r.ok(w, "late true").get_str("error") == Some("wait_timeout"), "a true after its time not taken")
+  r.t.dispose()
+}
+
+test "browser agent actions r2: a chord's modifiers in order; ids trimmed as zod trims; a role's name on one line" {
+  match ba_parse_chord("Control+Shift+a", false) {
+    Ok(v) => {
+      let mods = v.get_array("mods").unwrap_or([])
+      debug_assert(mods.length() == 2 && mods[0].get_str("code") == Some("ControlLeft") && mods[1].get_i64("keyCode") == Some(16L) && v.get_str("key") == Some("A"), "mods: " + baa_enc(v))
+    }
+    Err(e) => abort(e)
+  }
+  debug_assert(baa_chord("Shift+é", false) == "é||0|S", "a key past ASCII kept for the page to raise")
+  debug_assert(baa_target("role=button:Save\nnow") == "!invalid_input" && baa_target("role=button:Save now") == "{\"role\":\"button\",\"name\":\"Save now\"}", "one line")
+  debug_assert(browser_agent_issues("click", json::parse("{\"tabId\":\"\\t1\\n\",\"ref\":\" e1\\t\"}").unwrap_or(json::Json::null())).length() == 0 && browser_agent_issues("click", json::parse("{\"tabId\":\"\\t\\n\"}").unwrap_or(json::Json::null())).length() == 1, "trimmed of tabs and newlines")
+}
+
+test "browser agent actions r2: two tabs' presences each let go of at its own time" {
+  let r = ba_rig()
+  let (a, va, ats) = r.opened()
+  r.t.advance(10000.0)
+  let (b, vb, bts) = r.opened()
+  let _ = (va, vb, ats, bts)
+  r.t.advance(20500.0)
+  r.t.frame()
+  debug_assert(baa_control(r, a) is None && baa_control(r, b) == Some(comma_app_state::BrowserControl::ByAgent), "the first let go of, the second still the agent's")
+  r.t.advance(10000.0)
+  r.t.frame()
+  debug_assert(baa_control(r, b) is None, "then the second")
+  r.t.dispose()
+}
+
+test "browser agent actions r3: a wait's yes of a document gone never lets the next step act on the new one" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let b = r.call("actions", "{\"tabId\":\"" + ts + "\",\"steps\":[{\"op\":\"wait\",\"text\":\"X\"},{\"op\":\"click\",\"target\":\"#go\"}],\"observe\":false}")
+  let (nonce, req) = ba_req(tab)
+  r.t.browser_page_says(vid, ba_word(nonce, req, "true"))
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d2\",\"state\":\"start\"}")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(!r.last_script(vid).contains(",\"click\","), "no click on the new document: " + r.last_script(vid))
+  r.doc(tab, vid, "d2", "ready")
+  r.t.advance(101.0)
+  r.t.frame()
+  debug_assert(r.last_script(vid).contains(",\"check\",") && r.last_script(vid).contains("\"expectDoc\":\"d2\""), "checked again there: " + r.last_script(vid))
+  let d2 = fn(result : String) {
+    let (n2, q2) = ba_req(tab)
+    r.t.browser_page_says(vid, ba_word(n2, q2, result, doc="d2"))
+    r.t.frame()
+    r.t.frame()
+  }
+  d2("true")
+  debug_assert(r.last_script(vid).contains(",\"click\",") && r.last_script(vid).contains("\"expectDoc\":\"d2\""), "then the click")
+  d2("{\"ref\":\"e1\",\"next\":2,\"x\":1,\"y\":1}")
+  debug_assert(r.ok(b, "batch").get_i64("stepsCompleted") == Some(2L), "both done")
+  r.t.dispose()
+}
+
+test "browser agent actions r3: taken, the page told so; handed back, a new control generation; ids with tabs and newlines routed" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let act = fn(a : comma_app_state::SidebarAct) { r.b.act(comma_app_state::AppAction::Sidebar(a)) }
+  let _ = r.call("scroll", "{\"tabId\":\"" + ts + "\",\"y\":1}")
+  act(comma_app_state::SidebarAct::TakeControl(tab))
+  r.t.frame()
+  let off = baa_presence(r, vid)
+  debug_assert(off[off.length() - 1].contains("\"on\":false") && off[off.length() - 1].contains("\"controlGen\":1,\"taken\":true"), "taken: " + off[off.length() - 1])
+  act(comma_app_state::SidebarAct::ReturnControl(tab))
+  r.t.frame()
+  let s = r.call("snapshot", "{\"tabId\":\"\\t" + ts + "\\n\"}")
+  debug_assert(r.last_script(vid).contains("\"controlGen\":2") && r.last_script(vid).contains(",\"snapshot\","), "the next generation, its tab id trimmed: " + r.last_script(vid))
+  r.says(tab, vid, ba_shot_result)
+  debug_assert(r.ok(s, "snapshot").get_str("snapshot") is Some(_), "answered")
+  debug_assert(baa_target("role=button:Save\u{2028}now") == "!invalid_input" && baa_target("role=button:Save\u{2029}") == "!invalid_input", "JavaScript's line separators too")
+  r.t.dispose()
+}
+
+test "browser agent actions r3: on a wall clock an action carries its end as the page reads time" {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=320.0, h=240.0, platform=3)
+  install_surfaces(b, [])
+  let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
+  let replies : Array[(Int, Int, json::Json)] = []
+  let wall = 1797460000000L
+  let _ = install_browser_agent(b, q, fn(id, status, body) { replies.push((id, status, json::parse(body).unwrap_or(json::Json::null()))) }, fn(_id, _png, _t) { () }, now_ms=fn() { ui::clock_now().to_int64() + wall })
+  let r = BaRig::{ t, b, q, replies, shots: [], next: 0 }
+  r.next = r.next + 1
+  q.emit(ClientControlCall::{ id: r.next, module_id: "in-app-browser", api: "open-tab", input: "{\"url\":\"https://shop.example/a\"}", deadline: ui::clock_now().to_int64() + wall + 28000L, canceled: AtomicInt::new(0) })
+  t.frame()
+  let tab = signals::untracked(fn() { b.model.ui.browser_at.get() })
+  let vid = ba_view(tab).id()
+  r.doc(tab, vid, "d1", "ready")
+  let _ = r.ok(1, "open")
+  r.next = r.next + 1
+  q.emit(ClientControlCall::{ id: r.next, module_id: "in-app-browser", api: "click", input: "{\"tabId\":\"" + tab.to_string() + "\",\"x\":1,\"y\":1}", deadline: ui::clock_now().to_int64() + wall + 28000L, canceled: AtomicInt::new(0) })
+  t.frame()
+  debug_assert(r.last_script(vid).contains("\"deadlineEpochMs\":179746"), "its end on the wall clock: " + r.last_script(vid))
+  t.dispose()
+}
+
+test "browser agent actions r4: a takeover of this generation heard just after the presence's 30 s ran out still hands the tab to the person" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let act = fn(a : comma_app_state::SidebarAct) { r.b.act(comma_app_state::AppAction::Sidebar(a)) }
+  // (the lease ends: the presence let go of, the strip no one's)
+  r.t.advance(30500.0)
+  r.t.frame()
+  debug_assert(baa_control(r, tab) is None && baa_presence(r, vid)[baa_presence(r, vid).length() - 1].contains("\"on\":false"), "the presence let go of")
+  // (a takeover of another generation, or none said, is not this one's)
+  let nonce = browser_agent_nonce(tab)
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":7}")
+  r.t.frame()
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true}")
+  r.t.frame()
+  debug_assert(baa_control(r, tab) is None, "not this generation's: not taken")
+  // (the person pressed as it ran out: the page took this generation)
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":1}")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "the person's")
+  let v = r.ok(r.call("snapshot", "{\"tabId\":\"" + ts + "\"}"), "taken")
+  debug_assert(v.get_str("error") == Some("user_took_control"), "commands refused while theirs: " + baa_enc(v))
+  // (handed back: a new generation, a snapshot asked in it answered)
+  act(comma_app_state::SidebarAct::ReturnControl(tab))
+  r.t.frame()
+  let s = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  debug_assert(r.last_script(vid).contains("\"controlGen\":2") && r.last_script(vid).contains(",\"snapshot\","), "asked in the next generation: " + r.last_script(vid))
+  r.says(tab, vid, ba_shot_result)
+  debug_assert(r.ok(s, "snapshot").get_str("snapshot") is Some(_), "answered")
+  r.t.dispose()
+}
+
+test "browser agent actions r5: a takeover of an earlier generation, late after the tab was handed back, takes nothing; one again while the person has it changes nothing" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let act = fn(a : comma_app_state::SidebarAct) { r.b.act(comma_app_state::AppAction::Sidebar(a)) }
+  act(comma_app_state::SidebarAct::TakeControl(tab))
+  r.t.frame()
+  act(comma_app_state::SidebarAct::ReturnControl(tab))
+  r.t.frame()
+  let s = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.says(tab, vid, ba_shot_result)
+  let _ = r.ok(s, "snapshot")
+  debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "the agent's again, in generation 2")
+  let nonce = browser_agent_nonce(tab)
+  let took = fn(gen : Int) {
+    r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":" + gen.to_string() + "}")
+    r.t.frame()
+    r.t.frame()
+  }
+  took(1)
+  debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "generation 1's late takeover takes nothing back")
+  took(2)
+  debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "this generation's takes it")
+  let seen : Array[String] = []
+  let stop = signals::effect(fn() { seen.push(match r.b.model.browser_control(tab) { Some(comma_app_state::BrowserControl::ByHuman) => "human"; Some(comma_app_state::BrowserControl::ByAgent) => "agent"; None => "none" }) })
+  took(2)
+  stop()
+  debug_assert(seen.join(",") == "human" && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "again while theirs: nothing changed: " + seen.join(","))
+  r.t.dispose()
+}
+
+test "browser agent actions r6: a takeover naming no generation the agent's while present; one naming a wrong one never; a late earlier one never undoes this one's" {
+  let r = ba_rig()
+  let (tab, vid, _ts) = r.opened()
+  let nonce = browser_agent_nonce(tab)
+  let word = fn(gen : String) { "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true" + gen + "}" }
+  for bad in [",\"controlGen\":0", ",\"controlGen\":-1", ",\"controlGen\":1.5", ",\"controlGen\":\"1\""] {
+    r.t.browser_page_says(vid, word(bad))
+    r.t.frame()
+    r.t.frame()
+    debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "not a generation: nothing taken: " + bad)
+  }
+  // (this generation's, then a late earlier one in the same frame)
+  let act = fn(a : comma_app_state::SidebarAct) { r.b.act(comma_app_state::AppAction::Sidebar(a)) }
+  act(comma_app_state::SidebarAct::TakeControl(tab))
+  r.t.frame()
+  act(comma_app_state::SidebarAct::ReturnControl(tab))
+  r.t.frame()
+  r.t.browser_page_says(vid, word(",\"controlGen\":2"))
+  r.t.browser_page_says(vid, word(",\"controlGen\":1"))
+  r.t.frame()
+  r.t.frame()
+  debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "this generation's holds")
+  r.t.dispose()
+  // (none named, the agent there: taken)
+  let r2 = ba_rig()
+  let (tab2, vid2, _t2) = r2.opened()
+  r2.t.browser_page_says(vid2, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab2) + "\",\"doc\":\"d1\",\"takeover\":true}")
+  r2.t.frame()
+  r2.t.frame()
+  debug_assert(baa_control(r2, tab2) == Some(comma_app_state::BrowserControl::ByHuman), "none named, present: taken")
+  r2.t.dispose()
+}

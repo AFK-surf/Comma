@@ -68,8 +68,8 @@ defmodule BridgeForTeams.OrgBillingAlertsTest do
 
     assert {:ok, _} =
              OrgBillingControls.update(org.id, %{
-               "daily_spend_cap_credits" => 100,
-               "monthly_spend_cap_credits" => 200,
+               "daily_spend_cap_credits" => 100_000_000,
+               "monthly_spend_cap_credits" => 200_000_000,
                "alert_channels" => %{"slack" => true, "feishu" => true, "lark" => true},
                "alert_targets" => %{
                  "slack_channel_id" => "CSLACK",
@@ -93,11 +93,20 @@ defmodule BridgeForTeams.OrgBillingAlertsTest do
     assert :ok = OrgBillingAlerts.evaluate_after_charge(payload)
     assert [] = requests()
 
-    ledger(org, "first", 50)
+    ledger(org, "first", 50_000_000)
     assert :ok = OrgBillingAlerts.evaluate_after_charge(payload)
     assert length(requests()) == 4
 
-    ledger(org, "second", 30)
+    # The amounts are said in US dollars, as the console says them.
+    assert Enum.any?(requests(), fn
+             %{provider: "slack", text: text} ->
+               text == "Your organization used $50 of $100 for 2026-12-17 UTC."
+
+             _ ->
+               false
+           end)
+
+    ledger(org, "second", 30_000_000)
 
     results =
       SystemsClock.async_stream(
@@ -111,7 +120,7 @@ defmodule BridgeForTeams.OrgBillingAlertsTest do
 
     assert length(requests()) == 8
 
-    ledger(org, "third", 20)
+    ledger(org, "third", 20_000_000)
     assert :ok = OrgBillingAlerts.evaluate_after_charge(payload)
     assert :ok = OrgBillingAlerts.evaluate_after_charge(payload)
 
@@ -163,6 +172,14 @@ defmodule BridgeForTeams.OrgBillingAlertsTest do
         end
       end
     end
+  end
+
+  test "alert amounts read in US dollars, cents only where not whole" do
+    assert OrgBillingAlerts.usd(500_000_000) == "$500"
+    assert OrgBillingAlerts.usd(12_500_000) == "$12.50"
+    assert OrgBillingAlerts.usd(1_234_000_000) == "$1,234"
+    assert OrgBillingAlerts.usd(5_000) == "$0.01"
+    assert OrgBillingAlerts.usd(0) == "$0"
   end
 
   test "auto top-up failures reuse channel deduplication without exposing payment errors", %{

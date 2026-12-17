@@ -126,7 +126,3 @@ fn Core::on_rename_http(self : Core, gen : Int, req : RenameReq, r : HttpResult,
       )
   }
 }
-
-fn Core::reset_rename(self : Core) -> Unit {
-  self.rename = RenameCoreState::new()
-}

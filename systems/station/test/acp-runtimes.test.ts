@@ -1,12 +1,14 @@
 // Wave 1 ACP runtime drivers (grok, devin, hermes, kiro), their discovery, machine logins, profile checks,
 // transcript timelines, config validation, and snapshot/adopt handover against fake CLIs under the real runner.
 import assert from "node:assert/strict";
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { tracingChannel } from "node:diagnostics_channel";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Effect } from "effect";
+import { Duration, Effect } from "effect";
 import { checkConfig } from "../src/accounts/check.ts";
 import { MachineLogins } from "../src/accounts/machine.ts";
 import { checkProfile } from "../src/accounts/profiles.ts";
@@ -200,7 +202,10 @@ describe("Devin driver", () => {
     await s.prompt("hello");
     await l.until(ended(1));
     const transcript = keptTranscriptPath(o.home, "devin", "devin-1")!;
-    const rawLines = readFileSync(transcript, "utf8").trim().split("\n").map((x) => JSON.parse(x));
+    const rawLines = readFileSync(transcript, "utf8")
+      .trim()
+      .split("\n")
+      .map((x) => JSON.parse(x));
     const usageLines = rawLines.filter((x) => x.type === "usage");
     assert.equal(usageLines.length, 1, "duplicate usage_update deduplicated");
     assert.equal(usageLines[0].usage.input, 400);
@@ -219,7 +224,10 @@ describe("Devin driver", () => {
     await l.until((ev) => ev.filter((e) => e.type === "live" && e.event.kind === "delta" && e.event.text === "running").length >= 2);
     assert.equal(await s.steer("late-steer"), true);
     await l.until(ended(4));
-    assert.ok(l.events.some((e) => e.type === "turnStarted"), "promoted standalone steer emits turnStarted");
+    assert.ok(
+      l.events.some((e) => e.type === "turnStarted"),
+      "promoted standalone steer emits turnStarted",
+    );
     assert.ok(readTimeline("devin", transcript).some((e) => e.kind === "assistant" && e.text === "standalone-steered"));
     await s.dispose();
   });
@@ -372,6 +380,54 @@ describe("Kiro CLI driver", () => {
   });
 });
 
+// Observe only this probe. Never include the command, environment or account output in failures.
+async function assertAuth(provider: string, command: string, env: NodeJS.ProcessEnv, expected: "authenticated" | "unauthenticated") {
+  const { start } = tracingChannel("child_process.spawn");
+  let child: ChildProcess | undefined;
+  let errorCode: string | undefined;
+  const observe = (message: unknown) => {
+    const { process } = message as { process: ChildProcess };
+    if (!process.spawnargs.includes(command)) return;
+    child = process;
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      errorCode = error.code;
+    });
+  };
+  start.subscribe(observe);
+  try {
+    const [elapsed, auth] = await Effect.runPromise(Effect.timed(commandAuth(provider, command, env)));
+    const details = { exitCode: child?.exitCode ?? null, signalCode: child?.signalCode ?? null, errorCode: errorCode ?? null, elapsedMs: Duration.toMillis(elapsed) };
+    assert.equal(auth.status, expected, `${provider} expected ${expected}, got ${auth.status} ${JSON.stringify(details)}`);
+  } finally {
+    start.unsubscribe(observe);
+  }
+}
+
+test("Unix version and login probes match the Node fixtures without tools on PATH", { skip: platform.os === "windows" }, () => {
+  const probes = [
+    ["grok", ["models"], "FAKE_GROK_SIGNED_OUT"],
+    ["devin", ["auth", "status"], "FAKE_DEVIN_SIGNED_OUT"],
+    ["kiro-cli", ["whoami", "--format", "json"], "FAKE_KIRO_SIGNED_OUT"],
+  ] as const;
+  for (const [name, probe, flag] of probes) {
+    const command = join(fake, name);
+    for (const [args, signedOut] of [
+      [["--version"], "0"],
+      [probe, "0"],
+      [probe, "1"],
+    ] as const) {
+      const env = { PATH: "", [flag]: signedOut };
+      const run = (file: string, argv: readonly string[]) => {
+        const { status, signal, stdout, stderr, error } = spawnSync(file, argv, { env });
+        assert.ifError(error);
+        assert.equal(signal, null);
+        return { status, stdout, stderr };
+      };
+      assert.deepEqual(run(command, args), run(process.execPath, [`${command}.mjs`, ...args]), `${name} ${args.join(" ")} ${flag}=${signedOut}`);
+    }
+  }
+});
+
 describe("Discovery, machine logins, profile checks, config validation, tool normalization", () => {
   test("discoverAgentRuntimeTargets maps kiro-cli to provider kiro and checks auth for all 4 Wave 1 runtimes", async () => {
     const home = join(data, "disc-home");
@@ -389,16 +445,17 @@ describe("Discovery, machine logins, profile checks, config validation, tool nor
 
     for (const p of ["grok", "devin", "hermes", "kiro"]) {
       const t = targets.find((x) => x.provider === p)!;
-      const auth = await Effect.runPromise(commandAuth(p, t.identityMaterial, env));
-      assert.equal(auth.status, "authenticated", `${p} authenticated`);
+      const name = p === "kiro" ? "kiro-cli" : p;
+      assert.equal(t.identityMaterial, join(fake, platform.os === "windows" ? `${name}.cmd` : name));
+      await assertAuth(p, t.identityMaterial, env, "authenticated");
     }
     assert.deepEqual(hermesSignedIn(env), { email: "hermes@example.com" });
 
     // Signed-out detection.
     const outEnv = { ...env, FAKE_GROK_SIGNED_OUT: "1", FAKE_DEVIN_SIGNED_OUT: "1", FAKE_KIRO_SIGNED_OUT: "1" };
-    assert.equal((await Effect.runPromise(commandAuth("grok", targets.find((x) => x.provider === "grok")!.identityMaterial, outEnv))).status, "unauthenticated");
-    assert.equal((await Effect.runPromise(commandAuth("devin", targets.find((x) => x.provider === "devin")!.identityMaterial, outEnv))).status, "unauthenticated");
-    assert.equal((await Effect.runPromise(commandAuth("kiro", kiroTarget.identityMaterial, outEnv))).status, "unauthenticated");
+    await assertAuth("grok", targets.find((x) => x.provider === "grok")!.identityMaterial, outEnv, "unauthenticated");
+    await assertAuth("devin", targets.find((x) => x.provider === "devin")!.identityMaterial, outEnv, "unauthenticated");
+    await assertAuth("kiro", kiroTarget.identityMaterial, outEnv, "unauthenticated");
 
     // MachineLogins reads all 4.
     const ml = new MachineLogins(env, undefined, () => "en");
@@ -536,8 +593,7 @@ describe("Discovery, machine logins, profile checks, config validation, tool nor
     writeFileSync(kiroCmd, '@echo off\r\nif "%1"=="--version" (echo kiro-cli 3.8.1 & exit /b 0)\r\necho {"account":null}\r\nexit /b 1\r\n');
     chmodSync(kiroScript, 0o755);
     const kiroEnv = { PATH: `${kiroBinDir}${delimiter}${origPath}`, HOME: freshHome, USERPROFILE: freshHome };
-    const kiroAuth = await Effect.runPromise(commandAuth("kiro", platform.os === "windows" ? kiroCmd : kiroScript, kiroEnv));
-    assert.equal(kiroAuth.status, "unauthenticated");
+    await assertAuth("kiro", platform.os === "windows" ? kiroCmd : kiroScript, kiroEnv, "unauthenticated");
     const kiroMl = new MachineLogins(kiroEnv, undefined, () => "en");
     kiroMl.allow((rt) => rt === "kiro");
     await kiroMl.refresh();
@@ -562,9 +618,7 @@ echo '{"loggedIn":true}'
 `,
     );
     chmodSync(claudeScript, 0o755);
-    const auth = await Effect.runPromise(
-      commandAuth("claude", claudeScript, { PATH: `${binDir}${delimiter}${origPath}`, HOME: data, DO_NOT_TRACK: "0" }),
-    );
+    const auth = await Effect.runPromise(commandAuth("claude", claudeScript, { PATH: `${binDir}${delimiter}${origPath}`, HOME: data, DO_NOT_TRACK: "0" }));
     assert.equal(auth.status, "authenticated");
     assert.equal(readFileSync(dump, "utf8"), "1|0|1|1|1|1|1|0");
   });

@@ -1,0 +1,63 @@
+// What an agent may change through the client control (legacy_settings.pion's `global_settings_patch_ok`,
+// `client_settings_patch_ok`), held to the Electron app's `globalSettingsPatchSchema` and `clientSettingsPatchSchema`:
+// strict, at least one key, the person's own keys refused, every bound as zod counts it (UTF-16 units).
+
+import "json"
+
+fn asp(text : String) -> json::Json {
+  json::parse(text).unwrap_or(json::Json::null())
+}
+
+fn asp_rep(c : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+test "agent settings: a global patch strict, at least one key, systemNotifications the person's, the AirDrop name and Notch width bounded" {
+  for ok in ["{\"showInDock\":false}", "{\"airDropName\":null}", "{\"airDropName\":\"  Office Mac \"}", "{\"notchSideWidth\":32}", "{\"notchSideWidth\":240.0}", "{\"keepAwakeWhenLidClosed\":true,\"launchAtLogin\":false,\"notificationSound\":true,\"notifyRouterMessages\":false,\"quickChatEnabled\":true,\"showInAirDrop\":true,\"showInMenuBar\":false,\"showComputerUseInNotch\":true,\"showInNotch\":false}", "{\"airDropName\":\"" + asp_rep("\u{1F600}", 32) + "\"}"] {
+    debug_assert(global_settings_patch_ok(asp(ok)), "taken: " + ok)
+  }
+  for bad in ["{}", "[]", "null", "{\"systemNotifications\":false}", "{\"revision\":1}", "{\"clientSettings\":{}}", "{\"showInDock\":1}", "{\"notchSideWidth\":31}", "{\"notchSideWidth\":241}", "{\"notchSideWidth\":100.5}", "{\"notchSideWidth\":\"100\"}", "{\"airDropName\":\"\"}", "{\"airDropName\":\" \\t \"}", "{\"airDropName\":\"" + asp_rep("x", 65) + "\"}", "{\"airDropName\":\"" + asp_rep("\u{1F600}", 33) + "\"}", "{\"airDropName\":\"a\\u0007b\"}", "{\"airDropName\":\"a\\u0085b\"}", "{\"airDropName\":7}"] {
+    debug_assert(!global_settings_patch_ok(asp(bad)), "refused: " + bad)
+  }
+  debug_assert(airdrop_name_checked("\u{3000} Ada's Mac \u{FEFF}") == Some("Ada's Mac"), "trimmed as JavaScript trims")
+}
+
+test "agent settings: a client patch strict, the person's own keys refused, appearance and proactivity partial, every bound kept" {
+  for ok in [
+    "{\"appearance\":{\"theme\":\"dark\"}}", "{\"appearance\":{\"reducedMotion\":true,\"fontFamily\":null,\"windowTransparency\":0}}",
+    "{\"localePreference\":\"zh-CN\"}", "{\"defaultHomeView\":\"plugins\",\"computerMesh\":\"salix\",\"meetingStartRecording\":\"auto\"}",
+    "{\"voiceLabsEnabled\":true,\"sessionHistoryEnabled\":false,\"slashNewTaskRemember\":true}",
+    "{\"openCommaShortcut\":null,\"pointToAskShortcut\":{\"key\":\"space\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":true,\"shift\":false},\"extra\":1}}",
+    "{\"quickChatShortcut\":{\"tap\":\"control\"}}", "{\"quickChatShortcut\":null}",
+    "{\"appShortcutOverrides\":{}}", "{\"appShortcutOverrides\":{\"go-search\":null,\"go-drive\":{\"kind\":\"sequence\",\"codes\":[\"KeyG\",\"KeyD\",\"KeyX\"]}}}",
+    "{\"sidebarNavOrder\":[\"tasks\",\"anything\"]}",
+    "{\"proactivity\":{\"sensorEnabled\":true}}", "{\"appearance\":{}}", "{\"proactivity\":{}}", "{\"proactivity\":{\"blockedAppBundleIds\":[\"" + asp_rep("b", 255) + "\"],\"authorizedDocRoots\":[\"" + asp_rep("r", 1024) + "\"]}}",
+  ] {
+    debug_assert(client_settings_patch_ok(asp(ok)), "taken: " + ok)
+  }
+  for bad in [
+    "{}", "{\"onboardingCompletedUserIds\":[]}", "{\"routerProfileNoticeSeen\":true}", "{\"usageAnalyticsEnabled\":true}", "{\"sideChatAppearance\":\"auto\"}",
+    "{\"appearance\":{\"theme\":\"neon\"}}", "{\"appearance\":{\"customHue\":360.5}}", "{\"appearance\":{\"customLightness\":0.2}}", "{\"appearance\":{\"fontFamily\":\"\"}}", "{\"appearance\":{\"windowTransparency\":50.5}}", "{\"appearance\":{\"x\":1}}", "{\"appearance\":null}",
+    "{\"localePreference\":\"fr\"}", "{\"defaultHomeView\":\"stations\"}", "{\"computerMesh\":true}",
+    "{\"openCommaShortcut\":{\"key\":\"a\",\"modifiers\":{\"alt\":false,\"control\":false,\"meta\":false,\"shift\":false}}}", "{\"openCommaShortcut\":{\"key\":\"f1\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":false,\"shift\":false}}}",
+    "{\"quickChatShortcut\":{\"tap\":\"fn\"}}", "{\"quickChatShortcut\":{\"tap\":\"meta\",\"x\":1}}",
+    "{\"appShortcutOverrides\":{\"go-stations\":null}}", "{\"appShortcutOverrides\":{\"go-search\":{\"kind\":\"chord\",\"stroke\":{\"code\":\"KeyK\",\"modifiers\":{\"alt\":false,\"control\":false,\"meta\":false,\"shift\":true}}}}}",
+    "{\"sidebarNavOrder\":[1]}", "{\"sidebarNavOrder\":\"home\"}",
+    "{\"proactivity\":{\"paused\":true}}", "{\"proactivity\":{\"blockedAppBundleIds\":[\"" + asp_rep("b", 256) + "\"]}}", "{\"proactivity\":{\"authorizedDocRoots\":[\"" + asp_rep("r", 1025) + "\"]}}",
+  ] {
+    debug_assert(!client_settings_patch_ok(asp(bad)), "refused: " + bad)
+  }
+  let mut many = "{\"proactivity\":{\"blockedWindowPatterns\":["
+  for i in 0..<129 { many = many + (if i > 0 { "," } else { "" }) + "\"w\"" }
+  debug_assert(!client_settings_patch_ok(asp(many + "]}}")), "past 128 window patterns")
+}
+
+test "agent settings: shortcuts kept as this app keeps them" {
+  debug_assert(global_shortcut_accelerator(asp("{\"key\":\"space\",\"modifiers\":{\"alt\":false,\"control\":true,\"meta\":true,\"shift\":true}}")) == "Ctrl+Shift+Cmd+Space", "a global shortcut as an accelerator")
+  debug_assert(app_binding_kept(asp("{\"kind\":\"chord\",\"stroke\":{\"code\":\"KeyK\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":true,\"shift\":false}}}")) == Some("chord:cmd+alt:KeyK") && app_binding_kept(json::Json::null()) == Some("-") && app_binding_kept(asp("{\"kind\":\"sequence\",\"codes\":[\"KeyG\",\"KeyD\",\"KeyX\"]}")) == Some("seq:KeyG KeyD KeyX"), "an app binding; null unbound; three keys held")
+  debug_assert(js_string_length("a\u{1F600}é") == 4, "UTF-16 units")
+}

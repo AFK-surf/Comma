@@ -1321,6 +1321,177 @@ defmodule SalixAgent.CatalogDispatchTest do
         assert opts["funding"] == %{"scope" => "tenant", "billing" => billing}
       end
     end
+
+    test "platform_record_only admits only platform-scoped direct routes and record platform Router keys without tenant fallback",
+         %{tenant: tenant} do
+      subscription(tenant, "codex")
+      {:ok, _} = key(tenant, "openai", "sk-proj-0123456789abcdef")
+
+      direct_platform = %{
+        "model" => "gpt-5.6-sol",
+        "base_url" => "https://platform.example.test/v1",
+        "credential_scope" => "platform",
+        "platform_record_only" => true
+      }
+
+      direct_tenant = %{
+        "model" => "gpt-5.6-sol",
+        "base_url" => "https://byok.example.test/v1",
+        "credential_scope" => "tenant",
+        "platform_record_only" => true
+      }
+
+      direct_missing_scope = %{
+        "model" => "gpt-5.6-sol",
+        "base_url" => "https://unknown.example.test/v1",
+        "platform_record_only" => true
+      }
+
+      tenant_catalog = Map.put(route(tenant, "gpt-5.6-sol", true), "platform_record_only", true)
+
+      {:ok, resolved_pool} =
+        AccountPool.resolve_config(%{"account_pool" => "codex", "model" => "gpt-5.6-sol"}, tenant)
+
+      assert AccountPool.owns_route?(resolved_pool)
+
+      tenant_pool =
+        Map.merge(resolved_pool, %{
+          "credential_scope" => "platform",
+          "platform_record_only" => true
+        })
+
+      assert AccountPool.platform_record_route_allowed?(direct_platform)
+      refute AccountPool.platform_record_route_allowed?(direct_tenant)
+      refute AccountPool.platform_record_route_allowed?(direct_missing_scope)
+      refute AccountPool.platform_record_route_allowed?(tenant_catalog)
+      refute AccountPool.platform_record_route_allowed?(tenant_pool)
+      refute AccountPool.platform_record_route_allowed?(nil)
+
+      # Direct platform route executes and strips platform_record_only before calling transport.
+      assert {:ok, forwarded} = AccountPool.dispatch(direct_platform, &{:ok, &1})
+      refute Map.has_key?(forwarded, "platform_record_only")
+      refute Map.has_key?(forwarded, :platform_record_only)
+
+      never_call = fn _ -> flunk("ineligible route must never dispatch") end
+
+      for blocked <- [direct_tenant, direct_missing_scope, tenant_catalog, tenant_pool] do
+        assert {:error,
+                %{
+                  "error_class" => "billing_unavailable",
+                  "reason" => "non_platform_route",
+                  "retryable" => false
+                }} = AccountPool.dispatch(blocked, never_call)
+      end
+
+      # Conflicting duplicate atom/string route-control keys fail closed.
+      conflicting = [
+        {:platform, true},
+        {"platform", false},
+        {"platform_record_only", true},
+        {"catalog_tenant", tenant},
+        {"catalog_model", "gpt-5.6-sol"},
+        {"base_url", "catalog://"},
+        {"allow_paid", true}
+      ]
+
+      refute AccountPool.platform_record_route_allowed?(conflicting)
+
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "non_platform_route",
+                "retryable" => false
+              }} = AccountPool.dispatch(conflicting, never_call)
+
+      marked = Map.put(marked_route(tenant, "gpt-5.6-sol", true), "platform_record_only", true)
+      assert AccountPool.platform_record_route_allowed?(marked)
+
+      # Missing PlatformRouter record -> platform_record_unavailable (no tenant fallback).
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "platform_record_unavailable",
+                "retryable" => false
+              }} = AccountPool.dispatch(marked, never_call)
+
+      # Deduct PlatformRouter -> platform_deduct_route even when platform_admit would allow it.
+      assert {:ok, _} =
+               PlatformRouter.put(tenant, %{
+                 "model" => "gpt-5.6-sol",
+                 "billing" => "deduct",
+                 "allow_paid" => true
+               })
+
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "platform_deduct_route",
+                "retryable" => false
+              }} =
+               AccountPool.dispatch(
+                 Map.put(marked, "platform_admit", fn -> :ok end),
+                 never_call
+               )
+
+      # Record PlatformRouter -> uses platform key only (never appends tenant fallback).
+      assert {:ok, _} =
+               PlatformRouter.put(tenant, %{
+                 "model" => "gpt-5.6-sol",
+                 "billing" => "record",
+                 "allow_paid" => true
+               })
+
+      assert {:ok, opts} = AccountPool.dispatch(marked, &{:ok, &1})
+      assert opts["credential_scope"] == "platform"
+      assert opts["funding"] == %{"scope" => "platform", "billing" => "record"}
+      refute Map.has_key?(opts, "platform_record_only")
+
+      # Missing platform_admit on record fails closed (no tenant fallback).
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "platform_record_unavailable",
+                "retryable" => false
+              }} = AccountPool.dispatch(Map.delete(marked, "platform_admit"), never_call)
+
+      # Refusing platform_admit on record stops with the policy refusal (no tenant fallback).
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "model_not_in_plan",
+                "retryable" => false
+              }} =
+               AccountPool.dispatch(
+                 Map.put(marked, "platform_admit", fn "record" ->
+                   {:error, %{reason: "model_not_in_plan"}}
+                 end),
+                 never_call
+               )
+
+      # When the platform key fails before output, dispatch must not fall back to tenant routes.
+      attempts = :counters.new(1, [])
+
+      assert {:error, %{"status" => 502}} =
+               AccountPool.dispatch(marked, fn attempt_opts ->
+                 :counters.add(attempts, 1, 1)
+                 assert attempt_opts["credential_scope"] == "platform"
+                 {:error, %{"status" => 502}}
+               end)
+
+      assert :counters.get(attempts, 1) == 1
+
+      # When no platform keys remain, returns platform_record_unavailable (never tenant fallback).
+      Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1", [
+        AccountPool.platform_tenant()
+      ])
+
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "platform_record_unavailable",
+                "retryable" => false
+              }} = AccountPool.dispatch(marked, never_call)
+    end
   end
 
   test "pinning an API key is choosing to pay for it", %{tenant: tenant} do

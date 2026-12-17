@@ -177,6 +177,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
         :failed_judgment ->
           {:error, %{"category" => "permanent_provider_error", "retryable" => false}}
 
+        {:custom, fun} when is_function(fun, 2) ->
+          fun.(messages, opts)
+
         {:error_meta, meta} ->
           {:error, meta}
 
@@ -2719,6 +2722,58 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
              CommaWeb.MemberPortrait.with_targets(%{"appId" => "slack"}, targets, hourly_window),
              "memberTargets"
            )
+  end
+
+  test "portrait refresh preserves prior note on truncated (final and 4-tuple assistant) or malformed model output" do
+    {_user, workspace, profile, _token} = generation_fixture!()
+    agent = workspace["router_agent_id"]
+    profile = profile |> Ecto.Changeset.change(sources: []) |> Comma.Repo.update!()
+
+    {:ok, _grant} =
+      BillingCore.Credits.issue_grant(%{
+        repo: BillingCore.Repo,
+        billing_account_id: workspace["billing_account_id"],
+        credits: 500,
+        valid_from: ~U[2026-06-17 00:00:00Z],
+        expires_at: DateTime.add(SystemsClock.utc_now(), 30, :day),
+        source_type: "manual_contract",
+        source_id: "portrait-mini:#{workspace["id"]}",
+        source_event_id: "portrait-mini:#{workspace["id"]}",
+        idempotency_key: "portrait-mini:#{workspace["id"]}"
+      })
+
+    seed_note =
+      "- Keep.\n\n<!-- comma:portrait: Comma keeps this section from your own messages; tell your Router to change it -->\n- About you · duty: Prior duty · 2026-12-10\n<!-- /comma:portrait -->\n"
+
+    {:ok, ev} =
+      SalixAgent.AgentWorkspace.prepare_write(agent, "/memory/semantic/user.md", seed_note)
+
+    {:ok, _} =
+      SalixAgent.AgentActor.commit_workspace_operation(agent, "pmini:seed", %{}, [ev],
+        storage_authorized: true
+      )
+
+    for reply <- [
+          {:final, Jason.encode!(%{"entries" => []}), %{"stop_reason" => "length"}, %{}},
+          {:assistant, Jason.encode!(%{"entries" => []}), [], %{"stop_reason" => "max_tokens"}}
+        ] do
+      DraftLLM.mode({:custom, fn _msgs, _opts -> reply end})
+
+      assert {:error, :model_response_truncated} =
+               perform_job(CommaWeb.MemberPortrait, %{"profile_id" => profile.id})
+
+      assert {:ok, ^seed_note} =
+               SalixAgent.AgentWorkspace.read(agent, "/memory/semantic/user.md")
+    end
+
+    DraftLLM.mode(
+      {:custom, fn _msgs, _opts -> {:final, Jason.encode!(%{"entries" => [%{}]})} end}
+    )
+
+    assert {:error, :invalid_portrait} =
+             perform_job(CommaWeb.MemberPortrait, %{"profile_id" => profile.id})
+
+    assert {:ok, ^seed_note} = SalixAgent.AgentWorkspace.read(agent, "/memory/semantic/user.md")
   end
 
   test "the daily glossary adds names the owner's material shows and keeps the Router's lines" do

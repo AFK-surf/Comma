@@ -167,6 +167,14 @@ defmodule SalixIM.GroupTriageTest do
       "WITH _s AS (DELETE FROM slack_group_triage_batches), _b AS (DELETE FROM lark_suite_triage_batches), _c AS (DELETE FROM lark_suite_triage_chats) DELETE FROM lark_suite_triage_sources"
     )
 
+    :ok =
+      SalixStore.CutoverMarkers.record("channel_context_table_v1", %{
+        "phase" => "complete",
+        "failed" => 0,
+        "backfill_complete" => true,
+        "families_completed" => ["lark_suite", "slack"]
+      })
+
     keys = [
       :lark_api_base_url,
       :feishu_api_base_url,
@@ -189,6 +197,11 @@ defmodule SalixIM.GroupTriageTest do
         {key, nil} -> SystemsRuntime.delete_env(:salix_im, key)
         {key, value} -> SystemsRuntime.put_env(:salix_im, key, value)
       end)
+
+      Repo.query!(
+        "DELETE FROM salix_cutover_markers WHERE name = 'channel_context_table_v1'",
+        []
+      )
 
       SalixIM.Provider.Lark.API.reset_token_cache()
     end)
@@ -244,7 +257,8 @@ defmodule SalixIM.GroupTriageTest do
             connect_id: connect["connect_id"],
             group_id: group,
             chat_id: @chat,
-            chat_name: "研发群"
+            chat_name: "研发群",
+            knowledge_project_id: "prj_rd"
           })
 
         {provider, connect}

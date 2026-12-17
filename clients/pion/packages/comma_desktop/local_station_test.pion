@@ -1257,8 +1257,8 @@ test "no home, no connection: nothing minted or written, the reason said, a scop
   debug_assert(events.length() == 1 && (match events[0] { StationEv::ConnectorBlocked("ws_h", "home_unavailable") => true; _ => false }), "the reason said, nothing minted")
   debug_assert(st.connector.slots.length() == 0 && !ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_h")), "no slot, no connection file")
   events.clear()
-  station_step_at(1000L, "", st, StationCmd::SetScope("ws_h", ""), emit)
-  debug_assert(events.length() == 1 && (match events[0] { StationEv::ScopeDone("ws_h", _, Err("connector_home_unavailable")) => true; _ => false }), "a scope change refused with its reason")
+  station_step_at(1000L, "", st, StationCmd::SetScope(0, "ws_h", ""), emit)
+  debug_assert(events.length() == 1 && (match events[0] { StationEv::ScopeDone(0, "ws_h", _, Err("connector_home_unavailable")) => true; _ => false }), "a scope change refused with its reason")
 }
 
 test "an Agent's commands: synch in the connection's bin_dir runs this computer's synch, SYNCH_DATA_DIR its Drive node" {

@@ -142,7 +142,7 @@ import {
 } from "../notch";
 import { PointToAskBridge } from "../point-to-ask-bridge";
 import { QuickChatService, type QuickChatNotch } from "../quick-chat";
-import { LiveControlClient } from "../live-control-client";
+import { isLiveControlEnabled, LiveControlClient } from "../live-control-client";
 import { QuickCua, type QuickCuaOptions } from "../quick-cua";
 import { localApps } from "../quick-cua-local";
 import {
@@ -194,7 +194,7 @@ import {
 import {
   AudioCaptureService,
   type AudioCaptureProvider,
-  type ScreenAccessStatus,
+  type SystemAudioAccess,
 } from "./audio-capture";
 import { HelperMicrophoneCapture } from "./audio-capture/microphone";
 import {
@@ -428,8 +428,8 @@ export interface ElectronMainRuntimeDeps {
    */
   connectorStaticStatusFilePath?: string | undefined;
   connectorRuntime?: WorkspaceConnectorRuntimeLike | undefined;
-  /** Electron `systemPreferences.getMediaAccessStatus("screen")` on macOS. */
-  screenAccessStatus?: (() => ScreenAccessStatus) | undefined;
+  /** macOS's "System Audio Recording Only" grant for this process; absent elsewhere. */
+  systemAudioAccess?: (() => Promise<SystemAudioAccess>) | undefined;
   /** Path to the MicCaptureHost helper; absent means system audio only. */
   microphoneHostPath?: string | undefined;
   /** Path to MacAppsHost, the Mac apps MCP server; absent or missing means no Mac apps. */
@@ -1844,7 +1844,7 @@ export async function createElectronMainContext(
         local: localApps(),
       };
       quickCua = new QuickCua(options);
-      if (process.env.COMMA_LIVE_CONTROL === "1")
+      if (isLiveControlEnabled(getCommaReleaseConfig().flavor))
         liveControlClient = new LiveControlClient({ ...options, fallback: quickCua });
     }
     quickChat = new QuickChatService({
@@ -1971,7 +1971,7 @@ export async function createElectronMainContext(
     microphone: deps.microphoneHostPath
       ? new HelperMicrophoneCapture({ clock, executablePath: deps.microphoneHostPath })
       : undefined,
-    screenAccessStatus: deps.screenAccessStatus,
+    systemAudioAccess: deps.systemAudioAccess,
     drive: recordingDrive,
   });
   // The client core runs the meeting recorder; Main captures, shows its window and keeps its files.

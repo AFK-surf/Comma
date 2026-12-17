@@ -459,7 +459,7 @@ test "Tasks P2-365: Archive leaves the Tasks still running in place and says so;
   t.dispose()
 }
 
-test "Tasks warm switch + lazy task_with_menu_live right-click and floating_router EachKept parity" {
+test "Tasks warm switch + lazy task menu right-click and floating_router EachKept parity" {
   let tasks = [
     tbp_task("run", "Running task", comma_app_state::TaskState::InProgress),
     tbp_task("done", "Done task", comma_app_state::TaskState::Done, back=1000L),
@@ -495,7 +495,7 @@ test "Tasks warm switch + lazy task_with_menu_live right-click and floating_rout
   t.dispose()
 }
 
-test "Flattened title_swap_node rename and lazy board_card_live progress/chips activation parity" {
+test "Flattened title swap rename and lazy board_card_live progress/chips activation parity" {
   let m = tbp_model(comma_app_state::TasksView::Board, [
     tbp_task("t1", "Initial title", comma_app_state::TaskState::Done),
   ])
@@ -513,7 +513,7 @@ test "Flattened title_swap_node rename and lazy board_card_live progress/chips a
     tbp_task("t1", "Renamed title", comma_app_state::TaskState::InProgress),
   ]))
   t.run_shown(350.0)
-  debug_assert(t.find("Renamed title") is Some(_), "flattened title_swap_node updates title cleanly on in-place rename")
+  debug_assert(t.find("Renamed title") is Some(_), "flattened title swap updates title cleanly on in-place rename")
   debug_assert(t.find(msg("tasks_activity_starting")) is Some(_), "lazy board_card_live progress row mounts when card becomes active")
   debug_assert(t.find("Urgent") is Some(_), "board_card_live chips render when labels arrive")
   // Verify same card in List view with merged wrap + lazy checkbox.

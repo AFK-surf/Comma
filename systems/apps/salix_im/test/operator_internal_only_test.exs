@@ -161,7 +161,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
     :ok = SalixStore.S3.Fake.reset()
 
     Repo.query!(
-      "TRUNCATE slack_group_triage_sources, slack_group_triage_chats, slack_group_triage_batches, slack_group_triage_tenants"
+      "TRUNCATE triage_channel_context_entries, lark_suite_triage_batches, slack_group_triage_sources, slack_group_triage_chats, slack_group_triage_batches, slack_group_triage_tenants"
     )
 
     keys = [:slack_api_base_url, :feishu_api_base_url, :lark_api_base_url]

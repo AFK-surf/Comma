@@ -83,6 +83,7 @@ defmodule SalixAgent.InternalSessionStore do
     do: PG.recent_messages(agent_id, session_id, limit, pick)
 
   defdelegate input_committed?(agent_id, session_id, source_id), to: PG
+  defdelegate external_shell_input_committed?(agent_id, session_id, source_id), to: PG
   defdelegate prepare_external_delivery(agent_id, session_id, entry, epoch), to: PG
   defdelegate commit_external_delivery(agent_id, session_id, entry, epoch), to: PG
   defdelegate load_session_sources(agent_id, session_id), to: PG

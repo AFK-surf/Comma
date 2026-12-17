@@ -16,6 +16,7 @@ type Session = {
   unwatch?: () => void;
   touched?: boolean;
   ready: boolean;
+  closing?: boolean;
   pending: Map<string, (reply?: Message) => void>;
 };
 
@@ -31,10 +32,13 @@ const receipt = (action_id: unknown, outcome: string, reason: string) => ({
 });
 const text = (value: unknown): value is string => typeof value === "string" && !!value.trim();
 const record = (value: unknown): value is Message => !!value && typeof value === "object" && !Array.isArray(value);
+const nonNegInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, desktopControl }: Deps) {
   let active: Session | undefined;
   let sequence = 0;
+  const confirmed = new Set<string>();
+  const markConfirmed = (id: string) => { confirmed.delete(id); confirmed.add(id); if (confirmed.size > 64) confirmed.delete(confirmed.values().next().value!); };
 
   function close(s: Session) {
     if (active !== s) return;
@@ -83,16 +87,17 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
   }
 
   // One deadline per admitted RPC, bounded by the connector's request slots. Never resend a write.
-  function request(s: Session, body: Message) {
+  function request(s: Session, body: Message, timeoutMs?: number) {
     const opening = body.control === "live.control";
     const act = body.op === "act";
+    const stopping = body.op === "stop";
     const id = opening ? "" : String(++sequence);
     const failed = () => {
       if (act) return receipt(body.action_id, "unknown", "transport_error");
-      return desktopControl?.held() ? takeover() : error("transport_error", "live-control connection failed");
+      return !stopping && desktopControl?.held() ? takeover() : error("transport_error", "live-control connection failed");
     };
     return Effect.callback<Message>((resume) => {
-      if (desktopControl?.held()) {
+      if (!stopping && desktopControl?.held()) {
         close(s);
         return resume(Effect.succeed(act ? receipt(body.action_id, "rejected", "user_takeover") : takeover()));
       }
@@ -121,7 +126,7 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
       return Effect.sync(() => close(s));
     }).pipe(
       Effect.timeoutOrElse({
-        duration: Duration.millis(act ? 8000 : 5000),
+        duration: Duration.millis(timeoutMs ?? (act ? 8000 : 5000)),
         orElse: () => Effect.sync(() => {
           close(s);
           return failed();
@@ -137,15 +142,18 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
       if (!macOS) return error("unsupported_platform", "live control requires macOS");
       const s = active?.id === session_id ? active : undefined;
       if (op === "close") {
-        if (s) {
-          try {
-            if (s.ready) s.socket?.write(JSON.stringify({ id: String(++sequence), op: "stop" }) + "\n");
-          } catch {
-            // The peer may already have closed.
-          }
-          close(s);
+        if (!s) return confirmed.has(session_id) ? { ok: true, type: "ack" } : error("transport_error", "live-control release unconfirmed");
+        if (!s.ready || s.closing) {
+          if (!s.closing) close(s);
+          return error("transport_error", "live-control release unconfirmed");
         }
-        return { ok: true, type: "ack" };
+        s.closing = true; s.ready = false;
+        const reply = yield* request(s, { op: "stop" }, 500).pipe(Effect.ensuring(Effect.sync(() => close(s))));
+        if (reply.type === "ack" && reply.ok === true) {
+          markConfirmed(s.id);
+          return { ok: true, type: "ack" };
+        }
+        return error("transport_error", "live-control close failed");
       }
       if (op !== "open" && op !== "act" && op !== "frame_req" && op !== "heartbeat") return invalid("op");
       if (op === "act" && !text(action_id)) return invalid("action_id");
@@ -154,21 +162,27 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
         return op === "act" ? receipt(action_id, "rejected", "user_takeover") : takeover();
       }
 
-      const { max_width, crop, watchdog_ms = 5000 } = p;
+      const { max_width, crop, watchdog_ms = 5000, ax_mode, ax_base_seq } = p;
       if (op === "open" || op === "frame_req") {
         if (max_width !== undefined && !Number.isSafeInteger(max_width)) return invalid("max_width");
         if (crop !== undefined && crop !== "active_window" && crop !== "display") return invalid("crop");
       }
+      if (op === "open" && ax_mode !== undefined && ax_mode !== "off" && ax_mode !== "snapshot" && ax_mode !== "delta") return invalid("ax_mode");
+      if ((op === "frame_req" || op === "act") && ax_base_seq !== undefined && !nonNegInt(ax_base_seq)) return invalid("ax_base_seq");
       const width = typeof max_width === "number" ? Math.max(320, Math.min(1920, max_width)) : undefined;
       if (op === "open") {
         if (typeof watchdog_ms !== "number" || !Number.isSafeInteger(watchdog_ms) || watchdog_ms <= 0) return invalid("watchdog_ms");
         if (s?.ready) return { ok: true, type: "ack" };
         if (occupied.has(socketPath)) return error("lease_lost", "another live-control session is active");
+        confirmed.delete(session_id);
         const next: Session = { id: session_id, pending: new Map(), ready: false };
         active = next;
         occupied.add(socketPath);
         next.unwatch = desktopControl?.watchHold((held) => { if (held) close(next); });
-        const options = { max_width: width ?? 1280, crop: crop ?? "active_window", watchdog_ms };
+        const options = {
+          max_width: width ?? 1280, crop: crop ?? "active_window", watchdog_ms,
+          ...(ax_mode !== undefined ? { ax_mode } : {}),
+        };
         return yield* ensureDaemon.pipe(
           Effect.flatMap(() => active === next
             ? request(next, { control: "live.control", auth_token: authToken(), session_id, options })
@@ -187,13 +201,15 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
       if (op === "heartbeat") return yield* request(s, { op });
       if (op === "frame_req") {
         const { zoom_rect, min_frame_seq, min_capture_ts_ms } = p;
-        return yield* request(s, { op, max_width: width, crop, zoom_rect, min_frame_seq, min_capture_ts_ms });
+        return yield* request(s, { op, max_width: width, crop, zoom_rect, min_frame_seq, min_capture_ts_ms, ax_base_seq });
       }
       const { expected_frame_seq, expected_geom_gen, anchor_window_id, return_frame_after_ms: delay } = p;
-      if (delay !== undefined && (typeof delay !== "number" || !Number.isSafeInteger(delay) || delay < 0)) return invalid("return_frame_after_ms");
+      if (delay !== undefined && !nonNegInt(delay)) return invalid("return_frame_after_ms");
       const return_frame_after_ms = delay === undefined ? undefined : Math.min(300, delay);
       const start = yield* Clock.monotonicTimeNanos;
-      const reply = yield* request(s, { op, action_id, expected_frame_seq, expected_geom_gen, anchor_window_id, action, return_frame_after_ms });
+      const reply = yield* request(s, {
+        op, action_id, expected_frame_seq, expected_geom_gen, anchor_window_id, action, return_frame_after_ms, ax_base_seq,
+      });
       if (reply.type === "act_receipt" && !("id" in reply)) {
         return { ...reply, elapsed_ms: Number(((yield* Clock.monotonicTimeNanos) - start) / 1_000_000n) };
       }

@@ -74,9 +74,9 @@ test "web deep-link routes resolve from pathname, hash, and query and drive More
   debug_assert(resolve_web_route("/", "", query_route="/im-claim/tok_Query123") == Some("/im-claim/tok_Query123"), "query fallback")
   debug_assert(resolve_web_route("/", "#/unknown") == None, "unknown hash ignored")
   let b = start_app("login", Some(false), false)
-  debug_assert(apply_web_location(b, "/im-claim/tok_ABCdef123", ""), "im-claim applies while signed out")
+  let _ = WebRouter::new(b, "/im-claim/tok_ABCdef123", "")
   debug_assert(b.model.more.route.get() == Some(comma_app_state::WebRoute::ImClaim("tok_ABCdef123")), "im-claim stored in model.more.route")
-  debug_assert(apply_web_location(b, "/", "#/documents/window?w=w1&g=g1&c=c1&n=Notes.md"), "document window applies")
+  let _ = WebRouter::new(b, "/", "#/documents/window?w=w1&g=g1&c=c1&n=Notes.md")
   debug_assert(b.model.more.route.get() == Some(comma_app_state::WebRoute::DocumentWindow("w1", "g1", "c1", "Notes.md")), "document window route stored")
 }
 
@@ -235,9 +235,11 @@ test "Wave 8A web: Public Task Share /s/<43-char-token> resolves, formats, and o
 }
 
 test "auditR2Parity workspace-only Home link lands on Home with embedded Router Chat" {
-  let b = start_app("home", Some(false), false)
-  debug_assert(!b.model.router_open(), "Home has no floating Router")
-  debug_assert(apply_web_location(b, "/", "#/?workspace=ws_demo"), "handled workspace-only link")
+  debug_assert(parse_shell_hash("#/?workspace=ws_demo") == Some(ShellHash::HomeQuery("ws_demo", "")), "a workspace-only Home link")
+  let b = start_app("tasks", Some(false), false)
+  debug_assert(route_name(b.model.route.get()) == "tasks", "fixture starts on Tasks")
+  let _ = WebRouter::new(b, "/", "#/?workspace=ws_demo")
+  debug_assert(route_name(b.model.route.get()) == "home", "the link lands on Home")
   debug_assert(b.model.router_chat_shown() && !b.model.router_open(), "Home embeds Router Chat without floating window")
 }
 
@@ -277,6 +279,6 @@ test "Tasks List view link preserves explicit view=list for a fresh reader defau
   r.tick(b, "/", hash, put)
   let reader = start_app("home", Some(false), false)
   debug_assert(reader.model.resolve_tasks_view(None) == comma_app_state::TasksView::Board, "reader defaults to Board")
-  debug_assert(apply_web_location(reader, "/", hash), "copied link applied")
+  let _ = WebRouter::new(reader, "/", hash)
   debug_assert(reader.model.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), "COPIED_EXPLICIT_LIST_LINK_LOST_VIEW=" + hash)
 }

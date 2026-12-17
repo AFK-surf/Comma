@@ -14,9 +14,6 @@ import "signals"
 import "ui"
 import "view"
 
-// Fixed free-space estimate until the daemon reports disk headroom (`DriveSyncFoldersDialog.tsx` `localFreeBytes`).
-let local_free_bytes : Int64 = 347892350976L
-
 // Leading Drive toolbar controls when a local Synchronicity node is active:
 // device/version-policy filter menu + `DriveSyncPanel` trigger & popover.
 fn drive_local_toolbar_controls(
@@ -174,7 +171,13 @@ fn drive_sync_folders_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
           est = est + space_total_bytes(files, sp.id)
         }
       }
-      msg("drive_sync_pick_estimate", args=[("size", comma_app_state::drive_size_label(est)), ("free", comma_app_state::drive_size_label(local_free_bytes))])
+      // (the free space as the host read it on this device's disk; none known: only the estimate, never a made-up one)
+      let free = m.ui.drive_local.get().local_free_bytes
+      if free >= 0L {
+        msg("drive_sync_pick_estimate", args=[("size", comma_app_state::drive_size_label(est)), ("free", comma_app_state::drive_size_label(free))])
+      } else {
+        msg("drive_sync_pick_estimate_only", args=[("size", comma_app_state::drive_size_label(est))])
+      }
     },
     body=fn(b : view::View) {
       let _ = b.gap(view::Live::Is(comma_tokens::space_md))

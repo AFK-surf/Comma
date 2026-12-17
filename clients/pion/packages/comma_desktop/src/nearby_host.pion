@@ -15,6 +15,10 @@
 //   lists it once.
 // - Browse and Post: Comma receivers on the local network looked for, and an invite posted to one.
 //
+// The client control's `airdrop` module (client-control/index.ts over `AirDropService` and `AirDropSender`) is served
+// here too: the receiver's state and the files it kept (the newest 200), and scans and file sends of its own, one at a
+// time with the page's, each kept as an operation (the newest 20) until a session change.
+//
 // A Mac without OpenDropKit, or a computer without the system's mDNS tools, offers what it has and nothing more
 // (`available`): nothing is pretended. A session change forgets every scan, ask and held offer, and ends each transfer
 // without showing a failure.
@@ -44,7 +48,8 @@ pub enum NearbyLane {
 /// What the host does beyond its own state: a lane's worker asked, a timer, the conversation receiving AirDrop's files
 /// and their attaching, Finder, the main window brought forward. Tests give their own.
 pub struct NearbyPorts {
-  run : (NearbyLane, NearbyCmd) -> Unit
+  // (whether the lane's worker took it)
+  run : (NearbyLane, NearbyCmd) -> Bool
   after : (Double, () -> Unit) -> (() -> Unit)
   now : () -> Double
   // (the conversation the window shows: its thread ("" none), its title, the workspace it is in)
@@ -119,6 +124,16 @@ struct SendOp {
   mut completed : Bool
   mut bad : Bool
   mut cancel_timer : () -> Unit
+  // (sender.ts `AirDropOperation`: files, why it failed, the helper's last words, a send's bytes, a scan cut short; begun
+  // by the client control, its files still being checked, who waits for its end)
+  paths : Array[String]
+  mut error : String
+  mut progress : String
+  mut transfer : Option[json::Json]
+  mut truncated : Option[Bool]
+  cc : Bool
+  mut preparing : Bool
+  ended : Array[() -> Unit]
 }
 
 // (a receiver found on the local network)
@@ -159,6 +174,13 @@ pub struct NearbyHost {
   mut rx_id_dir : String
   mut rx_service : String
   mut rx_error : String
+  // (the receiver's id, its port, the files it kept (the newest 200) and how many it received)
+  mut rx_id : String
+  mut rx_port : Int
+  rx_files : Array[json::Json]
+  mut rx_seq : Int
+  mut on_mac : Bool
+  mut wall_ms : () -> Int64
   mut rx_startup : () -> Unit
   mut prompting : Bool
   mut airdrop_explicit : Bool
@@ -172,6 +194,8 @@ pub struct NearbyHost {
   queued : Array[() -> Unit]
   mut scanned : Array[String]
   mut scanned_until : Double
+  // (the scans and sends of this session, oldest first, at most 20)
+  history : Array[SendOp]
   // Nearby.
   mut state : comma_app_state::NearbySnapshot
   mut airdrop_peers : Array[comma_app_state::NearbyPeer]
@@ -223,6 +247,12 @@ pub fn NearbyHost::new(model : comma_app_state::AppModel, ports : NearbyPorts, d
     rx_id_dir: "",
     rx_service: "",
     rx_error: "",
+    rx_id: "",
+    rx_port: 0,
+    rx_files: [],
+    rx_seq: 0,
+    on_mac: desktop_os() == DesktopOs::MacOS,
+    wall_ms: fn() { hostapi::wall_ms().to_int64() },
     rx_startup: fn() { () },
     prompting: false,
     airdrop_explicit: false,
@@ -234,6 +264,7 @@ pub fn NearbyHost::new(model : comma_app_state::AppModel, ports : NearbyPorts, d
     queued: [],
     scanned: [],
     scanned_until: 0.0,
+    history: [],
     state: comma_app_state::nearby_empty(),
     airdrop_peers: [],
     lan_peers: [],
@@ -293,6 +324,7 @@ pub fn NearbyHost::heard(self : NearbyHost, lane : NearbyLane, ev : NearbyEv) ->
     (NearbyLane::Receive, NearbyEv::ChildEnded(tag, code, err)) => if tag == self.rx_tag { self.receiver_ended(code, err) }
     (NearbyLane::Send, NearbyEv::ChildLine(tag, line)) => self.sender_line(tag, line)
     (NearbyLane::Send, NearbyEv::ChildEnded(tag, code, err)) => self.sender_ended(tag, code, err)
+    (NearbyLane::Send, NearbyEv::Prepared(tag, said)) => self.prepared(tag, said)
     (NearbyLane::Browse, NearbyEv::Browsed(ok, said)) => self.browsed(ok, said)
     (NearbyLane::Browse, NearbyEv::Stated(id, said)) => self.stated(id, said)
     (NearbyLane::Browse, NearbyEv::Previewed(id, index, png, w, h)) => self.previewed(id, index, png, w, h)
@@ -349,12 +381,17 @@ pub fn NearbyHost::reset(self : NearbyHost) -> Unit {
   self.browses_stale = self.browses
   self.queued.clear()
   // (sender.ts `reset`: the running operation cancelled, the scan forgotten)
+  // (its slot freed at once and who waits for it told: what its helper says as it ends is no one's)
   match self.op {
-    Some(o) => self.send_cancel(o, "cancelled")
+    Some(o) => {
+      self.send_cancel(o, "cancelled")
+      self.op_released(o)
+    }
     None => ()
   }
   self.scanned = []
   self.scanned_until = 0.0
+  self.history.clear()
   self.change(scan="idle", peers=[], asks=[])
   // (the receivers are the account's: stopped, and started again for the next as it wants them)
   self.receive_stop()
@@ -529,7 +566,7 @@ fn NearbyHost::received(self : NearbyHost, id : String, paths : Array[String]) -
           files.push(comma_app_state::AirDropFile::{ kind: comma_app_state::airdrop_file_kind(name), name, size: -1L, preview: "", preview_w: 0, preview_h: 0 })
           if self.odk != "" {
             e.previews_due += 1
-            (self.ports.run)(NearbyLane::Browse, NearbyCmd::Preview(id, i, p, px, self.dir + "/airdrop/previews"))
+            let _ = (self.ports.run)(NearbyLane::Browse, NearbyCmd::Preview(id, i, p, px, self.dir + "/airdrop/previews"))
           }
         }
         e.transfer = { ..e.transfer, files }
@@ -616,15 +653,19 @@ pub fn NearbyHost::receive_start(self : NearbyHost, prog : String, name : String
   self.rx_name = name
   self.rx_tag = self.next_tag
   self.next_tag += 1
-  self.rx_dir = recv_dir + "/" + (self.ports.random)()
+  self.rx_id = cc_new_uuid()
+  self.rx_dir = recv_dir + "/" + self.rx_id
   self.rx_id_dir = id_dir
   self.rx_error = ""
   self.rx_service = ""
+  self.rx_port = 0
+  self.rx_files.clear()
+  self.rx_seq = 0
   self.phase = "starting"
   let link = ChildLink::new()
   self.rx_link = Some(link)
   let argv : ImmArray[String] = [prog, "receive", "--name", name, "--model", "Comma", "--directory", self.rx_dir, "--identity-directory", id_dir, "--port", "0", "--json", "--require-approval", "--exit-on-stdin-close", "--max-connections", "4"]
-  (self.ports.run)(NearbyLane::Receive, NearbyCmd::Child(self.rx_tag, argv, link, [self.rx_dir, id_dir], 1048576))
+  let _ = (self.ports.run)(NearbyLane::Receive, NearbyCmd::Child(self.rx_tag, argv, link, [self.rx_dir, id_dir], 1048576))
   let tag = self.rx_tag
   self.rx_startup = (self.ports.after)(8000.0, fn() {
     if self.rx_tag == tag && self.phase == "starting" {
@@ -651,6 +692,7 @@ pub fn NearbyHost::receive_stop(self : NearbyHost) -> Unit {
   self.rx_tag = 0
   self.phase = "idle"
   self.rx_service = ""
+  self.rx_port = 0
   self.sync_lan()
 }
 
@@ -662,6 +704,7 @@ fn NearbyHost::receiver_fail(self : NearbyHost, why : String) -> Unit {
   }
   self.rx_link = None
   self.rx_tag = 0
+  self.rx_port = 0
   self.phase = "failed"
   self.cancel_all("AirDrop receiver stopped before the transfer completed.")
   (self.on_receiver)("", false)
@@ -683,6 +726,7 @@ fn NearbyHost::receiver_ended(self : NearbyHost, code : Int, err : String) -> Un
     self.phase = "idle"
   }
   self.rx_service = ""
+  self.rx_port = 0
   self.sync_lan()
 }
 
@@ -713,6 +757,7 @@ fn NearbyHost::receiver_line(self : NearbyHost, line : String) -> Unit {
         self.rx_startup = fn() { () }
         self.phase = "receiving"
         self.rx_service = ev.get_str("service").unwrap_or("")
+        self.rx_port = ev.get_i64("port").unwrap_or(0L).to_int()
         (self.on_receiver)(self.odk + "\n" + self.rx_name, true)
         self.sync_lan()
       }
@@ -726,7 +771,7 @@ fn NearbyHost::receiver_line(self : NearbyHost, line : String) -> Unit {
       match self.offers.get(id) {
         Some(p) =>
           if p.intake is Some(_) && !p.aborted {
-            (self.ports.run)(NearbyLane::Browse, NearbyCmd::Stat(id + (if complete { "\n1" } else { "\n0" }), self.rx_dir, paths.to_imm()))
+            let _ = (self.ports.run)(NearbyLane::Browse, NearbyCmd::Stat(id + (if complete { "\n1" } else { "\n0" }), self.rx_dir, paths.to_imm()))
           }
         None => ()
       }
@@ -845,6 +890,12 @@ fn NearbyHost::stated(self : NearbyHost, key : String, said : String) -> Unit {
     _ => ()
   }
   pending.items.extend(items)
+  // (each kept as the client control lists it (index.ts `#files`): the newest 200)
+  for it in items {
+    self.rx_seq += 1
+    self.rx_files.push(json::Json::obj([("sequence", json::Json::int(self.rx_seq.to_int64())), ("path", json::Json::str(it.0)), ("name", json::Json::str(file_name_of(it.0))), ("kind", json::Json::str(it.1)), ("size", json::Json::int(it.2)), ("receivedAt", json::Json::str(comma_protocol::format_utc_iso_ms((self.wall_ms)())))]))
+    if self.rx_files.length() > 200 { let _ = self.rx_files.remove(0) }
+  }
   if pending.items.length() > 50 {
     self.cancel_offer(id, "Too many received attachments.")
     return
@@ -977,7 +1028,7 @@ fn NearbyHost::remove_received(self : NearbyHost, items : Array[(String, String,
     }
   }
   if paths.length() > 0 {
-    (self.ports.run)(NearbyLane::Browse, NearbyCmd::Remove(paths.to_imm()))
+    let _ = (self.ports.run)(NearbyLane::Browse, NearbyCmd::Remove(paths.to_imm()))
   }
 }
 
@@ -1013,7 +1064,7 @@ pub fn NearbyHost::find(self : NearbyHost) -> Unit {
   if self.mdns != "" {
     self.scanning_lan = true
     self.browses += 1
-    (self.ports.run)(NearbyLane::Browse, NearbyCmd::Browse(self.mdns, self.lan_id))
+    let _ = (self.ports.run)(NearbyLane::Browse, NearbyCmd::Browse(self.mdns, self.lan_id))
   }
   self.peers_changed()
 }
@@ -1119,7 +1170,7 @@ pub fn NearbyHost::ask(self : NearbyHost, url : String, peer : String) -> Unit {
       let post = ChildLink::new()
       self.posts.set(tag, (peer, s, url, sender_name, post))
       let body = comma_protocol::encode(comma_protocol::jobj([("version", json::Json::Int(1L)), ("url", comma_protocol::jstr(url)), ("senderName", comma_protocol::jstr(sender_name))]))
-      (self.ports.run)(NearbyLane::Post, NearbyCmd::Post(tag, if self.curl != "" { self.curl } else { "curl" }, s.addresses.to_imm(), s.port, body, post))
+      let _ = (self.ports.run)(NearbyLane::Post, NearbyCmd::Post(tag, if self.curl != "" { self.curl } else { "curl" }, s.addresses.to_imm(), s.port, body, post))
     }
     None => {
       let gen = self.generation
@@ -1273,6 +1324,8 @@ fn NearbyHost::is_scanned(self : NearbyHost, peer : String) -> Bool {
 
 let scan_then : Map[String, () -> Unit] = Map::new()
 
+let send_bad : String = "Invalid or stale AirDrop helper event. Rebuild the native helpers."
+
 // (a scan: `quiet` keeps its finds out of the list (only `scanned` hears them), for an ask AirDrop now carries)
 fn NearbyHost::scan(self : NearbyHost, quiet : Bool, then~ : () -> Unit = fn() { () }) -> Unit {
   if self.odk == "" {
@@ -1289,7 +1342,7 @@ fn NearbyHost::scan(self : NearbyHost, quiet : Bool, then~ : () -> Unit = fn() {
   self.scanned = []
   self.scanned_until = 0.0
   scan_then.set(id, then)
-  self.begin("find", id, [self.odk, "find", "--seconds", "5", "--query-timeout", "3", "--max-peers", "64", "--json", "--exit-on-stdin-close"], "", "", 25000.0)
+  let _ = self.begin("find", id, [self.odk, "find", "--seconds", "5", "--query-timeout", "3", "--max-peers", "64", "--json", "--exit-on-stdin-close"], "", "", 25000.0)
 }
 
 fn NearbyHost::send_link(self : NearbyHost, peer : String, url : String, sender_name : String, row : String) -> Unit {
@@ -1301,23 +1354,44 @@ fn NearbyHost::send_link(self : NearbyHost, peer : String, url : String, sender_
   let id = (self.ports.random)()
   self.operation = id
   self.ask_rows.set(id, row)
-  self.begin("send", id, [self.odk, "send", "--name", sender_name, "--to", peer, "--url", url, "--json", "--exit-on-stdin-close"], peer, url, 300000.0)
+  let _ = self.begin("send", id, [self.odk, "send", "--name", sender_name, "--to", peer, "--url", url, "--json", "--exit-on-stdin-close"], peer, url, 300000.0)
 }
 
-fn NearbyHost::begin(self : NearbyHost, kind : String, id : String, argv : Array[String], peer : String, url : String, limit : Double) -> Unit {
+// (the operation running, kept in this session's history; its helper run unless its files are to be checked first)
+fn NearbyHost::begin(self : NearbyHost, kind : String, id : String, argv : Array[String], peer : String, url : String, limit : Double, cc~ : Bool = false, paths~ : Array[String] = []) -> SendOp {
   let tag = self.next_tag
   self.next_tag += 1
   let link = ChildLink::new()
-  let o = SendOp::{ id, kind, tag, link, peers: [], peer, url, status: "running", completed: false, bad: false, cancel_timer: fn() { () } }
+  let o = SendOp::{ id, kind, tag, link, peers: [], peer, url, status: "running", completed: false, bad: false, cancel_timer: fn() { () }, paths, error: "", progress: "", transfer: None, truncated: None, cc, preparing: argv.length() == 0, ended: [] }
   o.cancel_timer = (self.ports.after)(limit, fn() { self.send_cancel(o, "timed_out") })
   self.op = Some(o)
-  (self.ports.run)(NearbyLane::Send, NearbyCmd::Child(tag, argv.to_imm(), link, [], 65536))
+  self.history.push(o)
+  while self.history.length() > 20 { let _ = self.history.remove(0) }
+  if argv.length() > 0 && !(self.ports.run)(NearbyLane::Send, NearbyCmd::Child(tag, argv.to_imm(), link, [], 65536)) { self.sender_ended(o.tag, -1, "AirDrop could not start.") }
+  o
 }
 
-fn NearbyHost::send_cancel(self : NearbyHost, o : SendOp, status : String) -> Unit {
+// (the operation running let go at once (a scan's follow-up dropped): its slot free, who waits told; what its helper
+// says of it later is no one's)
+fn NearbyHost::op_released(self : NearbyHost, o : SendOp) -> Unit {
+  match self.op { Some(a) if physical_equal(a, o) => self.op = None; _ => return }
+  o.preparing = false
+  (o.cancel_timer)()
+  let _ = scan_then.remove(o.id)
+  self.told_end(o)
+}
+
+// (sender.ts `#cancel`, and a helper that broke its word: ended, as `status` with why)
+fn NearbyHost::send_cancel(self : NearbyHost, o : SendOp, status : String, error~ : String = "") -> Unit {
   if o.status == "running" {
     o.status = status
+    o.error = match status {
+      "timed_out" => "AirDrop timed out. Delivery is unconfirmed. Check the receiving device before retrying."
+      "cancelled" => "AirDrop was cancelled. Files already received by the other device cannot be recalled."
+      _ => error
+    }
     o.link.end()
+    if o.preparing { self.op_released(o) }
   }
 }
 
@@ -1330,7 +1404,7 @@ fn NearbyHost::sender_line(self : NearbyHost, tag : Int, line : String) -> Unit 
     Ok(v) if v.get_i64("version") == Some(1L) => v
     _ => {
       o.bad = true
-      self.send_cancel(o, "failed")
+      self.send_cancel(o, "failed", error=send_bad)
       return
     }
   }
@@ -1346,7 +1420,7 @@ fn NearbyHost::sender_line(self : NearbyHost, tag : Int, line : String) -> Unit 
         }
         if id == "" || o.peers.length() >= 64 || twice {
           o.bad = true
-          self.send_cancel(o, "failed")
+          self.send_cancel(o, "failed", error=send_bad)
           return
         }
         o.peers.push((id, ev.get_str("name").unwrap_or(""), ev.get_str("model").unwrap_or(""), ev.get_str("error").unwrap_or("")))
@@ -1358,20 +1432,28 @@ fn NearbyHost::sender_line(self : NearbyHost, tag : Int, line : String) -> Unit 
       if o.kind == "find" {
         if ev.get_i64("count").unwrap_or(-1L).to_int() != o.peers.length() {
           o.bad = true
-          self.send_cancel(o, "failed")
+          self.send_cancel(o, "failed", error=send_bad)
           return
         }
+        o.truncated = ev.get_bool("truncated")
         o.completed = true
       }
     "send_completed" => if o.kind == "send" && ev.get_str("peerId") == Some(o.peer) { o.completed = true }
-    "transfer_progress" | "progress" | "diagnostic" => ()
+    "transfer_progress" =>
+      if o.kind == "send" && ev.get_str("peerId") == Some(o.peer) {
+        let t = [("phase", json::Json::str(ev.get_str("phase").unwrap_or(""))), ("transferredBytes", json::Json::int(ev.get_i64("transferredBytes").unwrap_or(0L)))]
+        match ev.get_i64("totalBytes") { Some(n) => t.push(("totalBytes", json::Json::int(n))); None => () }
+        match ev.get_f64("fraction") { Some(f) => t.push(("fraction", json::Json::Float(f))); None => () }
+        o.transfer = Some(json::Json::obj(t))
+      }
+    "progress" | "diagnostic" => o.progress = ev.get_str("message").unwrap_or("")
     "operation_failed" => {
       o.bad = true
-      self.send_cancel(o, "failed")
+      self.send_cancel(o, "failed", error=ev.get_str("message").unwrap_or(""))
     }
     _ => {
       o.bad = true
-      self.send_cancel(o, "failed")
+      self.send_cancel(o, "failed", error=send_bad)
     }
   }
 }
@@ -1381,9 +1463,14 @@ fn NearbyHost::sender_ended(self : NearbyHost, tag : Int, code : Int, err : Stri
     Some(o) if o.tag == tag => o
     _ => return
   }
+  o.preparing = false
   (o.cancel_timer)()
   if o.status == "running" {
     o.status = if code == 0 && o.completed && !o.bad { "succeeded" } else { "failed" }
+    if o.status == "failed" {
+      let said = err.trim(" \t\r\n").to_string()
+      o.error = if said != "" { said } else { "AirDrop ended without confirmation. Delivery is unconfirmed." }
+    }
   }
   if o.status != "succeeded" && err != "" {
     hostapi::log("nearby: AirDrop " + o.kind + " " + o.status + ".")
@@ -1408,7 +1495,7 @@ fn NearbyHost::sender_ended(self : NearbyHost, tag : Int, code : Int, err : Stri
       }
       None => ()
     }
-  } else {
+  } else if !o.cc {
     let row = self.ask_rows.get(o.id).unwrap_or(o.peer)
     let _ = self.ask_rows.remove(o.id)
     if o.status != "succeeded" {
@@ -1418,6 +1505,14 @@ fn NearbyHost::sender_ended(self : NearbyHost, tag : Int, code : Int, err : Stri
       self.set_ask(row, if o.status == "succeeded" { "accepted" } else { "unanswered" })
     }
   }
+  self.told_end(o)
+}
+
+// (an operation's end told to who waits for it, then the asks queued behind it run)
+fn NearbyHost::told_end(self : NearbyHost, o : SendOp) -> Unit {
+  let waiting = o.ended.copy()
+  o.ended.clear()
+  for f in waiting { f() }
   self.idle()
 }
 
@@ -1435,6 +1530,172 @@ fn NearbyHost::airdrop_found(self : NearbyHost, o : SendOp, ended : Bool) -> Uni
     self.scan_failed = o.status != "succeeded"
   }
   self.peers_changed()
+}
+
+// --- The client control's `airdrop` (client-control/index.ts over index.ts's `AirDropService`, sender.ts) -----------
+
+fn op_json(o : SendOp) -> json::Json {
+  let pairs = [("operationId", json::Json::str(o.id)), ("kind", json::Json::str(o.kind)), ("status", json::Json::str(o.status))]
+  if o.progress != "" { pairs.push(("progress", json::Json::str(o.progress))) }
+  match o.transfer { Some(t) => pairs.push(("transfer", t)); None => () }
+  if o.error != "" { pairs.push(("error", json::Json::str(o.error))) }
+  if o.peer != "" { pairs.push(("peerId", json::Json::str(o.peer))) }
+  if o.kind == "send" && o.url == "" {
+    let ps : Array[json::Json] = []
+    for p in o.paths { ps.push(json::Json::str(p)) }
+    pairs.push(("paths", json::Json::arr(ps)))
+  }
+  if o.url != "" { pairs.push(("url", json::Json::str(o.url))) }
+  if o.kind == "find" {
+    let ps : Array[json::Json] = []
+    for p in o.peers {
+      let f = [("id", json::Json::str(p.0))]
+      for kv in [("name", p.1), ("model", p.2), ("error", p.3)] { if kv.1 != "" { f.push((kv.0, json::Json::str(kv.1))) } }
+      ps.push(json::Json::obj(f))
+    }
+    pairs.push(("peers", json::Json::arr(ps)))
+  }
+  match o.truncated { Some(t) => pairs.push(("truncated", json::Json::bool(t))); None => () }
+  json::Json::obj(pairs)
+}
+
+// (`airDropResult`: what could not start, said as a failed operation)
+fn cc_failed(why : String) -> json::Json {
+  json::Json::obj([("status", json::Json::str("failed")), ("error", json::Json::str(why))])
+}
+
+// (`runOwned` and `#begin`: a signed-in account's, the helper there, nothing else running)
+fn NearbyHost::cc_refusal(self : NearbyHost, begin~ : Bool) -> String {
+  if signals::untracked(fn() { self.model.user_id.get() }) == "" { return "Native command Session lease is missing or stale." }
+  if !begin { return "" }
+  if !self.on_mac || self.odk == "" { return "The AirDrop sender helper is unavailable. Build the native AirDrop helpers on macOS." }
+  if self.op is Some(_) { return "An AirDrop scan or send is already running. Query or cancel it first." }
+  ""
+}
+
+fn NearbyHost::cc_op(self : NearbyHost, id : String) -> Option[SendOp] {
+  for o in self.history { if o.id == id { return Some(o) } }
+  None
+}
+
+/// `airdrop status`: the receiver (`AirDropService.status`) and the sender (`AirDropSender.status`).
+pub fn NearbyHost::cc_status(self : NearbyHost) -> json::Json {
+  let available = self.on_mac && self.odk != ""
+  let pairs = [("available", json::Json::bool(available)), ("status", json::Json::str(self.phase)), ("name", json::Json::str(if self.rx_name == "" { "Comma" } else { self.rx_name })), ("identity", json::Json::str("anonymous")), ("requiresApproval", json::Json::bool(true))]
+  if self.rx_id != "" { pairs.push(("receiverId", json::Json::str(self.rx_id))); pairs.push(("directory", json::Json::str(self.rx_dir))) }
+  if self.rx_port > 0 { pairs.push(("port", json::Json::int(self.rx_port.to_int64()))) }
+  if self.rx_service != "" { pairs.push(("service", json::Json::str(self.rx_service))) }
+  pairs.push(("receivedCount", json::Json::int(self.rx_seq.to_int64())))
+  if self.rx_error != "" { pairs.push(("error", json::Json::str(self.rx_error))) }
+  if !self.on_mac { pairs.push(("reason", json::Json::str("AirDrop requires macOS."))) } else if !available { pairs.push(("reason", json::Json::str("OpenDropKit helper is not installed. Build the AirDrop native helper."))) }
+  let sender = [("available", json::Json::bool(available)), ("identity", json::Json::str("anonymous"))]
+  match self.op { Some(o) if signals::untracked(fn() { self.model.user_id.get() }) != "" => sender.push(("active", op_json(o))); _ => () }
+  if !available { sender.push(("reason", json::Json::str("The AirDrop sender helper is unavailable. Build the native AirDrop helpers on macOS."))) }
+  pairs.push(("sender", json::Json::obj(sender)))
+  json::Json::obj(pairs)
+}
+
+/// `airdrop find`: a scan of the client control's own, answered at once with its operation.
+pub fn NearbyHost::cc_find(self : NearbyHost) -> json::Json {
+  let why = self.cc_refusal(begin=true)
+  if why != "" { return cc_failed(why) }
+  self.scanned = []
+  self.scanned_until = 0.0
+  op_json(self.begin("find", cc_new_uuid(), [self.odk, "find", "--seconds", "5", "--query-timeout", "3", "--max-peers", "64", "--json", "--exit-on-stdin-close"], "", "", 25000.0, cc=true))
+}
+
+/// `airdrop send`: the files checked (a `/drive/…` one found in the local Drive folder) and then sent, answered at
+/// once with its operation; the same `requestId` again answered with that one.
+pub fn NearbyHost::cc_send(self : NearbyHost, request_id : String, peer : String, paths : Array[String]) -> json::Json {
+  let why = self.cc_refusal(begin=false)
+  if why != "" { return cc_failed(why) }
+  match self.cc_op(request_id) {
+    Some(o) => {
+      let mut same = o.kind == "send" && o.url == "" && o.peer == peer && o.paths.length() == paths.length()
+      for i, p in paths { if same && o.paths[i] != p { same = false } }
+      return if same { op_json(o) } else { cc_failed("This requestId belongs to another AirDrop operation.") }
+    }
+    None => ()
+  }
+  if !self.is_scanned(peer) { return cc_failed("Run AirDrop find again and select a device from the completed scan.") }
+  let mut drive = false
+  for p in paths {
+    for i in 0..<p.length() { if p.code_unit_at(i) == 0 { return cc_failed("AirDrop requires absolute file paths on this Mac.") } }
+    if !p.starts_with("/") { return cc_failed("AirDrop requires absolute file paths on this Mac.") }
+    if p == "/drive" || p.starts_with("/drive/") { drive = true }
+  }
+  let why = self.cc_refusal(begin=true)
+  if why != "" { return cc_failed(why) }
+  let o = self.begin("send", request_id, [], peer, "", 300000.0, cc=true, paths~)
+  if drive { o.progress = "Resolving the local Drive path..." }
+  if !(self.ports.run)(NearbyLane::Send, NearbyCmd::Prepare(o.tag, paths.to_imm(), if drive { local_drive_root(self.model) } else { "" })) { self.sender_ended(o.tag, -1, "AirDrop could not start.") }
+  op_json(o)
+}
+
+// (a send's files checked: sent where they all are, else it failed; ended as it is where it was cancelled meanwhile)
+fn NearbyHost::prepared(self : NearbyHost, tag : Int, said : String) -> Unit {
+  let o = match self.op { Some(o) if o.tag == tag && o.preparing => o; _ => return }
+  o.preparing = false
+  let v = json::parse(said).unwrap_or(json::Json::null())
+  if o.status == "running" {
+    match v.get_array("files") {
+      Some(files) => {
+        let argv = [self.odk, "send", "--name", "Comma", "--to", o.peer]
+        for f in files { argv.push("--file"); argv.push(f.as_str().unwrap_or("")) }
+        argv.push("--json")
+        argv.push("--exit-on-stdin-close")
+        if !(self.ports.run)(NearbyLane::Send, NearbyCmd::Child(tag, argv.to_imm(), o.link, [], 65536)) { self.sender_ended(o.tag, -1, "AirDrop could not start.") }
+        return
+      }
+      None => {
+        o.status = "failed"
+        o.error = v.get_str("error").unwrap_or("Could not prepare the AirDrop files.")
+      }
+    }
+  }
+  self.op_released(o)
+}
+
+/// `airdrop operation`: a scan or send of this session as it is now.
+pub fn NearbyHost::cc_operation(self : NearbyHost, id : String) -> json::Json {
+  let why = self.cc_refusal(begin=false)
+  if why != "" { return cc_failed(why) }
+  match self.cc_op(id) { Some(o) => op_json(o); None => cc_failed("AirDrop operation is no longer available in this session.") }
+}
+
+/// `airdrop cancel`: the running scan or send ended, answered once it has; another as it is.
+pub fn NearbyHost::cc_cancel(self : NearbyHost, id : String, done : (json::Json) -> Unit) -> Unit {
+  let why = self.cc_refusal(begin=false)
+  if why != "" { return done(cc_failed(why)) }
+  let o = match self.cc_op(id) { Some(o) => o; None => return done(cc_failed("AirDrop operation is no longer available in this session.")) }
+  match self.op {
+    Some(a) if physical_equal(a, o) => {
+      o.ended.push(fn() { done(op_json(o)) })
+      self.send_cancel(o, "cancelled")
+    }
+    _ => done(op_json(o))
+  }
+}
+
+/// `airdrop files`: the receiver `receiver_id`'s files after `after`, at most `limit`; None where it is not the current
+/// receiver.
+pub fn NearbyHost::cc_files(self : NearbyHost, receiver_id : String, after : Int64, limit : Int64) -> Option[json::Json] {
+  if receiver_id != self.rx_id { return None }
+  let files : Array[json::Json] = []
+  for f in self.rx_files {
+    if f.get_i64("sequence").unwrap_or(0L) > after && files.length().to_int64() < limit { files.push(f) }
+  }
+  let next = if files.length() > 0 { files[files.length() - 1].get_i64("sequence").unwrap_or(after) } else { after }
+  let first = if self.rx_files.length() > 0 { self.rx_files[0].get_i64("sequence").unwrap_or(1L) } else { 1L }
+  let pairs = [("receiverId", json::Json::str(receiver_id)), ("directory", json::Json::str(self.rx_dir)), ("files", json::Json::arr(files)), ("nextCursor", json::Json::int(next)), ("hasMore", json::Json::bool(next < self.rx_seq.to_int64())), ("truncated", json::Json::bool(after < first - 1L)), ("status", json::Json::str(self.phase))]
+  if self.rx_error != "" { pairs.push(("error", json::Json::str(self.rx_error))) }
+  Some(json::Json::obj(pairs))
+}
+
+/// The local Drive folder (the default space's) while Drive is ready, else "".
+pub fn local_drive_root(m : comma_app_state::AppModel) -> String {
+  let d = signals::untracked(fn() { m.ui.drive_local.get() })
+  if d.is_ready() && d.local_sync_root.starts_with("/") { d.local_sync_root } else { "" }
 }
 
 // --- This computer's local network receiver (lan-nearby.ts) ----------------------------------------------------------
@@ -1458,7 +1719,7 @@ fn NearbyHost::sync_lan(self : NearbyHost) -> Unit {
   let link = LanLink::new()
   self.lan_link = Some(link)
   self.serves += 1
-  (self.ports.run)(NearbyLane::Serve, NearbyCmd::Serve(link))
+  let _ = (self.ports.run)(NearbyLane::Serve, NearbyCmd::Serve(link))
 }
 
 fn NearbyHost::lan_stop(self : NearbyHost) -> Unit {
@@ -1509,7 +1770,7 @@ fn NearbyHost::serving(self : NearbyHost, port : Int) -> Unit {
   argv.extend(txt)
   let tag = self.next_tag
   self.next_tag += 1
-  (self.ports.run)(NearbyLane::Advertise, NearbyCmd::Child(tag, argv.to_imm(), link, [], 65536))
+  let _ = (self.ports.run)(NearbyLane::Advertise, NearbyCmd::Child(tag, argv.to_imm(), link, [], 65536))
 }
 
 ///|
@@ -1609,12 +1870,13 @@ pub fn install_nearby(bridge : comma_bridge::Bridge, desk : DeskHost, workers : 
   let root : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let waiting : Array[(Double, () -> Unit, signals::Ref[Bool])] = []
   let ports = NearbyPorts::{
-    run: fn(lane : NearbyLane, cmd : NearbyCmd) {
+    run: fn(lane : NearbyLane, cmd : NearbyCmd) -> Bool {
       for i, l in NEARBY_LANES {
         if l == lane {
-          let _ = workers[i].send(cmd)
+          return workers[i].send(cmd)
         }
       }
+      false
     },
     after: fn(ms : Double, f : () -> Unit) -> (() -> Unit) {
       let live = signals::ref_new(true)

@@ -581,15 +581,6 @@ pub struct LocalWorkspaceAccounts {
   pub runtimes : Array[LocalAccountRuntime]
 }
 
-#derive(Eq)
-pub struct LocalSignInAttempt {
-  pub attempt_id : String
-  pub status : String
-  pub verification_uri : String
-  pub user_code : String
-  pub error : String
-}
-
 ///|
 /// Thin HTTP/1.1-over-local-IPC client reading `<data_dir>/local-admin.token` and `<data_dir>/run/local-admin.address`
 /// freshly on every call (`clients/apps/electron/src/main/modules/local-station/index.ts`).

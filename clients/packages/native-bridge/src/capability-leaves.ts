@@ -8358,6 +8358,8 @@ export const synchronicityStateSchema = z
     /** The membership zone naming this node; empty while it is key-named. */
     domain: z.string(),
     localRoot: z.string(),
+    /** Bytes free to this account on the disk holding `localRoot`, as the system reads them; absent where unread. */
+    localFreeBytes: z.number().int().nonnegative().optional(),
     /** `key:…` until the node is named by a zone. */
     origin: z.string(),
     /** Trusted origins known from this node and its live peers, local origin first. */

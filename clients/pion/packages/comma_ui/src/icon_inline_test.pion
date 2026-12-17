@@ -1,0 +1,42 @@
+// A Comma icon drawn within words (icon_inline.pion): its paths and circles flattened in ems, fills and strokes kept
+// apart, what defs and clip paths hold left out, its gap after it.
+
+import "comma_icons"
+
+test "icon inline: strokes at Comma's width, a filled shape a path, relative commands and Z as SVG reads them" {
+  let svg = "<svg viewBox=\"0 0 24 24\" fill=\"none\"><defs><clipPath id=\"c\"><path d=\"M0 0H24V24Z\"/></clipPath></defs><path d=\"M6 6l12 0v12h-12z\" fill=\"currentColor\"/><path d=\"M2 2L22 22\" stroke=\"currentColor\" stroke-width=\"2\"/><circle cx=\"12\" cy=\"12\" r=\"3\" fill=\"#fff\"/></svg>"
+  let r = svg_inline_run(svg, 16.0, 16.0, 0x112233FFL, gap=2.0)
+  match r.drawing {
+    Some(d) => {
+      debug_assert(d.width == 1.125 && d.height == 1.0, "an em across, its gap after it: \{d.width}")
+      debug_assert(d.paths.length() == 1 && d.paths[0].length() == 1, "one fill (the clip path and the white circle left out): \{d.paths.length()}")
+      let (pts, closed) = d.paths[0][0]
+      debug_assert(closed && pts == [0.25, 0.25, 0.75, 0.25, 0.75, 0.75, 0.25, 0.75], "the square, relative and closed: \{pts.length()}")
+    }
+    None => abort("a drawing")
+  }
+  debug_assert(r.drawing_strokes.length() == 1 && r.drawing_strokes[0].width == comma_tokens::icon_stroke_width / 16.0 && r.color == 0x112233FFL, "the stroke at Comma's width, in the ink")
+  match comma_icons::brand_logo("SlackProviderLogo") {
+    Some(s) => match svg_inline_run(s, 16.0, 14.0, 1L).drawing { Some(d) => debug_assert(d.paths.length() == 4, "Slack's four marks: \{d.paths.length()}"); None => abort("Slack") }
+    None => abort("Slack's logo")
+  }
+}
+
+test "icon inline: no positive finite size or view box draws nothing; only the root's fill is inherited; tags split by any white space; a stray close" {
+  let sq = "<svg viewBox=\"0 0 24 24\"><path d=\"M0 0H24V24Z\"/></svg>"
+  for bad in [svg_inline_run(sq, 16.0, 0.0, 1L), svg_inline_run(sq, 0.0, 14.0, 1L), svg_inline_run(sq, 16.0, 1.0 / 0.0, 1L), svg_inline_run("<svg viewBox=\"0 0 0 24\"><path d=\"M0 0H1V1Z\"/></svg>", 16.0, 14.0, 1L), svg_inline_run("<svg><path d=\"M0 0H1V1Z\"/></svg>", 16.0, 14.0, 1L)] {
+    debug_assert(bad.drawing is None && bad.text == "", "nothing drawn")
+  }
+  // (a child's `fill="none"` is not the root's: the next path, with none of its own, is filled as the root says (black))
+  let r = svg_inline_run("<svg viewBox=\"0 0 24 24\"><path fill=\"none\" stroke=\"currentColor\" d=\"M0 0L1 1\"/><path\n d=\"M0 0H24V24Z\"/></svg>", 16.0, 16.0, 1L)
+  match r.drawing {
+    Some(d) => {
+      debug_assert(d.paths.length() == 1 && r.drawing_strokes.length() == 1, "one fill, one stroke: \{d.paths.length()}")
+      for v in d.paths[0][0].0 { debug_assert(v - v == 0.0, "finite") }
+    }
+    None => abort("a drawing")
+  }
+  // (`<circle\t…>` read as a circle; a stray `</defs>` leaves what follows drawn)
+  let c = svg_inline_run("<svg viewBox=\"0,0,24,24\" fill=\"currentColor\"></defs></clipPath><circle\tcx=\"12\" cy=\"12\" r=\"4\"/><defs><path d=\"M0 0H24V24Z\"/></defs></svg>", 16.0, 16.0, 1L)
+  match c.drawing { Some(d) => debug_assert(d.paths.length() == 1, "the circle, what a later defs holds still left out: \{d.paths.length()}"); None => abort("a circle") }
+}

@@ -106,11 +106,8 @@ fn Core::read_leave(self : Core, c : ChatState) -> Unit {
 fn Core::read_poll(self : Core, c : ChatState) -> Unit {
   self.read_leave(c)
   let held = chat_held(c)
-  // (a round begins: what was out of date is read again, said again only if it fails again; an empty read's doubt
-  // stays until a read that is one, `pollOnce`)
-  if c.sync_warning == "stale" {
-    c.sync_warning = ""
-  }
+  // (a round begins: what was out of date stays said so until it reads (`read_live`), so its quiet status does not
+  // blink off for each try; an empty read's doubt stays until a read that is one, `pollOnce`)
   if !held || c.stopped || self.lease().is_none() || comma_protocol::is_station_hosted_task_id(c.conversation_id) {
     return
   }
@@ -220,6 +217,7 @@ fn Core::read_close(self : Core, c : ChatState) -> Unit {
   c.refused_once = false
   c.live = false
   c.connection = "idle"
+  read_unstale(c)
   // (let go: what it showed of its Task goes with it, the run it confirmed stays remembered)
   if c.release_timer >= 0 {
     self.cancel_timer(c.release_timer)
@@ -313,9 +311,7 @@ fn Core::on_detail(self : Core, gen : Int, conv : String, round : Int, req : Int
       if self.read_mode(c) == "task" {
         c.refresh_needed = false
       }
-      c.live = true
-      c.connection = "live"
-      c.backoff_ms = 0L
+      self.read_live(c)
       self.read_follow(c)
     }
     HttpResult::Answered(status, headers, _) if status >= 200 && status < 300 => {
@@ -360,9 +356,7 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
       }
       c.history_known = true
       c.error = None
-      c.live = true
-      c.connection = "live"
-      c.backoff_ms = 0L
+      self.read_live(c)
       if conversation.kind == "agent_task" {
         if etag != "" {
           c.etag = etag
@@ -414,13 +408,16 @@ fn Core::read_failed(self : Core, c : ChatState, e : comma_protocol::ApiError) -
       let next = if c.backoff_ms > 0L { c.backoff_ms * 2L } else { INITIAL_BACKOFF_MS }
       c.backoff_ms = if next > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { next }
       c.connection = "reconnecting"
+      // (once out of date it stays so until a read goes live or the loop stops, whatever wait a refusal reset)
       if c.history_known && c.backoff_ms >= STALE_WARNING_BACKOFF_MS {
         c.sync_warning = "stale"
-      } else if c.sync_warning == "stale" {
-        c.sync_warning = ""
       }
       self.read_next(c, c.backoff_ms + self.read_jitter())
     }
+  }
+  // (a loop that stopped reconnects no more, so it no longer says it does; content in doubt stays in doubt)
+  if c.connection == "paused" {
+    read_unstale(c)
   }
   self.ver_chats = self.ver_chats + 1
 }
@@ -450,12 +447,15 @@ fn Core::read_stream_opened(self : Core, c : ChatState, id : Int, status : Int, 
   }
   let parsed = comma_protocol::parse_body(body)
   match comma_protocol::session_refusal(status, parsed) {
+    // (unauthorized: the session's end lets its conversations go, `read_close`)
     comma_protocol::SessionRefusal::Unauthorized => {
       self.read_leave(c)
       self.product_unauthorized()
     }
+    // (the lease moved on: the loop ends until the session is asked again, so it no longer says it reconnects)
     comma_protocol::SessionRefusal::SessionChanged => {
       self.read_leave(c)
+      read_unstale(c)
       self.product_session_changed()
     }
     comma_protocol::SessionRefusal::NotSession => self.read_failed(c, comma_protocol::api_refusal("GET", "", status, parsed))
@@ -464,10 +464,23 @@ fn Core::read_stream_opened(self : Core, c : ChatState, id : Int, status : Int, 
 }
 
 // A frame of its stream is taken: the read is live, the backoff over (`setState({ connection: "live", lastBackoffMs: 0 })`).
-fn Core::read_frame_taken(_self : Core, c : ChatState) -> Unit {
+fn Core::read_frame_taken(self : Core, c : ChatState) -> Unit {
+  self.read_live(c)
+}
+
+// The read is live again: the backoff over and no longer out of date (`setState` ends "stale" as `lastBackoffMs` is 0;
+// a loop that stops ends it too: `read_failed`, `read_close`, `read_stream_opened`).
+fn Core::read_live(_self : Core, c : ChatState) -> Unit {
   c.live = true
   c.connection = "live"
   c.backoff_ms = 0L
+  read_unstale(c)
+}
+
+fn read_unstale(c : ChatState) -> Unit {
+  if c.sync_warning == "stale" {
+    c.sync_warning = ""
+  }
 }
 
 // Its stream ended: cleanly, the round succeeded (its grace taken back) and the next opens at once for a Task, else
@@ -483,6 +496,8 @@ fn Core::read_stream_ended(self : Core, c : ChatState, id : Int, reason : Option
   match reason {
     None => {
       c.refused_once = false
+      // (the round succeeded: the wait starts over from 1 s, `setState({ connection: "live", lastBackoffMs: 0 })`)
+      self.read_live(c)
       let delay = if self.read_mode(c) == "task" {
         0L
       } else if self.reply_awaited(c) || sending(c) {

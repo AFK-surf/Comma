@@ -383,9 +383,14 @@ defmodule CommaWeb.ProactiveEvidence do
   defp read_target(:slack, url, {:channel_after, owner, %{} = ctx} = kind, get) do
     case get.(:slack, url) do
       {:ok, %{"ok" => true, "messages" => messages} = body} when is_list(messages) ->
-        {immediate_msgs, all_msgs, truncated?} = resolve_channel_after(ctx, body, get)
-        before_msgs = fetch_channel_before(ctx, get)
-        summarize_channel_after(owner, ctx, immediate_msgs, all_msgs, truncated?, before_msgs)
+        case resolve_channel_after(ctx, body, get) do
+          :incomplete ->
+            nil
+
+          {immediate_msgs, all_msgs, truncated?} ->
+            before_msgs = fetch_channel_before(ctx, get)
+            summarize_channel_after(owner, ctx, immediate_msgs, all_msgs, truncated?, before_msgs)
+        end
 
       {:ok, body} ->
         summarize(kind, body)
@@ -408,12 +413,13 @@ defmodule CommaWeb.ProactiveEvidence do
   # Narrow `latest` closer to `ts` to recover the immediate replies without
   # losing owner replies already seen in the later slice.
   defp resolve_channel_after(
-         %{channel_id: channel, ts: ts, seconds: seconds},
+         %{channel_id: channel, ts: ts, seconds: seconds} = ctx,
          %{"messages" => messages, "has_more" => true},
          get
        )
        when is_binary(channel) and is_binary(ts) and is_integer(seconds) do
     tail = Enum.reverse(messages)
+    strict? = Map.get(ctx, :strict_channel_after) == true
 
     case fetch_channel_window(channel, ts, seconds + @channel_narrow_window, get) do
       {:ok, narrow_msgs, true} ->
@@ -430,8 +436,13 @@ defmodule CommaWeb.ProactiveEvidence do
 
             {immediate, all, truncated?}
 
-          _ ->
+          {:ok, [], _} ->
             {narrow_chron, merge_chronological([narrow_chron, tail]), true}
+
+          _ ->
+            if strict?,
+              do: :incomplete,
+              else: {narrow_chron, merge_chronological([narrow_chron, tail]), true}
         end
 
       {:ok, [_ | _] = narrow_msgs, false} ->
@@ -446,12 +457,15 @@ defmodule CommaWeb.ProactiveEvidence do
             all = merge_chronological([immediate, tail])
             {immediate, all, mid_more? or gap_after?(seconds + @channel_mid_window, messages)}
 
-          _ ->
+          {:ok, [], _} ->
             {tail, tail, true}
+
+          _ ->
+            if strict?, do: :incomplete, else: {tail, tail, true}
         end
 
       _ ->
-        {tail, tail, true}
+        if strict?, do: :incomplete, else: {tail, tail, true}
     end
   end
 
@@ -533,11 +547,22 @@ defmodule CommaWeb.ProactiveEvidence do
     managed reads to sources present in the map and verifies that each live
     resolved identity still matches its recorded subject before any mirror or
     provider read.
+  - `:allow_mirror` (default `true`): forwarded to
+    `RecommendationOAuthSource.member_get/6` to bypass the tenant-wide Slack
+    mirror when `false`.
+  - `:retry` (default `true`): forwarded to
+    `RecommendationOAuthSource.member_get/6`.
+  - `:strict_channel_after` (default `false`): when `true`, skips a Slack
+    `channel_after` target whose narrowing sub-window fetch errors instead of
+    returning a partial tail fallback.
   """
   def linked(workspace, owner, sources, matter, opts \\ []) do
     include_web? = Keyword.get(opts, :web, true)
     deadline = Keyword.get(opts, :deadline)
     expected_subjects = Keyword.fetch(opts, :expected_subjects)
+    allow_mirror = Keyword.fetch(opts, :allow_mirror)
+    retry = Keyword.fetch(opts, :retry)
+    strict_channel_after? = Keyword.get(opts, :strict_channel_after, false) == true
 
     grants =
       for %{"enabled" => true, "kind" => "managed_oauth", "appId" => app} = source <-
@@ -547,7 +572,7 @@ defmodule CommaWeb.ProactiveEvidence do
           into: %{},
           do: {app, source}
 
-    if not include_web? and map_size(grants) == 0 do
+    if (not include_web? and map_size(grants) == 0) or deadline_expired?(deadline) do
       []
     else
       targets =
@@ -570,11 +595,16 @@ defmodule CommaWeb.ProactiveEvidence do
             end
 
           provider, url ->
-            case grants[Atom.to_string(provider)] do
-              nil ->
+            cond do
+              deadline_expired?(deadline) ->
+                {:error, :member_read_deadline}
+
+              is_nil(grants[Atom.to_string(provider)]) ->
                 {:error, :no_grant}
 
-              source ->
+              true ->
+                source = grants[Atom.to_string(provider)]
+
                 member_opts =
                   case expected_subjects do
                     :error ->
@@ -586,6 +616,8 @@ defmodule CommaWeb.ProactiveEvidence do
                     {:ok, _invalid} ->
                       [expected_subject: nil]
                   end
+                  |> maybe_put_bool_opt(:allow_mirror, allow_mirror)
+                  |> maybe_put_bool_opt(:retry, retry)
 
                 effective_deadline =
                   if is_integer(deadline),
@@ -604,7 +636,8 @@ defmodule CommaWeb.ProactiveEvidence do
         end
 
         slack_scope =
-          with true <- Enum.any?(targets, &(elem(&1, 0) == :slack)),
+          with false <- deadline_expired?(deadline),
+               true <- Enum.any?(targets, &(elem(&1, 0) == :slack)),
                %{} = slack_source <- grants["slack"],
                {:ok, %{"provider_workspace_id" => team_id} = identity} <-
                  RecommendationMemberIdentity.resolve(workspace, owner, slack_source),
@@ -613,6 +646,9 @@ defmodule CommaWeb.ProactiveEvidence do
           else
             _ -> %{}
           end
+          |> then(fn scope ->
+            if strict_channel_after?, do: Map.put(scope, :strict_channel_after, true), else: scope
+          end)
 
         targets =
           if slack_scope == %{},
@@ -623,6 +659,81 @@ defmodule CommaWeb.ProactiveEvidence do
       end
     end
   end
+
+  @doc """
+  Returns entries from `fresh` whose live state is absent from or differs from
+  `previous`. Entries missing from `fresh` (for example after a transient read
+  failure) are not returned as changes.
+  """
+  def changed_entries(previous, fresh) when is_list(previous) and is_list(fresh) do
+    previous_signatures =
+      previous
+      |> Enum.filter(&is_map/1)
+      |> MapSet.new(&entry_signature/1)
+
+    Enum.filter(fresh, fn entry ->
+      is_map(entry) and not MapSet.member?(previous_signatures, entry_signature(entry))
+    end)
+  end
+
+  def changed_entries(_previous, _fresh), do: []
+
+  @doc """
+  Returns whether `matter` has at least one GitHub or Slack link target backed
+  by an enabled managed OAuth source.
+  """
+  def has_provider_targets?(sources, matter) do
+    enabled =
+      for %{"enabled" => true, "kind" => "managed_oauth", "appId" => app} <- sources || [],
+          app in ~w(github slack),
+          into: MapSet.new(),
+          do: app
+
+    MapSet.size(enabled) > 0 and
+      matter
+      |> targets(web: false)
+      |> Enum.any?(fn {provider, _, _} -> MapSet.member?(enabled, Atom.to_string(provider)) end)
+  end
+
+  defp deadline_expired?(deadline) when is_integer(deadline),
+    do: SystemsClock.monotonic_time(:millisecond) >= deadline
+
+  defp deadline_expired?(_deadline), do: false
+
+  defp maybe_put_bool_opt(opts, key, {:ok, value}) when is_boolean(value),
+    do: Keyword.put(opts, key, value)
+
+  defp maybe_put_bool_opt(opts, _key, _other), do: opts
+
+  defp entry_signature(%{"kind" => kind} = entry)
+       when kind in ~w(github_pull_request github_issue) do
+    Map.take(entry, ~w(kind url state merged draft merged_at closed_at))
+  end
+
+  defp entry_signature(%{"kind" => "github_actions_run"} = entry) do
+    Map.take(entry, ~w(kind url status conclusion attempt))
+  end
+
+  defp entry_signature(%{"kind" => "slack_thread"} = entry) do
+    entry
+    |> Map.take(~w(kind replies owner_replied owner_in_thread has_broadcast truncated))
+    |> Map.put("latest", brief_signatures(entry["latest"]))
+  end
+
+  defp entry_signature(%{"kind" => "slack_channel_after"} = entry) do
+    entry
+    |> Map.take(~w(kind messages owner_replied truncated))
+    |> Map.put("first", brief_signatures(entry["first"]))
+    |> Map.put("owner_reply", brief_signature(entry["owner_reply"]))
+  end
+
+  defp entry_signature(entry), do: entry
+
+  defp brief_signatures(list) when is_list(list), do: Enum.map(list, &brief_signature/1)
+  defp brief_signatures(_other), do: []
+
+  defp brief_signature(%{} = msg), do: Map.take(msg, ~w(ts text))
+  defp brief_signature(_other), do: nil
 
   defp subject_allowed?(:error, _source_id), do: true
 
@@ -674,6 +785,10 @@ defmodule CommaWeb.ProactiveEvidence do
 
     summary
     |> maybe_put("author", issue_author(issue))
+    |> maybe_put("head_sha", get_in(issue, ["head", "sha"]))
+    |> maybe_put_int("comments", issue["comments"])
+    |> maybe_put_int("review_comments", issue["review_comments"])
+    |> maybe_put_int("changed_files", issue["changed_files"])
     |> maybe_put("merged_at", issue["merged_at"])
     |> maybe_put("closed_at", issue["closed_at"])
     |> maybe_put("updated_at", issue["updated_at"])
@@ -772,6 +887,11 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp maybe_put(summary, _key, value) when value in [nil, ""], do: summary
   defp maybe_put(summary, key, value), do: Map.put(summary, key, value)
+
+  defp maybe_put_int(summary, key, value) when is_integer(value) and value >= 0,
+    do: Map.put(summary, key, value)
+
+  defp maybe_put_int(summary, _key, _value), do: summary
 
   defp maybe_put_channel(summary, channel_name)
        when is_binary(channel_name) and channel_name != "",

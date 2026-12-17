@@ -1,0 +1,62 @@
+// A composer's tokens shown as pills (composer_tokens.pion `token_inlines`, `aiInputRichToken`): its kind's glyph then
+// its label, medium in the link's ink, one capsule round both; brand-primary under it while the selection holds it.
+
+import "comma_icons"
+import "ui"
+import "view"
+
+test "composer pills: each token one inline over its label: a 16px glyph, gap-xxs, then the label on one capsule" {
+  let toks = [
+    ComposerToken::{ from: 4, to: 7, label: "Kai", wire: "[Kai](comma:share/u1)", detail: "" },
+    ComposerToken::{ from: 12, to: 17, label: "Comma", wire: "@Comma", detail: "" },
+  ]
+  let inl = token_inlines(toks, 0x2563EBFFL, comma_tokens::weight_medium, 14.0, 20.0, (0, 0), 0x3B7CFF33L)
+  debug_assert(inl.length() == 2 && inl[0].from == 4 && inl[0].to == 7 && inl[1].from == 12 && inl[1].to == 17, "one each, over its label")
+  let x = inl[0]
+  debug_assert(x.runs.length() == 2 && !x.hold_after, "glyph and label")
+  match x.runs[0].drawing {
+    Some(d) => {
+      debug_assert((d.width - (16.0 + comma_tokens::space_xxs) / 14.0).abs() < 1.0e-9 && (d.height - 16.0 / 14.0).abs() < 1.0e-9, "16 across, gap-xxs after it: \{d.width}")
+      debug_assert(x.runs[0].drawing_strokes.length() > 0 && x.runs[0].color == 0x2563EBFFL, "the people glyph's strokes in the link's ink")
+    }
+    None => abort("a drawing")
+  }
+  debug_assert(x.runs[1].text == "Kai" && x.runs[1].weight == comma_tokens::weight_medium && x.runs[1].color == 0x2563EBFFL, "the label, medium")
+  debug_assert(x.runs[0].bg == x.runs[1].bg && x.runs[0].bg == 0xFFFFFF00L && x.runs[0].ground == x.runs[1].ground, "one capsule, drawing nothing while not picked")
+  match x.runs[1].ground {
+    Some(g) => debug_assert(g.room == comma_tokens::space_xs / 14.0 && g.corner * 2.0 == g.height && g.height == 20.0 / 14.0, "px-xs, rounded-full, a line high")
+    None => abort("a ground")
+  }
+  match inl[1].runs[0].drawing { Some(d) => debug_assert(d.paths.length() > 0, "Comma's mark filled"); None => abort("Comma's mark") }
+  let picked = token_inlines(toks, 0x2563EBFFL, comma_tokens::weight_medium, 14.0, 20.0, (3, 8), 0x3B7CFF33L)
+  debug_assert(picked[0].runs[0].bg == 0x3B7CFF33L && picked[0].runs[1].bg == 0x3B7CFF33L && picked[1].runs[0].bg == 0xFFFFFF00L, "brand-primary while the selection holds it whole")
+  let caret = token_inlines(toks, 0x2563EBFFL, comma_tokens::weight_medium, 14.0, 20.0, (5, 5), 0x3B7CFF33L)
+  debug_assert(caret[0].runs[0].bg == 0xFFFFFF00L, "a caret alone picks nothing")
+}
+
+test "composer pills: each kind's glyph" {
+  debug_assert(token_glyph("[Kai](comma:share/u1)") == ic("PeopleGroupIcon").svg && token_glyph("[Mia](comma:request/g)") == ic("ArrowUpRightIcon").svg, "people")
+  debug_assert(token_glyph("[Fix](comma:task/t1)") == ic("ListChecksIcon").svg && token_glyph("/new-task") == ic("ListChecksIcon").svg, "Tasks")
+  debug_assert(token_glyph("@Comma") == comma_icons::brand_comma_mark.svg && token_glyph("/skill-x") == ic("CubeIcon").svg, "Comma, a skill")
+  let slack = comma_icons::brand_logo("SlackProviderLogo")
+  for w in ["[#eng](https://acme.slack.com/archives/C1)", "[DM](https://Slack.COM/team/U1)", "[x](https://kai@acme.slack.com:443/a?b#c)", "[x](https://kai@slack.com/)"] {
+    debug_assert(Some(token_glyph(w)) == slack, "Slack: \{w}")
+  }
+  for w in ["[x](https://example.com/slack.com)", "[x](https://notslack.com/a)", "[x](https://slack.com.example.com/)", "[x](https://example.com/?h=a.slack.com)", "[x](https://slack.com@example.com/)", "[x](example.com/?next=https://slack.com)", "[x](a/b://slack.com)", "[x](1x://slack.com)"] {
+    debug_assert(token_glyph(w) == ic("GlobeIcon").svg, "not Slack: \{w}")
+  }
+  debug_assert(token_glyph("[Docs](https://example.com)") == ic("GlobeIcon").svg && token_glyph("[o](comma:model/zz-unknown?effort=high)") == ic("SparklesIcon").svg, "a link, an unknown model")
+}
+
+test "composer pills: the field keeps its words: caret, delete and copy of a token still its label's" {
+  let f = ui::Field::new(text="Ask Kai now")
+  let toks = [ComposerToken::{ from: 4, to: 7, label: "Kai", wire: "[Kai](comma:share/u1)", detail: "" }]
+  f.inlines(fn(_w : String) { token_inlines(toks, 0x2563EBFFL, comma_tokens::weight_medium, 14.0, 20.0, f.selection(), 0x3B7CFF33L) })
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = ui::field(root, f, label="Msg", max_lines=1) }, w=300.0, h=60.0)
+  t.draw()
+  debug_assert(f.text() == "Ask Kai now" && wire_words(f.text(), toks) == "Ask [Kai](comma:share/u1) now", "its words and what it writes as they were")
+  debug_assert(caret_snapped(f.text(), toks, 5) == Some(4) && caret_snapped(f.text(), toks, 6) == Some(8), "a caret inside goes to its edge")
+  let (now, left, at) = match token_key(f.text(), toks, 8, ui::key_code_backspace) { Some(r) => r; None => abort("a token's key") }
+  debug_assert(now == "Ask now" && left.is_empty() && at == 4, "deleted whole: \{now}")
+  t.dispose()
+}

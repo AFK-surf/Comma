@@ -54,16 +54,6 @@ pub fn decode_task_share(v : json::Json, path : String) -> Result[TaskShare, Dec
   })
 }
 
-// A revoke's answer (`{ revoked: true }`).
-pub fn decode_revoked(v : json::Json, path : String) -> Result[Bool, DecodeError] {
-  let _ = obj_of(v, path)?
-  if req_bool(v, "revoked", path)? {
-    Ok(true)
-  } else {
-    Err(DecodeError::new(path + ".revoked", "expected true"))
-  }
-}
-
 pub fn document_share_path(group : String, conversation : String) -> String {
   conversation_path(group, conversation) + "/document-share"
 }
@@ -173,49 +163,8 @@ pub fn team_slug_valid(slug : String) -> Bool {
   true
 }
 
-// Lowercase, each run of other characters one hyphen.
-fn slug_runs(raw : String) -> String {
-  let l = ascii_lower(raw)
-  let sb = StringBuilder::new()
-  let mut dash = false
-  for i in 0..<l.length() {
-    let c = l.code_unit_at(i)
-    if slug_unit(c) {
-      sb.write_byte(c.to_byte())
-      dash = false
-    } else if !dash {
-      sb.write_byte(0x2D.to_byte())
-      dash = true
-    }
-  }
-  sb.to_string()
-}
-
-fn trim_hyphens(s : String, front : Bool, back : Bool) -> String {
-  let mut a = 0
-  let mut b = s.length()
-  while front && a < b && s.code_unit_at(a) == 0x2D {
-    a = a + 1
-  }
-  while back && b > a && s.code_unit_at(b - 1) == 0x2D {
-    b = b - 1
-  }
-  s.slice(a, b)
-}
-
 fn cap(s : String, n : Int) -> String {
   if s.length() > n { s.slice(0, n) } else { s }
-}
-
-// `teamSlugInput`: what the slug field keeps while typing (a trailing hyphen stays).
-pub fn team_slug_input(raw : String) -> String {
-  cap(trim_hyphens(slug_runs(raw), true, false), TEAM_SLUG_MAX)
-}
-
-// `teamSlugFromName`: the slug a name suggests, "" when that is no valid slug (the server picks one).
-pub fn team_slug_from_name(name : String) -> String {
-  let s = trim_hyphens(cap(trim_hyphens(slug_runs(name), true, true), TEAM_SLUG_MAX), false, true)
-  if team_slug_valid(s) { s } else { "" }
 }
 
 pub let TEAM_WORKSPACES_PATH : String = "/v1/comma/me/team-workspaces"
@@ -401,6 +350,8 @@ pub struct TeamOverview {
   pub member_count : Int64
   pub seat_limit : Option[Int64]
   pub cft_dashboard_url : Option[String]
+  // How the organization pays (`managed`: CFT bills it; `self_serve`: it buys seats itself; `unmanaged`; None unknown).
+  pub billing_tier : Option[String]
   // `seats`: the seats bought (None: not sold by the seat; 0: none bought), those taken, and whether more are taken
   // than bought (`BridgeForTeams.TeamWorkspaceAdminRead.seats/3`).
   pub purchased_seats : Option[Int64]
@@ -547,6 +498,7 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
     member_count: req_int(g, "member_count", gp)?,
     seat_limit: nullish_int(g, "seat_limit", gp)?,
     cft_dashboard_url: nullish_str(g, "cft_dashboard_url", gp)?,
+    billing_tier: nullish_str(g, "billing_tier", gp)?,
     purchased_seats,
     occupied_seats,
     over_purchased_seats,

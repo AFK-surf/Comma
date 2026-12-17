@@ -52,6 +52,7 @@ import {
   type SynchControlClientLike,
 } from "./control-client";
 import { DriveStreamRegistry, type DriveStreamSource } from "./stream";
+import { diskFreeBytes } from "./disk-free";
 import { StagedImports } from "./staged-imports";
 
 /**
@@ -548,12 +549,18 @@ export class SynchronicityNodeService implements SynchronicityProvider {
         );
       });
     }
+    // (only the default root, not made yet, may say the home disk's free space: never one the person chose)
+    const localFreeBytes = await diskFreeBytes(this.#localRoot, {
+      allowHomeFallback:
+        this.#localRoot === "" || this.#localRoot === this.#options.defaultSpace.root,
+    });
     const base: SynchronicityState = {
       dataDir: this.#options.dataDir,
       defaultSpace: this.#options.defaultSpace.id,
       deviceName: this.#options.deviceName ?? hostname().replace(/\.local$/, ""),
       domain: this.#domain,
       localRoot: this.#localRoot,
+      ...(localFreeBytes === undefined ? {} : { localFreeBytes }),
       origin: this.#origin,
       origins: this.#origin ? [this.#origin] : [],
       pins: [],

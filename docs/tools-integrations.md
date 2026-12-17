@@ -50,6 +50,7 @@ At most one fixed-text notice per waiting person, without provider errors or cre
 Salix owns provider connections, normalized Messages, Participants, and dispatch; provider threads never replace Salix identity. Feishu defaults to Markdown (`format: "text"` for literal text); native mentions need provider IDs.
 Slack, Feishu, and Lark sends may carry a [question card](architecture/DOMAIN_CONCEPTS.md#im-question-cards). See [Slack command receipts](architecture/DOMAIN_CONCEPTS.md#slack-command-source-receipts), [Linear](architecture/DOMAIN_CONCEPTS.md#linear-agent-installation), [Feishu cloud documents](architecture/DOMAIN_CONCEPTS.md#feishu-cloud-documents), [Triage](bridge-for-teams/design.md), [voice](messaging-voice.md), and [QQ, Lark, WeCom bots](../systems/README.md#qq-bot).
 `feishu.search_messages` reads a ClickHouse mirror scoped to the connect's tenant and app; hits can be `stale` or `incomplete`. History reads with `compact: true` return at most 30 metadata rows per page.
+Slack `get_channel_history` (newest first) and `get_thread_replies` (oldest first) with `compact: true` return at most 30 metadata rows per page: `ts`, `has_files`, and when present `thread_ts`, `user`, `bot_id`, `subtype`, `reply_count`, `edited_ts`, `stale`; `has_more`, `next_cursor` and `incomplete` stay. Mirror history and replies omit deleted messages and do not return deletion events.
 
 ## Agent browser use
 

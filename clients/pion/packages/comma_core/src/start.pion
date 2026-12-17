@@ -20,10 +20,6 @@ pub fn Core::started_task(self : Core, key : String) -> Option[StartState] {
   self.live.starts.get(key)
 }
 
-pub fn Core::version_starts(self : Core) -> Int {
-  self.live.ver_starts
-}
-
 fn Core::bump_starts(self : Core) -> Unit {
   self.live.ver_starts = self.live.ver_starts + 1
 }

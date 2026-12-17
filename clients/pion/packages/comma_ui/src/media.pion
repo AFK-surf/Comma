@@ -1532,11 +1532,8 @@ pub fn media_player_node(
   }
   let video = kind == MediaKind::Video
   let noun = if video { "video" } else { "audio" }
-  // (Invar's player is no signal of its own for its speed and volume: told again here as they are set)
-  let told = signals::signal(0)
-  let tell = fn() { told.set(told.get() + 1) }
-  let status = fn() { let _ = told.get(); media.status() }
-  let volume = fn() { let _ = status(); let (v, muted) = media.volume(); if muted { 0.0 } else { v } }
+  let status = fn() { media.status() }
+  let volume = fn() { let (v, muted) = media.volume(); if muted { 0.0 } else { v } }
   let audible = signals::ref_new(1.0)
   let set_volume = fn(v : Double) {
     let to = clamp01(v)
@@ -1544,22 +1541,16 @@ pub fn media_player_node(
       audible.v = to
     }
     media.set_volume(to)
-    tell()
   }
-  // (muted, or back to as loud as it was before)
+  // (muted, its level kept, or its sound on again at that level; turned down to nothing, back to as loud as it was
+  // before)
   let toggle_mute = fn() {
-    let (v, muted) = media.volume()
-    if muted || v <= 0.0 {
+    let (v, _) = media.volume()
+    if v <= 0.0 {
       media.set_volume(if audible.v > 0.0 { audible.v } else { 1.0 })
     } else {
-      audible.v = v
-      media.set_volume(0.0)
+      media.toggle_mute()
     }
-    tell()
-  }
-  let set_speed = fn(r : Double) {
-    media.set_speed(r)
-    tell()
   }
   let full = signals::signal(false)
   let vol_open = signals::signal(false)
@@ -1645,14 +1636,14 @@ pub fn media_player_node(
       })
       time(fn() { media_time(status().duration) })
       // (the speed: `w-6xl`, its words `text-xs` tabular; a menu of the speeds above it, the one it plays at ticked)
-      let speed = headless::button(b, fn() { let _ = status(); "Playback speed " + media_speed_label(media.speed()) }, fn(_v : view::View) { cause(fn() { rate_open.set(!signals::untracked(fn() { rate_open.get() })) }) }, fn(sp : view::View, _h : headless::Button) -> Unit {
+      let speed = headless::button(b, fn() { "Playback speed " + media_speed_label(media.speed()) }, fn(_v : view::View) { cause(fn() { rate_open.set(!signals::untracked(fn() { rate_open.get() })) }) }, fn(sp : view::View, _h : headless::Button) -> Unit {
         let hand = eased_by(sp, fn() { lit(sp, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
         let _ = sp.width(view::Live::Is(Some(comma_tokens::space_6xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         .ground(view::Live::By(fn() { let c = colors(); alpha(if video { c.markdown_sound_video_bg_hover } else { c.markdown_image_hover }, hand.shown(sp)) }))
         .laid_nowhere(view::Live::By(fn() { narrow() && !rate_open.get() && !sp.focus_shown() }))
         let _ = sp.box(fn(w : view::View) -> Unit {
           let k = fn() { curve(comma_tokens::ease_generated_media_swap)(rate_in.shown(w)) }
-          let _ = w.words(view::Live::By(fn() { let _ = status(); media_speed_label(media.speed()) }), look=words_in(comma_tokens::type_mini)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::By(fn() { if video { colors().markdown_sound_video_text_primary } else { fg() } }))
+          let _ = w.words(view::Live::By(fn() { media_speed_label(media.speed()) }), look=words_in(comma_tokens::type_mini)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::By(fn() { if video { colors().markdown_sound_video_text_primary } else { fg() } }))
           .alpha(view::Live::By(fn() { clamp01(k()) }))
           .offset(view::Live::By(fn() { (0.0, comma_tokens::space_xs * (1.0 - k())) }))
           .scale(view::Live::By(fn() { comma_tokens::motion_scale_pressed + (1.0 - comma_tokens::motion_scale_pressed) * k() }))
@@ -1662,16 +1653,16 @@ pub fn media_player_node(
       })
       media_tip(layer, speed, fn() { "Playback speed" }, keys=["<", ">"])
       menu_node(layer, speed, rate_open, fn() {
-        let now = signals::untracked(fn() { let _ = status(); media.speed() })
+        let now = media.speed()
         let rows : Array[MenuRow] = []
         for r in media_speeds {
           rows.push(menu_item(media_speed_label(r), fn() {
-            set_speed(r)
+            media.set_speed(r)
             run_way(rate_in, speed, comma_tokens::ms_state_change)
           }, checked=(r - now).abs() < 0.001))
         }
         rows
-      }, label="Playback speed", width=comma_tokens::space_10xl, side=view::Side::Top)
+      }, label="Playback speed", width=comma_tokens::space_10xl, side=view::Side::Top, live=true)
       match download {
         Some(f) => media_download_control(b, layer, noun, video, f, download_state)
         None => ()
@@ -1754,10 +1745,10 @@ pub fn media_player_node(
         toggle_mute()
         true
       } else if k.code == ui::key_of_char('<') || k.code == ui::key_of_char(',') {
-        set_speed(media_speed_step(media.speed(), -1))
+        media.set_speed(media_speed_step(media.speed(), -1))
         true
       } else if k.code == ui::key_of_char('>') || k.code == ui::key_of_char('.') {
-        set_speed(media_speed_step(media.speed(), 1))
+        media.set_speed(media_speed_step(media.speed(), 1))
         true
       } else if k.code == ui::key_space && k.mods == 0 {
         media.play_pause()

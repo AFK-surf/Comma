@@ -102,10 +102,11 @@ pub fn screen_move(at : (Double, Double), mods~ : Int = 0) -> json::Json {
 }
 
 ///|
-/// A button went down or up at `at`: the wire's button, 0 primary, 1 secondary, 2 middle (`wireButton`). Its
-/// `clicks` is 1: Invar's drag and buttons say no count of presses.
-pub fn screen_button(down : Bool, at : (Double, Double), button : Int, mods~ : Int = 0) -> json::Json {
-  at_json(if down { "down" } else { "up" }, at, [("button", json::Json::Int(button.to_int64())), ("clicks", json::Json::Int(1L))], mods)
+/// A button went down or up at `at`: the wire's button, 0 primary, 1 secondary, 2 middle (`wireButton`), the press's
+/// count in a row (`clicks`, at least 1: `Math.max(1, event.detail)`).
+pub fn screen_button(down : Bool, at : (Double, Double), button : Int, mods~ : Int = 0, clicks~ : Int = 1) -> json::Json {
+  let n = if clicks < 1 { 1 } else { clicks }
+  at_json(if down { "down" } else { "up" }, at, [("button", json::Json::Int(button.to_int64())), ("clicks", json::Json::Int(n.to_int64()))], mods)
 }
 
 ///|

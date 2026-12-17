@@ -7348,10 +7348,11 @@ defmodule SalixIM.ConversationActor do
     participant_id = participant_id_string(participant_id)
 
     with {:ok, state} <- ensure_participants_loaded(state),
-         %{"actor_type" => "agent"} <- state.memberships[participant_id] do
+         %{"actor_type" => "agent"} <- state.memberships[participant_id],
+         {watch_guard, attrs} = attrs |> string_keys() |> Map.pop("watch_guard"),
+         :ok <- verify_watch_guard(state, watch_guard) do
       attrs =
         attrs
-        |> string_keys()
         |> Map.put("actor_type", "system")
         |> Map.put("mentions", %{"participant_ids" => [participant_id]})
         |> Map.put("delivery_filter", %{"participant_ids" => [participant_id]})
@@ -7369,6 +7370,9 @@ defmodule SalixIM.ConversationActor do
       {:error, reason, state} ->
         {{:error, {:participant_state_unavailable, reason}}, state}
 
+      {:error, reason} ->
+        {{:error, reason}, state}
+
       _ ->
         {{:error, {:bad_request, "system Message target must be an active Agent participant"}},
          state}
@@ -7377,6 +7381,32 @@ defmodule SalixIM.ConversationActor do
 
   defp send_owned_system_message(state, _participant_id, _attrs),
     do: {{:error, {:bad_request, "invalid system Message"}}, state}
+
+  defp verify_watch_guard(_state, nil), do: :ok
+
+  defp verify_watch_guard(state, %{} = g) do
+    pid = g["target_participant_id"]
+    qkey = SalixIM.TaskWorkerWatch.quiet_key()
+
+    with %{"actor_type" => "agent", "role_label" => "worker"} = m <- state.memberships[pid],
+         true <- m["agent_id"] == g["expected_target_worker_agent_id"],
+         true <- SalixIM.ConversationSource.receives_messages?(m),
+         true <- get_in(m, ["payload", "session_id"]) == g["expected_worker_session_id"],
+         {:load, {:ok, r}} <- {:load, ConversationStore.load_raw(state.store_pid)},
+         true <- r["kind"] == "agent_task" and r["status"] == "active",
+         true <- r["task_worker_agent_id"] == g["expected_worker_agent_id"],
+         true <- r["run_ended_seq"] == g["expected_run_ended_seq"],
+         true <- r["message_tail_seq"] == g["expected_tail_seq"],
+         true <- (r["membership_revision"] || 0) == g["expected_membership_revision"],
+         true <- get_in(r, ["metadata", qkey, pid]) == g["expected_quiet_seq"] do
+      :ok
+    else
+      {:load, {:error, reason}} -> {:error, {:watch_guard_read_failed, reason}}
+      _ -> {:error, :stale_watch_state}
+    end
+  end
+
+  defp verify_watch_guard(_state, _invalid), do: {:error, :stale_watch_state}
 
   defp with_message_participant(state, attrs, callback) do
     with {:ok, attrs, incarnation} <-

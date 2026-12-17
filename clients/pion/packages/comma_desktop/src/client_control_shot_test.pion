@@ -1,0 +1,89 @@
+// A screenshot handed back for an invocation (blender_serve.pion's `BlenderServe::shot`), over real loopback sockets:
+// written only while its call still waits; one whose asker has gone (its going seen or not yet), whose time is up
+// (`tick` not run yet) or whose socket is not that call's is let go of unwritten, the screenshots kept untouched.
+
+let ccs_later : Int64 = 9000000000000000000L
+
+// (a loopback pair: the asker's end and the service's, registered as invocation `id` with its end at `deadline`)
+fn ccs_call(w : World, s : BlenderServe, lfd : Int, id : Int, deadline : Int64, serial~ : Int = -1) -> (Int, Int) {
+  let port = tcp_local_port(w, lfd)
+  let client = tcp_connect(w, "127.0.0.1", port)
+  let mut fd = tcp_accept_nb(w, lfd)
+  let mut tries = 0
+  while fd < 0 && tries < 1000 {
+    fd = tcp_accept_nb(w, lfd)
+    tries = tries + 1
+  }
+  let _ = tcp_set_nonblock(w, fd, true)
+  // (its request come "later than now": within its 60 s whatever the clock says)
+  s.https.set(fd, (if serial >= 0 { serial } else { id }, ccs_later, ""))
+  s.calls.set(id, BlCall::{ fd, canceled: AtomicInt::new(0), deadline })
+  s.waiting.set(fd, id)
+  (client, fd)
+}
+
+// (the folder's screenshots: name and contents, sorted)
+fn ccs_kept(w : World, dir : String) -> Array[String] {
+  let out : Array[String] = []
+  for n in fs_list_dir(w, dir) {
+    out.push(n + "=" + fs_read(w, dir + "/" + n).unwrap_or(""))
+  }
+  out.sort()
+  out
+}
+
+test "client control: a screenshot whose asker went, whose time is up or whose socket is another's is never written" (w : World) {
+  let dir = "/tmp/comma-cc-shot-" + os_random_hex(6)
+  let _ = fs_mkdir_p(w, dir)
+  let place = BlenderPlace::{ os: DesktopOs::Linux, home: dir, appdata: "", program_files: [], xdg: "" }
+  let s = BlenderServe::new(dir, place, dir, -1, "tok", fn(_e : BlenderSaid) { () }, artifacts=dir + "/cc")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let _ = tcp_set_nonblock(w, lfd, true)
+  let later = ccs_later
+  let shot = fn(id : Int) { s.shot(w, id, ("png-" + id.to_string()).to_bytes().to_imm(), "{\"tabId\":\"1\"}") }
+  // (eight written while their askers wait)
+  for id in 1..<9 {
+    let (client, _) = ccs_call(w, s, lfd, id, later)
+    shot(id)
+    tcp_close(w, client)
+  }
+  let eight = ccs_kept(w, dir + "/cc")
+  debug_assert(eight.length() == 8, "eight kept: " + eight.join(","))
+  // (an asker gone, its going not yet seen: found as the screenshot comes)
+  let (c9, _) = ccs_call(w, s, lfd, 9, later)
+  let flag9 = match s.calls.get(9) { Some(c) => c.canceled; None => AtomicInt::new(0) }
+  tcp_close(w, c9)
+  shot(9)
+  debug_assert(ccs_kept(w, dir + "/cc") == eight && flag9.load() == 1 && !s.calls.contains(9), "asker gone: unwritten, its call let go of")
+  // (an asker gone, its going seen first)
+  let (c10, fd10) = ccs_call(w, s, lfd, 10, later)
+  tcp_close(w, c10)
+  s.event(w, fd10, 1)
+  debug_assert(!s.calls.contains(10) && !s.https.contains(fd10), "its going seen: its call let go of")
+  shot(10)
+  // (its time up, `tick` not run yet)
+  let (c11, fd11) = ccs_call(w, s, lfd, 11, 0L)
+  let flag11 = match s.calls.get(11) { Some(c) => c.canceled; None => AtomicInt::new(0) }
+  shot(11)
+  debug_assert(flag11.load() == 1 && !s.calls.contains(11) && !s.https.contains(fd11) && !s.waiting.contains(fd11), "time up: its call and its socket let go of")
+  let mut said11 = ""
+  while true {
+    let got = tcp_read(w, c11, 4096)
+    if got == "" { break }
+    said11 = said11 + got
+  }
+  debug_assert(said11.starts_with("HTTP/1.1 500 "), "its asker answered 500 at once: " + said11)
+  // (its socket another request's; one that is no request's)
+  let (c12, fd12) = ccs_call(w, s, lfd, 12, later, serial=99)
+  shot(12)
+  debug_assert(s.https.contains(fd12) && !s.calls.contains(12), "another request's socket left alone")
+  s.calls.set(13, BlCall::{ fd: 9999, canceled: AtomicInt::new(0), deadline: later })
+  shot(13)
+  debug_assert(ccs_kept(w, dir + "/cc") == eight, "nothing written, nothing evicted: " + ccs_kept(w, dir + "/cc").join(","))
+  // (every socket of the test closed: the service's left too)
+  s.close_fd(w, fd12)
+  for c in [c11, c12] { tcp_close(w, c) }
+  tcp_close(w, lfd)
+  let failed : Array[String] = []
+  let _ = remove_tree(w, dir, failed)
+}

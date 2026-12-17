@@ -36,21 +36,39 @@ defmodule SalixVoice.LiveControl.Protocol do
   defp valid_client?("frame.prefetch", m), do: is_nil(m["draft"]) or text?(m["draft"])
   defp valid_client?(type, _), do: type in ["ping", "user.cancel"]
 
-  def action(raw) do
-    json = Regex.replace(~r/\A```(?:json)?\s*|\s*```\z/i, String.trim(raw), "")
-
-    with false <- String.contains?(json, ["\r", "\n"]),
-         {:ok, %{"type" => type} = a} <- Jason.decode(json),
+  def action(raw) when is_binary(raw) do
+    with {:ok, %Jason.OrderedObject{values: pairs}} <- decode_action(String.trim(raw)),
+         %{"type" => type} = a <- Map.new(pairs),
+         true <- map_size(a) == length(pairs),
          fields when is_list(fields) <- @fields[type],
          true <- Enum.all?(fields, &Map.has_key?(a, &1)),
-         extra = if(type == "type", do: ~w(x y submit), else: []),
-         [] <- Map.keys(a) -- ["type" | fields ++ extra],
+         [] <- Map.keys(a) -- ["type" | fields ++ optional_fields(type)],
+         true <- type == "done" or not Map.has_key?(a, "say") or a["done"] == true,
          true <- Map.has_key?(a, "x") == Map.has_key?(a, "y"),
          true <- Enum.all?(a, &valid?/1) do
       {:ok, if(type == "wait", do: Map.put(a, "ms", min(2000, max(0, a["ms"]))), else: a)}
     else
       _ -> {:error, :invalid_action}
     end
+  end
+
+  def action(_), do: {:error, :invalid_action}
+
+  defp optional_fields("type"), do: ~w(x y submit done say)
+
+  defp optional_fields(type)
+       when type in ~w(click double_click right_click drag scroll key open_app open_url),
+       do: ~w(done say)
+
+  defp optional_fields(_), do: []
+
+  # Decode the entire suffix from the first object. Never skip a malformed candidate.
+  @action_suffix ~r/\A(?:[^{}\[\]]|\[[^\[\]{}]*\])*(\{.*\})(?:\s*```)?\z/s
+  defp decode_action(raw) do
+    with {:error, _} <- Jason.decode(raw, objects: :ordered_objects),
+         [object] <-
+           Regex.run(@action_suffix, raw, capture: :all_but_first),
+         do: Jason.decode(object, objects: :ordered_objects)
   end
 
   defp valid?({"url", url}) when is_binary(url) do
@@ -61,6 +79,7 @@ defmodule SalixVoice.LiveControl.Protocol do
   end
 
   defp valid?({"url", _}), do: false
+  defp valid?({"done", v}), do: is_boolean(v)
   defp valid?({"submit", v}), do: is_boolean(v)
   defp valid?({"ms", v}), do: is_integer(v)
   defp valid?({k, v}) when k in ~w(x y x2 y2 dx dy), do: number?(v)
@@ -68,14 +87,26 @@ defmodule SalixVoice.LiveControl.Protocol do
   defp text?(v), do: is_binary(v) and byte_size(v) <= 4096 and String.trim(v) != ""
   defp number?(v), do: is_number(v) and abs(v) <= 1_000_000
 
-  def to_screen_point(x, y, space, f) do
+  def to_screen_point(x, y, space, f), do: transform(x, y, space, f, :screen)
+  def from_screen_point(x, y, space, f), do: transform(x, y, space, f, :image)
+
+  defp transform(x, y, space, f, direction) do
     {w, h} = if space == :pixel, do: {f["image_width"], f["image_height"]}, else: {1000, 1000}
 
     with %{"x" => ox, "y" => oy} <- f["crop_origin_pt"],
          %{"width" => cw, "height" => ch} <- f["crop_size_pt"],
          true <- Enum.all?([x, y, ox, oy, w, h, cw, ch], &number?/1),
-         true <- cw > 0 and ch > 0 and w > 0 and h > 0 and x >= 0 and y >= 0 and x <= w and y <= h do
-      {:ok, {ox + x / w * cw, oy + y / h * ch}}
+         true <- cw > 0 and ch > 0 and w > 0 and h > 0 do
+      cond do
+        direction == :image and x >= ox and y >= oy and x <= ox + cw and y <= oy + ch ->
+          {:ok, {round((x - ox) / cw * w), round((y - oy) / ch * h)}}
+
+        direction == :screen and x >= 0 and y >= 0 and x <= w and y <= h ->
+          {:ok, {ox + x / w * cw, oy + y / h * ch}}
+
+        true ->
+          {:error, :bounds}
+      end
     else
       _ -> {:error, :bounds}
     end

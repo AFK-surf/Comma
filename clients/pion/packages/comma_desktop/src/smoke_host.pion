@@ -1315,9 +1315,9 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
     }
     "state=" + daemon_state().to_string() + " id=" + identity() + " published=" + published.to_string() + " listed=" + listed
   })
-  // (stopped: the daemon says so within 10 s of the close)
+  // (stopped: the daemon says so within the stop's own time of the close, `SYNCH_STOP_TIMEOUT_MS`)
   let mut state = daemon_state()
-  let stop_until = clock_now_ms(w) + 10000L
+  let stop_until = clock_now_ms(w) + SYNCH_STOP_TIMEOUT_MS
   while state != 1 && clock_now_ms(w) < stop_until {
     sleep_ms(w, 50)
     state = daemon_state()
@@ -1333,9 +1333,10 @@ fn smoke_synch_life_real(w : World, dir : String, mark : (String) -> Unit, failu
     return
   }
   // (a second launch while the first runs: the daemon started again once the one stopped above has let the data
-  // directory go (`daemon stop` answers before it drains), read by a `synch` of its own before and after the run)
+  // directory go (`daemon stop` answers before it drains: on Windows `synch.exe`'s SQLite drain can take past 10 s, so
+  // it has the stop's own time, `SYNCH_STOP_TIMEOUT_MS`), read by a `synch` of its own before and after the run)
   let mut up = cli(["daemon", "start"])
-  let up_until = clock_now_ms(w) + 10000L
+  let up_until = clock_now_ms(w) + SYNCH_STOP_TIMEOUT_MS
   while up.code != 0 && synch_lifecycle_busy(up.detail()) && clock_now_ms(w) < up_until {
     sleep_ms(w, 100)
     up = cli(["daemon", "start"])

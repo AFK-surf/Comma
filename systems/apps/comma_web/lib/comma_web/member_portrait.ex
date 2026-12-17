@@ -7,9 +7,10 @@ defmodule CommaWeb.MemberPortrait do
   The portrait lives in the owner's Router memory, `/memory/semantic/user.md`,
   the file for facts about the user, inside a section that Comma manages
   between `<!-- comma:portrait -->` markers: one dated line per entry, at most
-  3,072 bytes. The rest of the file stays as the Router or the owner wrote it.
-  The Router reads and corrects the section with its memory tools; the owner
-  asks it to. The proactive check reads the whole file (up to 6,144 bytes).
+  6,144 bytes of rendered entry lines (excluding markers; up to 55 entries). The
+  rest of the file stays as the Router or the owner wrote it. The Router reads
+  and corrects the section with its memory tools; the owner asks it to. The
+  proactive check reads the whole file (up to 9,216 bytes).
 
   The Router model writes the portrait from the owner's own Slack/Feishu/Lark
   messages of the last 30 days (each with the thread it answered when available),
@@ -21,7 +22,7 @@ defmodule CommaWeb.MemberPortrait do
   most once a day. Each entry must cite evidence from that input or be a
   previous entry copied unchanged; an `ongoing` entry not confirmed for 14 days
   and any other non-permanent entry not confirmed for 60 days expires, except
-  an exclusion, a preference, or an interest (capped at 5 interest entries).
+  an exclusion, a preference, or an interest (capped at 10 interest entries).
   Only a Workspace whose owner is its only member gets a portrait.
   """
   use Oban.Worker,
@@ -95,15 +96,15 @@ defmodule CommaWeb.MemberPortrait do
   @home_history_limit 24
   @home_history_bytes 2_400
   @home_owner_types [nil, "text", "quick_chat"]
-  @max_entries 14
+  @max_entries RecommendationRenderer.portrait_max_entries()
   @max_alias_entries 2
-  @max_interest_entries 5
+  @max_interest_entries 10
   @max_watch_targets 4
   @personal_signal_noise_re ~r/(\[ALERT|\[RESOLVED|\[P[0-3]\]|Run failed:|PR run failed:|\b(verification code|passcode|otp|one[- ]time|login code|security code|sign[- ]in (code|link)|magic link|login link|steam guard|reset (your )?password|password reset|two[- ]factor|2fa|authentication code|auth code|bank statement|debit card|credit card|wire transfer|tax return|patient portal|lab results?)\b|\b(sign[- ]?in|log[- ]?in|authenticate|access your account)\b.{0,40}\b\d{4,8}\b|\b\d{4,8}\b.{0,40}\b(sign[- ]?in|log[- ]?in|access your account|continue)\b|登录验证码|验证码|动态码|登录码|安全码|校验码|重置密码|银行账单|借记卡|信用卡|体检报告)/iu
   @sent_mail_pii_re ~r/(\b(verification code|passcode|otp|one[- ]time|login code|security code|reset (your )?password|password reset|bank statement|wire transfer|tax return|patient portal|lab results?)\b|登录验证码|验证码|动态码|登录码|重置密码|银行账单|体检报告)/iu
-  @portrait_bytes 3_072
-  @view_bytes 6_144
-  @timeout_ms 60_000
+  @portrait_bytes 6_144
+  @view_bytes 9_216
+  @timeout_ms 90_000
   @prefixes ["About you · ", "关于你 · "]
   @path "/memory/semantic/user.md"
   @start_marker "<!-- comma:portrait: Comma keeps this section from your own messages; tell your Router to change it -->"
@@ -139,7 +140,7 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   @impl Oban.Worker
-  def timeout(_job), do: 120_000
+  def timeout(_job), do: 150_000
 
   @impl Oban.Worker
   def backoff(job), do: ProactivePeriodicRetry.backoff(job)
@@ -1569,7 +1570,44 @@ defmodule CommaWeb.MemberPortrait do
   """
   def build(answer, input, today \\ SystemsClock.utc_now() |> DateTime.to_date())
 
+  @reserved_marker_re ~r/<!--\s*\/?comma:portrait(?::[^>]*)?\s*-->|<!--|-->/u
+
   def build(%{"entries" => entries}, input, today) when is_list(entries) do
+    if Enum.all?(entries, &valid_raw_entry?/1) do
+      build_entries(entries, input, today)
+    else
+      {:error, :invalid_portrait}
+    end
+  end
+
+  def build(_answer, _input, _today), do: {:error, :invalid_portrait}
+
+  defp valid_raw_entry?(
+         %{"kind" => kind, "text" => text, "evidence" => [_ | _] = evidence} = entry
+       )
+       when is_binary(kind) and is_binary(text) do
+    normalize_entry_text(text) != "" and
+      kind in RecommendationRenderer.portrait_kinds() and
+      Enum.all?(evidence, &(is_binary(&1) and String.trim(&1) != "")) and
+      case Map.fetch(entry, "watch") do
+        :error -> true
+        {:ok, nil} -> true
+        {:ok, watch} -> is_list(watch) and Enum.all?(watch, &is_binary/1)
+      end
+  end
+
+  defp valid_raw_entry?(_entry), do: false
+
+  defp normalize_entry_text(text) when is_binary(text) do
+    text
+    |> String.replace(@reserved_marker_re, " ")
+    |> String.replace(~r/\s+/u, " ")
+    |> strip_leading_kind_labels()
+    |> String.slice(0, 240)
+    |> String.trim()
+  end
+
+  defp build_entries(entries, input, today) do
     seen = previous_seen_map(input["previous"] || [])
     prev_watches = previous_watch_map(input["previous"] || [])
     evidence_texts = evidence_text_map(input)
@@ -1621,12 +1659,7 @@ defmodule CommaWeb.MemberPortrait do
      Enum.flat_map(entries, fn
        %{"kind" => kind, "text" => text, "evidence" => evidence} = entry
        when is_binary(text) and text != "" and is_list(evidence) ->
-         text =
-           text
-           |> String.replace(~r/\s+/u, " ")
-           |> strip_leading_kind_labels()
-           |> String.slice(0, 240)
-           |> String.trim()
+         text = normalize_entry_text(text)
 
          allowed =
            case kind do
@@ -1664,8 +1697,6 @@ defmodule CommaWeb.MemberPortrait do
      end)
      |> dedup_and_prioritize()}
   end
-
-  def build(_answer, _input, _today), do: {:error, :invalid_portrait}
 
   defp fresh_entry?(kind, _date, _today) when kind in ~w(exclusion preference interest), do: true
   defp fresh_entry?("ongoing", date, today), do: Date.diff(today, date) <= @ongoing_expire_days
@@ -2169,7 +2200,7 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc """
   What the collection reads for the owner, from the portrait lines: Slack
-  channels (at most 8), GitHub repositories (at most 3), primary terms
+  channels (at most 8), GitHub repositories (at most 8), primary terms
   (`work_terms`, at most 5, for Slack watched-channel ranking), and combined
   terms (`terms`, primary terms first followed by up to 3 `interest:` terms
   within the 5-term cap, for Gmail promotions rescue and `ProactiveCheck` term
@@ -2208,7 +2239,7 @@ defmodule CommaWeb.MemberPortrait do
 
     %{
       "channels" => for("#" <> name <- work_watched, do: name) |> Enum.take(8),
-      "repos" => for("repo:" <> repo <- work_watched, do: repo) |> Enum.take(3),
+      "repos" => for("repo:" <> repo <- work_watched, do: repo) |> Enum.take(8),
       "work_terms" => work_terms,
       "terms" => combined_terms
     }
@@ -2346,25 +2377,30 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc """
   The file body with its portrait section replaced by `entries`, in their
-  order, until 3,072 bytes. Text outside the section stays; a body without the
-  section gets it at the end.
+  order, until #{@portrait_bytes} bytes of rendered entry lines (excluding
+  markers). Text outside the section stays; a body without the section gets it
+  at the end.
   """
   def render_note(note, entries, locale) do
     lines =
       entries
-      |> Enum.map(
-        &("- " <>
-            prefix(locale) <>
-            label(&1["kind"], locale) <>
-            ": " <>
-            &1["text"] <>
-            " · " <>
-            Date.to_iso8601(&1["seen"]) <>
-            if(&1["watch"] in [nil, []],
-              do: "",
-              else: " · watch: " <> Enum.join(&1["watch"], ", ")
-            ))
-      )
+      |> Enum.map(fn entry ->
+        watch_suffix =
+          case Enum.map(entry["watch"] || [], &sanitize_marker_text/1)
+               |> Enum.reject(&(&1 == "")) do
+            [] -> ""
+            targets -> " · watch: " <> Enum.join(targets, ", ")
+          end
+
+        "- " <>
+          prefix(locale) <>
+          label(entry["kind"], locale) <>
+          ": " <>
+          sanitize_marker_text(entry["text"]) <>
+          " · " <>
+          Date.to_iso8601(entry["seen"]) <>
+          watch_suffix
+      end)
       |> Enum.reduce_while({[], @portrait_bytes}, fn line, {kept, budget} ->
         size = byte_size(line) + 1
 
@@ -2395,6 +2431,13 @@ defmodule CommaWeb.MemberPortrait do
       [before] ->
         {before, "", ""}
     end
+  end
+
+  defp sanitize_marker_text(text) when is_binary(text) do
+    text
+    |> String.replace(@reserved_marker_re, " ")
+    |> String.replace(~r/[\r\n]+/u, " ")
+    |> String.trim()
   end
 
   defp prefix("zh-CN"), do: "关于你 · "
@@ -2439,7 +2482,7 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc """
   What the attention judgment reads of the owner's memory file: the statement
-  texts, portrait first, bounded to 6,144 bytes.
+  texts, portrait first, bounded to #{@view_bytes} bytes.
   """
   def view(statements) do
     {portrait, facts} = Enum.split_with(statements || [], &portrait?/1)

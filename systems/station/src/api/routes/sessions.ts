@@ -2,8 +2,8 @@
 // timeline, files and widget-state; GET /threads, /threads/:id; GET /jobs, /jobs/:id, /jobs/:id/log. As the Rust
 // splits a path, its parts are those between slashes that are not empty, each percent-decoded (a `+` stays itself),
 // and parts after the third do not count.
-import { createReadStream } from "node:fs";
-import { access, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, mkdir, open, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { type Answer, type Request, error, json, param, percentDecode } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
@@ -11,6 +11,18 @@ import { ioMessage } from "../../read/sessions.ts";
 import { dir as thumbsDir, thumbnail } from "../../sessions/thumbs.ts";
 import { poster, wanted as wantedPoster } from "../../sessions/posters.ts";
 import { withLock, workspaceFile } from "../../sessions/archive.ts";
+
+/// Open read-only without following a final symlink (guards against TOCTOU swaps after `sessionFile`).
+const READ_NOFOLLOW = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+
+async function readNoFollow(path: string): Promise<Buffer> {
+  const handle = await open(path, READ_NOFOLLOW);
+  try {
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
 
 /// admin/mod.rs `segment_decode`.
 const segment = (s: string) => percentDecode(s.replace(/\+/g, "%2B"));
@@ -32,12 +44,20 @@ const answered = (contentType: string, body: Answer["body"], extra: Record<strin
 
 /// A file on the disk as it goes out: read as it is sent once it is big, not taken into memory whole.
 async function fromDisk(contentType: string, path: string): Promise<Answer> {
+  let handle;
   try {
-    const size = (await stat(path)).size;
-    if (size <= STREAMED) return answered(contentType, await readFile(path));
-    await access(path);
-    return answered(contentType, createReadStream(path, { highWaterMark: 1 << 20 }) as AsyncIterable<Buffer>);
+    handle = await open(path, READ_NOFOLLOW);
+    const size = (await handle.stat()).size;
+    if (size <= STREAMED) {
+      const bytes = await handle.readFile();
+      await handle.close();
+      return answered(contentType, bytes);
+    }
+    const stream = handle.createReadStream({ highWaterMark: 1 << 20, autoClose: true });
+    handle = undefined;
+    return answered(contentType, stream as AsyncIterable<Buffer>);
   } catch (e) {
+    await handle?.close().catch(() => {});
     return error(500, ioMessage(e as NodeJS.ErrnoException));
   }
 }
@@ -56,7 +76,7 @@ async function file(read: Tools["read"], r: Request, args: unknown): Promise<Ans
   if ("archived" in found) {
     const { room, path, relative } = found.archived;
     // Restored meanwhile: it is back in its upload directory.
-    const bytes = await withLock(room, async () => (await readFile(path).catch(() => null)) ?? workspaceFile(room, relative));
+    const bytes = await withLock(room, async () => (await readNoFollow(path).catch(() => null)) ?? workspaceFile(room, relative));
     return bytes === null ? error(404, found.notFound) : answered(found.contentType, bytes);
   }
   const made = await thumbnail(found.image, found.thumbs);
@@ -103,7 +123,7 @@ async function part(read: Tools["read"], r: Request, key: string): Promise<Answe
   if ("status" in found) return found;
   let handle;
   try {
-    handle = await open(found.path, "r");
+    handle = await open(found.path, READ_NOFOLLOW);
     const total = (await handle.stat()).size;
     const want = Math.max(0, Math.min(length, total - offset));
     const bytes = Buffer.alloc(want);

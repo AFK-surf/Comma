@@ -9,7 +9,7 @@
 //   goes by their id, with no email);
 // - the cloud's names: those of the members who asked since the station started (`Store.names`).
 import { knownChannel, knownPerson, slackCreator } from "./slack-known.ts";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, isAbsolute } from "node:path";
 import { clean, cleanPosix, fileName, samePath, segments, within } from "../ops/paths.ts";
 import type { Viewer } from "../mesh/credential.ts";
@@ -298,12 +298,24 @@ function mime(path: string): string {
   return (ext !== null && Object.hasOwn(kinds, ext) ? kinds[ext] : undefined) ?? "application/octet-stream";
 }
 
-const isFile = (path: string) => {
+/// Check that both `uploads` and `path` are non-symlink entries staying within the session workspace.
+const uploadState = (workspace: string, uploads: string, path: string): "file" | "missing" | "blocked" => {
   try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
+    if (!lstatSync(uploads).isDirectory()) return "blocked";
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "blocked";
   }
+  try {
+    if (!lstatSync(path).isFile()) return "blocked";
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "blocked";
+  }
+  const realWorkspace = canonical(workspace);
+  const realUploads = canonical(uploads);
+  const realPath = canonical(path);
+  if (realWorkspace === null || realUploads === null || realPath === null) return "blocked";
+  if (!within(realUploads, realWorkspace) || !within(realPath, realUploads) || samePath(realPath, realUploads)) return "blocked";
+  return "file";
 };
 const canonical = (path: string): string | null => {
   try {
@@ -365,7 +377,9 @@ export function sessionFile(s: Store, key: string, name: string, thumb: boolean,
   const path = clean(`${uploads}/${base}`);
   const notFound = () => new HttpError(404, tr("station.files.notFound"));
   if (base === "" || !within(path, uploads) || samePath(path, uploads)) throw notFound();
-  if (!isFile(path)) {
+  const state = uploadState(row.workspace, uploads, path);
+  if (state === "blocked") throw notFound();
+  if (state === "missing") {
     // Packed with its archived workspace: the route reads it out of the archive (sessions/archive.ts), under its lock.
     if (room === null || !existsSync(join(room, "workspace.tar.zst"))) throw notFound();
     return { contentType: mime(path), archived: { room, path, relative: `uploads/${base}` }, notFound: tr("station.files.notFound") };

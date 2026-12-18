@@ -21,7 +21,7 @@ import {
   CircleCheckIcon,
   CircleMinusOutlineIcon,
   CircleXIcon,
-  InviteIcon,
+  NoteTextIcon,
   MoreHorizontalIcon,
   ResetIcon,
   TrashCanIcon,
@@ -606,7 +606,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     {
       id: "waiting",
       label: m.people_tasks_waiting(),
-      icon: <InviteIcon className="text-orange-500" />,
+      icon: <NoteTextIcon className="text-orange-500" />,
       rows: shown.filter((row) => row.waiting),
     },
     ...(["in_progress", "loops", "needs_review", "done", "cancelled"] as const).map(
@@ -839,7 +839,9 @@ function PersonTaskRow({
       icon={
         row.waiting || row.asked ? (
           // As Inbox marks a request: orange while the account must answer it, quiet while the other person must.
-          <InviteIcon className={row.waiting ? "text-orange-500" : "text-quaternary"} />
+          <NoteTextIcon
+            className={row.waiting ? "text-orange-500" : "text-quaternary"}
+          />
         ) : (
           taskStatusIcon(row.bucket ?? "in_progress", {
             spins: row.bucket !== undefined,

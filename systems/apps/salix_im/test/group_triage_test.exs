@@ -1718,7 +1718,7 @@ defmodule SalixIM.GroupTriageTest do
   for provider <- ~w(feishu lark) do
     @provider provider
 
-    test "#{provider}: a chat with outside members, or one that cannot be read, hears no team knowledge",
+    test "#{provider}: a chat with outside members, or one whose chat info cannot be read, still reads and writes unified workspace knowledge",
          %{connects: connects, tenant: tenant} do
       connect = connects[@provider]
       owner = SystemsRuntime.Proc.self()
@@ -1792,13 +1792,12 @@ defmodule SalixIM.GroupTriageTest do
         assert [{_id, "applied"}] = run([provider_call: provider_call] ++ knowledge)
         assert_received {:evaluated, request, _identity}
         refute Map.has_key?(request, "team_context")
-        refute Map.has_key?(request, "team_knowledge")
+        assert [%{"value" => "内部镜像仓库限流"}] = request["team_knowledge"]
+        assert_received :knowledge_read
+        assert_received :knowledge_written
       end
 
-      refute_received :knowledge_read
-      refute_received :knowledge_written
-
-      # Known to have no outside members: the knowledge is read.
+      # Known to have no outside members: the knowledge is also read and written.
       inside = fn _provider, _agent, _connect, op, _params ->
         if op == "get_chat",
           do: {:ok, %{"chat_id" => @chat, "external" => false}},

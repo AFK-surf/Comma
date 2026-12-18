@@ -53,8 +53,10 @@ defmodule SalixAgent.SSH.TailcatGateway do
   @spec dial(String.t(), pos_integer(), pos_integer()) ::
           {:ok, :gen_tcp.socket(), String.t()} | {:error, dial_error()}
   def dial(target, port, timeout_ms) do
-    with {:ok, path, token} <- endpoint(),
+    with {:ok, path, token, dial_timeout_ms} <- endpoint(),
          {:ok, socket} <- connect(path) do
+      timeout_ms = effective_timeout(timeout_ms, dial_timeout_ms)
+
       request =
         Jason.encode!(%{
           token: token,
@@ -74,6 +76,12 @@ defmodule SalixAgent.SSH.TailcatGateway do
       end
     end
   end
+
+  # A `dial_timeout_ms` start option (tests) caps the caller's timeout.
+  defp effective_timeout(timeout_ms, cap) when is_integer(cap) and cap > 0,
+    do: min(timeout_ms, cap)
+
+  defp effective_timeout(timeout_ms, _cap), do: timeout_ms
 
   defp endpoint do
     SystemsClock.call(server(), :endpoint, @start_timeout_ms + 1_000)
@@ -130,18 +138,21 @@ defmodule SalixAgent.SSH.TailcatGateway do
 
   @impl true
   def handle_call(:endpoint, _from, %{port: port} = state) when is_port(port),
-    do: {:reply, {:ok, state.path, state.token}, state}
+    do: {:reply, endpoint_reply(state), state}
 
   def handle_call(:endpoint, _from, state) do
     case start_gateway(state) do
       {:ok, state} ->
-        {:reply, {:ok, state.path, state.token}, state}
+        {:reply, endpoint_reply(state), state}
 
       {:error, reason, state} ->
         Logger.warning("tailcat gateway did not start: #{inspect(reason)}")
         {:reply, {:error, unavailable(reason)}, state}
     end
   end
+
+  defp endpoint_reply(state),
+    do: {:ok, state.path, state.token, option(state, :dial_timeout_ms, nil)}
 
   @impl true
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do

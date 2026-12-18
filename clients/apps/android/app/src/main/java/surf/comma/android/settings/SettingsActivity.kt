@@ -84,7 +84,6 @@ internal class SettingsActivity : ComponentActivity() {
         ProfilePage.KEY -> ProfilePage(settings)
         DevicesPage.KEY -> DevicesPage(settings)
         LicensesPage.KEY -> LicensesPage(settings)
-        DebugPage.KEY -> DebugPage(settings)
         // An offer must also survive recreation while its Bluetooth permission is still pending.
         AddDevicePage.KEY -> DeviceSetupOffer.parse(intent.getStringExtra(EXTRA_SETUP_OFFER)).let { offer ->
             if (SettingsGraph.addDevice != null || offer != null) AddDevicePage(settings, offer) else null
@@ -102,7 +101,7 @@ internal class SettingsActivity : ComponentActivity() {
     companion object {
         private const val EXTRA_SETUP_OFFER = "settings.setup_offer"
         private const val STATE_PAGES = "settings.pages"
-        private val RESTORABLE = setOf(RootPage.KEY, ProfilePage.KEY, DevicesPage.KEY, LicensesPage.KEY, DebugPage.KEY)
+        private val RESTORABLE = setOf(RootPage.KEY, ProfilePage.KEY, DevicesPage.KEY, LicensesPage.KEY)
 
         fun start(activity: Activity) {
             activity.startActivity(Intent(activity, SettingsActivity::class.java))

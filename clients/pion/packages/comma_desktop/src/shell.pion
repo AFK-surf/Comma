@@ -2,7 +2,7 @@
 // (`hostapi`), nothing of its own in C.
 //
 // - Links (`<scheme>://…`): the system says one on `hostapi::system_channel` (`{"link": …}`: macOS from the bundle's
-//   CFBundleURLTypes, Windows from the schemes its installer registers and MBUI_SCHEMES hands over, Linux from the
+//   CFBundleURLTypes, Windows from the schemes its installer registers and INVAR_SCHEMES hands over, Linux from the
 //   .desktop file's MimeType); comma_app_state reads it (`parse_app_link`, the Electron app's grammar) and the model
 //   opens its place.
 // - The menu bar's (tray's) icon and the app's menus (`hostapi::menu_setup`): Open, Settings, Check for Updates, Quit;
@@ -113,7 +113,7 @@ pub fn UpdateSchedule::on_settled(self : UpdateSchedule, now_ms : Int64, ok : Bo
   self.wake_armed = -1L
 }
 
-let hotkey_channel : String = "mbui.hotkey"
+let hotkey_channel : String = "invar.hotkey"
 
 let hotkey_open : String = "open-comma"
 
@@ -427,7 +427,7 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
       _ => app_menu_words(label)
     }
     let keys = menu_keys(b)
-    let tick = if s == comma_app_state::Shortcut::ToggleLeftSidebar || s == comma_app_state::Shortcut::ToggleRightSidebar { ",\"checked\":" + checked.contains(s.slug()).to_string() } else { "" }
+    let tick = if s == comma_app_state::Shortcut::ToggleRightSidebar { ",\"checked\":" + checked.contains(s.slug()).to_string() } else { "" }
     "{\"title\":" + quoted(title) + ",\"action\":" + quoted(app_menu_action(s.slug())) + (if keys == "" { "" } else { ",\"keys\":" + quoted(keys) }) + (if enabled.contains(s.slug()) { "" } else { ",\"enabled\":false" }) + tick + "}"
   }
   let role = fn(title : String, r : String) { "{\"title\":" + quoted(title) + ",\"role\":" + quoted(r) + "}" }
@@ -475,7 +475,6 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     view_items.push(shortcut("Back", comma_app_state::Shortcut::HistoryBack))
     view_items.push(shortcut("Forward", comma_app_state::Shortcut::HistoryForward))
     view_items.push(sep)
-    view_items.push(shortcut("Show Left Sidebar", comma_app_state::Shortcut::ToggleLeftSidebar))
     view_items.push(shortcut("Show Right Sidebar", comma_app_state::Shortcut::ToggleRightSidebar))
     view_items.push(shortcut("Open Comma", comma_app_state::Shortcut::ToggleCommaChat))
     menus.push("{\"title\":" + quoted(app_menu_words("View")) + ",\"role\":\"actions\",\"items\":[" + view_items.join(",") + "]}")
@@ -550,7 +549,6 @@ pub fn app_menu_words(label : String) -> String {
     "Search Tasks…" => "搜索任务…"
     "Back" => "后退"
     "Forward" => "前进"
-    "Show Left Sidebar" => "显示左侧栏"
     "Show Right Sidebar" => "显示右侧栏"
     "Open Comma" => "打开 Comma"
     "Show Comma" => "显示 Comma"
@@ -625,13 +623,9 @@ pub fn accel_menu_keys(accel : String, mac : Bool) -> String {
 }
 
 ///|
-/// The menu bar's commands ticked now (useAppShortcutListener's `checked`): Show Left Sidebar while the left sidebar
-/// is open, Show Right Sidebar while the Chat Sidebar is.
+/// The menu bar's commands ticked now (useAppShortcutListener's `checked`): Show Right Sidebar while the Chat Sidebar is open.
 pub fn app_menu_checked(m : comma_app_state::AppModel) -> Array[String] {
   let out : Array[String] = []
-  if m.left_rail_open.get() {
-    out.push(comma_app_state::Shortcut::ToggleLeftSidebar.slug())
-  }
   if m.right_sidebar_open.get() {
     out.push(comma_app_state::Shortcut::ToggleRightSidebar.slug())
   }
@@ -1089,7 +1083,6 @@ pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? 
     can.push("keep_awake_lid")
     can.push("airdrop")
     can.push("notch")
-    can.push("computer_use_notch")
   }
   self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(can))))
   // (the document windows' book is the desk's)
@@ -1281,21 +1274,19 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
         None => fn() { false }
       }
       root.reacts(fn() { recording() }, fn(on : Bool) { d.follow_work(on) })
-      // macOS General settings (P1-148): drive real persistence, SleepGuard daemon, AirDrop name, Computer Use notch prefs & helpers.
+      // macOS General settings (P1-148): drive real persistence, SleepGuard daemon, AirDrop name, Notch prefs & helpers.
       root.reacts(fn() {
         (
           m.pref_on("keepAwakeWhenLidClosed", false),
           m.pref_on("showInAirDrop", true),
           m.pref("airDropName", ""),
           m.pref_on("showInNotch", false),
-          m.pref_on("showComputerUseInNotch", false),
         )
-      }, fn(x : (Bool, Bool, String, Bool, Bool)) {
+      }, fn(x : (Bool, Bool, String, Bool)) {
         d.set_keep_awake_when_lid_closed(x.0)
         d.set_show_in_airdrop(x.1)
         d.set_airdrop_name(x.2)
         d.set_show_in_notch(x.3)
-        d.set_show_computer_use_in_notch(x.4)
       }, at_start=false)
       // (the Notch's width kept where no Notch helper runs too (the Notch's own follower keeps it only beside its host):
       // on its own, so a width changed asks nothing again of the keep-awake guard, the Notch or AirDrop)

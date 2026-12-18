@@ -224,7 +224,7 @@ object IconSources {
             note = "rendered from the iOS vector artwork at 32dp for each density with a transparent background" +
                 if (key in MONOCHROME_PROVIDERS) "; monochrome, so it is tinted with the text colour" else "",
         )
-    } + listOf("amap", "baidumaps", "blender", "didi", "fastmail", "flomo", "gitee", "google", "googlecolab", "luckin", "pixso", "qcc",
+    } + listOf("amap", "appstoreconnect", "baidumaps", "blender", "didi", "fastmail", "flomo", "gitee", "google", "googlecolab", "luckin", "pixso", "qcc",
         "stillfail", "tencentdocs", "tencentmaps", "wecom", "x", "zhipusearch").map { key ->
         BrandMark(
             "provider_$key", "Home and routines: the mark of a connected app",

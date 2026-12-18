@@ -216,7 +216,7 @@ defmodule CommaWeb.PointToAskBackendTest do
   test "personal flags change independently and screen context follows the workspace response",
        f do
     attrs = %{"message_type" => "quick_chat", "screen_context" => valid_sc()}
-    assert workspace_flags(f) == {false, false}
+    assert workspace_flags(f) == {true, false}
 
     for invalid <- [
           %{},
@@ -228,7 +228,7 @@ defmodule CommaWeb.PointToAskBackendTest do
       assert %{status: 400, body: %{"error" => "invalid"}} = put_flags(f, invalid)
     end
 
-    assert workspace_flags(f) == {false, false}
+    assert workspace_flags(f) == {true, false}
 
     assert %{
              status: 200,
@@ -241,8 +241,8 @@ defmodule CommaWeb.PointToAskBackendTest do
     assert %{status: 202} = post_message(f, attrs)
 
     assert %{status: 200} = put_flags(f, %{"point_to_ask_enabled" => false})
-    assert workspace_flags(f) == {false, true}
-    assert %{status: 403, body: %{"error" => "point_to_ask_unavailable"}} = post_message(f, attrs)
+    assert workspace_flags(f) == {true, true}
+    assert %{status: 202} = post_message(f, attrs)
   end
 
   @tag :personal_flags
@@ -253,12 +253,8 @@ defmodule CommaWeb.PointToAskBackendTest do
     off = %{"proactivity_enabled" => false, "point_to_ask_enabled" => false}
     assert {:ok, _} = Flags.update_policy(%{"expected_revision" => 0, "overrides" => off})
     assert %{status: 200, body: effective} = put_flags(f, both)
-    assert effective == Map.put(off, "ok", true)
-    assert workspace_flags(f) == {false, false}
-
-    SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, [f.user["id"]])
+    assert effective == %{"ok" => true, "point_to_ask_enabled" => true, "proactivity_enabled" => false}
     assert workspace_flags(f) == {true, false}
-    SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, [])
 
     assert {:ok, _} =
              Flags.update_policy(%{
@@ -270,32 +266,26 @@ defmodule CommaWeb.PointToAskBackendTest do
 
     {1, _} = Repo.delete_all(Flags)
     Flags.invalidate()
-    assert workspace_flags(f) == {false, false}
+    assert workspace_flags(f) == {true, false}
     SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, true)
     assert %{status: 200, body: %{"proactivity_enabled" => true}} = put_flags(f, off)
-    assert workspace_flags(f) == {false, true}
+    assert workspace_flags(f) == {true, true}
   end
 
-  test "Point-to-Ask defaults off and checks screen context before validation", f do
+  test "Point-to-Ask defaults on independent of config and Proactivity", f do
     SystemsRuntime.Test.delete_env(:comma_core, :point_to_ask_enabled)
     SystemsRuntime.Test.delete_env(:comma_core, :point_to_ask_user_ids)
-    SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, true)
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, false)
 
-    for attrs <- [
-          %{"message_type" => "quick_chat", "screen_context" => valid_sc()},
-          %{"message_type" => "quick_chat", "screen_context" => false},
-          %{"screen_context" => %{}}
-        ] do
-      assert %{status: 403, body: %{"error" => "point_to_ask_unavailable"}} =
-               post_message(f, attrs)
-    end
+    assert workspace_flags(f) == {true, false}
 
-    assert {:error, :point_to_ask_unavailable} =
+    assert %{status: 202} =
+             post_message(f, %{"message_type" => "quick_chat", "screen_context" => valid_sc()})
+
+    assert {:error, {:bad_request, "Invalid screen context"}} =
              Conversations.member_send_message(f.user, f.session, f.group, f.home_id, %{
                "screen_context" => valid_sc()
              })
-
-    assert workspace_flags(f) == {false, true}
   end
 
   test "ordinary Home and Quick Chat messages need no Point-to-Ask access", f do
@@ -316,8 +306,8 @@ defmodule CommaWeb.PointToAskBackendTest do
     SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, ["another-user"])
     attrs = %{"message_type" => "quick_chat", "screen_context" => valid_sc()}
 
-    assert workspace_flags(f) == {false, false}
-    assert %{status: 403} = post_message(f, attrs)
+    assert workspace_flags(f) == {true, false}
+    assert %{status: 202} = post_message(f, attrs)
 
     SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, [f.user["id"]])
     assert workspace_flags(f) == {true, false}

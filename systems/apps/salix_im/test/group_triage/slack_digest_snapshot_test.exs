@@ -848,7 +848,7 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
     assert snap["untrusted_data_notice"] =~ "recurrence_evaluations[].label"
   end
 
-  test "Outbound fence: pure operator_digest_schedule blocks generic Slack writes Mon-Thu, allows lead-only DM on Friday, and leaves ordinary human turns unaffected",
+  test "Outbound fence: pure operator_digest_schedule blocks every Slack write on any day, the lead's DM included, and leaves ordinary human turns unaffected",
        %{tenant: tenant, group: group, router: router, connect: connect} do
     scope = %{tenant_id: tenant, group_id: group, agent_id: router}
 
@@ -900,7 +900,7 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
                )
     end
 
-    # Friday: blocks channel post & non-lead DM, admits server-verified lead DM.
+    # Friday: blocks channel posts and every DM.
     assert {:error, :digest_outbound_forbidden} =
              OperatorAudience.authorize_outbound(
                scope,
@@ -925,7 +925,8 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
                lookup_user: lookup_internal
              )
 
-    assert :ok =
+    # The lead's DM too: the Friday exception is retired.
+    assert {:error, :digest_outbound_forbidden} =
              OperatorAudience.authorize_outbound(
                scope,
                connect,

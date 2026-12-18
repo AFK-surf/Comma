@@ -237,6 +237,7 @@ pub fn ic(export_name : String) -> comma_icons::Icon {
     "MinusIcon" => comma_icons::outlined_minus_large
     "MoonIcon" => comma_icons::outlined_moon
     "MoreHorizontalIcon" => comma_icons::outlined_dot_grid_1x_3_horizontal
+    "NoteTextIcon" => comma_icons::outlined_note_text
     "NotionBrandIcon" => comma_icons::outlined_notion
     "OpenAiIcon" => comma_icons::filled_openai
     "PaintBrushIcon" => comma_icons::outlined_paint_brush

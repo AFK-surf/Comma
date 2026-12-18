@@ -165,9 +165,20 @@ defmodule SalixIM.RouterConversationInput do
                 else: {:ok, :none}
 
             with {:ok, answer_question} <- answer_lookup do
-              dismiss_info =
+              scope_rule_info =
                 case answer_question do
                   {:question, _qid, question_msg} when not command? ->
+                    classify_scope_prompt_answer(attrs, question_msg)
+
+                  _ ->
+                    :none
+                end
+
+              scope_rule_only? = match?({:scope_rule, _, _, _, _, _}, scope_rule_info)
+
+              dismiss_info =
+                case answer_question do
+                  {:question, _qid, question_msg} when not command? and not scope_rule_only? ->
                     classify_dismiss_answer(attrs, question_msg)
 
                   _ ->
@@ -175,23 +186,24 @@ defmodule SalixIM.RouterConversationInput do
                 end
 
               dismiss_only? = match?({:dismiss, _, _, _}, dismiss_info)
+              silent_card_action? = dismiss_only? or scope_rule_only?
 
               # A message naming a model starts a Task with it instead of the Router's turn;
               # one naming a person (and no model) sends them a Task request.
               model_task =
-                if command? or station_handled? or dismiss_only? or pure_choice_answer?,
+                if command? or station_handled? or silent_card_action? or pure_choice_answer?,
                   do: :none,
                   else: ModelMentionTask.parse(said_text(attrs["content"]), attrs["content"])
 
               # One naming people for a shared task starts it with them (and sends no requests).
               share =
-                if command? or station_handled? or dismiss_only? or pure_choice_answer? or
+                if command? or station_handled? or silent_card_action? or pure_choice_answer? or
                      model_task != :none,
                    do: :none,
                    else: ShareMention.parse(said_text(attrs["content"]), attrs["content"])
 
               request =
-                if command? or station_handled? or dismiss_only? or pure_choice_answer? or
+                if command? or station_handled? or silent_card_action? or pure_choice_answer? or
                      model_task != :none or share != :none,
                    do: :none,
                    else: RequestMention.parse(said_text(attrs["content"]), attrs["content"])
@@ -201,7 +213,7 @@ defmodule SalixIM.RouterConversationInput do
                   conversation,
                   attrs,
                   if(
-                    command? or station_handled? or dismiss_only? or model_task != :none or
+                    command? or station_handled? or silent_card_action? or model_task != :none or
                       share != :none or request != :none,
                     do: [],
                     else: [conversation["router_participant_id"]]
@@ -227,6 +239,15 @@ defmodule SalixIM.RouterConversationInput do
                 end
 
                 with :ok <-
+                       maybe_apply_proactive_scope_rule(
+                         group_id,
+                         conversation,
+                         attrs,
+                         scope_rule_info,
+                         result,
+                         read_message
+                       ),
+                     :ok <-
                        maybe_dismiss_mail_interaction(
                          group_id,
                          conversation,
@@ -623,13 +644,26 @@ defmodule SalixIM.RouterConversationInput do
 
   defp owner_proactive_card_answer?(_attrs, _question_msg), do: false
 
+  defp owner_proactive_scope_prompt_answer?(
+         %{comma_owner_interaction: true} = attrs,
+         question_msg
+       ) do
+    owner = SalixIM.MailInteraction.proactive_scope_prompt_owner(question_msg)
+
+    is_binary(owner) and attrs["user_id"] == owner and
+      get_in(attrs, ["metadata", "restricted_session"]) != true
+  end
+
+  defp owner_proactive_scope_prompt_answer?(_attrs, _question_msg), do: false
+
   # Bind the canonical first-answer-wins identity (`client_request:question-answer:<qid>`)
   # strictly for verified owner answers to non-station-task proactive cards so standard
   # clients keep matching across upgrades while the caller's `client_request_id` stays
   # intact for receipt correlation. `ConversationActor` reserves this identity against
   # unverified writers.
   defp bind_proactive_card_answer_identity(message, attrs, {:question, qid, question_msg}) do
-    if owner_proactive_card_answer?(attrs, question_msg) and
+    if (owner_proactive_card_answer?(attrs, question_msg) or
+          owner_proactive_scope_prompt_answer?(attrs, question_msg)) and
          byte_size("question-answer:" <> qid) <= 128 do
       Map.put(message, :canonical_request_identity, "client_request:question-answer:" <> qid)
     else
@@ -638,6 +672,144 @@ defmodule SalixIM.RouterConversationInput do
   end
 
   defp bind_proactive_card_answer_identity(message, _attrs, _answer_question), do: message
+
+  @unverified_answer_conflict {:error,
+                               {:conflict,
+                                "question answer was not recorded as a verified owner interaction"}}
+
+  defp maybe_apply_proactive_scope_rule(
+         group_id,
+         conversation,
+         attrs,
+         {:scope_rule, qid, mode, %{"key" => scope_key, "label" => label} = scope, locale,
+          question_msg},
+         result,
+         read_message
+       ) do
+    conversation_id = conversation["conversation_id"]
+    user_id = attrs["user_id"]
+    request_id = "scope-rule:" <> qid
+
+    if owner_proactive_scope_prompt_answer?(attrs, question_msg) and
+         byte_size(request_id) in 1..128 do
+      case confirmed_scope_prompt_append?(
+             group_id,
+             conversation_id,
+             result,
+             user_id,
+             qid,
+             mode,
+             scope,
+             question_msg,
+             read_message
+           ) do
+        {:ok, true} ->
+          expected_prompt_id =
+            case get_in(question_msg, ["metadata", "proactive_scope_prompt_id"]) do
+              id when is_binary(id) and id != "" -> id
+              _ -> nil
+            end
+
+          rule_opts =
+            [locale: locale, ack: mode in ~w(muted brief_only)]
+            |> then(fn list ->
+              if is_binary(expected_prompt_id),
+                do: Keyword.put(list, :expected_prompt_id, expected_prompt_id),
+                else: list
+            end)
+
+          case ConversationServer.configure_proactive_scope_rule(
+                 group_id,
+                 conversation_id,
+                 user_id,
+                 scope_key,
+                 mode,
+                 label,
+                 request_id,
+                 rule_opts
+               ) do
+            {:ok, _} ->
+              :ok
+
+            {:error, reason} ->
+              Logger.warning(
+                "router_conversation_input configure_proactive_scope_rule failed mode=#{mode} reason=#{inspect(reason)}"
+              )
+
+              {:error, reason}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp maybe_apply_proactive_scope_rule(
+         _group_id,
+         _conversation,
+         _attrs,
+         _scope_rule_info,
+         _result,
+         _read_message
+       ),
+       do: :ok
+
+  defp confirmed_scope_prompt_append?(
+         _group_id,
+         _conversation_id,
+         %{"inserted" => true},
+         _user_id,
+         _qid,
+         _mode,
+         _scope,
+         _question_msg,
+         _read_message
+       ),
+       do: {:ok, true}
+
+  defp confirmed_scope_prompt_append?(
+         group_id,
+         conversation_id,
+         %{"message_id" => msg_id},
+         user_id,
+         qid,
+         mode,
+         scope,
+         question_msg,
+         read_message
+       )
+       when is_binary(msg_id) and msg_id != "" do
+    case read_message.(group_id, conversation_id, msg_id) do
+      {:ok,
+       %{
+         "actor_type" => "user",
+         "user_id" => ^user_id,
+         "reply_to_message_id" => ^qid,
+         "owner_comma_interaction_v1" => true
+       } = existing} ->
+        if get_in(existing, ["metadata", "restricted_session"]) != true and
+             match?(
+               {:scope_rule, ^qid, ^mode, ^scope, _, _},
+               classify_scope_prompt_answer(existing, question_msg)
+             ),
+           do: {:ok, true},
+           else: @unverified_answer_conflict
+
+      {:ok, _other} ->
+        @unverified_answer_conflict
+
+      {:error, :not_found} ->
+        @unverified_answer_conflict
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp confirmed_scope_prompt_append?(_, _, _, _, _, _, _, _, _), do: @unverified_answer_conflict
 
   defp maybe_dismiss_mail_interaction(
          group_id,
@@ -664,6 +836,11 @@ defmodule SalixIM.RouterConversationInput do
              read_message
            ) do
         {:ok, true} ->
+          dismiss_opts = [
+            scope: get_in(question_msg, ["metadata", "proactive_scope"]),
+            locale: get_in(question_msg, ["metadata", "proactive_locale"])
+          ]
+
           case ConversationServer.dismiss_mail_interaction_for_question(
                  group_id,
                  conversation_id,
@@ -672,7 +849,8 @@ defmodule SalixIM.RouterConversationInput do
                  qid,
                  dismiss_kind,
                  request_id,
-                 conversation["router_agent_id"]
+                 conversation["router_agent_id"],
+                 dismiss_opts
                ) do
             {:ok, _} ->
               :ok
@@ -706,10 +884,6 @@ defmodule SalixIM.RouterConversationInput do
          _read_message
        ),
        do: :ok
-
-  @unverified_answer_conflict {:error,
-                               {:conflict,
-                                "question answer was not recorded as a verified owner interaction"}}
 
   defp confirmed_dismiss_append?(
          _group_id,
@@ -795,6 +969,42 @@ defmodule SalixIM.RouterConversationInput do
       end
     else
       _ -> {:ok, :none}
+    end
+  end
+
+  defp classify_scope_prompt_answer(attrs, question_msg) do
+    with owner when is_binary(owner) <-
+           SalixIM.MailInteraction.proactive_scope_prompt_owner(question_msg),
+         true <- attrs["user_id"] == owner,
+         %{"key" => _, "label" => _} = scope <-
+           SalixIM.ProactiveScope.compact(get_in(question_msg, ["metadata", "proactive_scope"])),
+         content when is_list(content) <- attrs["content"],
+         :ok <- SalixIM.ConversationQuestion.validate_blocks(content),
+         %{"question_message_id" => qid} = answer when is_binary(qid) <-
+           SalixIM.ConversationQuestion.answer_block(content),
+         true <- trim(answer["other"]) == "",
+         true <- attrs["reply_to_message_id"] == qid,
+         :ok <- SalixIM.ConversationQuestion.admit_answer(answer, question_msg) do
+      locale = get_in(question_msg, ["metadata", "proactive_locale"]) || "en"
+
+      cond do
+        answer["skipped"] == true ->
+          {:scope_rule, qid, "keep", scope, locale, question_msg}
+
+        answer["choice_ids"] == ["mute"] ->
+          {:scope_rule, qid, "muted", scope, locale, question_msg}
+
+        answer["choice_ids"] == ["brief_only"] ->
+          {:scope_rule, qid, "brief_only", scope, locale, question_msg}
+
+        answer["choice_ids"] == ["keep"] ->
+          {:scope_rule, qid, "keep", scope, locale, question_msg}
+
+        true ->
+          :none
+      end
+    else
+      _ -> :none
     end
   end
 

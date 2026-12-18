@@ -72,7 +72,7 @@ export const dialogShortcutKeyTone = {
   onPrimary: "bg-dialog-shortcut-on-primary-bg text-dialog-shortcut-on-primary-text",
   /** On disabled neutral-filled buttons (e.g. disabled primary): remains legible on `bg-disabled`. */
   disabled:
-    "border-[length:var(--border-width-0-5)] border-disabled bg-quaternary text-disabled",
+    "border-[length:var(--border-width-0-5)] border-disabled bg-quaternary text-disabled dark:border-white/10 dark:bg-disabled",
 } as const;
 
 /**
@@ -105,6 +105,26 @@ export const dialogComposeTitle = "min-w-0 text-sm font-regular text-primary";
  * directly with the 28px compose title row at top-lg (12px).
  */
 export const dialogComposeCloseButton = "absolute top-lg right-lg";
+
+/**
+ * Composer shell (New Task): two-tier surface with a recessed outer chrome
+ * (`rounded-3xl`, `p-md`) holding the compact header bar above a concentric
+ * inner composer card (`rounded-xl`, `20 - 8 = 12px`).
+ */
+export const dialogComposerShell =
+  "relative m-0 flex w-dialog-compose max-w-full flex-col gap-sm overflow-hidden rounded-3xl " +
+  "border-[0.5px] border-solid border-primary bg-secondary p-md text-left shadow-md outline-none";
+
+/** Composer header bar inside the outer shell, above the inner composer card. */
+export const dialogComposerHeader = "flex h-8 w-full min-w-0 items-center gap-sm px-sm";
+
+/** Composer header title when rendered as plain text (single kind). */
+export const dialogComposerTitle = "min-w-0 text-xs font-medium text-primary";
+
+/** Nested composer card inside `dialogComposerShell`: concentric 12px radius. */
+export const dialogComposerCard =
+  "flex w-full flex-col gap-md rounded-xl border-[0.5px] border-solid border-primary " +
+  "bg-ai-input-panel-bg-input px-xl pt-lg pb-md";
 
 /** The Settings close control's hover fill. */
 export const dialogCloseButtonStyle = {

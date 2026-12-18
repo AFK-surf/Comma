@@ -38,7 +38,7 @@ defmodule SalixAgent.Tools.Loops do
 
   @build_description "Compile C for a background Loop and write the ELF to path (default /loops/main.elf). Pass source or source_path. For timed watches, commands and reports, build /.runtime/skills/loop-tasks/scripts/poll.c (poll_slack.c for Slack sources) with source_path and pass the config to loop.create. A skill source_path also builds with the .h files beside it. For a custom Loop read loop.sdk and pass optional headers in files."
 
-  @create_description "Create a background loop from an ELF file loop.build wrote into your workspace (`path`) and start it.\n\nThe loop records the file's path and hash; keep the file as long as the loop exists. Give it a name and a JSON config the program reads. The program may call every loop capability by name with no grant step: agent.notify (the only way it wakes this session), the loop.* checkpoint and ack calls, read tools, the external environment tools (env.exec and the other env.*/device.* tools) to act on a connected device, ssh.* tools for remote SSH hosts, decide for typed runtime judgments, composio.execute for connected provider reads and writes, and web.http_request to poll or post to an HTTP JSON API, each under your own tool authorization; never Salix messaging, memory, workspace or schedule writes. It persists across restarts and node moves, resuming from its last loop.state.put checkpoint. Limits: 20 active loops per agent, 100 per group.\n\nOptional trigger: `every_minutes` (5 to 1440), or `cron` (5 fields: minute hour day-of-month month day-of-week) with `timezone` (an IANA name such as Asia/Shanghai; default: the timezone of the request you are serving). The program asks loop.next_run for the time of its next run and waits until then; the host does the clock and timezone math.\n\nInside a Task the loop belongs to that Task: a Task has one loop, and from the Task you manage only that loop. When the Task requested its loop (a Loop Task), the loop already has the requested trigger and limits: pass no trigger, and the server stops the loop at its run limit or end time. Inside a Task, loop.create again replaces the program of the Task's loop and restarts it, keeping its trigger, limits, run count and checkpoint (name and config too when you leave them out): when the loop exits or fails, read loop.get for the reason, fix the program, loop.build and loop.create again in the same Task."
+  @create_description "Create a background loop from an ELF file loop.build wrote into your workspace (`path`) and start it.\n\nThe loop records the file's path and hash; keep the file as long as the loop exists. Give it a name and a JSON config the program reads. The program may call every loop capability by name with no grant step: agent.notify (the only way it wakes this session), the loop.* checkpoint and ack calls, read tools, the external environment tools (env.exec and the other env.*/device.* tools) to act on a connected device, ssh.* tools for remote SSH hosts, decide for typed runtime judgments, composio.execute for connected provider reads and writes, and web.http_request to poll or post to an HTTP JSON API, each under your own tool authorization; never Salix messaging, memory, workspace or schedule writes. Set `read_only: true` to restrict the guest to `agent.notify`, `loop.*`, `safety: read` tools (excluding `env.*`, `device.*`, `ssh.*`, `live_activity.*`), `im_api.internal.read_conversation`, and `loop_read` reads (with no pinned dynamic tools); it cannot be downgraded when replacing a Task loop, and does not restrict the woken Worker's own turn permissions. It persists across restarts and node moves, resuming from its last loop.state.put checkpoint. Limits: 20 active loops per agent, 100 per group.\n\nOptional trigger: `every_minutes` (5 to 1440), or `cron` (5 fields: minute hour day-of-month month day-of-week) with `timezone` (an IANA name such as Asia/Shanghai; default: the timezone of the request you are serving). The program asks loop.next_run for the time of its next run and waits until then; the host does the clock and timezone math.\n\nInside a Task the loop belongs to that Task: a Task has one loop, and from the Task you manage only that loop. When the Task requested its loop (a Loop Task), the loop already has the requested trigger and limits: pass no trigger, and the server stops the loop at its run limit or end time. Inside a Task, loop.create again replaces the program of the Task's loop and restarts it, keeping its trigger, limits, run count and checkpoint (name and config too when you leave them out): when the loop exits or fails, read loop.get for the reason, fix the program, loop.build and loop.create again in the same Task."
 
   @list_description "List the background loops owned by this agent with their status (active, paused with a reason, failed), node and secret webhook URL when enabled. Treat webhook URLs as credentials."
 
@@ -155,6 +155,11 @@ defmodule SalixAgent.Tools.Loops do
           "type" => "string",
           "description" =>
             "IANA timezone of `cron`, for example Asia/Shanghai. Default: the timezone of the request."
+        },
+        "read_only" => %{
+          "type" => "boolean",
+          "description" =>
+            "Restrict the loop to read-only capabilities, agent.notify, and loop.* built-ins. Once enabled on a Task loop, it cannot be downgraded."
         }
       },
       "required" => ["path"]
@@ -353,7 +358,8 @@ defmodule SalixAgent.Tools.Loops do
       "config" => args["config"] || args[:config],
       "every_minutes" => args["every_minutes"] || args[:every_minutes],
       "cron" => args["cron"] || args[:cron],
-      "timezone" => args["timezone"] || args[:timezone]
+      "timezone" => args["timezone"] || args[:timezone],
+      "read_only" => Map.get(args, "read_only", args[:read_only])
     }
 
     case Loops.create(ctx, attrs) do
@@ -381,6 +387,9 @@ defmodule SalixAgent.Tools.Loops do
 
       {:error, :agent_archived} ->
         raise "this Task's loop is paused by archive; unarchive the agent instead"
+
+      {:error, :user_paused} ->
+        raise "this Task's loop was paused by a person; do not replace or restart it until explicitly resumed"
 
       {:error, {:invalid, "trigger"}} ->
         raise "give either every_minutes or cron with timezone, and none inside a Task that has a loop: the loop keeps its trigger"
@@ -438,9 +447,17 @@ defmodule SalixAgent.Tools.Loops do
       end
 
     case result do
-      {:ok, loop} -> Jason.encode!(loop)
-      {:error, :not_found} -> raise "loop not found, or the device is not in this workspace"
-      {:error, reason} -> raise "loop.pause failed: #{inspect(reason)}"
+      {:ok, loop} ->
+        Jason.encode!(loop)
+
+      {:error, :not_found} ->
+        raise "loop not found, or the device is not in this workspace"
+
+      {:error, :user_paused} ->
+        raise "loop was paused by a person and cannot be switched to waiting for a device until explicitly resumed"
+
+      {:error, reason} ->
+        raise "loop.pause failed: #{inspect(reason)}"
     end
   end
 

@@ -41,8 +41,8 @@ test "shortcuts: the global ones recorded as accelerators; one the app's keys ta
   m.act(AppAction::Key(key("KeyC", mods="ctrl+alt"), 0.0, false))
   debug_assert(m.pref(open_comma_pref, "") == "Ctrl+Alt+C" && accel_caps("Ctrl+Alt+C", Platform::MacOS) == ["⌃", "⌥", "C"], "⌃⌥C kept")
   m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("quick_chat"))))
-  m.act(AppAction::Key(key("KeyB", mods="cmd"), 0.0, false))
-  debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("quick_chat", "conflict"), "⌘B is the sidebar's")
+  m.act(AppAction::Key(key("KeyB", mods="cmd+alt"), 0.0, false))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("quick_chat", "conflict"), "⌥⌘B is the right sidebar's")
   debug_assert(m.quick_chat_shortcut() == "tap:meta" && accel_caps("tap:alt", Platform::MacOS) == ["⌥", "⌥"], "a double tap by default, shown twice")
 }
 

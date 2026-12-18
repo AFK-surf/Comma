@@ -580,6 +580,8 @@ defmodule BridgeForTeams.Salix.Client do
             ) :: result()
   @callback retire_group_colab(tenant_id :: String.t(), group_id :: String.t()) ::
               :ok | {:error, term()}
+  @callback retire_group_asc(tenant_id :: String.t(), group_id :: String.t()) ::
+              :ok | {:error, term()}
 
   # ---- Group OAuth account bindings (Salix.Control.OAuthBindings / SalixWeb.OAuthFlow) ----
   # Project-scoped (group-scoped) connected third-party accounts produced by
@@ -982,6 +984,15 @@ defmodule BridgeForTeams.Salix.Client do
   @callback list_schedules_for_owners(agent_ids :: [String.t()], group_id :: String.t() | nil) ::
               {:ok, [map()]} | {:error, term()}
   @callback delete_schedule(schedule_id :: String.t()) :: :ok | {:error, term()}
+  # Bounded by `opts[:timeout]`: one definition, and a delete only of a
+  # definition `agent_id` owns (never a Task's).
+  @callback get_schedule(schedule_id :: String.t(), opts :: keyword()) :: result()
+  @callback delete_agent_owned_schedule(
+              schedule_id :: String.t(),
+              agent_id :: String.t(),
+              opts :: keyword()
+            ) :: :ok | {:error, term()}
+  @optional_callbacks get_schedule: 2, delete_agent_owned_schedule: 3
   # ---- Background Loops (SalixAgent.Loops, app :salix_agent) ----
   # A Swarm's Loops for its admin dashboard: all Loops owned by any of
   # `agent_ids` or held by `group_id`, newest first, as owner views (no
@@ -1260,5 +1271,6 @@ defmodule BridgeForTeams.Salix.Client do
                       complete_colab_oauth_attempt: 6,
                       list_colab_group_accounts: 2,
                       disconnect_colab_account: 3,
-                      retire_group_colab: 2
+                      retire_group_colab: 2,
+                      retire_group_asc: 2
 end

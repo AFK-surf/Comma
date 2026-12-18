@@ -1,0 +1,335 @@
+/*
+ * App Store Connect in the sidebar: its surfaces and how its views move. Every value is a design-system token, or a
+ * mix of two.
+ *
+ * Three surfaces, one step apart, light and dark alike:
+ * - the canvas (`comma-asc-canvas`): one step under the sidebar's own ground in light, so every card stands on it;
+ *   in dark the sidebar's ground itself;
+ * - a card (`comma-asc-card`): raised one step, with a hairline edge; in dark it is lit one step above the canvas and
+ *   carries a half-pixel highlight on its top edge, so it never sinks into the ground;
+ * - a well (`comma-asc-well`): set into what holds it, a flat fill with no edge (a link, a note, what a dialog acts on).
+ * Quiet tags (`comma-asc-tag`) are a fill one step off their ground, with no edge.
+ *
+ * One card a view leads with (`comma-asc-hero`: where the app stands, the step it is at, its trend) stands a step
+ * higher than the rest, so a view reads from it down.
+ */
+:root {
+  --comma-asc-canvas: color-mix(
+    in oklab,
+    var(--color-main-panel-bg),
+    var(--color-fg-primary) 3.5%
+  );
+  --comma-asc-card: var(--color-bg-primary);
+  --comma-asc-card-edge: color-mix(in oklab, var(--color-fg-primary) 9%, transparent);
+  --comma-asc-card-rim: transparent;
+  --comma-asc-divider: color-mix(in oklab, var(--color-fg-primary) 7%, transparent);
+  --comma-asc-well: var(--color-bg-tertiary);
+  --comma-asc-tag: color-mix(in oklab, var(--color-fg-primary) 6%, transparent);
+  --comma-asc-hover: color-mix(
+    in oklab,
+    var(--comma-asc-card),
+    var(--color-fg-primary) 3%
+  );
+  --comma-asc-track: color-mix(in oklab, var(--color-fg-primary) 8%, transparent);
+}
+
+:is(.dark, [data-theme="Dark mode"]) {
+  --comma-asc-canvas: var(--color-main-panel-bg);
+  --comma-asc-card: color-mix(
+    in oklab,
+    var(--color-main-panel-bg),
+    var(--color-fg-white) 5%
+  );
+  --comma-asc-card-edge: color-mix(in oklab, var(--color-fg-white) 7%, transparent);
+  --comma-asc-card-rim: color-mix(in oklab, var(--color-fg-white) 6%, transparent);
+  --comma-asc-divider: color-mix(in oklab, var(--color-fg-white) 7%, transparent);
+  --comma-asc-well: color-mix(
+    in oklab,
+    var(--color-bg-primary) 70%,
+    var(--color-main-panel-bg)
+  );
+  --comma-asc-tag: color-mix(in oklab, var(--color-fg-white) 8%, transparent);
+  --comma-asc-hover: color-mix(
+    in oklab,
+    var(--comma-asc-card),
+    var(--color-fg-white) 4%
+  );
+  --comma-asc-track: color-mix(in oklab, var(--color-fg-white) 9%, transparent);
+}
+
+.comma-asc-canvas,
+.comma-asc-panel {
+  background-color: var(--comma-asc-canvas);
+}
+
+/* A view's header stays on the sidebar's own ground, over the canvas its content stands on. */
+.comma-asc-panel > .comma-stillfail-header {
+  background-color: var(--color-main-panel-bg);
+}
+
+.comma-asc-card {
+  border-radius: var(--radius-xl);
+  background-color: var(--comma-asc-card);
+  box-shadow:
+    0 0 0 0.5px var(--comma-asc-card-edge),
+    inset 0 0.5px 0 0 var(--comma-asc-card-rim),
+    var(--shadow-xs);
+}
+
+.comma-asc-card.comma-asc-hero {
+  box-shadow:
+    0 0 0 0.5px var(--comma-asc-card-edge),
+    inset 0 0.5px 0 0 var(--comma-asc-card-rim),
+    var(--shadow-sm);
+}
+
+.comma-asc-well {
+  border-radius: var(--radius-md);
+  background-color: var(--comma-asc-well);
+}
+
+.comma-asc-tag {
+  background-color: var(--comma-asc-tag);
+}
+
+/* A list in a card: a hairline between two rows, starting where their text starts, never above the first. */
+.comma-asc-group > * + * {
+  position: relative;
+}
+
+.comma-asc-group > * + *::before {
+  position: absolute;
+  inset-inline: var(--comma-asc-divider-inset, var(--spacing-lg)) 0;
+  top: 0;
+  border-top: 0.5px solid var(--comma-asc-divider);
+  content: "";
+  pointer-events: none;
+}
+
+/* A row the reader presses inside a card: the hover fills the row edge to edge. */
+.comma-asc-row-press {
+  background-color: transparent;
+}
+
+.comma-asc-row-press:hover,
+.comma-asc-row-press:focus-visible,
+.comma-asc-row-press[data-pressed] {
+  background-color: var(--comma-asc-hover);
+}
+
+/* What a row offers only to the pointer over it (remove): shown on hover and focus, and always on touch; hidden, it
+   takes no press. */
+.comma-asc-reveal {
+  visibility: hidden;
+}
+
+.group\/row:hover .comma-asc-reveal,
+.group\/row:focus-within .comma-asc-reveal {
+  visibility: visible;
+}
+
+@media (hover: none) {
+  .comma-asc-reveal {
+    visibility: visible;
+  }
+}
+
+/* A track a figure fills (a quota, a share): a quiet groove one step off its ground. */
+.comma-asc-track {
+  background-color: var(--comma-asc-track);
+}
+
+/*
+ * A view the reader opens arrives: a short rise and fade, as a page opened from a link. Only when it opens: going
+ * back to its tab shows it at once, as every other tab of the sidebar does (`comma-asc-enter` is taken off once it
+ * has played, so showing the tab again does not play it again).
+ */
+.comma-asc-enter {
+  animation: comma-asc-enter var(--motion-duration-dialog-enter)
+    var(--motion-easing-surface-smooth-out) both;
+}
+
+@keyframes comma-asc-enter {
+  from {
+    opacity: 0;
+    translate: 0 var(--motion-distance-reveal-item);
+  }
+}
+
+/*
+ * The New Tab page's App Store Connect part shows as soon as the plugin's catalog says it is there, with no fade:
+ * it arrives with data, not with something the reader did. Its readiness figures take their place the same way.
+ */
+
+/* Something the reader can press: hover lights it, a press sinks it, focus rings it. */
+.comma-asc-pressable {
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    border-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    scale var(--motion-duration-press-recoil) var(--motion-easing-press-recoil);
+}
+
+.comma-asc-pressable:hover {
+  transition-duration:
+    var(--motion-duration-feedback-in), var(--motion-duration-feedback-in),
+    var(--motion-duration-press-recoil);
+}
+
+.comma-asc-pressable:active {
+  scale: var(--comma-asc-press-scale, 0.98);
+  transition:
+    background-color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out),
+    scale var(--motion-duration-press-travel) var(--motion-easing-press-travel);
+}
+
+/* A row's chevron says it opens: it shows on hover and focus, and always where nothing hovers. */
+.comma-asc-chevron {
+  opacity: 0;
+  translate: calc(var(--spacing-xxs) * -1) 0;
+  transition:
+    opacity var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    translate var(--motion-duration-spatial-move) var(--motion-easing-smooth-out);
+}
+
+.comma-asc-pressable:hover .comma-asc-chevron,
+.comma-asc-pressable:focus-visible .comma-asc-chevron {
+  opacity: 1;
+  translate: 0 0;
+}
+
+@media (hover: none) {
+  .comma-asc-chevron {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+/* A disclosure chevron turning to point at what it opened. */
+.comma-asc-disclosure {
+  transition: rotate var(--motion-duration-disclosure-turn)
+    var(--motion-easing-smooth-out);
+}
+
+[aria-expanded="true"] > * > .comma-asc-disclosure,
+[aria-expanded="true"] .comma-asc-disclosure {
+  rotate: 90deg;
+}
+
+/* Two things trading places in one spot (copy, then copied; a chevron, then a spinner): both stay, one fades out
+   as the other grows in, its opacity following its scale; the hidden one takes no press. */
+.comma-asc-swap {
+  display: inline-grid;
+  justify-items: start;
+}
+
+.comma-asc-swap > * {
+  grid-area: 1 / 1;
+  transition:
+    opacity var(--motion-duration-icon-swap) var(--motion-easing-contextual-icon),
+    scale var(--motion-duration-icon-swap) var(--motion-easing-contextual-icon),
+    filter var(--motion-duration-icon-swap) var(--motion-easing-contextual-icon);
+}
+
+.comma-asc-swap > [data-shown="false"] {
+  opacity: 0;
+  scale: 0.5;
+  filter: blur(var(--spacing-xxs));
+  pointer-events: none;
+}
+
+/* A row the reader's change put at the top of a list (a build they started): a short drop and fade. */
+.comma-asc-drop-in {
+  transition:
+    opacity var(--motion-duration-spatial-move) var(--motion-easing-smooth-out),
+    translate var(--motion-duration-spatial-move)
+      var(--motion-easing-surface-smooth-out);
+}
+
+@starting-style {
+  .comma-asc-drop-in {
+    opacity: 0;
+    translate: 0 calc(var(--motion-distance-reveal-item) * -1);
+  }
+}
+
+/* A block the reader's change added under another (a reply under its review): a short rise and fade. */
+.comma-asc-rise-in {
+  transition:
+    opacity var(--motion-duration-reveal-item) var(--motion-easing-smooth-out),
+    translate var(--motion-duration-reveal-item) var(--motion-easing-smooth-out);
+}
+
+@starting-style {
+  .comma-asc-rise-in {
+    opacity: 0;
+    translate: 0 var(--motion-distance-reveal-item);
+  }
+}
+
+/* What a view shows steps back while the reader's next choice (another market) is read; it comes back at once. */
+.comma-asc-dim {
+  opacity: 0.4;
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out);
+}
+
+/* A block whose content changed size glides to its new height. */
+.comma-asc-height {
+  transition: height var(--motion-duration-spatial-move) var(--motion-easing-smooth-out);
+}
+
+/* A label that comes and goes beside its control, without moving it. */
+.comma-asc-fade {
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-smooth-out);
+}
+
+.comma-asc-fade[data-shown="false"] {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-asc-enter,
+  .comma-asc-new-tab {
+    animation: none;
+  }
+
+  .comma-asc-pressable,
+  .comma-asc-chevron,
+  .comma-asc-disclosure,
+  .comma-asc-swap > *,
+  .comma-asc-fade,
+  .comma-asc-height,
+  .comma-asc-drop-in,
+  .comma-asc-rise-in,
+  .comma-asc-dim {
+    transition: none;
+  }
+
+  .comma-asc-pressable:active {
+    scale: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] :is(.comma-asc-enter, .comma-asc-new-tab) {
+  animation: none;
+}
+
+:root[data-comma-reduced-motion="true"]
+  :is(
+    .comma-asc-pressable,
+    .comma-asc-chevron,
+    .comma-asc-disclosure,
+    .comma-asc-swap > *,
+    .comma-asc-fade,
+    .comma-asc-height,
+    .comma-asc-drop-in,
+    .comma-asc-rise-in,
+    .comma-asc-dim
+  ) {
+  transition: none;
+}
+
+:root[data-comma-reduced-motion="true"] .comma-asc-pressable:active {
+  scale: none;
+}

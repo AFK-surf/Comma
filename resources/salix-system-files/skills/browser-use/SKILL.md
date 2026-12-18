@@ -1,6 +1,6 @@
 ---
 name: browser-use
-description: Do the task on websites in the Comma in-app browser on the user's computer. Use when the user tags /browser-use.
+description: Do the task on websites in the Comma in-app browser on the user's computer (via env.exec with comma run / comma call in-app-browser). Use when the user tags /browser-use or when a web task needs the user's local Comma in-app browser.
 metadata:
   displayName: Browser use
 workspace_capability: local_computers

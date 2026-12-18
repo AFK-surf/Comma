@@ -20,11 +20,8 @@ fn mbs_body(h : FakeHost) -> String {
   }
 }
 
-test "cloud meeting bot settings: read only while turned on in Debug; what was read is the page's" {
+test "cloud meeting bot settings: read on personal workspace; what was read is the page's" {
   let h = mbs_host()
-  h.cmd(CoreCmd::Extra(ExtraCmd::Open("meeting")))
-  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/personal-meetings/settings"), "off in Debug: nothing read")
-  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("personalMeetingBotEnabled", "true")))
   h.cmd(CoreCmd::Extra(ExtraCmd::Open("meeting")))
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/personal-meetings/settings", 200, mbs_settings), "read")
   match h.core.extra().meeting_bot {

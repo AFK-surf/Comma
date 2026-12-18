@@ -216,7 +216,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
              |> json_response(404)
     end
 
-    test "an AI colleague's text is written only in a browser; reads and pause stay open",
+    test "an AI colleague's text is no longer written; reads and pause stay open",
          %{user: user, org: org, token: token} do
       {:ok, project} =
         BridgeForTeams.Projects.create_project(org.id, %{"name" => "Ops"},
@@ -235,10 +235,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
             {:patch, "#{swarm}/%6Fperator", change},
             {:put, "#{swarm}/operator/%64ocs/plan", doc}
           ] do
+        # Retired: no session writes them any more.
         conn = bearer(token) |> dispatch(@endpoint, method, path, body)
-
-        assert %{"error" => %{"code" => "cli_session_not_allowed"}} = json_response(conn, 403),
-               "#{method} #{path}"
+        assert response(conn, 404), "#{method} #{path}"
       end
 
       assert [%{operator_role_template: nil}] =
@@ -255,7 +254,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
 
       # On an existing AI colleague they answer (a pause with the real Salix:
       # DashboardAPIOperatorsTest).
-      {:ok, existing} = BridgeForTeams.Operators.hire(org, user, hire)
+      existing = BridgeForTeams.TestSupport.OperatorFixture.existing!(org, user, hire)
       existing_swarm = "#{base}/projects/#{existing.id}"
 
       assert %{"data" => %{"operator" => %{"operator" => %{"role_template" => "custom"}}}} =

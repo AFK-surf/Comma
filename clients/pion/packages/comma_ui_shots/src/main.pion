@@ -211,7 +211,7 @@ fn main() -> Int {
       let p33b = "wait 400\ntap " + comma_app::msg("remote_screen_debug_screenshot") + "\nmove 40 300\nwait 900"
       let script = if which == 10141 || which == 10142 {
         "wait 400\ntap " + comma_app::msg("remote_screen_devices") + "\nwait 600" + (if which == 10142 { "\ntap " + comma_app::msg("remote_screen_shut_down_device", args=[("device", "iPhone 17")]) + "\nwait 700" } else { "" })
-      } else if name == "99-p75-computer-use-card-hover" { "move 1260 160\nwait 600" } else if name == "99-p33b-screen-shot-thumb" { p33b } else if name == "99-p33b-screen-frame-mark" { p33b + "\ntapxy 474 640\nwait 400\ndrag 150 200 360 330 300\nwait 400\ntype Why is Bluetooth off?\nwait 600" } else if name == "99-p33-screen-android-control" { "wait 400\ntap " + comma_app::msg("remote_screen_stats") + "\nwait 1400" } else if wave45b_script(name) != "" { wave45b_script(name) } else if name == "95-wave45a-json-source" { "tap " + comma_app::msg("file_preview_view_source") + "\nwait 600" } else if name == "95-wave45a-document-table-menu" { "tap " + comma_app::msg("file_preview_document_table_column") + "\nwait 600" } else if name == "94-wave44b-meeting-cloud-bot-2" { "wheel 700\nwait 600" } else if name == "94-wave44b-debug-computer-mesh" { "wheel 2000\nwait 600" } else if name == "90-wave42-claude-updating" { "tap " + comma_app::msg("task_turn_failed_update_claude") + "\nwait 300" } else if name == "90-wave42-dock-popover" { "wait 300\ntap " + comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "7")]) + "\nwait 600" } else if name == "90-wave42-home-collab-hover" { "move 240 524\nwait 600" } else if name == "47-home-calendar-menu" { "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600" } else if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if name == "30-chat-core-home-image-copy" { "move 803 365\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name.starts_with("98-p36-") { p36_script(name) } else if name == "98-p35b-new-task-choices" { "wheel 1900\nwait 600" } else if name == "93-wave44a-models-page-2" { "wheel 700\nwait 600" } else if name == "93-wave44a-models-pick" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700" } else if name == "93-wave44a-models-custom-endpoint" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 600\ntap " + comma_app::msg("settings_providers_custom") + "\nwait 500\ntap " + comma_app::msg("settings_providers_base_url") + "\npaste https://llm.example.com/v1\nwait 400" } else if name == "93-wave44a-models-profile-choose" { "tap " + comma_app::msg("settings_providers_models_choose") + "\nwait 600" } else if name == "92-wave43a-proactivity-settings-2" { "wheel 520\nwait 600" } else if name == "92-wave43a-proactivity-settings-3" { "wheel 1040\nwait 600" } else if name == "92-wave43a-proactivity-settings-4" { "wheel 1560\nwait 600" } else if name == "92-wave43a-proactivity-settings-5" { "wheel 2080\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-sandbox" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600" } else if name == "39-settings-device-sandbox-disconnect" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_ui_disconnect") + "\nwait 700" } else if name == "39-settings-device-sandbox-uninstall" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_sandbox_settings_title") + "\nwait 700\ntap " + comma_app::msg("compute_sandbox_uninstall_action") + "\nwait 700" } else if name.starts_with("39-settings-device-sandbox-recovery") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_recovery_title") + "\nwait 700" } else if name.starts_with("39-settings-workload-") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Release build box")]) + "\nwait 700" + (if name.ends_with("delete") { "\ntap " + comma_app::msg("compute_delete_shell") + "\nwait 700" } else { "" }) } else if name.starts_with("39-settings-device-add-linux") { "tap " + comma_app::msg("settings_devices_more_options") + "\nwait 700" } else if name == "39-settings-device-connection" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Build server")]) + "\nwait 600\ntap " + comma_app::msg("settings_devices_details") + "\nwait 600" } else if name == "39-settings-device-detail" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" } else { "" }
+      } else if name == "99-p75-computer-use-card-hover" { "move 1260 160\nwait 600" } else if name == "99-p33b-screen-shot-thumb" { p33b } else if name == "99-p33b-screen-frame-mark" { p33b + "\ntapxy 474 640\nwait 400\ndrag 150 200 360 330 300\nwait 400\ntype Why is Bluetooth off?\nwait 600" } else if name == "99-p33-screen-android-control" { "wait 400\ntap " + comma_app::msg("remote_screen_stats") + "\nwait 1400" } else if wave45b_script(name) != "" { wave45b_script(name) } else if name == "95-wave45a-json-source" { "tap " + comma_app::msg("file_preview_view_source") + "\nwait 600" } else if name == "95-wave45a-document-table-menu" { "tap " + comma_app::msg("file_preview_document_table_column") + "\nwait 600" } else if name == "94-wave44b-meeting-cloud-bot-2" { "wheel 700\nwait 600" } else if name == "94-wave44b-debug-computer-mesh" { "wheel 2000\nwait 600" } else if name == "90-wave42-claude-updating" { "tap " + comma_app::msg("task_turn_failed_update_claude") + "\nwait 300" } else if name == "90-wave42-dock-popover" { "wait 300\ntap " + comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "7")]) + "\nwait 600" } else if name == "90-wave42-home-collab-hover" { "move 240 524\nwait 600" } else if name == "47-home-calendar-menu" { "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600" } else if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if name == "30-chat-core-home-image-copy" { "move 803 365\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name.starts_with("98-p36-") { p36_script(name) } else if name == "98-p35b-new-task-choices" { "wheel 1900\nwait 600" } else if name == "93-modal-fix-profile-remove" { "wheel 2000\nwait 600\ntap " + comma_app::msg("settings_providers_remove") + "\nwait 600" } else if name == "93-modal-fix-connect-anthropic" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700\ntap Anthropic\nwait 700" } else if name == "93-wave44a-models-page-2" { "wheel 700\nwait 600" } else if name == "93-wave44a-models-pick" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700" } else if name == "93-wave44a-models-custom-endpoint" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 600\ntap " + comma_app::msg("settings_providers_custom") + "\nwait 500\ntap " + comma_app::msg("settings_providers_base_url") + "\npaste https://llm.example.com/v1\nwait 400" } else if name == "93-wave44a-models-profile-choose" { "tap " + comma_app::msg("settings_providers_models_choose") + "\nwait 600" } else if name == "92-wave43a-proactivity-settings-2" { "wheel 520\nwait 600" } else if name == "92-wave43a-proactivity-settings-3" { "wheel 1040\nwait 600" } else if name == "92-wave43a-proactivity-settings-4" { "wheel 1560\nwait 600" } else if name == "92-wave43a-proactivity-settings-5" { "wheel 2080\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-sandbox" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600" } else if name == "39-settings-device-sandbox-disconnect" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_ui_disconnect") + "\nwait 700" } else if name == "39-settings-device-sandbox-uninstall" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_sandbox_settings_title") + "\nwait 700\ntap " + comma_app::msg("compute_sandbox_uninstall_action") + "\nwait 700" } else if name.starts_with("39-settings-device-sandbox-recovery") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_recovery_title") + "\nwait 700" } else if name.starts_with("39-settings-workload-") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Release build box")]) + "\nwait 700" + (if name.ends_with("delete") { "\ntap " + comma_app::msg("compute_delete_shell") + "\nwait 700" } else { "" }) } else if name.starts_with("39-settings-device-add-linux") { "tap " + comma_app::msg("settings_devices_more_options") + "\nwait 700" } else if name == "39-settings-device-connection" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Build server")]) + "\nwait 600\ntap " + comma_app::msg("settings_devices_details") + "\nwait 600" } else if name == "39-settings-device-detail" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" } else { "" }
       // (the onboarding's light dims in over onboarding-dim and its intro parts settle after 880+700 ms: taken once settled)
       // (51-drive-node-*: the Comma mark's hold, its zoom done, `sharedCycle`)
       let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 201 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
@@ -229,8 +229,6 @@ fn main() -> Int {
 fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   // (no host web views unless a page mounts its own stand-in)
   comma_app::set_web_views(None)
-  // (no connect dialog's tile left by a picture before, whose page was dropped with it open: 93-wave44a's Custom)
-  comma_app::reset_models_connect()
   // (this Mac's sandbox only on its own pictures (1340-1344), nothing asked of it left from one before; recovery while
   // unbound on 1343-1344)
   comma_app::compute_dismissed()
@@ -518,7 +516,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   files.push(comma_app_state::DriveFile::{ id: "f-revenue", space: "s-smoke", path: ["reports"], name: "revenue.xlsx", folder: false, size: 8192L, modified_ms: comma_app_state::fixture_now_ms - 90000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "", mime: "" })
   files.push(comma_app_state::DriveFile::{ id: "f-deck", space: "s-smoke", path: ["reports"], name: "release-plan.pptx", folder: false, size: 24576L, modified_ms: comma_app_state::fixture_now_ms - 95000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "", mime: "" })
   // (Settings' pages, which the baselines draw as the web build does)
-  let settings_page = (which >= 5 && which <= 8) || which == 36 || which == 208 || which == 209 || which == 211 || which == 920 || (which >= 930 && which <= 936) || (which >= 980 && which <= 983) || which == 9835
+  let settings_page = (which >= 5 && which <= 8) || which == 36 || which == 208 || which == 209 || which == 211 || which == 920 || (which >= 930 && which <= 939) || (which >= 992 && which <= 998) || (which >= 980 && which <= 983) || which == 9835
   if which == 36 {
     let h0 = hostapi::host()
     hostapi::set_host(hostapi::Host::{ ..h0, window_backdrop_supported: Some(fn() { true }), set_window_backdrop: Some(fn(_k : Int) { true }) })
@@ -571,7 +569,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
     }
     208 => {
-      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", comma_app_state::app_menu, "quick_chat", "keep_awake_lid", "airdrop", "notch", "computer_use_notch"]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", comma_app_state::app_menu, "quick_chat", "keep_awake_lid", "airdrop", "notch"]))))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("keepAwakeWhenLidClosedStatus", "available"))))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("keepAwakeWhenLidClosed", "true"))))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInAirDrop", "true"))))
@@ -617,8 +615,23 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     // (Model & API, Wave 4.4A: the page with a ChatGPT plan (its resets and credits), a Custom endpoint and a DeepSeek key
     // beside a server on this computer (930); the Add profile page (931); Custom's connect form (932); the plan's page
     // (933) and its models chosen (934); its reset (935); a new local server's form (936))
-    930 | 931 | 932 | 933 | 934 | 935 | 936 => {
-      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), models: Some(w44_models()) })))
+    // (the plan's page named by its email, as an account is, and Remove asked again (937, 938); Anthropic's tile, a plan
+    // and a key: which way in (939))
+    // (Model & API's pages of their own, each in the category's place (useModelsCategory.tsx `detailView`): Anthropic's
+    // two ways in (992), its key's form (993), the plan's page (994) and its removal asked again (995), the server on
+    // this computer's page (996), a key's replacement (997), the server's form edited (998))
+    930 | 931 | 932 | 933 | 934 | 935 | 936 | 937 | 938 | 939 | 992 | 993 | 994 | 995 | 996 | 997 | 998 => {
+      let models = w44_models()
+      let models = if which == 937 || which == 938 || which == 994 || which == 995 {
+        let profiles : Array[comma_app_state::ProfileRow] = []
+        for p in models.profiles {
+          profiles.push(if p.id == "p-gpt" { comma_app_state::ProfileRow::{ ..p, name: "alex.rivera@example.com" } } else { p })
+        }
+        comma_app_state::ModelsView::{ ..models, profiles }
+      } else {
+        models
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), models: Some(models) })))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
         ..comma_app_state::local_models_feed_empty,
         available: true,
@@ -628,14 +641,33 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         ],
       })))
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
-      if which == 933 || which == 934 {
-        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p-gpt"))))
+      let go = fn(p : comma_app_state::ModelsPage) { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(p))) }
+      if which == 933 || which == 934 || which == 935 || which == 937 || which == 938 || which == 994 || which == 995 {
+        go(comma_app_state::ModelsPage::ModelsProfile("p-gpt"))
       }
       if which == 935 {
         let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ResetQuota("p-gpt"))))
       }
+      if which == 995 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveProfileConfirm("p-gpt"))))
+      }
       if which == 936 {
-        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::LocalModelConnect("claude"))))
+        go(comma_app_state::ModelsPage::ModelsLocalConnect("claude", false))
+      }
+      if which == 992 {
+        go(comma_app_state::ModelsPage::ModelsConnect("anthropic", ""))
+      }
+      if which == 993 {
+        go(comma_app_state::ModelsPage::ModelsConnect("anthropic", "api_key"))
+      }
+      if which == 996 {
+        go(comma_app_state::ModelsPage::ModelsLocalDetail("codex"))
+      }
+      if which == 997 {
+        go(comma_app_state::ModelsPage::ModelsReplaceKey("p-ds"))
+      }
+      if which == 998 {
+        go(comma_app_state::ModelsPage::ModelsLocalConnect("codex", true))
       }
     }
     980 | 981 | 982 | 983 => {
@@ -649,7 +681,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::loopback_sign_in]))))
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
       if which == 983 {
-        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsConnect("openai", "subscription"))))
       }
     }
     209 => {
@@ -1073,23 +1105,12 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded(many))
     }
     190 => {
+      // (OpenAI's key refused on its connect page: said under the key, the key kept)
+      let models = comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, reply_style: "chat", presets: w44_models().presets }
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
-      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
-      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
-        ..comma_app_state::settings_feed_empty,
-        models: Some(comma_app_state::ModelsView::{ router_name: "", presets: [],
-          router: ("", "", "", false),
-          task: ("", "", "", false),
-          place: "salix",
-          sandboxes: false,
-          reply_style: "chat",
-          listed: true,
-          profiles: [],
-          models: [],
-          more_profiles: false,
-        }),
-        failed: Some(("model:profile", "key_rejected")),
-      })))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(models) })))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsConnect("openai", "api_key"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(models), failed: Some(("model:profile", "key_rejected")) })))
     }
     191 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
@@ -2707,6 +2728,16 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("93-wave44a-models-profile-choose", 1440.0, 900.0, 934),
     ("93-wave44a-models-reset", 1440.0, 900.0, 935),
     ("93-wave44a-models-local-agent", 1440.0, 900.0, 936),
+    ("93-modal-fix-profile-email", 1440.0, 900.0, 937),
+    ("93-modal-fix-profile-remove", 1440.0, 900.0, 938),
+    ("93-modal-fix-connect-anthropic", 1440.0, 900.0, 939),
+    ("93-models-subpage-connect-anthropic", 1440.0, 900.0, 992),
+    ("93-models-subpage-connect-key", 1440.0, 900.0, 993),
+    ("93-models-subpage-profile", 1440.0, 900.0, 994),
+    ("93-models-subpage-remove-confirm", 1440.0, 900.0, 995),
+    ("93-models-subpage-local-detail", 1440.0, 900.0, 996),
+    ("93-models-subpage-replace-key", 1440.0, 900.0, 997),
+    ("93-models-subpage-local-edit", 1440.0, 900.0, 998),
     // Model & API's desktop sign-ins a browser finishes here (P-36): TokenDance's tile (980), its page waiting (981) and
     // failed (982); a ChatGPT plan waiting for the browser (983)
     ("98-p36-models-pick-tokendance", 1440.0, 900.0, 980),
@@ -2903,7 +2934,7 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("33-composer-mention-person", 1440.0, 900.0, 115),
     ("33-quick-chat", 560.0, 54.0, 116),
     // (Wave E-19C: Inbox collaboration invitation detail + Loop/requester badges + resized divider, light/dark window
-    // bar hover + right sidebar filled toggle, long-title Recent tasks menu ellipsis + scroll, collapsed left rail 4px)
+    // bar hover + right sidebar filled toggle, long-title Recent tasks menu ellipsis + scroll, narrow-window left rail)
     ("34-e19c-inbox-collab", 1440.0, 900.0, 130),
     // (the same invitation in a narrow window: its preview's bars follow the narrower column)
     ("34-e19c-inbox-collab-narrow", 1024.0, 700.0, 130),

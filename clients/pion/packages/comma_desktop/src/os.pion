@@ -18,7 +18,6 @@ extern "C" fn comma_os_sleep_guard_status() -> Int
 extern "C" fn comma_os_sleep_guard_register() -> Int
 extern "C" fn comma_os_sleep_guard_open_login_items() -> Int
 extern "C" fn comma_os_sleep_guard_set(disable : Int) -> Int
-extern "C" fn comma_os_notch_send_bridge(prog : Ptr, json_line : Ptr) -> Int
 extern "C" fn comma_os_notch_stop() -> Int
 extern "C" fn comma_os_listen_any(port : Ptr) -> Int
 
@@ -197,12 +196,6 @@ pub fn os_sleep_guard_open_login_items() -> Bool {
 /// Holds or releases the kernel `SleepDisabled` flag over the privileged SleepGuard XPC Mach service.
 pub fn os_sleep_guard_set(disable : Bool) -> Bool {
   comma_os_sleep_guard_set(if disable { 1 } else { 0 }) != 0
-}
-
-///|
-/// Ensures the persistent NotchHost child process is running and sends an Electron-compatible NDJSON `bridge` line.
-pub fn os_notch_send_bridge(prog : String, json_line : String) -> Bool {
-  comma_os_notch_send_bridge(prog.as_cstr(), json_line.as_cstr()) != 0
 }
 
 ///|

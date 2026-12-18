@@ -52,11 +52,20 @@ function numberErrorMessage(error: unknown, m: Messages): string {
   return m.settings_voice_verify_failed();
 }
 
-// GPT-Live's preset voices: the accent each speaks (a BCP 47 tag) and its gender.
-const presetVoices: Record<string, { locale: string; female: boolean }> = {
+// GPT-Live's preset voices: the accent each speaks (a BCP 47 tag), its gender,
+// and an optional display label when capitalization alone drops diacritics.
+const presetVoices: Record<
+  string,
+  { locale: string; female: boolean; label?: string }
+> = {
+  yomna: { locale: "ar-EG", female: true },
+  nader: { locale: "ar-EG", female: false },
+  pearl: { locale: "en-AU", female: true },
   quartz: { locale: "en-AU", female: true },
   ripple: { locale: "en-AU", female: false },
+  halo: { locale: "en-GB", female: true },
   vesper: { locale: "en-GB", female: false },
+  aabha: { locale: "en-IN", female: true },
   willow: { locale: "en-IE", female: true },
   stone: { locale: "en-IE", female: false },
   gleam: { locale: "en-US", female: true },
@@ -66,6 +75,13 @@ const presetVoices: Record<string, { locale: string; female: boolean }> = {
   beacon: { locale: "en-PH", female: false },
   delta: { locale: "en-US", female: true },
   cinder: { locale: "en-US", female: false },
+  calandria: { locale: "es-AR", female: true },
+  compas: { locale: "es-AR", female: false, label: "Compás" },
+  hornero: { locale: "es-AR", female: false },
+  luciernaga: { locale: "es-MX", female: true, label: "Luciérnaga" },
+  destello: { locale: "es-MX", female: false },
+  senda: { locale: "es-ES", female: true },
+  lino: { locale: "es-ES", female: false },
   nuri: { locale: "de", female: true },
   juni: { locale: "de", female: true },
   flitz: { locale: "de", female: false },
@@ -75,7 +91,16 @@ const presetVoices: Record<string, { locale: string; female: boolean }> = {
   harema: { locale: "ja", female: true },
   shida: { locale: "ja", female: false },
   noeul: { locale: "ko", female: true },
+  sandeul: { locale: "ko", female: false },
+  bailin: { locale: "zh", female: true },
+  tanyang: { locale: "zh", female: false },
+  yaz: { locale: "tr", female: true },
+  orkun: { locale: "tr", female: false },
 };
+
+function presetLabel(name: string): string {
+  return presetVoices[name]?.label ?? name.charAt(0).toUpperCase() + name.slice(1);
+}
 
 const defaultVoiceId = "default";
 const customVoiceId = "custom";
@@ -531,7 +556,7 @@ export function useVoiceSettingsCategory(enabled: boolean): SettingsCategoryDefi
               const subtitle = presetSubtitle(name, locale, m);
               return {
                 id: `preset:${name}`,
-                label: name.charAt(0).toUpperCase() + name.slice(1),
+                label: presetLabel(name),
                 ...(subtitle ? { subtitle } : {}),
                 group: m.settings_voice_voice_presets(),
               };

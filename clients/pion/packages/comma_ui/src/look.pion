@@ -74,7 +74,7 @@ pub fn window_translucency_translucent_now() -> Bool {
 }
 
 ///|
-/// Whether Windows Acrylic contrast boost applies to shell icons and rail labels right now.
+/// Whether Windows Acrylic contrast boost applies to shell icons right now.
 pub fn window_acrylic_active() -> Bool {
   let acrylic = window_acrylic_contrast_said.get()
   let translucent = window_translucency_translucent_now()

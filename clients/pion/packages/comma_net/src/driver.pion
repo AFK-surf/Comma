@@ -76,7 +76,7 @@ pub enum HostCall {
   VoiceCallOpen(Int, Int, String, String, String, Bool)
   VoiceCallSend(Int, String)
   VoiceCallClose(Int, Bool)
-  LiveControlOpen(Int, Int, String, String, String); LiveControlSend(Int, String); LiveControlClose(Int)
+  LiveControlOpen(Int, Int, String, String, String); LiveControlSend(Int, String); LiveControlSendBinary(Int, ImmBytes); LiveControlClose(Int)
   // id, key (hex), relays, route policy (`Effect::MeshOpen`)
   MeshOpen(Int, String, ImmArray[String], String)
   // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout, a stream
@@ -141,6 +141,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::VoiceCallClose(id, graceful) => HostCall::VoiceCallClose(id, graceful)
     comma_core::Effect::LiveControlOpen(id, gen, url, key, first) => HostCall::LiveControlOpen(id, gen, url, key, first)
     comma_core::Effect::LiveControlSend(id, text) => HostCall::LiveControlSend(id, text)
+    comma_core::Effect::LiveControlSendBinary(id, data) => HostCall::LiveControlSendBinary(id, data)
     comma_core::Effect::LiveControlClose(id) => HostCall::LiveControlClose(id)
     comma_core::Effect::MeshOpen(id, key, relays, policy) => HostCall::MeshOpen(id, key, relays.to_imm(), policy)
     comma_core::Effect::MeshAsk(id, r, timeout) =>
@@ -646,6 +647,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::LiveControlOpen(id, gen, url, key, first) =>
       self.live_control_ws.open(w, s, events, id, gen, url, key, first, text_only=true, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL)
     HostCall::LiveControlSend(id, text) => self.live_control_ws.send_text(id, text)
+    HostCall::LiveControlSendBinary(id, data) => self.live_control_ws.send_binary(id, data)
     HostCall::LiveControlClose(_) => self.live_control_ws.close_call(true)
     HostCall::MeshOpen(id, key, relays, policy) => send_mesh_job(self.mesh_jobs(s), MeshJob::Open(id, key, relays, policy))
     HostCall::MeshAsk(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream) =>

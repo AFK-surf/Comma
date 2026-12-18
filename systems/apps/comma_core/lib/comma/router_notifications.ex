@@ -103,8 +103,11 @@ defmodule Comma.RouterNotifications do
 
   def read_seq(_workspace_id), do: nil
 
-  def read(user, session, group_id, message_id) when is_binary(message_id) do
-    with :ok <- unrestricted(session),
+  def read(user, session, group_id, message_id, opts \\ [])
+
+  def read(user, session, group_id, message_id, opts) when is_binary(message_id) do
+    with {:ok, scope} <- parse_read_scope(Keyword.get(opts, :scope)),
+         :ok <- unrestricted(session),
          {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
          {:ok, snapshot} <- reconcile(workspace),
          id when is_binary(id) <- snapshot["conversation_id"],
@@ -115,7 +118,7 @@ defmodule Comma.RouterNotifications do
          true <- current_user["id"] == user["id"],
          :ok <- unrestricted(session),
          {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
-         {:ok, result} <- commit_read(workspace, id, seq) do
+         {:ok, result} <- commit_read(workspace, id, seq, scope) do
       Comma.Notifications.enqueue_router(group_id)
       {:ok, result}
     else
@@ -124,7 +127,11 @@ defmodule Comma.RouterNotifications do
     end
   end
 
-  def read(_, _, _, _), do: {:error, {:bad_request, "message_id is required"}}
+  def read(_, _, _, _, _), do: {:error, {:bad_request, "message_id is required"}}
+
+  defp parse_read_scope(value) when value in [nil, "", "all"], do: {:ok, "all"}
+  defp parse_read_scope("main"), do: {:ok, "main"}
+  defp parse_read_scope(_), do: {:error, {:bad_request, "scope must be main or all"}}
 
   def enqueue(workspace_id) do
     Comma.Notifications.insert_wakeup(Comma.Workers.RouterNotificationProjection, %{
@@ -152,7 +159,11 @@ defmodule Comma.RouterNotifications do
         {:error, :router_notification_scope_changed}
 
       not is_binary(id) ->
-        {:ok, %{state: initial(nil, 0), messages: []}}
+        {:ok,
+         %{
+           state: Map.merge(initial(nil, 0), Map.take(state, ["threads_read_all_seq"])),
+           messages: []
+         }}
 
       state["conversation_id"] not in [nil, id] ->
         {:error, :router_notification_scope_changed}
@@ -170,8 +181,12 @@ defmodule Comma.RouterNotifications do
       head_seq = get_in(tail, ["bounds", "head_seq"]) || 1
 
       cond do
-        state == %{} ->
-          {:ok, %{state: initial(id, tail_seq), messages: []}}
+        not Map.has_key?(state, "observed_seq") ->
+          {:ok,
+           %{
+             state: Map.merge(initial(id, tail_seq), Map.take(state, ["threads_read_all_seq"])),
+             messages: []
+           }}
 
         (state["observed_seq"] || 0) >= tail_seq ->
           {:ok, %{state: Map.put(state, "conversation_id", id), messages: []}}
@@ -354,7 +369,7 @@ defmodule Comma.RouterNotifications do
     end)
   end
 
-  defp commit_read(workspace, id, seq) do
+  defp commit_read(workspace, id, seq, scope) do
     Repo.transaction(fn ->
       row = locked_workspace(workspace)
       state = row.router_notification_state
@@ -367,7 +382,17 @@ defmodule Comma.RouterNotifications do
           Repo.rollback(:router_notifications_pending)
 
         seq <= state["read_seq"] ->
-          public(state)
+          if scope == "all" and Comma.RouterThreads.baseline_from_state(state) < seq do
+            next_state = Map.put(state, "threads_read_all_seq", seq)
+
+            Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
+              set: [router_notification_state: next_state]
+            )
+
+            public(next_state)
+          else
+            public(state)
+          end
 
         true ->
           ordinal =
@@ -379,6 +404,23 @@ defmodule Comma.RouterNotifications do
                 select: p.ordinal
               )
             ) || state["read_count"]
+
+          # On scope="main", preserve the pre-existing threads baseline before
+          # advancing main-chat read_seq so unread threads are never silently cleared.
+          state =
+            case scope do
+              "main" ->
+                if Map.has_key?(state, "threads_read_all_seq"),
+                  do: state,
+                  else: Map.put(state, "threads_read_all_seq", state["read_seq"] || 0)
+
+              "all" ->
+                Map.put(
+                  state,
+                  "threads_read_all_seq",
+                  max(Comma.RouterThreads.baseline_from_state(state), seq)
+                )
+            end
 
           state = state |> Map.put("read_seq", seq) |> Map.put("read_count", ordinal)
 

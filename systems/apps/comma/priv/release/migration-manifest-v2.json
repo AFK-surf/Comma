@@ -8802,6 +8802,109 @@
         "postgres.constraint/triage_context_entries_no_channel_scope=validated"
       ],
       "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261217020000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261217020000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261217020000_create_asc_plugin_accounts.exs",
+      "checksum": "sha256:6b0a2fc88f551c23d01aeb3d1b92efe391751b2f05df2f37483c7c19c7f18631",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/asc_plugin_accounts=present",
+        "postgres.index/asc_plugin_accounts_group_active_uidx=valid",
+        "postgres.index/asc_plugin_accounts_group_state_idx=valid",
+        "postgres.table/asc_aso_nudges=present",
+        "postgres.index/asc_aso_nudges_scope_uidx=valid",
+        "postgres.table/asc_retired_scopes=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261218070000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261218070000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261218070000_add_conversation_threads_projection.exs",
+      "checksum": "sha256:dce0741ea9852c0a4a24bc8b266faa7c7dd25fdafb1c113cb8d35358a8617b50",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/salix_conversation_messages.thread_root_message_id=present",
+        "postgres.column/salix_conversations.threads_indexed=present",
+        "postgres.table/salix_conversation_threads=present",
+        "postgres.constraint/salix_conversation_threads_conversation_fkey=validated",
+        "postgres.index/salix_conversation_threads_active_idx=valid",
+        "postgres.index/salix_conversation_threads_unread_scan_idx=valid"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261218070100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261218070100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261218070100_index_conversation_messages_threads.exs",
+      "checksum": "sha256:18b184ddfa31b83ac394dd548ad7324b3ed57890a94b69151414d6975e430d93",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 1800
+      },
+      "postconditions": [
+        "postgres.index/salix_conversation_messages_thread_root_seq_idx=valid",
+        "postgres.index/salix_conversation_messages_main_timeline_idx=valid",
+        "postgres.index/salix_conversations_threads_backfill_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "comma-20261218070200",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261218070200,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261218070200_create_comma_router_thread_states.exs",
+      "checksum": "sha256:4792b68c94dfe4b984ddde792854a62a517d4efd04de43b901e6d911ddd39a04",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/comma_router_thread_states=present",
+        "postgres.index/comma_router_thread_states_active_flags_idx=valid",
+        "postgres.index/comma_router_thread_states_read_seq_idx=valid"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "billing-20261218170000",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261218170000,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261218170000_seed_gpt_live_12_prices.exs",
+      "checksum": "sha256:5e9cca915bebf89633c3eea7f33a1ac32030b43f415f35fd2cdbc9ec092b356f",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.migration-ledger/20261218170000=gpt-live-1.2-prices-seeded"
+      ]
     }
   ],
   "orderingConstraints": [
@@ -8960,6 +9063,10 @@
     {
       "before": "salix-20261211090000",
       "after": "salix-20261214050000"
+    },
+    {
+      "before": "salix-20261218070000",
+      "after": "salix-20261218070100"
     }
   ]
 }

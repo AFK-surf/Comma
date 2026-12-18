@@ -236,10 +236,10 @@ public enum ComputerUseCLI {
       3. Every action returns a new snapshot_id plus <app_state_diff> (or full
          <app_state>); use that new snapshot_id directly without calling
          get-app-state again. Pass screenshot:true only when you need to inspect visuals.
-      4. If any call fails with user_took_control (the user took control in Comma
-         or paused/brought windows back from the Notch), stop calling actions
-         immediately, tell the user you paused for them, and wait until they return
-         control before calling get-app-state to refresh and continue.
+      4. If any call fails with user_took_control (the user took control in Comma),
+         stop calling actions immediately, tell the user you paused for them, and
+         wait until they return control before calling get-app-state to refresh and
+         continue.
 
     Background mode runs alongside the user: no app hiding, no dim mask.
     The user's pointer is untouched; a colored border briefly haloes the

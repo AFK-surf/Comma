@@ -111,7 +111,7 @@ test "resets and credits: each kind said, the reset dialog picks the soonest usa
   debug_assert(r.says(comma_app::msg("settings_providers_reset_done")) && r.says(comma_app::msg("settings_providers_close")), "done, Close")
   r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_close"))
   r.settle()
-  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::ManageProfile("pf_gpt") && r.b.model.settings_feed.get().reset.is_none(), "back on its page, the outcome put away")
+  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_gpt") && r.b.model.settings_feed.get().reset.is_none(), "back on its page, the outcome put away")
   r.t.dispose()
 }
 

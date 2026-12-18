@@ -483,3 +483,107 @@ test "menu of several choices (PeoplePicker's `selectionMode=\"multiple\"`): a r
   debug_assert(!open.get(), "a press outside closes it")
   t.dispose()
 }
+
+test "dialog: a footer too long for one line wraps, every action inside the panel" {
+  let open = signals::signal(true)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Account details" }, width=320.0, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Check the connection now" }, fn() { () }, shortcut=None)
+      let _ = dialog_action_node(f, fn() { "Remove alex.rivera@example.com?" }, fn() { () }, hierarchy=Hierarchy::Destructive, shortcut=None)
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) })
+      let _ = dialog_action_node(f, fn() { "Close" }, fn() { open.set(false) }, hierarchy=Hierarchy::Primary)
+    })
+  })
+  t.run_shown(600.0)
+  let (dx, _, dw, _) = t.get(view::Role::Dialog, label="Account details").rect
+  let mut lines : Array[Double] = []
+  for label in ["Check the connection now", "Remove alex.rivera@example.com?", "Cancel", "Close"] {
+    let (x, y, w, _) = rect_of(t, view::Role::Button, label)
+    debug_assert(x >= dx - 0.01 && x + w <= dx + dw + 0.01, "\{label} inside the panel: \{x}..\{x + w} in \{dx}..\{dx + dw}")
+    if !lines.contains(y) {
+      lines.push(y)
+    }
+  }
+  debug_assert(lines.length() > 1, "the footer goes on in another line: \{lines.length()}")
+  t.dispose()
+}
+
+test "dialog: escape_by takes Escape back a step without closing it, enter_by runs the action it says" {
+  let open = signals::signal(true)
+  let step = signals::signal(true)
+  let entered = ui::ref_new(0)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Remove it?" }, enter_by=fn() { Some((fn() { entered.v = entered.v + 1 }, fn() { false })) }, escape_by=fn() {
+      if signals::untracked(fn() { step.get() }) { Some(fn() { step.set(false) }) } else { None }
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { step.set(false) })
+    })
+  })
+  t.run_shown(600.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(entered.v == 1, "Enter runs enter_by's action: \{entered.v}")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(open.get() && !step.get(), "Escape goes back a step, the dialog kept")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(!open.get(), "then Escape closes it")
+  t.dispose()
+}
+
+test "dialog: Enter runs the return-keycap action shown now, one switched in later or shown late included" {
+  let open = signals::signal(true)
+  let which = signals::signal(0)
+  let late = signals::signal(false)
+  let a = ui::ref_new(0)
+  let b = ui::ref_new(0)
+  let c = ui::ref_new(0)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Two steps" }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) })
+      f.switch_by(fn() { which.get() }, fn(g : view::View, k : Int) -> Unit {
+        if k == 0 {
+          let _ = dialog_action_node(g, fn() { "First" }, fn() { a.v = a.v + 1 }, hierarchy=Hierarchy::Primary)
+        } else if k == 1 {
+          let _ = dialog_action_node(g, fn() { "Second" }, fn() { b.v = b.v + 1 }, hierarchy=Hierarchy::Primary)
+        }
+      })
+      f.show(fn() { late.get() }, fn(g : view::View) -> Unit {
+        let _ = dialog_action_node(g, fn() { "Late" }, fn() { c.v = c.v + 1 }, hierarchy=Hierarchy::Primary)
+      })
+    })
+  })
+  t.run_shown(600.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(a.v == 1 && b.v == 0, "Enter runs the first action: \{a.v} \{b.v}")
+  cause(fn() { which.set(1) })
+  t.run_shown(600.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(a.v == 1 && b.v == 1, "switched, Enter runs the second, not the one gone: \{a.v} \{b.v}")
+  cause(fn() { which.set(2); late.set(true) })
+  t.run_shown(600.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(a.v == 1 && b.v == 1 && c.v == 1, "an action shown late is what Enter runs: \{a.v} \{b.v} \{c.v}")
+  t.dispose()
+}
+
+test "dialog: an action's keycap can be hidden, Enter still running it" {
+  let open = signals::signal(true)
+  let ran = ui::ref_new(0)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "No keycap" }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) }, keycap=false)
+      let _ = dialog_action_node(f, fn() { "Go" }, fn() { ran.v = ran.v + 1 }, hierarchy=Hierarchy::Primary, keycap=false)
+    })
+  })
+  t.run_shown(600.0)
+  debug_assert(t.find("Cancel") is Some(_) && t.find("ESC") is None, "Cancel without its ESC keycap")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(ran.v == 1, "Enter runs it: \{ran.v}")
+  t.dispose()
+}

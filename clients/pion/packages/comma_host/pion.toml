@@ -18,6 +18,7 @@ comma_app_state = { workspace = true }
 comma_bridge = { workspace = true }
 comma_app = { workspace = true }
 comma_ui = { workspace = true }
+comma_i18n = { workspace = true }
 comma_tokens = { workspace = true }
 json = { workspace = true }
 # (a phone's passkey over caBLE: its keys, the QR code's and the advert's, and the relying party's site)

@@ -145,6 +145,135 @@ defmodule CommaWeb.ProactiveMailSourceTest do
              )
 
     assert [%{"body" => "Receipt total: $99"}] = html_normalized["messages"]
+
+    # HTML-only text/plain placeholder falls back to text/html across normalize/3, text/1, and quote_body/1.
+    html_stub_with_code = %{
+      "id" => "m-html-stub",
+      "threadId" => "t-html-stub",
+      "internalDate" => "1000",
+      "labelIds" => ~w(INBOX UNREAD),
+      "payload" => %{
+        "mimeType" => "multipart/alternative",
+        "headers" => [
+          %{"name" => "Subject", "value" => "Your PopVPN Verification Code"},
+          %{"name" => "From", "value" => "PopVPN <noreply@popvpn.app>"}
+        ],
+        "parts" => [
+          %{
+            "mimeType" => "text/plain",
+            "body" => %{
+              "data" =>
+                Base.url_encode64(
+                  "This message requires an HTML-capable email client.",
+                  padding: false
+                )
+            }
+          },
+          %{
+            "mimeType" => "text/html",
+            "body" => %{
+              "data" =>
+                Base.url_encode64(
+                  "<html><body><p>Your verification code is <b>482913</b>. Valid for 10 minutes.</p></body></html>",
+                  padding: false
+                )
+            }
+          }
+        ]
+      }
+    }
+
+    assert {:ok, stub_text} = Source.text(html_stub_with_code)
+    assert stub_text =~ "482913"
+    assert {:mail_html, quoted_html} = Source.quote_body(html_stub_with_code)
+    assert quoted_html =~ "482913"
+
+    assert {:ok, stub_normalized} =
+             Source.normalize(
+               html_stub_with_code,
+               %{"id" => "t-html-stub", "messages" => [html_stub_with_code]},
+               "owner@example.test"
+             )
+
+    assert [%{"body" => stub_body}] = stub_normalized["messages"]
+    assert stub_body =~ "482913"
+    refute stub_body =~ "HTML-capable email client"
+
+    # Substantive text/plain still takes precedence over text/html.
+    substantive_plain =
+      put_in(
+        html_stub_with_code,
+        ["payload", "parts", Access.at(0), "body", "data"],
+        Base.url_encode64("Plain text contract approval needed by 5 PM.", padding: false)
+      )
+
+    assert {:ok, "Plain text contract approval needed by 5 PM."} = Source.text(substantive_plain)
+
+    # Multipart/mixed with one real text/plain part + one HTML placeholder part preserves real text/plain.
+    mixed_real_and_stub = %{
+      "id" => "m-mixed-keep",
+      "threadId" => "t-mixed-keep",
+      "internalDate" => "1000",
+      "labelIds" => ~w(INBOX UNREAD),
+      "payload" => %{
+        "mimeType" => "multipart/mixed",
+        "headers" => [
+          %{"name" => "Subject", "value" => "Invoice approval"},
+          %{"name" => "From", "value" => "boss@example.test"}
+        ],
+        "parts" => [
+          %{
+            "mimeType" => "text/plain",
+            "body" => %{"data" => Base.url_encode64("Thanks, approved.", padding: false)}
+          },
+          %{
+            "mimeType" => "multipart/alternative",
+            "parts" => [
+              %{
+                "mimeType" => "text/plain",
+                "body" => %{
+                  "data" =>
+                    Base.url_encode64(
+                      "This message requires an HTML-capable email client.",
+                      padding: false
+                    )
+                }
+              },
+              %{
+                "mimeType" => "text/html",
+                "body" => %{
+                  "data" => Base.url_encode64("<p>Invoice attached</p>", padding: false)
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+    assert {:ok, mixed_text} = Source.text(mixed_real_and_stub)
+    assert mixed_text =~ "Thanks, approved."
+
+    # Single text/plain mentioning "requires an HTML" inside real prose is NOT misclassified as a stub.
+    prose_mentioning_html =
+      put_in(
+        html_stub_with_code,
+        ["payload", "parts", Access.at(0), "body", "data"],
+        Base.url_encode64("Export requires an HTML parser. Approved.", padding: false)
+      )
+
+    assert {:ok, "Export requires an HTML parser. Approved."} = Source.text(prose_mentioning_html)
+
+    # Empty/unreadable HTML does NOT drop the text/plain stub.
+    empty_html_stub =
+      put_in(
+        html_stub_with_code,
+        ["payload", "parts", Access.at(1), "body", "data"],
+        Base.url_encode64("<style>body{color:red}</style>", padding: false)
+      )
+
+    assert {:ok, "This message requires an HTML-capable email client."} =
+             Source.text(empty_html_stub)
   end
 
   test "truncates oversized UTF-8 Gmail bodies and threads instead of failing closed, preserving attachments" do

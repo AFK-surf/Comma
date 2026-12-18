@@ -252,7 +252,7 @@ test "People: the host's people; Request their Comma opens a request through the
   t.tap_text(msg("station_task_first_message"))
   t.type_text("Review the deck")
   t.run_for(100.0)
-  t.click(view::Role::Button, label=msg("task_requests_send"))
+  t.click(view::Role::Button, label=msg("common_send"))
   t.run_for(600.0)
   let mut asked = ""
   for e in fx {
@@ -285,13 +285,13 @@ test "Appearance: Font size scales every word at once; Reduce motion puts motion
     }
     -1.0
   }
-  let label = msg("nav_tasks")
+  let label = msg("shell_search_hint", args=[("shortcut", search_keys(m))])
   let before = height_of(label)
   debug_assert(before > 0.0 && ui::font_scale() == 1.0, "the system's size first")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "large"))))
   t.run_shown(400.0)
   debug_assert(ui::font_scale() == 1.1, "large: \{ui::font_scale()}")
-  debug_assert(height_of(label) > before, "the rail's words grew: \{before} -> \{height_of(label)}")
+  debug_assert(height_of(label) > before, "the window bar's words grew: \{before} -> \{height_of(label)}")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "small"))))
   t.run_shown(400.0)
   debug_assert(ui::font_scale() == 0.9 && height_of(label) < before, "small")
@@ -351,7 +351,7 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
 
   // Desktop host advertising Quick Chat + native helper abilities shows those rows.
   let m = comma_app_state::AppModel::new(tasks=[])
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat", "keep_awake_lid", "airdrop", "notch", "computer_use_notch"]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat", "keep_awake_lid", "airdrop", "notch"]))))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("onboardingCompleted", "true"))))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
   let fx : Array[comma_app_state::Effect] = []
@@ -383,21 +383,41 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, failed: Some(("condensed:s1", "server_error")) })))
   t.run_for(200.0)
   debug_assert(shows(t, msg("settings_condensed_workspace_failed")), "Condensed Workspace surfaces write failure")
-  // Condensed Add statement: fail -> preserves input & stays open -> retry -> succeeds & closes.
+  // Condensed Edit statement subpage (S6): not a modal Dialog; Escape returns to list without closing Settings.
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_edit"))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_edit")) is None, "Edit statement is a SettingsSubpage, not a Role::Dialog")
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) == Some(SettingsSubpage::CondensedWorkspaceEditor(Some("s1"))), "Edit opens CondensedWorkspaceEditor(Some(s1))")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::CondensedWorkspace), "Escape keeps Settings open")
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) is None, "Escape leaves Edit subpage")
+  // Condensed Add statement subpage (S6): not a modal Dialog; Escape returns to list without closing Settings;
+  // fail preserves input & stays on subpage -> retry via Enter/Save succeeds & returns to list.
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_add"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_add")) is None, "Add statement is a SettingsSubpage, not a Role::Dialog")
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) == Some(SettingsSubpage::CondensedWorkspaceEditor(None)), "Add opens CondensedWorkspaceEditor(None)")
+  // Escape returns to list without closing Settings
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::CondensedWorkspace), "Escape keeps Settings open")
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) is None, "Escape pops CondensedWorkspaceEditor back to list")
+  // Re-enter Add, type statement, submit with Enter
   t.click(view::Role::Button, label=msg("settings_condensed_workspace_add"))
   t.run_for(300.0)
   t.click(view::Role::TextField, label=msg("settings_condensed_workspace_statement"))
   t.type_text("Never push directly to prod")
   t.run_for(150.0)
-  t.click(view::Role::Button, label=msg("settings_condensed_workspace_save"))
+  t.key(ui::key_enter)
   t.run_for(100.0)
-  // Core enters busy -> fails -> dialog stays open with error description and input preserved.
+  // Core enters busy -> fails -> subpage stays open with error and input preserved.
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["condensed:add"], failed: None })))
   t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("condensed:add", "server_error")) })))
   t.run_for(200.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_add")) is Some(_), "editor stays open on save failure")
-  debug_assert(shows(t, msg("settings_condensed_workspace_failed")) && t.query(view::Role::Button, label=msg("settings_condensed_workspace_save"), disabled=false) is Some(_), "failure shown in dialog and input preserved (Save stays enabled)")
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) == Some(SettingsSubpage::CondensedWorkspaceEditor(None)), "editor subpage stays open on save failure")
+  debug_assert(shows(t, msg("settings_condensed_workspace_failed")) && t.query(view::Role::Button, label=msg("settings_condensed_workspace_save"), disabled=false) is Some(_), "failure shown in subpage and input preserved (Save stays enabled)")
   // Retry Save while stale `sf.failed` is still present before bridge sync -> does NOT immediately fail and resends exact text!
   let mut add_count_before = 0
   for e in fx {
@@ -428,7 +448,7 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   })
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, condensed: cw_ok, busy: [], failed: None })))
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_add")) is None, "retry success closes editor cleanly")
+  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace) is None, "retry success returns to Condensed Workspace list")
   // Labels shows real task_count ("7") instead of dash.
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
   t.run_for(250.0)
@@ -513,10 +533,17 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_add_number_title")) is Some(_), "Reopening Add number starts cleanly on step 1 (not stuck on step 2)")
   t.click(view::Role::Button, label=msg("settings_profile_cancel"))
   t.run_for(300.0)
-  // P1-d & settle guard: Set PIN dialog interpolates {e164}, stays open on failure, closes after retry settles.
-  t.click(view::Role::Button, label=msg("settings_voice_set_pin"))
+  // S8 & settle guard: phone row uses `⋯` overflow menu; pin_set=false shows 2 items (Set PIN, Remove number);
+  // Set PIN dialog interpolates {e164}, has 2-button footer (Cancel + Save), stays open on failure, closes after retry settles.
+  t.click(view::Role::Button, label=msg("settings_voice_number_actions"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_voice_set_pin")) is Some(_), "pin_set=false menu shows Set PIN")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_voice_clear_pin")) is None, "pin_set=false menu omits Clear PIN")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_voice_remove_number")) is Some(_), "pin_set=false menu shows Remove number")
+  t.click(view::Role::MenuItem, label=msg("settings_voice_set_pin"))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_), "Set PIN dialog opens")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_clear_pin")) is None, "Set PIN dialog has no Clear PIN button")
   let mut saw_pin_e164 = false
   let mut saw_pin_raw = false
   for w in drawn_words(t) {
@@ -524,21 +551,34 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
     if w.contains("{e164}") { saw_pin_raw = true }
   }
   debug_assert(saw_pin_e164 && !saw_pin_raw, "PIN dialog interpolates {e164} properly")
-  t.click(view::Role::Button, label=msg("settings_voice_clear_pin"))
+  t.click(view::Role::TextField, label=msg("settings_voice_pin_label"))
+  t.type_text("4321")
   t.run_for(150.0)
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "")), "Clear PIN emits VoiceSetPin empty")
+  t.click(view::Role::Button, label=msg("settings_voice_save_pin"))
+  t.run_for(150.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "4321")), "Save PIN emits VoiceSetPin")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
   t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("voice:pin:+14155550199", "pin_locked")) })))
   t.run_for(200.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_) && shows(t, msg("settings_voice_rate_limited")), "Set PIN dialog stays open with specific error on failure")
-  t.click(view::Role::Button, label=msg("settings_voice_clear_pin"))
+  t.click(view::Role::Button, label=msg("settings_voice_save_pin"))
   t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
   t.run_for(100.0)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: None })))
+  let vf_pin_set = comma_app_state::VoiceView::{ ..vf, numbers: [("+14155550199", true, true)] }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(vf_pin_set), busy: [], failed: None })))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is None, "Set PIN dialog closes after retry settles")
+  // pin_set=true menu shows 3 items: Change PIN, Clear PIN (dispatches VoiceSetPin(e164, "")), Remove number.
+  t.click(view::Role::Button, label=msg("settings_voice_number_actions"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_voice_change_pin")) is Some(_), "pin_set=true menu shows Change PIN")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_voice_clear_pin")) is Some(_), "pin_set=true menu shows Clear PIN")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_voice_remove_number")) is Some(_), "pin_set=true menu shows Remove number")
+  t.click(view::Role::MenuItem, label=msg("settings_voice_clear_pin"))
+  t.run_for(150.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "")), "Clear PIN menu item emits VoiceSetPin empty")
   // P2 #2: New Voice API key dialog displays shown-once badge, secret, CLI command example, Copy command, and clears on Done.
   t.click(view::Role::Button, label=msg("settings_voice_new_key"))
   t.run_for(300.0)
@@ -941,25 +981,22 @@ test "desktop flags: Debug shows the account switches to members and hides them 
   t.wheel(760.0, 480.0, 1200.0)
   t.run_for(600.0)
   let pro = msg("settings_debug_proactivity")
-  let point = msg("settings_debug_point_to_ask")
-  debug_assert(t.get(view::Role::Switch, label=pro).disabled && t.get(view::Role::Switch, label=point).disabled, "wait for list")
-  let feed = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), desktop_flags_ready: true, point_to_ask_enabled: true }
+  debug_assert(t.get(view::Role::Switch, label=pro).disabled, "wait for list")
+  let feed = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), desktop_flags_ready: true }
   m.act(.Settings(.Loaded(feed)))
   t.run_for(300.0)
   t.click(view::Role::Switch, label=pro)
   debug_assert(sent(fx, .SetDesktopFlag("proactivity_enabled", true)), "only ask for proactivity")
   m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["proactivity_enabled"] })))
   t.run_for(300.0)
-  debug_assert(t.get(view::Role::Switch, label=pro).disabled && !t.get(view::Role::Switch, label=point).disabled, "only one busy")
-  t.click(view::Role::Switch, label=point)
-  debug_assert(sent(fx, .SetDesktopFlag("point_to_ask_enabled", false)), "independent opt-out")
+  debug_assert(t.get(view::Role::Switch, label=pro).disabled, "busy")
   m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..feed, desktop_failures: ["proactivity_enabled"] })))
   t.run_for(300.0)
   debug_assert(shows(t, msg("settings_label_changes_failed")), "failed change explained")
-  debug_assert(t.get(view::Role::Switch, label=pro).check == Some(view::Check::Off) && t.get(view::Role::Switch, label=point).check == Some(view::Check::On), "only confirmed values")
+  debug_assert(t.get(view::Role::Switch, label=pro).check == Some(view::Check::Off), "only confirmed values")
   m.act(.More(.Fed(.GuestState(true, true, false))))
   t.run_for(500.0)
-  debug_assert(!shows(t, msg("settings_debug_proactivity")) && !shows(t, msg("settings_debug_point_to_ask")), "guest")
+  debug_assert(!shows(t, msg("settings_debug_proactivity")), "guest")
   t.dispose()
 }
 
@@ -1043,9 +1080,7 @@ test "New task can ask a company Swarm without a personal contact" {
   let t = page(m)
   m.act(comma_app_state::AppAction::OpenNewTask)
   t.run_for(600.0)
-  t.tap_text(msg("station_task_new"))
-  t.run_for(400.0)
-  t.tap_text(msg("station_task_new_request"))
+  t.click(view::Role::Button, label="Request")
   t.run_for(400.0)
   t.tap_text(msg("task_requests_recipient"))
   t.run_for(400.0)
@@ -1108,9 +1143,7 @@ test "Switching back to Request keeps an offered Swarm or a personal choice" {
     m.act(comma_app_state::AppAction::NewTaskRecipient(choice.0, choice.1))
     m.act(comma_app_state::AppAction::NewTaskKind("task"))
     t.run_for(600.0)
-    t.tap_text(msg("station_task_new"))
-    t.run_for(400.0)
-    t.tap_text(msg("station_task_new_request"))
+    t.click(view::Role::Button, label="Request")
     t.run_for(400.0)
     let want = if choice.1 == "Removed" { "g" } else { choice.0 }
     debug_assert(match m.new_task.get() { Some(d) => d.asking && d.recipient == want; None => false }, "expected " + want)

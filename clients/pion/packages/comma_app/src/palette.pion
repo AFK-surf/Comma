@@ -41,7 +41,6 @@ fn action_icon(s : comma_app_state::Shortcut) -> String {
     comma_app_state::Shortcut::GoPlugins => "PuzzleIcon"
     comma_app_state::Shortcut::NewTask => "PlusIcon"
     comma_app_state::Shortcut::GoSettings => "SettingsIcon"
-    comma_app_state::Shortcut::ToggleLeftSidebar => "PanelLeftIcon"
     comma_app_state::Shortcut::ToggleRightSidebar => "PanelRightIcon"
     // (Open Comma: `sparkles`)
     comma_app_state::Shortcut::ToggleCommaChat => "SparklesIcon"

@@ -1,7 +1,8 @@
 // The New task window's places over a host source of its own (NewStationTaskDialog.tsx, CodingRepoPicker.tsx): Code's
 // GitHub repository picker (the most recently pushed taken, searched, ↵ on the one left, its next page asked at the
 // list's end), the base branch chip, GitHub not connected, what runs the sandbox, the account's stations under Your
-// devices (one this app cannot reach holds Create back) and a computer that needs its station (Settings › Devices).
+// devices online, followed while the menu is open (one this app cannot reach holds Create back) and a computer that needs
+// its station (Settings › Devices).
 // Made-up data (`example/repo`).
 
 import "comma_app_state"
@@ -13,6 +14,7 @@ struct NtSource {
   repos : signals::Signal[NewTaskRepos]
   branches : signals::Signal[Option[Array[String]]]
   machines : signals::Signal[(Bool, Array[NewTaskMachine], Array[NewTaskInstall])]
+  add_device : signals::Signal[Bool]
   runs : signals::Signal[(Array[NewTaskRun], Bool)]
   chosen : signals::Signal[String]
   more_asked : signals::Ref[Int]
@@ -32,6 +34,7 @@ fn nt_source(repos : Array[NewTaskRepo], picker? : RepoBrowsePort) -> NtSource {
     repos: signals::signal(nt_repos_of(repos)),
     branches: signals::signal(Some(["main", "dev"])),
     machines: signals::signal((true, [], [])),
+    add_device: signals::signal(true),
     runs: signals::signal(([nt_run_of("codex", "", "", ""), nt_run_of("claude", "pf_cl", "", ""), nt_run_of("claude", "pf_cl", "claude-opus-5-5", "Opus 5.5")], true)),
     chosen: signals::signal(""),
     more_asked: signals::ref_new(0),
@@ -42,6 +45,7 @@ fn nt_source(repos : Array[NewTaskRepo], picker? : RepoBrowsePort) -> NtSource {
     more_repos: fn() { s.more_asked.v = s.more_asked.v + 1 },
     branches: fn(_o : String, _n : String) { s.branches.get() },
     machines: fn() { s.machines.get() },
+    add_device: fn() { s.add_device.get() },
     runs: fn() { s.runs.get() },
     run_chosen: fn() { s.chosen.get() },
     choose_run: fn(k : String) { s.chosen.set(k) },
@@ -62,11 +66,11 @@ fn nt_open(m : comma_app_state::AppModel, t : ui::Tester) -> Unit {
   t.run_for(400.0)
 }
 
-// (Code chosen from the Machine chip)
+// (Code chosen from the `···` Machine popover)
 fn nt_choose_code(t : ui::Tester) -> Unit {
-  t.click(view::Role::Button, label=msg("station_task_cloud"))
+  t.click(view::Role::Button, label=msg("station_task_machine"))
   t.run_for(400.0)
-  t.click(view::Role::MenuItem, label=msg("coding_sandbox"))
+  t.click(view::Role::Button, label=msg("coding_sandbox"))
   t.run_for(400.0)
 }
 
@@ -196,23 +200,25 @@ test "New task places: Your devices lists the account's stations; a computer's r
   let fx = effects_of(m)
   let t = page(m)
   nt_open(m, t)
-  t.click(view::Role::Button, label=msg("station_task_cloud"))
+  t.click(view::Role::Button, label=msg("station_task_machine"))
   t.run_for(400.0)
-  debug_assert(shows(t, msg("devices_section")) && shows(t, "Air") && shows(t, "Old Mac"), "Your devices: \{joined(drawn_words(t))}")
-  debug_assert(shows(t, "ID lab") && shows(t, "ID off · " + msg("station_task_offline")), "two of one name told apart; the offline one says so")
+  debug_assert(shows(t, "Local") && shows(t, "Air") && shows(t, "Old Mac"), "Local devices: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Lab Mac") && !shows(t, "ID lab") && !shows(t, "ID off") && !shows(t, msg("station_task_offline")), "the offline twin left out, and no short id with one of the name left: \{joined(drawn_words(t))}")
   debug_assert(shows(t, msg("station_task_device_needs_station")) && shows(t, msg("station_task_device_outdated")) && shows(t, msg("station_task_device_needs_access")), "install, update, and raise access")
-  t.click(view::Role::MenuItem, label="Lab Mac", disabled=false)
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Lab Mac", disabled=false)
   t.run_for(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the online station chosen")
   m.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
   t.run_for(300.0)
   // (its station's runs not said yet: Model and Create wait, and nothing is said wrong)
-  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create waits for the station's runs")
+  debug_assert(t.get(view::Role::Button, label=msg("common_create")).disabled, "Create waits for the station's runs")
   debug_assert(!shows(t, msg("compute_workload_problem_host_unreachable")), "nothing wrong said while they are read")
   m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "machine_offline", runs: [] }))
   t.run_for(300.0)
   debug_assert(shows(t, msg("compute_workload_problem_host_unreachable")), "it cannot be reached: \{joined(drawn_words(t))}")
-  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.click(view::Role::Button, label=msg("common_create"))
   t.run_for(300.0)
   let mut started = false
   for e in fx {
@@ -234,7 +240,7 @@ test "New task places: Your devices lists the account's stations; a computer's r
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label="opus")
   t.run_for(300.0)
-  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.click(view::Role::Button, label=msg("common_create"))
   t.run_for(300.0)
   let mut made = false
   for e in fx {
@@ -246,11 +252,75 @@ test "New task places: Your devices lists the account's stations; a computer's r
   debug_assert(made, "the Task goes to the computer on the run chosen")
   m.act(comma_app_state::AppAction::NewTaskFailed(signals::untracked(fn() { match m.new_task.get() { Some(d) => d.key; None => "" } }), "machine_offline"))
   t.run_for(300.0)
-  t.click(view::Role::Button, label="Lab Mac")
+  t.click(view::Role::Button, label=msg("station_task_machine"))
   t.run_for(400.0)
-  t.click(view::Role::MenuItem, label="Air")
+  t.click(view::Role::Button, label="Air")
   t.run_for(400.0)
   debug_assert(m.new_task.get() is None && m.settings.get() == Some(comma_app_state::SettingsTab::Devices), "the window closed, Settings › Devices open")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+fn nt_machine(id : String, name : String, online : Bool) -> NewTaskMachine {
+  NewTaskMachine::{ id, name, online }
+}
+
+test "New task places: Your devices lists only the stations online; two online of one name told apart, an offline twin adds no id; the menu follows them while open and never keeps an empty heading" {
+  let src = nt_source([])
+  src.machines.set((true, [
+    nt_machine("st_lab1", "Lab Mac", true),
+    nt_machine("st_lab2", "Lab Mac", true),
+    nt_machine("st_lab3", "Lab Mac", false),
+    nt_machine("st_old", "Studio", false),
+  ], []))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.ui.workspace_id.set("ws_1")
+  let t = page(m)
+  nt_open(m, t)
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Local") && shows(t, "ID lab1") && shows(t, "ID lab2"), "the two online of one name told apart: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "ID lab3") && !shows(t, "Studio") && !shows(t, msg("station_task_offline")), "the offline ones left out: \{joined(drawn_words(t))}")
+  // (one goes offline while the menu is open: its row goes, and its twin no longer needs an id)
+  src.machines.set((true, [nt_machine("st_lab1", "Lab Mac", true), nt_machine("st_lab2", "Lab Mac", false), nt_machine("st_lab3", "Lab Mac", false), nt_machine("st_old", "Studio", false)], []))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Lab Mac") && !shows(t, "ID lab1") && !shows(t, "ID lab2"), "one Lab Mac left, no id: \{joined(drawn_words(t))}")
+  // (every computer offline: Your devices keeps only Add device; no workspace shown: no heading over nothing)
+  src.machines.set((true, [nt_machine("st_lab1", "Lab Mac", false), nt_machine("st_lab2", "Lab Mac", false), nt_machine("st_lab3", "Lab Mac", false), nt_machine("st_old", "Studio", false)], []))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Local") && !shows(t, "Lab Mac") && shows(t, msg("coding_sandbox")) && t.query(view::Role::Button, label=msg("settings_devices_add")) is Some(_), "Add device alone under Your devices, Comma's places stay: \{joined(drawn_words(t))}")
+  m.ui.workspace_id.set("")
+  t.run_for(400.0)
+  debug_assert(!shows(t, "Local") && t.query(view::Role::Button, label=msg("settings_devices_add")) is None && shows(t, msg("coding_sandbox")), "no workspace shown: no empty section: \{joined(drawn_words(t))}")
+  m.ui.workspace_id.set("ws_1")
+  // (one back online: its row and its heading come back, and it can be chosen)
+  src.machines.set((true, [nt_machine("st_lab1", "Lab Mac", false), nt_machine("st_lab2", "Lab Mac", false), nt_machine("st_lab3", "Lab Mac", true), nt_machine("st_old", "Studio", false)], []))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Local") && shows(t, "Lab Mac"), "back: \{joined(drawn_words(t))}")
+  { let xs = t.all(view::Role::Button, label="Lab Mac"); let (x, y, w, h) = xs[xs.length() - 1].rect; t.tap(x + w / 2.0, y + h / 2.0) }
+  t.run_for(400.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab3")), "the computer back online chosen")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+test "New task places: a computer going offline while the menu is open leaves the other rows where they are, the same rows" {
+  let src = nt_source([])
+  src.machines.set((true, [nt_machine("st_lab", "Lab Mac", true), nt_machine("st_air", "Air", true)], []))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  nt_open(m, t)
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(400.0)
+  let air = t.get(view::Role::Button, label="Air").id
+  let code = t.get(view::Role::Button, label=msg("coding_sandbox")).id
+  src.machines.set((true, [nt_machine("st_lab", "Lab Mac", false), nt_machine("st_air", "Air", true)], []))
+  t.run_for(400.0)
+  // (a row kept is the same node, so the keys or the pointer on it stay there)
+  debug_assert(!shows(t, "Lab Mac") && t.all(view::Role::Button, label="Air").length() >= 1 && t.get(view::Role::Button, label=msg("coding_sandbox")).id == code, "Lab Mac gone, Air and Code the same rows: \{joined(drawn_words(t))}")
+  { let xs = t.all(view::Role::Button, label="Air"); let (x, y, w, h) = xs[xs.length() - 1].rect; t.tap(x + w / 2.0, y + h / 2.0) }
+  t.run_for(400.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_air")) && !shows(t, "Local"), "Air chosen and the menu closed")
   set_new_task_source(None)
   t.dispose()
 }
@@ -347,4 +417,170 @@ test "repository picker: owner footer follows pagination, local owners page and 
   debug_assert(shows(t, "Unavailable") && shows(t, msg("common_retry")) && !shows(t, msg("coding_repo_none")), "only the refusal and retry")
   t.dispose()
   set_new_task_source(None)
+}
+
+fn nt_enroll_asked(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::EnrollDevice) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn nt_started(fx : Array[comma_app_state::Effect]) -> Bool {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::StartTask(_, _) | comma_app_state::Effect::StartComputerTask(_, _, _, _, _, _) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn nt_words(m : comma_app_state::AppModel) -> String {
+  match m.new_task.get() {
+    Some(d) => d.text
+    None => ""
+  }
+}
+
+// (the window on a computer whose station said its runs, its words typed: ⌘↵ would make the Task)
+fn nt_ready_on_lab(src : NtSource) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  src.machines.set((true, [nt_machine("st_lab", "Lab Mac", true)], []))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.ui.workspace_id.set("ws_1")
+  let fx = effects_of(m)
+  let t = page(m)
+  nt_open(m, t)
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_lab")))
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_lab", loading: false, failed: "", runs: [comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" }] }))
+  m.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
+  t.run_for(400.0)
+  (m, t, fx)
+}
+
+test "New task places: Add device ends Your devices; only its press asks for the command and opens Add device over the window, nothing chosen, the draft kept; Escape and Close come back to it, ⌘↵ held while it is open" {
+  let src = nt_source([])
+  let (m, t, fx) = nt_ready_on_lab(src)
+  let add = msg("settings_devices_add")
+  let key = signals::untracked(fn() { match m.new_task.get() { Some(d) => d.key; None => "" } })
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(400.0)
+  let rows = drawn_words(t)
+  debug_assert(t.query(view::Role::Button, label=add) is Some(_) && shows(t, "Lab Mac"), "Add device under Your devices: \{joined(rows)}")
+  debug_assert(nt_enroll_asked(fx) == 0 && m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "the menu open asks nothing")
+  t.click(view::Role::Button, label=add)
+  t.run_for(600.0)
+  debug_assert(nt_enroll_asked(fx) == 1 && m.settings_dialog.get() == comma_app_state::SettingsDialog::AddDevice, "pressed: its command asked once, Add device open")
+  debug_assert(t.query(view::Role::Dialog, label=add) is Some(_) && t.query(view::Role::Button, label=add) is None, "the dialog shown, the menu gone")
+  debug_assert(m.settings.get() is None, "never Settings itself")
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")) && nt_words(m) == "Run the tests", "the place and the words as they were")
+  // (its command, as the core says it, there to copy)
+  let cmd = "curl -fsSL https://example.com/install.sh | sh -s -- tok_example"
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, enrollment: Some(comma_app_state::DeviceEnrollmentView::{ command: cmd, expires_at: 1797438600L }) })))
+  t.run_for(300.0)
+  debug_assert(shows(t, cmd) && shows(t, msg("settings_devices_more_options")), "the command and More options: \{joined(drawn_words(t))}")
+  // (⌘↵ over the dialog makes no Task)
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(300.0)
+  debug_assert(!nt_started(fx) && m.new_task.get() is Some(_), "⌘↵ held while Add device is open")
+  // (Escape closes the dialog alone)
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=add) is None && m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "Escape closed Add device")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearEnrollment) && !shows(t, cmd), "its command let go")
+  debug_assert(signals::untracked(fn() { match m.new_task.get() { Some(d) => d.key; None => "" } }) == key && nt_words(m) == "Run the tests" && target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the same draft, as it was")
+  // (opened again from the menu: asked anew; its Close comes back too)
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=add)
+  t.run_for(600.0)
+  debug_assert(nt_enroll_asked(fx) == 2 && t.query(view::Role::Dialog, label=add) is Some(_) && !shows(t, cmd), "asked anew, the old command not shown")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=add) is None && m.new_task.get() is Some(_) && nt_words(m) == "Run the tests", "Close came back to the draft")
+  debug_assert(!nt_started(fx), "no Task made on the way")
+  // (back in the window, ⌘↵ makes the Task where it was to go)
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(300.0)
+  let mut made = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartComputerTask(_, words, station, _, _, _) => made = words == "Run the tests" && station == "st_lab"
+      _ => ()
+    }
+  }
+  debug_assert(made, "⌘↵ made the Task on Lab Mac")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+test "New task places: no Add device where the workspace takes no computers; Your devices then shows only what it lists" {
+  let src = nt_source([])
+  src.add_device.set(false)
+  src.machines.set((true, [nt_machine("st_lab", "Lab Mac", true)], []))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.ui.workspace_id.set("ws_1")
+  let t = page(m)
+  nt_open(m, t)
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Lab Mac") && t.query(view::Role::Button, label=msg("settings_devices_add")) is None, "no Add device: \{joined(drawn_words(t))}")
+  src.machines.set((true, [nt_machine("st_lab", "Lab Mac", false)], []))
+  t.run_for(400.0)
+  debug_assert(!shows(t, "Local") && shows(t, msg("coding_sandbox")), "no empty heading: \{joined(drawn_words(t))}")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+test "New task places: Add device from the window offers no Router help where Settings' own Add device does" {
+  let src = nt_source([])
+  src.machines.set((true, [nt_machine("st_lab", "Lab Mac", true)], []))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), tasks=[])
+  ar_ws(m, "ws_1")
+  m.act(comma_app_state::AppAction::HomeChatSaid("ready"))
+  m.ui.workspace_id.set("ws_1")
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(m.can_ask_router(), "signed in, the Router can be asked")
+  nt_open(m, t)
+  t.click(view::Role::Button, label=msg("station_task_machine"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_add"))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_devices_add")) is Some(_), "Add device open over the window")
+  debug_assert(ar_guided(t) is None, "no Router help from the window")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  debug_assert(m.new_task.get() is Some(_), "back to the window")
+  m.act(comma_app_state::AppAction::CloseNewTask)
+  t.run_for(600.0)
+  // (the same account from Settings › Devices: its Add device still offers it)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  t.run_for(300.0)
+  ar_add(m, t)
+  debug_assert(ar_guided(t) is Some(_), "Settings' Add device offers Router help")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+test "New task places: Settings' /new-task editor offers the places but no Add device" {
+  let src = nt_source([])
+  src.machines.set((true, [nt_machine("st_lab", "Lab Mac", true)], []))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws_1")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_for(800.0)
+  debug_assert(m.new_task_for.get() == comma_app_state::new_task_choices_for, "the editor holds the draft")
+  // (the editor's Machine field scrolled into Settings' card and pressed there)
+  pro_press(t, view::Role::Button, msg("station_task_cloud"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Lab Mac") is Some(_), "its places: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_devices_add")) is None, "no Add device in the editor")
+  set_new_task_source(None)
+  t.dispose()
 }

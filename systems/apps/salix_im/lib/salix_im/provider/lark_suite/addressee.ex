@@ -48,6 +48,13 @@ defmodule SalixIM.Provider.LarkSuite.Addressee do
 
   def for_message(_connect, _message), do: "none"
 
+  @doc "True when one mention names this connect's bot."
+  @spec self_mention?(map(), map()) :: boolean()
+  def self_mention?(connect, mention) when is_map(connect) and is_map(mention) do
+    self_ref = trim(connect["bot_open_id"])
+    self_ref != "" and not broadcast_mention?(mention) and mention_ref(mention) == self_ref
+  end
+
   @doc "True when the message explicitly mentions this connect's bot."
   @spec mentions_self?(map(), map()) :: boolean()
   def mentions_self?(connect, message), do: for_message(connect, message) in ["self", "mixed"]

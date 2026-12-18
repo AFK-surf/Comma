@@ -152,7 +152,7 @@ defmodule SalixIM.Provider.Manuals do
               "computer_use" => %{
                 "type" => "boolean",
                 "description" =>
-                  "true for multi-step desktop GUI control (env.computer_use). It skips Group and platform routes/jev. A new single-session Salix Task without model, an external runs_on, or sessions runs gpt-6.1-terra at low effort when the organization model_filter allows it and a platform or subscription source serves it; otherwise it keeps the static Group or Worker default. model, an external runs_on, sessions, and a Group explicit policy keep their own rules. It grants no device access."
+                  "true ONLY for multi-step native desktop app GUI control (env.computer_use). Omit or set false for websites, cloud browser (browser.*), and Comma's in-app browser (env.exec with `comma run` / `comma call in-app-browser`). It skips Group and platform routes/jev. A new single-session Salix Task without model, an external runs_on, or sessions runs gpt-6.1-terra at low effort when the organization model_filter allows it and a platform or subscription source serves it; otherwise it keeps the static Group or Worker default. model, an external runs_on, sessions, and a Group explicit policy keep their own rules. It grants no device access."
               },
               "own_work" => %{
                 "type" => "boolean",

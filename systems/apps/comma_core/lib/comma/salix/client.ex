@@ -124,6 +124,35 @@ defmodule Comma.Salix.Client do
               conversation_id :: String.t(),
               opts :: keyword()
             ) :: {:ok, map()} | {:error, term()}
+  @callback list_group_conversation_threads(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              opts :: keyword()
+            ) :: {:ok, map()} | {:error, term()}
+  @callback get_group_conversation_thread_messages(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              root_message_id :: String.t(),
+              opts :: keyword()
+            ) :: {:ok, map()} | {:error, term()}
+  @callback get_group_conversation_thread_summaries(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              root_message_ids :: [String.t()]
+            ) :: {:ok, map()} | {:error, term()}
+  @callback count_group_conversation_unread_threads(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              baseline_seq :: non_neg_integer(),
+              muted_ids :: [String.t()],
+              marked_unread_ids :: [String.t()],
+              read_overrides :: [{String.t(), non_neg_integer()}]
+            ) :: {:ok, non_neg_integer()} | {:error, term()}
+  @callback get_group_conversation_message_with_previews(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              message_id :: String.t()
+            ) :: {:ok, map()} | {:error, term()}
   @callback subscribe_group_conversation(
               workspace :: map(),
               conversation_id :: String.t(),
@@ -599,6 +628,11 @@ defmodule Comma.Salix.Client do
                       update_group_conversation: 3,
                       get_group_conversation_with_messages: 3,
                       list_group_conversation_message_page: 3,
+                      list_group_conversation_threads: 3,
+                      get_group_conversation_thread_messages: 4,
+                      get_group_conversation_thread_summaries: 3,
+                      count_group_conversation_unread_threads: 6,
+                      get_group_conversation_message_with_previews: 3,
                       subscribe_group_conversation: 3,
                       subscribe_group_conversation_list: 3,
                       subscribe_group_conversation_mutations: 2,

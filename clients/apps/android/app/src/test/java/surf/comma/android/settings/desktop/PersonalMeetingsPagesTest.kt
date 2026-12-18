@@ -254,53 +254,6 @@ class PersonalMeetingsPagesTest {
     @Config(qualifiers = "zh-rCN-w320dp-h700dp-xxhdpi")
     @Test fun homeOnANarrowPhoneInChinese() = home()
 
-    @Test fun homeHidesBarWhenDebugFlagIsOff() {
-        h.owner.cancel()
-        Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
-            val shellActivity = controller.get()
-            shellActivity.setTheme(R.style.Theme_Chat)
-            controller.create()
-            surf.comma.android.settings.SettingsGraph.local(shellActivity).setPersonalMeetingBot(false)
-            val sessions = MemorySessions()
-            val core = TestSessionCore(sessions)
-            var subscribedPersonalMeetings = false
-            core.topics = { topic ->
-                if (topic.getString("topic") == "personalMeetings") {
-                    subscribedPersonalMeetings = true
-                    value(meetings = live, workspace = topic.getString("prefer"))
-                } else null
-            }
-            AuthGraph.install(TestAuthRepository(sessions, core = core), CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), core)
-            val auth = AuthGraph.get(shellActivity)
-            runBlocking {
-                auth.start()
-                auth.awaitState<AuthState.Login>()
-                auth.sendCode("alice@example.test")
-                auth.awaitState<AuthState.Login> { it.challengeId != null }
-                auth.verify("123456")
-                auth.awaitState<AuthState.Connected>()
-            }
-            val chat = ChatView(AuthConversationSessions(auth), null, io = Dispatchers.Unconfined)
-            val screen = LiveChatScreen(shellActivity, chat, auth.state, retrySession = {}, onOpenAccount = {}, router = true)
-            val tasks = ServerTaskRepository(AuthConversationSessions(auth), null, io = Dispatchers.Unconfined)
-            val store = WorkspaceStore(shellActivity, auth, tasks, CommaApi(null))
-            val shell = AppShell(shellActivity, screen, chat, store)
-            shell.restoreState(Bundle().apply { putString("shell.tab", "HOME"); putBoolean("shell.routerOpen", false) })
-            shellActivity.setContentView(shell)
-            controller.start().resume().visible()
-            try {
-                ShadowLooper.idleMainLooper(2, TimeUnit.SECONDS)
-                assertEquals(null, shellActivity.findViewById<MeetingBotBar>(R.id.home_meeting_bar))
-                assertFalse("personalMeetings is not followed while Debug flag is off", subscribedPersonalMeetings)
-            } finally {
-                surf.comma.android.settings.SettingsGraph.local(shellActivity).setPersonalMeetingBot(false)
-                screen.release()
-                chat.close()
-                tasks.close()
-            }
-        }
-    }
-
     /** The whole signed-in app, as `AppShellTest` builds it, with Home showing and the bot in a meeting. */
     private fun home() {
         h.owner.cancel()
@@ -308,7 +261,6 @@ class PersonalMeetingsPagesTest {
             val shellActivity = controller.get()
             shellActivity.setTheme(R.style.Theme_Chat)
             controller.create()
-            surf.comma.android.settings.SettingsGraph.local(shellActivity).setPersonalMeetingBot(true)
             val sessions = MemorySessions()
             val core = TestSessionCore(sessions)
             core.topics = { topic ->
@@ -343,7 +295,6 @@ class PersonalMeetingsPagesTest {
                 assertTrue("the bar stays clear of the tab bar", barBottom < IntArray(2).also(tabs::getLocationInWindow)[1])
                 shotOf(shellActivity, "home-meeting-bar")
             } finally {
-                surf.comma.android.settings.SettingsGraph.local(shellActivity).setPersonalMeetingBot(false)
                 screen.release()
                 chat.close()
                 tasks.close()

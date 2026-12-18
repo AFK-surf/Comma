@@ -126,7 +126,7 @@ defmodule SalixVoice.Model.GptLive do
       |> maybe_put("output", voice(opts[:voice] || settings["gpt_live_voice"]))
 
     %{
-      "model" => present(settings["gpt_live_model"]) || "gpt-live-1",
+      "model" => present(settings["gpt_live_model"]) || "gpt-live-1.2",
       "instructions" => opts.instructions,
       "delegation" => %{"type" => "client"}
     }

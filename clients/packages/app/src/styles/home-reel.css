@@ -21,11 +21,11 @@
 }
 
 .comma-ig-reel-overlay[data-entering] {
-  animation: comma-ig-reel-fade 150ms var(--reel-ease-out) both;
+  animation: comma-ig-reel-fade 160ms var(--reel-ease-out) both;
 }
 
 .comma-ig-reel-overlay[data-exiting] {
-  animation: comma-ig-reel-fade 150ms var(--reel-ease-out) reverse both;
+  animation: comma-ig-reel-fade 140ms var(--reel-ease-out) reverse both;
 }
 
 .comma-ig-reel-modal {
@@ -783,29 +783,30 @@
 }
 
 /* ==========================================================================
-   Motion. Opening is rare and spatial: the card comes from the button that
-   opened it. Stepping (↑↓, the wheel) is done many times in a row, so it is
-   short (homeDeckMotion.ts). Nothing starts from nothing (no scale below
-   0.92) and nothing drifts once it lands.
+   Motion. Opening is a grounded, centered theater reveal: the center card
+   rises gently into place while flanking side cards unfold outward from
+   slightly closer to center as one cohesive deck. Stepping (← →, the wheel)
+   is done many times in a row, so it is short (homeDeckMotion.ts). Nothing
+   starts from nothing (no scale below 0.92 on the main card) and nothing
+   drifts once it lands.
    ========================================================================== */
 
-/* Opening: the card, with its bars and arrows, travels a quarter of the way
-   from the button that opened it, a touch small, and settles in the middle
-   in 240ms. It is whole within its first 100ms, so the page under the scrim
-   does not read through its words; the side cards fade in once it is nearly
-   there and are whole at 300ms, which ends the opening (HomeReel.tsx). */
+/* Opening: the center card, with its bars and arrows, lifts 14px and settles
+   from 0.96 scale in 220ms. It is opaque within ~100ms so the dark scrim never
+   bleeds through its words; flanking side cards follow 40ms behind, fanning
+   outward 24px into place and landing at 240ms, which ends the opening. */
 .comma-ig-reel-stage[data-opening="true"] .comma-ig-reel-column {
-  animation: comma-ig-reel-grow 240ms var(--reel-ease-out) both;
+  animation: comma-ig-reel-grow 220ms var(--reel-ease-out) both;
 }
 
 .comma-ig-reel-stage[data-opening="true"] .comma-ig-reel-peer {
-  animation: comma-ig-reel-peer-in 180ms 120ms var(--reel-ease-out) backwards;
+  animation: comma-ig-reel-peer-in 200ms 40ms var(--reel-ease-out) backwards;
 }
 
 .comma-ig-reel-stage[data-opening="true"]
   .comma-ig-reel-progress
   span[data-state="current"]::after {
-  animation-duration: 240ms;
+  animation-duration: 220ms;
 }
 
 /* A step: the card that left the middle travels to its side place as a copy
@@ -816,9 +817,9 @@
   transform-origin: center;
 }
 
-/* Closing is quicker than opening and goes nowhere: it only lets go. */
+/* Closing mirrors the centered lift and finishes faster than opening (140ms). */
 .comma-ig-reel-overlay[data-exiting] .comma-ig-reel-column {
-  animation: comma-ig-reel-out 150ms var(--reel-ease-out) both;
+  animation: comma-ig-reel-out 140ms var(--reel-ease-out) both;
 }
 
 .comma-ig-reel-overlay[data-exiting] .comma-ig-reel-peer {
@@ -838,13 +839,9 @@
 @keyframes comma-ig-reel-grow {
   from {
     opacity: 0;
-    transform: translate(
-        calc(var(--reel-from-x, 0px) * 0.25),
-        calc(var(--reel-from-y, 0px) * 0.25)
-      )
-      scale(0.96);
+    transform: translateY(14px) scale(0.96);
   }
-  40% {
+  45% {
     opacity: 1;
   }
   to {
@@ -856,7 +853,7 @@
 @keyframes comma-ig-reel-out {
   to {
     opacity: 0;
-    transform: scale(0.97);
+    transform: translateY(8px) scale(0.97);
   }
 }
 
@@ -869,8 +866,25 @@
   }
 }
 
-/* The side cards fade in where they stand (their place is their transform). */
+/* Side cards unfold outward from slightly closer to center as the deck opens. */
 @keyframes comma-ig-reel-peer-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%)
+      translateX(
+        calc(
+          var(--reel-offset) *
+            (
+              var(--reel-card-w) * (1 + var(--reel-peer-scale)) / 2 + var(--reel-gap) -
+                24px
+            )
+        )
+      )
+      translateY(10px) scale(0.87);
+  }
+}
+
+@keyframes comma-ig-reel-peer-fade {
   from {
     opacity: 0;
   }
@@ -882,6 +896,11 @@
   .comma-ig-reel-stage[data-opening="true"] .comma-ig-reel-column,
   .comma-ig-reel-overlay[data-exiting] .comma-ig-reel-column {
     animation-name: comma-ig-reel-fade;
+  }
+
+  .comma-ig-reel-stage[data-opening="true"] .comma-ig-reel-peer {
+    animation-name: comma-ig-reel-peer-fade;
+    animation-delay: 0ms;
   }
 
   .comma-ig-reel-peer {

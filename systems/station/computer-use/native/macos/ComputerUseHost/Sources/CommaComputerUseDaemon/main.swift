@@ -79,7 +79,6 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
         }
 
         DaemonPermissionBridge.shared = PermissionFlowBridge()
-        _ = VirtualDesktopRecovery.applyRecovery()
         SessionRegistry.shared.registerBackground(
             factory: { BackgroundModeRuntime() },
             help: ComputerUseCLI.agentUsage

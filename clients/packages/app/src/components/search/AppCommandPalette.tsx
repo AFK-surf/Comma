@@ -56,7 +56,6 @@ const paletteActions = [
   { icon: "plus", id: "new-task" },
   { icon: "sparkles", id: "toggle-comma-chat" },
   { icon: "settings", id: "go-settings" },
-  { icon: "layout-left", id: "toggle-left-sidebar" },
   { icon: "layout-right", id: "toggle-right-sidebar" },
 ] as const satisfies readonly { icon: AppIconName; id: AppShortcutId }[];
 
@@ -714,7 +713,7 @@ export function AppCommandPalette({
   const runAction = (id: AppShortcutId) => {
     // A sidebar toggle leaves the user where they were, so focus goes back
     // there; the other actions move them elsewhere.
-    if (id === "toggle-left-sidebar" || id === "toggle-right-sidebar") {
+    if (id === "toggle-right-sidebar") {
       setQuery("");
       onOpenChange(false);
     } else {

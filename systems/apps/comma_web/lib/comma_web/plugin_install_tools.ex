@@ -14,16 +14,17 @@ defmodule CommaWeb.PluginInstallTools do
   every call waiting for the plugin.
   """
 
-  alias Comma.Workspaces
+  alias Comma.{Accounts, Workspaces}
   alias CommaWeb.ChannelLinkTools
-  alias SalixAgent.PluginStore
+  alias SalixAgent.{GroupContext, PluginStore}
+  alias SalixIM.Conversations
 
   @doc """
   `{:ok, %{"status" => "installed" | "pending", "plugin" => ...}}` for a
   plugin of the requester's Workspace, or an error.
   """
   def start(plugin_id, ctx) do
-    with {:ok, user, workspace} <- ChannelLinkTools.owner(ctx),
+    with {:ok, user, workspace, target_conversation_id} <- resolve_requester(plugin_id, ctx),
          {:ok, plugins} <- Comma.Plugins.list(user, %{}, workspace["id"]) do
       case Enum.find(plugins, &(&1["id"] == plugin_id)) do
         nil ->
@@ -33,18 +34,113 @@ defmodule CommaWeb.PluginInstallTools do
           {:ok, %{"status" => "installed", "plugin" => brief(plugin)}}
 
         plugin ->
-          if device_plugin?(workspace, plugin_id),
-            do: {:error, {:device_plugin, plugin["name"]}},
-            else:
-              {:ok,
-               %{
-                 "status" => "pending",
-                 "plugin" => brief(plugin),
-                 "workspace_id" => workspace["id"]
-               }}
+          if device_plugin?(workspace, plugin_id) do
+            {:error, {:device_plugin, plugin["name"]}}
+          else
+            pending = %{
+              "status" => "pending",
+              "plugin" => brief(plugin),
+              "workspace_id" => workspace["id"]
+            }
+
+            pending =
+              if is_binary(target_conversation_id) and target_conversation_id != "",
+                do: Map.put(pending, "conversation_id", target_conversation_id),
+                else: pending
+
+            {:ok, pending}
+          end
       end
     end
   end
+
+  defp resolve_requester(plugin_id, ctx) do
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
+    requested_conv_id = clean_id(ctx[:plugin_install_conversation_id])
+
+    case ChannelLinkTools.owner(ctx) do
+      {:ok, user, workspace} ->
+        with {:ok, conv_id} <- validate_optional_conversation(workspace, requested_conv_id) do
+          {:ok, user, workspace, conv_id}
+        end
+
+      {:error, :requester_unknown} ->
+        if plugin_id == "app-store-connect" do
+          resolve_internal_task_worker_turn(ctx, origin, requested_conv_id)
+        else
+          {:error, :requester_unknown}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp resolve_internal_task_worker_turn(ctx, origin, requested_conv_id) do
+    origin_conv_id = clean_id(origin["conversation_id"])
+    target_conv_id = requested_conv_id || origin_conv_id
+
+    with true <- origin["provider"] == "internal",
+         true <- origin["source_actor_type"] == "agent",
+         false <- is_map(origin["triage_investigation"]) or is_map(origin["meeting_preparation"]),
+         true <- is_binary(target_conv_id),
+         {:ok, workspace} <- Workspaces.get_by_group(ctx[:group_id]),
+         group_id = workspace["default_group_id"],
+         tenant_id = workspace["salix_tenant_id"],
+         false <- SalixStore.TenantProfiles.router_only?(tenant_id),
+         {:ok, group} <- GroupContext.get(group_id, tenant_id),
+         false <- group["purpose"] == "collaboration",
+         :ok <- require_ordinary_task(group_id, target_conv_id),
+         :ok <-
+           if(is_binary(origin_conv_id) and origin_conv_id != target_conv_id,
+             do: require_ordinary_task(group_id, origin_conv_id),
+             else: :ok
+           ),
+         owner_user_id when is_binary(owner_user_id) and owner_user_id != "" <-
+           workspace["owner_user_id"],
+         {:ok, user} <- Accounts.get_user(owner_user_id) do
+      {:ok, user, workspace, target_conv_id}
+    else
+      {:error, :invalid_conversation} when is_binary(requested_conv_id) ->
+        {:error, :invalid_conversation}
+
+      _ ->
+        {:error, :requester_unknown}
+    end
+  end
+
+  defp validate_optional_conversation(_workspace, nil), do: {:ok, nil}
+
+  defp validate_optional_conversation(workspace, conversation_id) do
+    case Conversations.get_group_conversation_record(
+           workspace["default_group_id"],
+           conversation_id
+         ) do
+      {:ok, %{"kind" => kind}} when kind in ["agent_task", "user_chat"] -> {:ok, conversation_id}
+      _ -> {:error, :invalid_conversation}
+    end
+  end
+
+  defp require_ordinary_task(group_id, conversation_id) do
+    case Conversations.get_group_conversation_record(group_id, conversation_id) do
+      {:ok, %{"kind" => "agent_task"} = task} ->
+        if is_nil(task["triage_investigation"]) and is_nil(task["meeting_preparation"]),
+          do: :ok,
+          else: {:error, :requester_unknown}
+
+      _ ->
+        {:error, :invalid_conversation}
+    end
+  end
+
+  defp clean_id(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp clean_id(_value), do: nil
 
   @doc """
   The Router's product plugin catalog (`SalixAgent.PluginCatalog`) for the

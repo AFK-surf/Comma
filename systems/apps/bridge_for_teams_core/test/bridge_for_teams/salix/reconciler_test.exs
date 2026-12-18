@@ -107,8 +107,9 @@ defmodule BridgeForTeams.Salix.ReconcilerTest do
 
     assert {:ok, _} = BridgeForTeams.Projects.archive_project(project)
     SalixStore.S3.Fake.set_fault({:fail, 503, :delete, identity_key})
-    assert {:ok, 1} = Reconciler.drain_once()
+    assert {:ok, 2} = Reconciler.drain_once()
     assert row("retire_group_colab").status == "done"
+    assert row("retire_group_asc").status == "done"
     assert row("delete_group_im_connects").status == "pending"
     assert {:ok, %{"deleted_at" => deleted_at}} = SalixStore.CasRecord.get(key)
     assert is_integer(deleted_at)
@@ -526,6 +527,27 @@ defmodule BridgeForTeams.Salix.ReconcilerTest do
     assert {:ok, 0} = Reconciler.drain_once()
 
     deferred = row("retire_group_colab")
+    assert deferred.status == "pending"
+    assert deferred.attempts == 1
+    assert deferred.last_error =~ "unsupported"
+  end
+
+  test "retire_group_asc stays pending when client does not implement retire_group_asc/2" do
+    org = org_fixture()
+    project = project_fixture(org)
+    prev = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
+    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, UnsupportedColabClient)
+    on_exit(fn -> restore_env(:bridge_for_teams_core, :salix_client, prev) end)
+
+    {:ok, _} =
+      Reconciler.enqueue("project", project.id, "retire_group_asc", %{
+        "tenant_id" => org.salix_tenant_id,
+        "group_id" => project.salix_group_id
+      })
+
+    assert {:ok, 0} = Reconciler.drain_once()
+
+    deferred = row("retire_group_asc")
     assert deferred.status == "pending"
     assert deferred.attempts == 1
     assert deferred.last_error =~ "unsupported"

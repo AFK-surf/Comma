@@ -454,7 +454,7 @@ pub fn captcha_frame_html(url : String, challenge_id : String) -> String {
   "(function(){var f=document.getElementById(\"f\"),o=" + js_string(origin) + ",c=" + js_string(challenge_id) + ";" +
   "addEventListener(\"message\",function(e){if(e.origin!==o||e.source!==f.contentWindow)return;var d=e.data;" +
   "if(!d||d.type!==\"comma.captcha\"||d.challengeId!==c||typeof d.token!==\"string\"||!d.token||d.token.length>" + captcha_token_max.to_string() + ")return;" +
-  "if(window.mbuiHost)window.mbuiHost.post(c+\"\\n\"+d.token)});f.src=" + js_string(url) + "})()</script></body></html>"
+  "const h=window.invarHost||window.mbuiHost;if(h)h.post(c+\"\\n\"+d.token)});f.src=" + js_string(url) + "})()</script></body></html>"
 }
 
 // --- The browser's partitions kept on this device ----------------------------------------------------------------------

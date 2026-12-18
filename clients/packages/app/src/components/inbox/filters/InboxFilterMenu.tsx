@@ -4,7 +4,7 @@ import {
   InfinityIcon,
   ChevronRightSmallIcon,
   Filter2Icon,
-  InviteIcon,
+  NoteTextIcon,
   SquareGridCircleIcon,
 } from "@comma/ui/components/icons";
 import {
@@ -121,7 +121,7 @@ export function InboxFilterMenu({
   const requestSection: TaskFilterSection | undefined =
     requestOptions.length > 1
       ? {
-          icon: <InviteIcon />,
+          icon: <NoteTextIcon />,
           id: "request",
           label: messages.tasks_filter_request(),
           onChange: (selected) =>

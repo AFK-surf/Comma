@@ -5,9 +5,9 @@ defmodule SalixMeetNative.ASR.Segment do
   segment is recognized. With `interim: true` it also gets each better guess
   meanwhile, `{:interim, segment, result}` (a retry starts its guesses over).
 
-  It stops with `:normal` once the provider has recognized all the audio; a
-  segment that then sent no final held no words. It stops with
-  `{:shutdown, :failed}` when the provider failed for good.
+  It delivers `{:final, segment, result}` immediately once sealed and all PCM
+  is read, then stops `:normal` without waiting for teardown or retrying errors;
+  stops `{:shutdown, :failed}` on permanent pre-delivery failure.
   """
   use GenServer
 
@@ -23,6 +23,7 @@ defmodule SalixMeetNative.ASR.Segment do
 
   def audio(segment, pcm), do: send(segment, {:audio, pcm})
   def seal(segment), do: send(segment, :seal)
+  def stop(segment), do: send(segment, :stop)
 
   @impl true
   def init(opts) do
@@ -40,6 +41,7 @@ defmodule SalixMeetNative.ASR.Segment do
       attempt: nil,
       retries: 0,
       final: nil,
+      delivered?: false,
       read_to: 0,
       replay?: false
     }
@@ -67,10 +69,19 @@ defmodule SalixMeetNative.ASR.Segment do
     {:noreply, if(state.replay?, do: schedule_retry(state), else: state)}
   end
 
-  def handle_info({:result, id, %{final: true} = result}, %{attempt: %{id: id}} = state),
-    do: {:noreply, %{state | final: result}}
+  def handle_info({:result, id, %{final: true} = result}, %{attempt: %{id: id}} = state) do
+    if state.sealed? and state.read_to >= byte_size(state.pcm) and not state.delivered? do
+      send(state.owner, {:final, self(), result})
+      {:noreply, %{state | final: result, delivered?: true}}
+    else
+      {:noreply, %{state | final: result}}
+    end
+  end
 
-  def handle_info({:result, id, result}, %{attempt: %{id: id}, interim?: true} = state) do
+  def handle_info(
+        {:result, id, result},
+        %{attempt: %{id: id}, interim?: true, delivered?: false} = state
+      ) do
     send(state.owner, {:interim, self(), result})
     {:noreply, state}
   end
@@ -92,7 +103,14 @@ defmodule SalixMeetNative.ASR.Segment do
   end
 
   def handle_info(:retry, state), do: {:noreply, start_attempt(state)}
+  def handle_info(:stop, state), do: {:stop, :normal, state}
   def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, %{attempt: %{pid: pid}}) when is_pid(pid), do: Process.exit(pid, :kill)
+  def terminate(_reason, _state), do: :ok
+
+  defp finished(%{delivered?: true} = state, _outcome), do: {:stop, :normal, state}
 
   defp finished(state, :ok) do
     if state.sealed? and state.read_to >= byte_size(state.pcm),

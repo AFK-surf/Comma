@@ -74,7 +74,7 @@ import {
   type ProactiveDraftPreviewState,
 } from "@comma/native-bridge";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rename as renameFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { baseLocale, type CommaLocale } from "@comma/i18n";
 import {
@@ -135,11 +135,7 @@ import {
 } from "./native";
 import { AppPreferencesService, type AppPreferencesPlatform } from "../app-preferences";
 import type { OnboardingWindowProvider } from "../onboarding-window";
-import {
-  notchBridgeSocketPathForRuntime,
-  type NotchBridgeConfig,
-  type NotchPresentation,
-} from "../notch";
+import { type NotchPresentation } from "../notch";
 import { PointToAskBridge } from "../point-to-ask-bridge";
 import { QuickChatService, type QuickChatNotch } from "../quick-chat";
 import { isLiveControlEnabled, LiveControlClient } from "../live-control-client";
@@ -269,7 +265,13 @@ export interface ElectronMainRuntimeDeps {
   pointToAsk?:
     | Pick<
         PointToAskDeps,
-        "pointer" | "openWindow" | "openMain" | "shortcut" | "prewarm" | "destroyWindow"
+        | "pointer"
+        | "openWindow"
+        | "openMain"
+        | "shortcut"
+        | "prewarm"
+        | "destroyWindow"
+        | "ensurePermissions"
       >
     | undefined;
   /** Main's clock, for every module it constructs; the real one by default. */
@@ -494,7 +496,6 @@ export interface ElectronMainRuntimeDeps {
   notch: NotchProvider &
     AirDropNotch & {
       setPresentation(presentation: NotchPresentation): void;
-      setBridgeConfig?(config: NotchBridgeConfig | undefined): void;
     };
   windowAppearance: WindowAppearanceProvider;
   observability?: NativeObservabilitySink;
@@ -745,86 +746,11 @@ export async function createElectronMainContext(
   let airdrop: AirDropService | undefined;
   let airDropShown: boolean | undefined;
   let airDropSavedName: string | null | undefined;
-  let computerUsePreferencesTail: Promise<void> = Promise.resolve();
-  let lastComputerUseNotchPreference: boolean | undefined;
-  let lastNotchBridgeEnabled: boolean | undefined;
-  let notchBridgeDisposed = false;
-  const notchBridgeToken = randomBytes(32).toString("hex");
-  const syncComputerUsePreferences = (showInNotch: boolean) => {
-    const runtimeRoot = deps.connectorRuntimeRoot;
-    if (!runtimeRoot || lastComputerUseNotchPreference === showInNotch) return;
-    lastComputerUseNotchPreference = showInNotch;
-    const directory = join(runtimeRoot, "computer-use");
-    const targetPath = join(directory, "preferences.json");
-    const temporaryPath = `${targetPath}.tmp`;
-    const payload = `${JSON.stringify({ showInNotch })}\n`;
-    computerUsePreferencesTail = computerUsePreferencesTail
-      .then(async () => {
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        await writeFile(temporaryPath, payload, { mode: 0o600 });
-        await renameFile(temporaryPath, targetPath);
-      })
-      .catch((error: unknown) => {
-        if (lastComputerUseNotchPreference === showInNotch) {
-          lastComputerUseNotchPreference = undefined;
-        }
-        deps.logger?.warn("Computer Use preferences write failed.", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-  };
-  const syncNotchBridgePairing = (enabled: boolean) => {
-    const runtimeRoot = deps.connectorRuntimeRoot;
-    if (!runtimeRoot || lastNotchBridgeEnabled === enabled) return;
-    lastNotchBridgeEnabled = enabled;
-    const directory = join(runtimeRoot, "computer-use");
-    const targetPath = join(directory, "notch-bridge.json");
-    const temporaryPath = `${targetPath}.tmp`;
-
-    if (!enabled) {
-      deps.notch.setBridgeConfig?.(undefined);
-      computerUsePreferencesTail = computerUsePreferencesTail
-        .then(async () => {
-          await rm(targetPath, { force: true });
-        })
-        .catch((error: unknown) => {
-          deps.logger?.warn("Notch bridge pairing cleanup failed.", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-      return;
-    }
-
-    const socketPath = notchBridgeSocketPathForRuntime(runtimeRoot);
-    const payload = `${JSON.stringify({ socketPath, token: notchBridgeToken })}\n`;
-    computerUsePreferencesTail = computerUsePreferencesTail
-      .then(async () => {
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        await writeFile(temporaryPath, payload, { mode: 0o600 });
-        await renameFile(temporaryPath, targetPath);
-        if (!notchBridgeDisposed && lastNotchBridgeEnabled) {
-          deps.notch.setBridgeConfig?.({ socketPath, token: notchBridgeToken });
-        }
-      })
-      .catch((error: unknown) => {
-        if (lastNotchBridgeEnabled === enabled) {
-          lastNotchBridgeEnabled = undefined;
-        }
-        deps.logger?.warn("Notch bridge pairing write failed.", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-  };
   const applyNotchPreferences = (preferences: AppPreferences) => {
     deps.notch.setPresentation({
       sideWidth: preferences.notchSideWidth,
       visible: preferences.showInNotch,
     });
-    syncComputerUsePreferences(preferences.showComputerUseInNotch);
-    // Keep the NotchHost bridge active whenever the Task Notch itself is shown,
-    // so explicit `virtual_desktop: true` Computer Use runs merge into NotchHost
-    // instead of opening a second overlapping window.
-    syncNotchBridgePairing(preferences.showInNotch);
   };
   let statusTrayTasks: StatusTrayInProgressTasks | undefined;
   let statusTrayUsage: StatusTrayUsage | undefined;
@@ -2724,7 +2650,6 @@ export async function createElectronMainContext(
       // Seal admission and drain every accepted preference mutation before
       // teardown can complete.
       await appPreferences.close();
-      await computerUsePreferencesTail;
       await airdrop?.close();
       airDropReception.close();
       await airdropSender?.close();
@@ -2752,9 +2677,6 @@ export async function createElectronMainContext(
       await macApps.stop();
       await blender?.stop();
       await localFiles.close();
-      notchBridgeDisposed = true;
-      syncNotchBridgePairing(false);
-      await computerUsePreferencesTail;
       await browserSidebarService?.dispose();
       statusTrayTasks?.follow(undefined);
       // The helper takes ⌘ and the microphone; it must not outlive Main.

@@ -71,6 +71,8 @@ private final class Speech: TranscriptSource {
     var onLevel: ((CGFloat) -> Void)?
     var onSpeech: ((SpeechEdge) -> Void)?
     var onFailure: ((SpeechFailure) -> Void)?
+    var onPCM: ((Data, SpeechEdge?) -> Void)?
+    var liveAudio = false
     var text: String {
         pieces.keys.sorted().compactMap { key in
             let value = pieces[key]!.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -156,12 +158,14 @@ private final class Overlay {
     var exits: [Int32: @MainActor () -> Void] = [:]
     var unwatched: [Int32] = []
     var activeApp: String?
+    var daemonStops = 0
     var events: [HostEvent] = []
     var sources: [Speech] = []
     lazy var controller = QuickCuaController(
         emit: { [unowned self] in events.append($0) },
-        makeSource: { [unowned self] _ in
+        makeSource: { [unowned self] _, liveAudio in
             let speech = Speech()
+            speech.liveAudio = liveAudio
             sources.append(speech)
             return speech
         },
@@ -174,6 +178,7 @@ private final class Overlay {
             exits[pid] = exited
             return { [weak self] in self?.unwatched.append(pid) }
         },
+        notifyDaemonStop: { [unowned self] in daemonStops += 1 },
         frontmostApp: { [unowned self] in activeApp }
     )
 
@@ -194,6 +199,32 @@ private final class Overlay {
     }
 
     var listening: Speech { sources.last! }
+
+    /// Live Control's audio sent to Main since the last look: begins, chunk sizes, ends and cancels, and the PCM.
+    func audio() -> (marks: [String], pcm: Data) {
+        defer { events = [] }
+        var pcm = Data()
+        let marks = events.compactMap { event -> String? in
+            switch event {
+            case let .cuaAudioBegin(_, id): return "begin \(id.count)"
+            case let .cuaAudioChunk(_, chunk):
+                pcm.append(Data(base64Encoded: chunk)!)
+                return "\(Data(base64Encoded: chunk)!.count)"
+            case let .cuaAudioEnd(_, id): return "end \(id.count)"
+            case let .cuaAudioCancel(_, id): return "cancel \(id?.count ?? 0)"
+            default: return "\(event)"
+            }
+        }
+        return (marks, pcm)
+    }
+
+    /// An utterance said into a live-audio source: speech begins on a 640 B buffer and pauses on one of 100 B.
+    @discardableResult
+    func utter(_ source: Speech) -> String? {
+        source.onPCM?(Data(repeating: 1, count: 640), .began)
+        source.onPCM?(Data(repeating: 2, count: 100), .paused)
+        return events.compactMap { if case let .cuaAudioEnd(_, id) = $0 { id } else { nil } }.last
+    }
 
     /// Says `words` and pauses; their settled words are `words`, and Main takes them.
     func ask(_ words: String) async {
@@ -404,8 +435,9 @@ struct QuickCuaControllerTests {
         // Second sentence begins before first sentence is final: first closes, pieces never mix.
         speech.onSpeech?(.began)
         speech.partial(1, "and add")
-        speech.onSpeech?(.paused)
         let atPause = overlay.events
+        speech.onSpeech?(.paused)
+        #expect(overlay.events == atPause)
         speech.partial(1, "and add lunch", utterance: 1)
         #expect(overlay.events == atPause)
         speech.partial(0, "Open Calend", utterance: 0)
@@ -503,29 +535,30 @@ struct QuickCuaControllerTests {
 
         #expect(quiet(1) == nil)
         #expect(voice(0.6) == .began)
-        #expect(quiet(0.24) == .prewarm)
-        #expect(voice(0.6) == nil)
         #expect(quiet(0.20) == .prewarm)
-        #expect(quiet(0.18) == nil)
-        #expect(quiet(0.12) == nil)
-        #expect(quiet(0.05) == .paused)
+        #expect(voice(0.6) == nil)
+        #expect(quiet(0.15) == .prewarm)
+        #expect(quiet(0.20) == nil)
+        #expect(quiet(0.08) == nil)
+        #expect(quiet(0.02) == .paused)
 
         for length in [0.4, 1.1] {
             #expect(voice(length) == .began)
-            #expect(quiet(0.20) == .prewarm)
-            #expect(quiet(0.16) == nil)
+            #expect(quiet(0.15) == .prewarm)
+            #expect(quiet(0.15) == nil)
             #expect(quiet(0.02) == .paused)
         }
         #expect(voice(1.5) == .began)
-        #expect(quiet(0.20) == .prewarm)
-        #expect(quiet(0.18) == nil)
-        #expect(quiet(0.17) == .paused)
+        #expect(quiet(0.15) == .prewarm)
+        #expect(quiet(0.25) == nil)
+        #expect(quiet(0.05) == .paused)
         #expect(quiet(1) == nil)
     }
 
     @Test func prewarmEmitsCuaWarmWithoutSealingOrSplittingUtterance() async {
-        #expect(QuickCuaController.prewarmLength == 0.20)
-        #expect(QuickCuaController.pauseLength == 0.55)
+        #expect(QuickCuaController.prewarmLength == 0.15)
+        #expect(QuickCuaController.shortPauseLength == 0.32)
+        #expect(QuickCuaController.pauseLength == 0.45)
         let overlay = Overlay()
         overlay.controller.summon(epoch: 7)
         let speech = overlay.listening
@@ -557,6 +590,39 @@ struct QuickCuaControllerTests {
         #expect(overlay.events.count == countAfterClose)
     }
 
+    @Test func wordsBetweenPrewarmAndPauseWarmAtOnceAndThePauseSendsNoRepeat() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 3)
+        let speech = overlay.listening
+        let first = speech.say("Open")
+        // Before any prewarm, newer open words wait for a prewarm or the pause.
+        speech.partial(first, "Open Cal")
+        #expect(overlay.events == [.cuaWarm(epoch: 3)])
+        speech.onSpeech?(.prewarm)
+        speech.partial(first, "Open Calendar")
+        speech.partial(first, "Open Calendar")
+        speech.partial(first, " Open Calendar ")
+        let streamed: [HostEvent] = [
+            .cuaWarm(epoch: 3), .cuaWarm(epoch: 3, draft: "Open Cal"), .cuaWarm(epoch: 3, draft: "Open Calendar"),
+        ]
+        #expect(overlay.events == streamed)
+        // A prewarm or a pause with the draft Main already has sends nothing more.
+        speech.onSpeech?(.prewarm)
+        speech.onSpeech?(.paused)
+        #expect(overlay.events == streamed)
+        speech.final(first, "Open Calendar")
+        await overlay.drain()
+        #expect(overlay.said == ["Open Calendar"])
+        // The next utterance's open words wait for its own prewarm again.
+        let before = overlay.events.count
+        let second = speech.say("Mute")
+        speech.partial(second, "Mute it")
+        speech.onSpeech?(.prewarm)
+        speech.onSpeech?(.paused)
+        #expect(Array(overlay.events.dropFirst(before)) == [.cuaWarm(epoch: 3), .cuaWarm(epoch: 3, draft: "Mute it")])
+        #expect(speech.sealCount == 2)
+    }
+
     @Test func pauseDetectorPrewarmOptInLeavesQuickChatDefaultUnchanged() {
         let cuaDict = LiveDictation(
             draft: "", ticket: { nil }, transcribe: { _, _ in nil }, listens: false,
@@ -568,7 +634,7 @@ struct QuickCuaControllerTests {
             draft: "", ticket: { nil }, transcribe: { _, _ in nil }, listens: false
         )
         #expect(cuaDict.fast)
-        #expect(cuaDict.pauseDetector.prewarmLength == 0.20)
+        #expect(cuaDict.pauseDetector.prewarmLength == 0.15)
         #expect(!quickChatDict.fast)
         #expect(quickChatDict.pauseDetector.prewarmLength == nil)
         let ticket = DictationTicket(url: "wss://api.example.com/v1/comma/dictation", ticket: "tk-1")
@@ -810,17 +876,25 @@ struct QuickCuaControllerTests {
 
     // MARK: Stopping
 
-    @Test func theButtonClosesAtOnceWithNothingAsked() {
+    @Test(arguments: [false, true], [false, true])
+    func stopAndEscapeEndIdleSessions(afterDone: Bool, escape: Bool) async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
-        overlay.controller.stopPressed()
+        if afterDone {
+            await overlay.ask("Open Mail")
+            overlay.running(0, .done)
+        }
+        #expect(!overlay.controller.model.running)
+        if escape { overlay.controller.escapePressed() } else { overlay.controller.stopPressed() }
         #expect(!overlay.controller.isOpen)
-        #expect(overlay.stops == 0)
+        #expect(overlay.events.suffix(2) == [.cuaStop(epoch: 1), .cuaDismiss(epoch: 1)])
+        overlay.controller.escapePressed()
         overlay.clock.advance(to: overlay.clock.now + 1)
+        #expect(overlay.daemonStops == 1)
         #expect(overlay.dismissals == 1)
     }
 
-    @Test func theButtonStopsTheRunAndListensAgainForWhatComesNext() async {
+    @Test func theButtonStopsTheRunAndClosesWithoutRestartingTheMicrophone() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
         await overlay.ask("Reply to Lin")
@@ -832,45 +906,150 @@ struct QuickCuaControllerTests {
         overlay.listening.say("a table")
         let heard = overlay.sources.count
         overlay.controller.stopPressed()
-        // Main stops the run of this listening; the overlay stays, listening anew with nothing of those words.
-        #expect(overlay.stops == 1)
-        #expect(overlay.events.last == .cuaStop(epoch: 1, keepListening: true))
-        #expect(overlay.dismissals == 0)
-        #expect(overlay.controller.isOpen)
-        #expect(overlay.sources.count == heard + 1)
-        #expect(overlay.sources.dropLast().allSatisfy { $0.stopped })
-        #expect(overlay.pill.text == "Listening…")
-        #expect(overlay.pill.shimmers)
+        #expect(overlay.events.suffix(2) == [.cuaStop(epoch: 1), .cuaDismiss(epoch: 1)])
+        #expect(!overlay.controller.isOpen)
+        #expect(overlay.sources.allSatisfy { $0.stopped })
+        // Late words and progress from the stopped run cannot restart listening.
+        let closed = overlay.events
         settling.settle("And book")
+        settling.onSpeech?(.prewarm)
+        settling.onSpeech?(.paused)
+        overlay.titled(Self.long, step: "Writing")
+        overlay.controller.stopPressed()
         await overlay.drain()
-        #expect(overlay.said == ["Reply to Lin"])
-        // Main's run ends done: the overlay waits for what comes next instead of going.
-        overlay.running(0, .done)
         overlay.clock.advance(to: overlay.clock.now + 60)
-        #expect(overlay.controller.isOpen)
-        await overlay.ask("Open Mail")
-        #expect(overlay.said == ["Reply to Lin", "Open Mail"])
-        // A run that ends by itself leaves it open too.
-        overlay.running(0, .done)
-        overlay.clock.advance(to: overlay.clock.now + 60)
-        #expect(overlay.controller.isOpen)
-        #expect(overlay.dismissals == 0)
+        #expect(overlay.events == closed)
+        #expect(overlay.daemonStops == 1)
+        #expect(overlay.pointerEvents().last == "away")
+        #expect(overlay.sources.count == heard)
+        #expect(!overlay.controller.isOpen)
     }
 
-    @Test func statusesToldBeforeTheStopNeitherBringTheTitleBackNorKeepTheButtonFromClosing() async {
+    // MARK: Live Control's audio
+
+    @Test func liveAudioSendsThePrerollThenFortyMillisecondChunksAndEndsAtThePause() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, liveAudio: true)
+        let source = overlay.listening
+        #expect(source.liveAudio)
+        // 640 ms of room noise, numbered by buffer: only the last 320 ms goes, ahead of the speech.
+        for index in 0..<16 { source.onPCM?(Data(repeating: UInt8(index), count: 1_280), nil) }
+        #expect(overlay.audio().marks.isEmpty)
+        source.onPCM?(Data(repeating: 99, count: 640), .began)
+        source.onPCM?(Data(repeating: 98, count: 640), nil)
+        source.onPCM?(Data(repeating: 97, count: 100), .paused)
+        let (marks, pcm) = overlay.audio()
+        #expect(marks == ["begin 36"] + Array(repeating: "1280", count: 9) + ["100", "end 36"])
+        let preroll = (8..<16).reduce(into: Data()) { $0.append(Data(repeating: UInt8($1), count: 1_280)) }
+        #expect(pcm == preroll + Data(repeating: 99, count: 640) + Data(repeating: 98, count: 640)
+            + Data(repeating: 97, count: 100))
+        // Nothing is transcribed here: no ticket, warm or request of its own.
+        #expect(overlay.controller.model.running)
+        #expect(overlay.said.isEmpty)
+    }
+
+    @Test func liveAudioRunsOnlyFinalWordsAndAnErrorNeverRunsThePartial() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, liveAudio: true)
+        let failed = overlay.utter(overlay.listening)!
+        overlay.controller.transcript(epoch: 1, commandId: failed, isFinal: false)
+        #expect(overlay.controller.model.finishing == [failed])
+        overlay.controller.transcriptError(epoch: 1, commandId: failed, code: "asr_failed")
+        #expect(overlay.controller.model.steps.map(\.text) == ["Speech recognition is unavailable."])
+        #expect(!overlay.controller.result(requestId: failed, ok: true, message: nil))
+        // Silence, or an utterance a later one took over, says nothing.
+        let silent = overlay.utter(overlay.listening)!
+        overlay.controller.transcriptError(epoch: 1, commandId: silent, code: "empty_transcript")
+        #expect(overlay.controller.model.steps.count == 1)
+        let asked = overlay.utter(overlay.listening)!
+        overlay.controller.transcript(epoch: 1, commandId: asked, isFinal: true)
+        #expect(overlay.controller.result(requestId: asked, ok: true, message: nil))
+        #expect(overlay.controller.model.atMain)
+        #expect(overlay.said.isEmpty)
+    }
+
+    @Test func liveAudioWithoutWordsForLongStopsWaitingForThem() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, liveAudio: true)
+        let lost = overlay.utter(overlay.listening)!
+        overlay.clock.advance(to: QuickCuaController.transcriptLimit - 1)
+        #expect(overlay.controller.model.running)
+        overlay.clock.advance(to: QuickCuaController.transcriptLimit)
+        #expect(!overlay.controller.model.running)
+        overlay.controller.transcript(epoch: 1, commandId: lost, isFinal: true)
+        #expect(!overlay.controller.model.atMain)
+    }
+
+    @Test func stopCancelsTheUtteranceUnderWayAndNoLaterAudioGoes() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, liveAudio: true)
+        let source = overlay.listening
+        source.onPCM?(Data(repeating: 1, count: 1_280), .began)
+        let id = overlay.events.compactMap { if case let .cuaAudioBegin(_, id) = $0 { id } else { nil } }.first
+        overlay.events = []
+        overlay.controller.stopPressed()
+        #expect(overlay.events == [.cuaStop(epoch: 1), .cuaAudioCancel(epoch: 1, commandId: id), .cuaDismiss(epoch: 1)])
+        #expect(source.stopped)
+        source.onPCM?(Data(repeating: 1, count: 1_280), nil)
+        source.onPCM?(Data(repeating: 1, count: 1_280), .paused)
+        #expect(overlay.events.count == 3)
+    }
+
+    @Test func anErrorWhileStillSpeakingDropsTheRestAndOnlyThisListeningsWordsCount() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 2, liveAudio: true)
+        let source = overlay.listening
+        source.onPCM?(Data(repeating: 1, count: 1_280), .began)
+        let id = overlay.events.compactMap { if case let .cuaAudioBegin(_, id) = $0 { id } else { nil } }.first!
+        // An earlier listening's error is not this one's.
+        overlay.controller.transcriptError(epoch: 1, commandId: id, code: "audio_limit")
+        #expect(overlay.controller.model.steps.isEmpty)
+        overlay.controller.transcriptError(epoch: 2, commandId: id, code: "audio_limit")
+        #expect(overlay.controller.model.steps.map(\.text) == ["Speech recognition is unavailable."])
+        overlay.events = []
+        source.onPCM?(Data(repeating: 1, count: 1_280), nil)
+        source.onPCM?(Data(repeating: 1, count: 100), .paused)
+        #expect(overlay.events.isEmpty)
+        #expect(!overlay.controller.model.running)
+    }
+
+    @Test(arguments: [false, true])
+    func wordsAwaitedFromASourceThatGoesAreAwaitedNoMore(failure: Bool) {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, liveAudio: true)
+        let lost = overlay.utter(overlay.listening)!
+        #expect(overlay.controller.model.running)
+        // The microphone fails, or the server has no audio and Main listens as before.
+        if failure { overlay.listening.onFailure?(.unavailable) } else { overlay.controller.summon(epoch: 1) }
+        #expect(!overlay.controller.model.running)
+        overlay.clock.advance(to: QuickCuaController.transcriptLimit + 1)
+        overlay.controller.transcript(epoch: 1, commandId: lost, isFinal: true)
+        #expect(!overlay.controller.model.atMain)
+    }
+
+    @Test func mainTurningLiveAudioOffMidListeningListensAsBefore() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, liveAudio: true)
+        let live = overlay.listening
+        // The server has no audio: Main names the same listening without it.
+        overlay.controller.summon(epoch: 1)
+        #expect(live.stopped)
+        #expect(!overlay.listening.liveAudio)
+        overlay.events = []
+        live.onPCM?(Data(repeating: 1, count: 1_280), .began)
+        await overlay.ask("Open Mail")
+        #expect(overlay.said == ["Open Mail"])
+        #expect(!overlay.events.contains { if case .cuaAudioBegin = $0 { true } else { false } })
+    }
+
+    @Test func aFinishedRunLeavesTheOverlayListening() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
-        await overlay.ask("Write to Lin")
-        overlay.titled(Self.long)
-        overlay.controller.stopPressed()
-        // Main's progress from before it read the stop.
-        overlay.titled(Self.long, step: "Writing")
-        #expect(overlay.controller.model.stopping)
-        #expect(overlay.pill.text == "Listening…")
-        overlay.controller.stopPressed()
-        #expect(!overlay.controller.isOpen)
-        #expect(overlay.stops == 1)
-        #expect(overlay.dismissals == 1)
+        await overlay.ask("Open Mail")
+        overlay.running(0, .done)
+        overlay.clock.advance(to: overlay.clock.now + 60)
+        #expect(overlay.controller.isOpen)
+        #expect(overlay.dismissals == 0)
     }
 
     @Test func aRequestRightAfterAStopNeverBringsTheLastTitleBack() async {
@@ -879,46 +1058,27 @@ struct QuickCuaControllerTests {
         await overlay.ask("Write to Lin")
         overlay.titled(Self.long)
         overlay.controller.stopPressed()
-        // The next words go before Main answered the stop.
+        overlay.controller.summon(epoch: 2)
         await overlay.ask("Open Mail")
         #expect(overlay.said == ["Write to Lin", "Open Mail"])
         #expect(overlay.controller.model.taskTitle == nil)
         #expect(overlay.pill.text == "Listening…")
     }
 
-    @Test func listeningAnewAfterAStopTriesTheMicrophoneAgain() async {
+    @Test func onlyAnExplicitSummonRetriesTheMicrophoneAfterStop() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
         await overlay.ask("Write to Lin")
         overlay.running(1)
         overlay.listening.onFailure?(.unavailable)
         #expect(overlay.pill.text == "Speech recognition is unavailable.")
+        let heard = overlay.sources.count
         overlay.controller.stopPressed()
+        #expect(overlay.sources.count == heard)
+        overlay.controller.summon(epoch: 2)
+        #expect(overlay.sources.count == heard + 1)
         #expect(overlay.pill.text == "Listening…")
         #expect(overlay.pill.shimmers)
-    }
-
-    @Test func listeningAgainAfterAStopTheButtonClosesButSilenceNever() async {
-        let overlay = Overlay()
-        overlay.controller.summon(epoch: 1)
-        await overlay.ask("Open Calendar")
-        overlay.running(1)
-        overlay.controller.stopPressed()
-        // A second press before Main's status: nothing more to stop, so it closes.
-        overlay.controller.stopPressed()
-        #expect(!overlay.controller.isOpen)
-        #expect(overlay.stops == 1)
-        #expect(overlay.dismissals == 1)
-
-        let quiet = Overlay()
-        quiet.controller.summon(epoch: 1)
-        await quiet.ask("Open Calendar")
-        quiet.running(1)
-        quiet.controller.stopPressed()
-        quiet.running(0, .done)
-        quiet.clock.advance(to: quiet.clock.now + 600)
-        #expect(quiet.controller.isOpen)
-        #expect(quiet.stops == 1)
     }
 
     @Test func escapeStopsTheRunAndClosesAndWordsStillSettlingNeverGo() async {
@@ -966,9 +1126,8 @@ struct QuickCuaControllerTests {
         overlay.controller.summon(epoch: 1)
         await overlay.ask("Open Calendar")
         overlay.running(1)
-        // Stopped in listening 1; before Main's answer, Main names listening 2 over the open overlay.
         overlay.controller.stopPressed()
-        #expect(overlay.events.last == .cuaStop(epoch: 1, keepListening: true))
+        #expect(overlay.events.suffix(2) == [.cuaStop(epoch: 1), .cuaDismiss(epoch: 1)])
         overlay.controller.summon(epoch: 2)
         #expect(!overlay.controller.model.stopping)
         overlay.running(1, epoch: 2)
@@ -988,7 +1147,7 @@ struct QuickCuaControllerTests {
         // The button closes at once: nothing of this opening runs.
         overlay.controller.stopPressed()
         #expect(!overlay.controller.isOpen)
-        #expect(overlay.stops == 1)
+        #expect(overlay.events.suffix(2) == [.cuaStop(epoch: 2), .cuaDismiss(epoch: 2)])
 
         let quiet = Overlay()
         quiet.controller.summon(epoch: 1)
@@ -1078,11 +1237,6 @@ struct QuickCuaControllerTests {
         overlay.titled(Self.long)
         overlay.controller.stopPressed()
         #expect(overlay.stops == 1)
-        #expect(overlay.pill.text == "Listening…")
-        #expect(!overlay.pill.scrolls)
-        #expect(overlay.pill.shimmers)
-        overlay.running(0, .done)
-        overlay.controller.stopPressed()
         #expect(!overlay.controller.isOpen)
         #expect(!overlay.pill.scrolls)
         #expect(!overlay.pill.shimmers)
@@ -1231,7 +1385,7 @@ struct QuickCuaControllerTests {
         var createdCount = 0
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in
+            makeSource: { _, _ in
                 let speech = Speech()
                 createdCount += 1
                 if createdCount == 1 { leakedSource = speech }

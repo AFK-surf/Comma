@@ -71,7 +71,7 @@ test "workspace faces: the rail and each account menu row show the person's pict
   t.run_for(300.0)
   let c = comma_ui::colors()
   let rail = t.get(view::Role::Button, label="Default workspace")
-  debug_assert(wf_picture(t, rail.rect, "team-avatar::av1", 32.0), "the rail shows the person's own picture, 32 across, for their personal workspace")
+  debug_assert(wf_picture(t, rail.rect, "team-avatar::av1", 24.0), "the rail shows the person's own picture, 24 across, for their personal workspace")
   t.click(view::Role::Button, label="Default workspace")
   t.run_for(400.0)
   // (the workspaces are Switch workspace's, beside the account menu)
@@ -99,11 +99,11 @@ test "workspace faces: the rail follows the workspace worked in, the person's in
   t.run_for(300.0)
   let c = comma_ui::colors()
   let own = t.get(view::Role::Button, label="Default workspace").rect
-  debug_assert(wf_tile(t, own, c.avatar_bg, 32.0) && wf_initials(t, own, comma_ui::initials(m.account.get().name), c.text_tertiary), "no picture: the person's initials")
+  debug_assert(wf_tile(t, own, c.avatar_bg, 24.0) && wf_initials(t, own, comma_ui::initials(m.account.get().name), c.text_tertiary), "no picture: initials on the 24px rail avatar")
   wf_workspaces(m, "ws_acme")
   t.run_for(300.0)
   let team = t.get(view::Role::Button, label="Acme").rect
-  debug_assert(wf_tile(t, team, comma_ui::workspace_tint("Acme AI, Inc."), 32.0) && wf_initials(t, team, "AA", comma_tokens::palette_base_white), "switched to a team: its tinted face on the rail")
+  debug_assert(wf_tile(t, team, comma_ui::workspace_tint("Acme AI, Inc."), 24.0) && wf_initials(t, team, "AA", comma_tokens::palette_base_white), "switched to a team: its 24px tinted face on the rail")
   t.dispose()
 }
 

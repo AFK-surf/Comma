@@ -16,7 +16,7 @@ defmodule SalixVoice.Settings do
 
   @defaults %{
     "enabled" => false,
-    "gpt_live_model" => "gpt-live-1",
+    "gpt_live_model" => "gpt-live-1.2",
     "gpt_live_url" => @default_gpt_live_url,
     "gpt_live_voice" => nil,
     "openai_api_key" => nil,

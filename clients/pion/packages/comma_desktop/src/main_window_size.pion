@@ -1,0 +1,279 @@
+// The main window's size kept across restarts (the Electron app's `main-window-size.ts`, #8136 and #8144): its last
+// normal width and height, and whether it was maximized, in `main-window-size.json` in the data directory, written
+// whole (a `.tmp` beside it, then put in its place). What a person makes of the window is kept: a resize, settled for
+// MAIN_WINDOW_RESIZE_DEBOUNCE_MS, at once a maximize or its undoing, and what is pending as the window is put away or
+// the app ends. The system laying the window out as it first shows is no size a person chose: never written (#8144).
+// A window in full screen, minimized or not shown says nothing of its size. Maximized, the normal size before it is
+// what is kept, with `"maximized":true`.
+//
+// The tracker (MainWindowSizeTracker) does no IO and reads no clock: the time is given (`now_ms`). The file is read
+// once before the window is made and written on the desk worker (DeskCmd::SaveWindowSize), never on the render thread.
+
+import "json"
+
+pub let MAIN_WINDOW_SIZE_FILE : String = "main-window-size.json"
+// (the window's least size and first size, as main.pion has always said them to `hostapi::window_setup`)
+pub let MAIN_WINDOW_MIN_W : Int = 720
+pub let MAIN_WINDOW_MIN_H : Int = 520
+pub let MAIN_WINDOW_DEFAULT_W : Int = 1280
+pub let MAIN_WINDOW_DEFAULT_H : Int = 820
+// (no window is kept larger than this on either side: a file saying more is read as this)
+pub let MAIN_WINDOW_MAX_SIDE : Int = 16384
+pub let MAIN_WINDOW_RESIZE_DEBOUNCE_MS : Int64 = 250L
+
+///|
+/// The main window as kept: its normal width and height in points, and whether it was maximized.
+#derive(Eq)
+pub struct MainWindowSize {
+  pub width : Int
+  pub height : Int
+  pub maximized : Bool
+}
+
+fn mws_clamp(v : Int, least : Int) -> Int {
+  if v < least {
+    least
+  } else if v > MAIN_WINDOW_MAX_SIDE {
+    MAIN_WINDOW_MAX_SIDE
+  } else {
+    v
+  }
+}
+
+// (a side as given: a finite number, rounded, above 0; None otherwise)
+fn mws_side(v : Double) -> Option[Int] {
+  if !v.is_finite() {
+    return None
+  }
+  let r = v.round()
+  if r <= 0.0 {
+    return None
+  }
+  // (larger than any window: as large as one is kept, never past Int's range)
+  if r >= MAIN_WINDOW_MAX_SIDE.to_double() {
+    return Some(MAIN_WINDOW_MAX_SIDE)
+  }
+  Some(r.to_int())
+}
+
+///|
+/// The kept size from the file's text: None where it is not a JSON object whose `width` and `height` are finite
+/// numbers above 0 once rounded. Each side is kept within the window's least size and MAIN_WINDOW_MAX_SIDE;
+/// `maximized` only where it is `true`.
+pub fn parse_main_window_size(raw : String) -> Option[MainWindowSize] {
+  let v = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let (w, h) = match (v.get("width"), v.get("height")) {
+    (Some(a), Some(b)) => (a, b)
+    _ => return None
+  }
+  let side = fn(j : json::Json) -> Option[Int] {
+    match j {
+      json::Json::Int(n) => mws_side(n.to_double())
+      json::Json::Float(d) => mws_side(d)
+      _ => None
+    }
+  }
+  match (side(w), side(h)) {
+    (Some(width), Some(height)) =>
+    Some(MainWindowSize::{
+      width: mws_clamp(width, MAIN_WINDOW_MIN_W),
+      height: mws_clamp(height, MAIN_WINDOW_MIN_H),
+      maximized: v.get_bool("maximized") == Some(true),
+    })
+    _ => None
+  }
+}
+
+///|
+/// The file's text: `{"width":W,"height":H}`, with `,"maximized":true` where it was.
+pub fn serialize_main_window_size(s : MainWindowSize) -> String {
+  let base = "{\"width\":" + s.width.to_string() + ",\"height\":" + s.height.to_string()
+  if s.maximized {
+    base + ",\"maximized\":true}"
+  } else {
+    base + "}"
+  }
+}
+
+///|
+/// What is to be kept of the main window as it changes: told each change (`observe`), asked as time passes (`poll`)
+/// and as the window is put away or the app ends (`flush`). Each answers the text to write, where there is one; once
+/// answered, it counts as kept.
+pub struct MainWindowSizeTracker {
+  // (the text last written, or read at start)
+  mut last_saved : Option[String]
+  // (the window's last normal size, maximized or not since)
+  mut last_normal : (Int, Int)
+  // (the window as first seen, where that is not what is kept: not written, till something is)
+  mut baseline : Option[String]
+  mut started : Bool
+  mut last_zoomed : Bool
+  // (a resize waiting to settle, and since when)
+  mut pending : Option[String]
+  mut pending_at : Int64
+}
+
+///|
+/// A tracker from what was read at start (`initial_saved`), or, where nothing was, the window's first size.
+pub fn MainWindowSizeTracker::new(initial_saved : Option[MainWindowSize], fallback_w : Int, fallback_h : Int) -> MainWindowSizeTracker {
+  match initial_saved {
+    Some(s) =>
+    MainWindowSizeTracker::{
+      last_saved: Some(serialize_main_window_size(s)),
+      last_normal: (s.width, s.height),
+      baseline: None,
+      started: false,
+      last_zoomed: s.maximized,
+      pending: None,
+      pending_at: 0L,
+    }
+    None =>
+    MainWindowSizeTracker::{
+      last_saved: None,
+      last_normal: (fallback_w, fallback_h),
+      baseline: None,
+      started: false,
+      last_zoomed: false,
+      pending: None,
+      pending_at: 0L,
+    }
+  }
+}
+
+///|
+/// Whether a resize waits to settle.
+pub fn MainWindowSizeTracker::has_pending(self : MainWindowSizeTracker) -> Bool {
+  self.pending is Some(_)
+}
+
+///|
+/// The window now: its size in points, whether it is maximized, in full screen, minimized (or otherwise not shown).
+/// Some(text) to write at once (a maximize or its undoing); a resize waits (`poll`); the first the window is seen,
+/// nothing (the system laying it out, #8144).
+pub fn MainWindowSizeTracker::observe(self : MainWindowSizeTracker, w : Double, h : Double, zoomed : Bool, fullscreen : Bool, minimized : Bool, now_ms : Int64) -> Option[String] {
+  if fullscreen || minimized || !(w > 0.0) || !(h > 0.0) || !w.is_finite() || !h.is_finite() {
+    return None
+  }
+  if !zoomed {
+    let side = fn(v : Double, least : Int) -> Int {
+      match mws_side(v) {
+        Some(n) => mws_clamp(n, least)
+        None => least
+      }
+    }
+    self.last_normal = (side(w, MAIN_WINDOW_MIN_W), side(h, MAIN_WINDOW_MIN_H))
+  }
+  let state = MainWindowSize::{ width: self.last_normal.0, height: self.last_normal.1, maximized: zoomed }
+  let payload = serialize_main_window_size(state)
+  let was_zoomed = self.last_zoomed
+  self.last_zoomed = zoomed
+  // (the first: the window as the system laid it out, whether at the size kept or clamped to a smaller screen; what
+  // it is seen at again later is not written either, till the window is seen as kept or something is written)
+  if !self.started {
+    self.started = true
+    if self.last_saved != Some(payload) {
+      self.baseline = Some(payload)
+    }
+    return None
+  }
+  if self.last_saved == Some(payload) {
+    self.baseline = None
+    self.pending = None
+    return None
+  }
+  if self.baseline == Some(payload) {
+    self.pending = None
+    return None
+  }
+  if zoomed != was_zoomed {
+    self.commit(payload)
+    return Some(payload)
+  }
+  self.pending = Some(payload)
+  self.pending_at = now_ms
+  None
+}
+
+// (`payload` written: what is kept now, nothing waiting, the first layout no longer what is not written)
+fn MainWindowSizeTracker::commit(self : MainWindowSizeTracker, payload : String) -> Unit {
+  self.last_saved = Some(payload)
+  self.baseline = None
+  self.pending = None
+}
+
+///|
+/// The resize waiting, once it has settled for MAIN_WINDOW_RESIZE_DEBOUNCE_MS at `now_ms`.
+pub fn MainWindowSizeTracker::poll(self : MainWindowSizeTracker, now_ms : Int64) -> Option[String] {
+  match self.pending {
+    Some(p) if now_ms - self.pending_at >= MAIN_WINDOW_RESIZE_DEBOUNCE_MS => {
+      self.commit(p)
+      Some(p)
+    }
+    _ => None
+  }
+}
+
+///|
+/// The resize waiting, at once (the window put away, the app ending): None where none waits or it is what is kept.
+pub fn MainWindowSizeTracker::flush(self : MainWindowSizeTracker) -> Option[String] {
+  match self.pending {
+    Some(p) => {
+      self.pending = None
+      if self.last_saved == Some(p) {
+        None
+      } else {
+        self.commit(p)
+        Some(p)
+      }
+    }
+    None => None
+  }
+}
+
+///|
+/// The kept size in data directory `dir`: None where there is none, it cannot be read, or it says no size.
+pub fn load_main_window_size(w : World, dir : String) -> Option[MainWindowSize] {
+  if dir == "" {
+    return None
+  }
+  match fs_read(w, dir + "/" + MAIN_WINDOW_SIZE_FILE) {
+    Ok(t) => parse_main_window_size(t)
+    Err(_) => None
+  }
+}
+
+///|
+/// `payload` written as data directory `dir`'s kept size, whole: to a `.tmp` beside it, then put in its place (the
+/// `.tmp` removed where that fails). False where it could not be; nothing written where there is no directory.
+pub fn save_main_window_size_atomic(w : World, dir : String, payload : String) -> Bool {
+  if dir == "" {
+    return false
+  }
+  let _ = fs_mkdir_p(w, dir)
+  let path = dir + "/" + MAIN_WINDOW_SIZE_FILE
+  let tmp = path + ".tmp"
+  let ok = match fs_write(w, tmp, payload) {
+    Ok(_) => fs_rename(w, tmp, path)
+    Err(_) => false
+  }
+  if !ok {
+    let _ = fs_remove(w, tmp)
+  }
+  ok
+}
+
+///|
+/// The main window as read for its kept size (main.pion's watch of it): its size in points, maximized, in full screen,
+/// shown, put away.
+#derive(Eq)
+pub struct MainWindowSeen {
+  pub w : Double
+  pub h : Double
+  pub zoomed : Bool
+  pub full : Bool
+  pub shown : Bool
+  pub put_away : Bool
+}

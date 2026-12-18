@@ -9,6 +9,7 @@ defmodule CommaWeb.HomeMail do
          {:ok, conversation} <- Conversations.get_group_conversation_record(group, home),
          {:ok, monitors} <- CommaWeb.ProactiveWatch.status(ctx) do
       entries = sources(conversation, user["id"])
+      scope_rules = MailInteraction.active_scope_rules(conversation, user["id"])
 
       {:ok,
        %{
@@ -25,6 +26,9 @@ defmodule CommaWeb.HomeMail do
          # The owner's virtual notebook in Drive's System Files, when sole member.
          "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, user["id"])
        }
+       |> then(fn map ->
+         if map_size(scope_rules) > 0, do: Map.put(map, "scope_rules", scope_rules), else: map
+       end)
        |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"]))}
     end
   end
@@ -191,7 +195,7 @@ defmodule CommaWeb.HomeMail do
 
   @gmail_message_folders ~w(inbox all spam sent)
   @gmail_id_regex ~r/^[A-Za-z0-9_-]{1,128}$/
-  @synthetic_thread_prefixes ~w(routine: meeting_prep: loop: left:)
+  @synthetic_thread_prefixes ~w(routine: meeting_prep: loop: left: slack:)
 
   # Distinguishes three states for canonical `authuser` Gmail message URLs with
   # a real (non-synthetic) Gmail `message_id`:

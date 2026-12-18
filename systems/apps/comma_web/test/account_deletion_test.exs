@@ -606,6 +606,12 @@ defmodule CommaWeb.AccountDeletionTest do
           "DELETE FROM colab_retired_scopes WHERE scope_key IN ($1, $2)",
           ["tenant:" <> ws1.salix_tenant_id, "tenant:" <> ws2.salix_tenant_id]
         )
+
+      _ =
+        SalixStore.Repo.query(
+          "DELETE FROM asc_retired_scopes WHERE scope_key IN ($1, $2)",
+          ["tenant:" <> ws1.salix_tenant_id, "tenant:" <> ws2.salix_tenant_id]
+        )
     end)
 
     # Mark both workspaces deleted and create the AccountDeletion external operation
@@ -649,6 +655,16 @@ defmodule CommaWeb.AccountDeletionTest do
                ctx.user["id"],
                operation: :install
              )
+
+    # ASC tenant retirement fence MUST also be recorded for both deleted workspaces
+    assert {:ok, %{rows: asc_retired_rows}} =
+             SalixStore.Repo.query(
+               "SELECT scope_key FROM asc_retired_scopes WHERE scope_key IN ($1, $2) ORDER BY scope_key",
+               ["tenant:" <> ws1.salix_tenant_id, "tenant:" <> ws2.salix_tenant_id]
+             )
+
+    assert Enum.map(asc_retired_rows, &hd/1) ==
+             Enum.sort(["tenant:" <> ws1.salix_tenant_id, "tenant:" <> ws2.salix_tenant_id])
   end
 
   test "deleting an account with Apple login sessions clears login_identity_id before removing identities",

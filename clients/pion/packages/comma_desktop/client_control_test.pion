@@ -215,7 +215,7 @@ test "client control: the settings, app and devices modules declared and routed;
         }
       }
     })
-    debug_assert(cc_schema_keys(w, cport, "global-settings", "update") == "airDropName,keepAwakeWhenLidClosed,launchAtLogin,notchSideWidth,notificationSound,notifyRouterMessages,quickChatEnabled,showComputerUseInNotch,showInAirDrop,showInDock,showInMenuBar,showInNotch", "global-settings update's keys: " + cc_schema_keys(w, cport, "global-settings", "update"))
+    debug_assert(cc_schema_keys(w, cport, "global-settings", "update") == "airDropName,keepAwakeWhenLidClosed,launchAtLogin,notchSideWidth,notificationSound,notifyRouterMessages,quickChatEnabled,showInAirDrop,showInDock,showInMenuBar,showInNotch", "global-settings update's keys: " + cc_schema_keys(w, cport, "global-settings", "update"))
     let client = cc_schema_keys(w, cport, "client-settings", "update")
     debug_assert(client.contains("appearance") && client.contains("appShortcutOverrides") && client.contains("localePreference") && client.contains("openCommaShortcut") && !client.contains("onboardingCompletedUserIds") && !client.contains("routerProfileNoticeSeen") && !client.contains("usageAnalyticsEnabled"), "client-settings update's keys: " + client)
     debug_assert(cc_schema_keys(w, cport, "devices", "set-access") == "allow_operations,workspaceId" && cc_schema_keys(w, cport, "app", "restart") == "" && cc_schema_keys(w, cport, "global-settings", "get") == "", "devices and app")

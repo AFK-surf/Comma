@@ -8,10 +8,15 @@ defmodule SalixVoice.LiveControl.Session do
 
   @fatal ~w(user_takeover lease_lost screen_locked outcome_unknown)
   @errors @fatal ++
-            ~w(secure_input permission_denied capture_failed unsupported_action transport_error invalid_frame)
-  @reasons @errors ++ ~w(stale_target geom_changed duplicate_action_id bounds)
+            ~w(secure_input permission_denied capture_failed unsupported_action transport_error invalid_frame bounds model_unavailable)
+  @reasons @errors ++ ~w(stale_target geom_changed duplicate_action_id)
+  @raw_reasons @reasons ++
+                 ~w(step_failed command_failed command_timeout max_steps too_many_rejections handoff_in_progress unsupported_platform invalid_action model_response)
+  @handoff_reasons ~w(complex multi_file history background approval unsafe)
+  @aim_actions ~w(click double_click right_click drag scroll type)
+  @no_effect_actions ~w(click double_click right_click drag)
   @prefetch_zero Map.new(
-                   ~w(obs obs_at obs_hint pending_draft proposal queued_cmd idle_prefetch)a,
+                   ~w(obs obs_at obs_hint pending_draft proposal queued_cmd idle_prefetch aim_pid)a,
                    &{&1, nil}
                  )
 
@@ -32,7 +37,8 @@ defmodule SalixVoice.LiveControl.Session do
       acting: false,
       pending: nil,
       barrier: %{},
-      accepted: MapSet.new()
+      accepted: MapSet.new(),
+      recent_commands: []
     }
 
     state = Map.merge(state, %{session_id: Proc.uuid(), handoff_task: nil, handed_off: false})
@@ -75,7 +81,7 @@ defmodule SalixVoice.LiveControl.Session do
     t = now()
 
     cond do
-      s.obs != nil and t - s.obs_at < 1500 ->
+      s.obs != nil and t - s.obs_at < 4000 ->
         pending =
           cond do
             hint == nil -> s.pending_draft
@@ -88,10 +94,20 @@ defmodule SalixVoice.LiveControl.Session do
 
       s.proposal != nil and not expired?(s.proposal.deadline) ->
         cond do
-          hint != nil and s.proposal.norm == hint.norm -> {:noreply, s}
-          hint != nil and t - s.obs_at < 2500 -> {:noreply, start_spec(s, hint)}
-          hint == nil and t - s.obs_at < 800 -> {:noreply, s}
-          true -> {:noreply, s |> clear_prefetch() |> start_observe(hint)}
+          hint != nil and s.proposal.norm == hint.norm ->
+            {:noreply, %{s | pending_draft: nil}}
+
+          hint != nil and is_pid(s.proposal.result) and t - s.obs_at < 7500 ->
+            {:noreply, %{s | pending_draft: hint}}
+
+          hint != nil and t - s.obs_at < 7500 ->
+            {:noreply, start_spec(%{s | pending_draft: nil}, hint)}
+
+          hint == nil and (s.proposal.norm != nil or t - s.obs_at < 800) ->
+            {:noreply, s}
+
+          true ->
+            {:noreply, s |> clear_prefetch() |> start_observe(hint)}
         end
 
       true ->
@@ -103,12 +119,13 @@ defmodule SalixVoice.LiveControl.Session do
     cond do
       MapSet.member?(s.accepted, id) -> reject(s, id, "duplicate_command_id")
       MapSet.size(s.accepted) >= 256 -> reject(s, id, "command_limit")
-      s.handoff_task != nil -> reject(s, id, "step_failed")
+      s.handoff_task != nil -> reject(s, id, "step_failed", :handoff_in_progress)
       true -> intent(cmd, %{s | accepted: MapSet.put(s.accepted, id)})
     end
   end
 
-  defp reject(s, id, code) do
+  defp reject(s, id, code, raw \\ nil) do
+    if raw, do: log_error(s, code, raw)
     push(s, Map.put(P.error(code), :command_id, id))
     {:noreply, s}
   end
@@ -121,8 +138,10 @@ defmodule SalixVoice.LiveControl.Session do
     SystemsClock.cancel_timer(s.timer)
     SystemsClock.cancel_timer(s.idle_prefetch)
     if s.worker, do: Proc.exit(s.worker, :kill)
+    kill_aim(s.aim_pid)
     timer = SystemsClock.start_timer(45_000, Proc.self(), :command)
-    s = Map.merge(s, %{worker: nil, timer: timer, id: cmd.id, idle_prefetch: nil})
+
+    s = Map.merge(s, %{worker: nil, timer: timer, id: cmd.id, idle_prefetch: nil, aim_pid: nil})
 
     if s.obs do
       {:noreply, %{s | obs_hint: nil, pending_draft: nil, queued_cmd: cmd}}
@@ -171,10 +190,14 @@ defmodule SalixVoice.LiveControl.Session do
     parent = Proc.self()
     pid = Proc.spawn_link(fn -> Proc.send(parent, {:beat, s.device.heartbeat(s.target)}) end)
     schedule()
-    {:noreply, Map.put(s, :beating, pid)}
+    {:noreply, Map.merge(s, %{beating: pid, beat_sent_at: now()})}
   end
 
-  def handle_info({:beat, :ok}, s), do: {:noreply, Map.delete(s, :beating)}
+  def handle_info({:beat, :ok}, s) do
+    rtt = if sent = s[:beat_sent_at], do: max(0, now() - sent), else: s[:device_rtt_ms]
+    {:noreply, s |> Map.drop([:beating, :beat_sent_at]) |> Map.put(:device_rtt_ms, rtt)}
+  end
+
   def handle_info({:beat, {:error, r}}, s), do: interrupted(s, r)
 
   def handle_info({:event, pid, event}, %{worker: pid} = s) do
@@ -231,13 +254,27 @@ defmodule SalixVoice.LiveControl.Session do
   end
 
   def handle_info({:spec, pid, result}, %{proposal: %{result: pid} = p} = s) do
+    done_norm = p.norm
+
     p =
       case result do
         {:ok, _, _, _, _} -> %{p | result: result}
         _ -> %{p | result: nil, norm: nil, exact_text: nil}
       end
 
-    {:noreply, resume_command(%{s | proposal: p})}
+    s = maybe_aim(%{s | proposal: p}, result)
+
+    cond do
+      s.queued_cmd != nil ->
+        {:noreply, resume_command(%{s | pending_draft: nil})}
+
+      s.pending_draft != nil and s.pending_draft.norm != done_norm and not expired?(p.deadline) ->
+        hint = s.pending_draft
+        {:noreply, start_spec(%{s | pending_draft: nil}, hint)}
+
+      true ->
+        {:noreply, %{s | pending_draft: nil}}
+    end
   end
 
   def handle_info({:EXIT, pid, _}, %{obs: pid} = s),
@@ -265,9 +302,11 @@ defmodule SalixVoice.LiveControl.Session do
     end
   end
 
-  def handle_info({pid, {:error, r}}, %{worker: pid} = s), do: finish(s, code(r))
-  def handle_info({pid, {:finish, nil}}, %{worker: pid} = s), do: finish(s, nil, true)
-  def handle_info({pid, {:finish, code}}, %{worker: pid} = s), do: finish(s, code)
+  def handle_info({pid, {:error, r, h}}, %{worker: pid} = s), do: finish(s, code(r), false, r, h)
+  def handle_info({pid, {:error, r}}, %{worker: pid} = s), do: finish(s, code(r), false, r)
+  def handle_info({pid, {:finish, nil, h}}, %{worker: pid} = s), do: finish(s, nil, true, nil, h)
+  def handle_info({pid, {:finish, c, h}}, %{worker: pid} = s), do: finish(s, c, false, nil, h)
+
   def handle_info(_, s), do: {:noreply, s}
 
   @impl true
@@ -306,14 +345,18 @@ defmodule SalixVoice.LiveControl.Session do
   end
 
   defp submit(parent, s, req) do
-    result = attempt(fn -> s.handoff.delegate(Map.delete(s, :standing_memory), req) end)
+    result =
+      attempt(fn ->
+        s.handoff.delegate(Map.drop(s, ~w(standing_memory recent_commands)a), req)
+      end)
+
     Proc.send(parent, {Proc.self(), :handoff_result, result})
   end
 
   defp attempt(fun) do
     fun.()
   catch
-    _, _ -> {:error, :failed}
+    kind, _ -> {:error, {:exception, kind}}
   end
 
   defp handoff_error({:error, reason}), do: handoff_error(reason)
@@ -331,25 +374,73 @@ defmodule SalixVoice.LiveControl.Session do
     if s.obs, do: Proc.exit(s.obs, :kill)
     if s.proposal, do: SystemsClock.cancel_timer(s.proposal.timer)
     kill_spec(s.proposal)
+    kill_aim(s[:aim_pid])
     Map.merge(s, @prefetch_zero)
   end
 
   defp cancel(s) do
     SystemsClock.cancel_timer(s[:timer])
     if s[:worker], do: Proc.exit(s.worker, :kill)
+    kill_aim(s[:aim_pid])
     if s[:proposal] || s[:obs] || s[:idle_prefetch], do: clear_prefetch(s)
   end
 
   defp kill_spec(%{result: pid}) when is_pid(pid), do: Proc.exit(pid, :kill)
   defp kill_spec(_), do: :ok
 
+  defp kill_aim(pid) when is_pid(pid), do: Proc.exit(pid, :kill)
+  defp kill_aim(_), do: :ok
+
+  defp maybe_aim(
+         %{queued_cmd: nil, worker: nil, acting: false, target: target, proposal: p} = s,
+         {:ok, %{"type" => type, "x" => x, "y" => y}, _, _, _}
+       )
+       when target != nil and type in @aim_actions and is_number(x) and is_number(y) do
+    pt = {x, y}
+
+    if not expired?(p.deadline) and p[:aimed_pt] != pt do
+      kill_aim(s[:aim_pid])
+      device = s.device
+
+      payload = %{
+        action_id: Proc.uuid(),
+        action: %{"type" => "point", "x" => x, "y" => y},
+        expected_frame_seq: p.frame["frame_seq"],
+        expected_geom_gen: p.frame["geom_gen"],
+        anchor_window_id: get_in(p.frame, ["active_window", "window_id"])
+      }
+
+      pid = Proc.spawn(fn -> attempt(fn -> device.act(target, payload) end) end)
+      %{s | proposal: Map.put(p, :aimed_pt, pt), aim_pid: pid}
+    else
+      s
+    end
+  end
+
+  defp maybe_aim(s, _), do: s
+
   defp code(r) when is_atom(r), do: code(Atom.to_string(r))
   defp code(r), do: if(r in @errors, do: r, else: "step_failed")
 
-  defp lost(s, r) do
-    Logger.warning("live_control.error session_id=#{s.session_id} code=#{code(r)}")
+  defp raw_reason({:exception, k}) when k in [:error, :exit, :throw], do: "exception_#{k}"
+  defp raw_reason(r) when r in @raw_reasons, do: r
 
-    case code(r) do
+  defp raw_reason(r) when is_atom(r) and r not in [nil, true, false] do
+    if (s = Atom.to_string(r)) =~ ~r/\A[a-z0-9_]{1,40}\z/, do: s, else: "other"
+  end
+
+  defp raw_reason(_), do: "other"
+
+  defp log_error(s, c, r) do
+    raw = raw_reason(r)
+    Logger.warning("live_control.error session_id=#{s.session_id} code=#{c} raw_reason=#{raw}")
+  end
+
+  defp lost(s, r, raw \\ nil) do
+    c = code(r)
+    log_error(s, c, raw || r)
+
+    case c do
       "user_takeover" -> status(s, "paused_user_takeover")
       c -> push(s, P.error(c))
     end
@@ -357,41 +448,53 @@ defmodule SalixVoice.LiveControl.Session do
     {:stop, :normal, %{s | acting: false, pending: nil}}
   end
 
-  defp interrupted(%{acting: true} = s, _), do: lost(s, "outcome_unknown")
+  defp interrupted(%{acting: true} = s, reason), do: lost(s, "outcome_unknown", reason)
   defp interrupted(s, reason), do: lost(s, reason)
 
-  defp finish(s, code, warm \\ false)
+  defp finish(s, code, warm \\ false, raw \\ nil, hist \\ nil)
 
-  defp finish(%{acting: true} = s, c, _warm)
+  defp finish(%{acting: true} = s, c, _warm, raw, _hist)
        when c in ~w(command_failed command_timeout step_failed),
-       do: interrupted(s, c)
+       do: interrupted(s, raw || c)
 
-  defp finish(s, c, _warm) when c in @fatal, do: lost(s, c)
+  defp finish(s, c, _warm, raw, _hist) when c in @fatal, do: lost(s, c, raw)
 
-  defp finish(s, code, warm) do
+  defp finish(s, code, warm, raw, hist) do
     SystemsClock.cancel_timer(s.timer)
     if s.worker, do: Proc.exit(s.worker, :kill)
     if code == "secure_input", do: status(s, "paused_secure_input")
-    if code, do: Logger.warning("live_control.error session_id=#{s.session_id} code=#{code}")
+
+    if code, do: log_error(s, code, raw || code)
     if code, do: push(s, Map.put(P.error(code), :command_id, s.id))
+
     unless code == "secure_input", do: status(s, "idle")
 
     idle = if warm && is_nil(code), do: SystemsClock.start_timer(200, Proc.self(), :idle_prefetch)
+    recent = record_cmd(s.recent_commands, code || (warm && "done"), hist)
     s = %{clear_prefetch(s) | worker: nil, timer: nil, acting: false, pending: nil}
-    {:noreply, %{s | idle_prefetch: idle}}
+    {:noreply, %{s | idle_prefetch: idle, recent_commands: recent}}
   end
+
+  defp record_cmd(list, outcome, hist) when is_binary(outcome) do
+    keys = ~w(action target key name system dx dy submit typed_len url outcome)a
+    acts = for a <- Enum.take(hist || [], -3), do: Map.take(a, keys)
+    if acts == [], do: list, else: Enum.take(list ++ [%{actions: acts, outcome: outcome}], -3)
+  end
+
+  defp record_cmd(list, _, _), do: list
 
   defp push(s, event), do: Proc.send(s.owner, {:event, Proc.self(), event})
   defp emit(s, type, attrs), do: push(s, P.event(type, attrs))
   defp status(s, state, n \\ 0), do: emit(s, "status", %{state: state, step: n, detail: nil})
 
-  defp normalize_draft(nil), do: nil
+  @doc false
+  def normalize_draft(nil), do: nil
 
-  defp normalize_draft(text) do
+  def normalize_draft(text) do
     text
     |> String.downcase()
-    |> String.replace(~r/[\s.,!?;:。，！？；：、…]+/u, " ")
-    |> String.trim()
+    |> String.replace(~r/\A[\s.,!?;:。，！？；：、…]+|[\s.,!?;:。，！？；：、…]+\z/u, "")
+    |> String.replace(~r/\s+/u, " ")
     |> String.replace(~r/(?<=[\p{Han}])\s+|\s+(?=[\p{Han}])/u, "")
     |> case do
       "" -> nil
@@ -413,7 +516,7 @@ defmodule SalixVoice.LiveControl.Session do
 
   # One timer covers the frame, the draft and any command waiting for its result.
   defp proposal({:ok, frame}, captured_at) do
-    deadline = captured_at + 3000
+    deadline = captured_at + 8000
     remaining = deadline - now()
 
     if remaining > 0 do
@@ -433,7 +536,7 @@ defmodule SalixVoice.LiveControl.Session do
       s |> clear_prefetch() |> start_observe(hint)
     else
       kill_spec(p)
-      dl = min(p.captured_at + 4500, max(p.deadline, t + 2000))
+      dl = min(p.captured_at + 10_000, max(p.deadline, t + 2_500))
 
       p =
         if dl > p.deadline do
@@ -467,7 +570,7 @@ defmodule SalixVoice.LiveControl.Session do
     cmd = Map.merge(cmd, %{queue_ms: now() - cmd.received_at, observe_ms: observe_ms})
     status(s, "observing", 1)
     p = s.proposal
-    s = %{s | queued_cmd: cmd}
+    s = %{s | queued_cmd: cmd, pending_draft: nil}
 
     if p && is_pid(p.result) && p.norm == normalize_draft(cmd.text) && not expired?(p.deadline),
       do: s,
@@ -483,14 +586,25 @@ defmodule SalixVoice.LiveControl.Session do
   end
 
   defp confirmed(%{result: {:ok, action, _, _, _} = result} = p, text) do
-    if action["type"] in ~w(click double_click right_click drag scroll key wait zoom) do
-      if normalize_draft(text) == p.norm, do: result
-    else
-      if String.trim(text) == p.exact_text, do: result
+    cond do
+      action["type"] in ~w(click double_click right_click drag scroll key wait zoom) ->
+        if normalize_draft(text) == p.norm, do: result
+
+      action["type"] in ~w(open_app done system) ->
+        if is_binary(p.exact_text) and
+             String.downcase(trim_safe_punct(text)) ==
+               String.downcase(trim_safe_punct(p.exact_text)),
+           do: result
+
+      true ->
+        if String.trim(text) == p.exact_text, do: result
     end
   end
 
   defp confirmed(_, _), do: nil
+
+  defp trim_safe_punct(text),
+    do: text |> String.trim() |> String.replace(~r/[.。!！]+\z/u, "") |> String.trim_trailing()
 
   defp expired?(deadline), do: deadline != nil and now() >= deadline
 
@@ -521,13 +635,30 @@ defmodule SalixVoice.LiveControl.Session do
 
     hash = :erlang.phash2(f["jpeg_base64"])
     stuck = if hash == s[:last], do: s.stuck + 1, else: 0
+
+    no_effect? =
+      posted and last.action in @no_effect_actions and last[:effect_changed] == false
+
     active_app? = is_binary(app) and String.trim(app) != ""
-    private = s[:private_ui] || s.target[:device_context] != nil || ax != nil || active_app?
+
+    ax_empty? =
+      s[:ax_mode] != "off" and match?(%{nodes: n} when map_size(n) == 0, ax) and
+        if(is_nil(update),
+          do: s[:ax_empty?] == true,
+          else: update["truncated"] == false and update["mode"] in ~w(full unchanged)
+        )
+
+    private =
+      s[:private_ui] || s.target[:device_context] != nil || ax != nil || active_app? ||
+        s[:recent_commands] not in [nil, []]
+
     ctx = %{s | step: s.step + 1, history: history, stuck: stuck}
 
     Map.merge(ctx, %{
       ax_state: ax,
+      ax_empty?: ax_empty?,
       ax_missed: if(keep_ax?, do: missed + 1, else: 0),
+      no_effect?: no_effect?,
       last: hash,
       last_geom_gen: f["geom_gen"],
       last_win_id: win_id,
@@ -603,6 +734,8 @@ defmodule SalixVoice.LiveControl.Session do
     hints = %{"ax_controls" => controls(ctx), "device_context" => ctx.target[:device_context]}
     f = Map.merge(Map.delete(f, "ax"), hints)
     f = Map.put(f, :standing_memory, ctx[:standing_memory])
+    f = Map.put(f, :recent_commands, ctx[:recent_commands])
+
     history = ctx.history |> Enum.take(-6) |> Enum.map(&Map.delete(&1, :step))
 
     with {:ok, a, meta} <- ctx.model.next_action(ctx, text, f, history),
@@ -621,7 +754,7 @@ defmodule SalixVoice.LiveControl.Session do
   defp observe(s, opts) do
     case s.device.frame_req(s.target, with_base(s, Map.put(opts, :crop, s.crop))) do
       {:ok, f} -> validate(f, opts) || {:error, "invalid_frame"}
-      {:error, r} -> {:error, code(r)}
+      {:error, r} -> {:error, if(code(r) in @fatal, do: code(r), else: r)}
     end
   catch
     _, _ -> {:error, "transport_error"}
@@ -642,8 +775,8 @@ defmodule SalixVoice.LiveControl.Session do
   end
 
   defp loop(s, opts, frame, proposal \\ nil)
-  defp loop(%{step: 12}, _, _, _), do: {:finish, "max_steps"}
-  defp loop(%{rejected: 3}, _, _, _), do: {:finish, "too_many_rejections"}
+  defp loop(%{step: 12} = s, _, _, _), do: {:finish, "max_steps", s.history}
+  defp loop(%{rejected: 3} = s, _, _, _), do: {:finish, "too_many_rejections", s.history}
 
   defp loop(s, opts, frame, proposal) do
     start = if s.step == 0, do: s.received_at, else: now()
@@ -680,6 +813,8 @@ defmodule SalixVoice.LiveControl.Session do
         :ok -> next(Map.put(ctx, :fallback, meta[:fallback]), a, f, timing, opts)
         :abort -> :abort
       end
+    else
+      {:error, r} -> {:error, r, s.history}
     end
   end
 
@@ -696,18 +831,23 @@ defmodule SalixVoice.LiveControl.Session do
 
   defp next(s, %{"type" => "handoff"} = a, _, timing, _) do
     step(s, a, timing, nil, nil)
+    reason = String.downcase(String.trim(to_string(a["reason"] || "")))
 
-    {:handoff,
-     %{
-       command_id: s.id,
-       text: s.text,
-       reason: if(s.private_ui, do: "complex", else: a["reason"]),
-       summary: if(s.private_ui, do: "Handed off to Worker", else: a["summary"]),
-       step: s.step,
-       typed_inputs: if(s[:standing_memory] in [nil, []], do: s[:typed_inputs] || [], else: []),
-       confirmed_steps:
-         for(%{outcome: "posted"} = e <- s.history, do: Map.take(e, [:step, :action, :outcome]))
-     }}
+    if reason in @handoff_reasons do
+      {:handoff,
+       %{
+         command_id: s.id,
+         text: s.text,
+         reason: if(s.private_ui, do: "complex", else: reason),
+         summary: if(s.private_ui, do: "Handed off to Worker", else: a["summary"]),
+         step: s.step,
+         typed_inputs: if(s[:standing_memory] in [nil, []], do: s[:typed_inputs] || [], else: []),
+         confirmed_steps:
+           for(%{outcome: "posted"} = e <- s.history, do: Map.take(e, [:step, :action, :outcome]))
+       }}
+    else
+      complete(s, "Could not hear clearly or find the target. Please try again.", s.step - 1)
+    end
   end
 
   defp next(s, %{"type" => "wait", "ms" => ms} = a, _, timing, opts) do
@@ -723,7 +863,7 @@ defmodule SalixVoice.LiveControl.Session do
       step(s, %{type: "zoom", zoom_rect: rect}, timing, nil, nil)
       loop(s, Map.put(opts, :zoom_rect, rect), nil)
     else
-      {:finish, "bounds"}
+      {:finish, "bounds", s.history}
     end
   end
 
@@ -756,8 +896,14 @@ defmodule SalixVoice.LiveControl.Session do
     fields = ~w(action_id outcome reason post_action_ts_ms elapsed_ms snapped_ax cursor_pt)
     snap = receipt["snapped_ax"]
     point = if is_map(snap), do: Map.take(snap, ~w(role pt))
-    public = Map.new(fields, &{&1, receipt[&1]})
-    step(s, device_action, timing, id, %{public | "snapped_ax" => point})
+    public = Map.new(fields, &{&1, receipt[&1]}) |> Map.put("snapped_ax", point)
+
+    public =
+      if is_boolean(receipt["effect_changed"]),
+        do: Map.put(public, "effect_changed", receipt["effect_changed"]),
+        else: public
+
+    step(s, device_action, timing, id, public)
 
     case receipt do
       %{"outcome" => "posted", "post_action_ts_ms" => ts} when is_number(ts) ->
@@ -768,19 +914,19 @@ defmodule SalixVoice.LiveControl.Session do
         barrier = %{min_capture_ts_ms: ts, min_frame_seq: f["frame_seq"] + 1}
 
         case validate(receipt["next_frame"], barrier) do
-          {:error, _} = error ->
-            error
+          {:error, r} ->
+            {:error, r, history}
 
           next ->
             with :continue <- end_act(s, barrier) do
               if terminal,
-                do: complete(s, say || "Done", s.step),
+                do: complete(%{s | history: history}, say || "Done", s.step),
                 else: loop(%{s | history: history, rejected: 0}, barrier, next)
             end
         end
 
       %{"outcome" => "rejected", "reason" => r} when r in @fatal or r == "secure_input" ->
-        {:error, r}
+        {:error, r, s.history}
 
       %{"outcome" => "rejected", "reason" => r} when r in ["stale_target", "geom_changed"] ->
         opts = if r == "geom_changed", do: Map.delete(opts, :zoom_rect), else: opts
@@ -790,15 +936,20 @@ defmodule SalixVoice.LiveControl.Session do
              do: loop(%{s | history: s.history ++ [entry], rejected: s.rejected + 1}, opts, nil)
 
       %{"outcome" => "rejected", "reason" => r} ->
-        with :continue <- end_act(s, %{}), do: {:error, r}
+        with :continue <- end_act(s, %{}), do: {:error, r, s.history}
 
       _ ->
-        {:error, "outcome_unknown"}
+        {:error, "outcome_unknown", s.history}
     end
   end
 
   defp history_entry(step, a, receipt, f) do
     base = %{step: step, action: a["type"], outcome: "posted"} |> Map.merge(history_details(a))
+
+    base =
+      if is_boolean(receipt["effect_changed"]),
+        do: Map.put(base, :effect_changed, receipt["effect_changed"]),
+        else: base
 
     base =
       case receipt["snapped_ax"] do
@@ -828,6 +979,7 @@ defmodule SalixVoice.LiveControl.Session do
     do: %{typed_len: String.length(a["text"] || ""), submit: a["submit"] == true}
 
   defp history_details(%{"type" => "scroll", "dx" => dx, "dy" => dy}), do: %{dx: dx, dy: dy}
+  defp history_details(%{"type" => "system", "action" => act}), do: %{system: act}
   defp history_details(_), do: %{}
 
   defp url_origin(url) when is_binary(url) do
@@ -847,7 +999,7 @@ defmodule SalixVoice.LiveControl.Session do
   defp complete(s, say, steps) do
     emit(s, "say", %{command_id: s.id, text: say})
     emit(s, "done", %{command_id: s.id, say: say, steps: steps})
-    {:finish, nil}
+    {:finish, nil, s.history}
   end
 
   defp end_act(s, barrier), do: Server.call(s.owner, {Proc.self(), :end_act, barrier}, :infinity)
@@ -869,12 +1021,15 @@ defmodule SalixVoice.LiveControl.Session do
     reason = receipt["reason"]
     outcome = receipt["outcome"]
     mac = receipt["elapsed_ms"]
+    effect = receipt["effect_changed"]
 
     Logger.info(fn ->
       "live_control.step session_id=#{s.session_id} step=#{s.step} action=#{type} " <>
         "provider=#{timing.provider} mac_act_ms=#{inspect(if is_number(mac), do: mac)} " <>
         "outcome=#{if outcome in ~w(posted rejected unknown), do: outcome} " <>
         "reason=#{if reason in @reasons, do: reason} " <>
+        "effect_changed=#{if is_boolean(effect), do: effect} " <>
+        "device_rtt_ms=#{inspect(s[:device_rtt_ms])} " <>
         Enum.map_join(metrics, " ", fn {k, v} -> "#{k}=#{v || inspect(v)}" end)
     end)
 

@@ -15,7 +15,6 @@ pub enum Shortcut {
   GoTasks
   GoPlugins
   NewTask
-  ToggleLeftSidebar
   HistoryBack
   HistoryForward
   ToggleRightSidebar
@@ -72,7 +71,6 @@ fn chord_of(s : Shortcut) -> Option[(String, Bool)] {
     Shortcut::GoSettings => Some(("Comma", false))
     Shortcut::GoSearch => Some(("KeyK", false))
     Shortcut::NewTask => Some(("KeyN", false))
-    Shortcut::ToggleLeftSidebar => Some(("KeyB", false))
     Shortcut::HistoryBack => Some(("BracketLeft", false))
     Shortcut::HistoryForward => Some(("BracketRight", false))
     Shortcut::ToggleRightSidebar => Some(("KeyB", true))
@@ -98,7 +96,7 @@ fn sequence_of(s : Shortcut) -> Option[String] {
 pub fn shortcuts() -> Array[Shortcut] {
   [
     Shortcut::GoSettings, Shortcut::GoCommaAssistant, Shortcut::GoSearch, Shortcut::GoInbox, Shortcut::GoDrive, Shortcut::GoTasks,
-    Shortcut::GoPlugins, Shortcut::NewTask, Shortcut::ToggleLeftSidebar, Shortcut::HistoryBack, Shortcut::HistoryForward,
+    Shortcut::GoPlugins, Shortcut::NewTask, Shortcut::HistoryBack, Shortcut::HistoryForward,
     Shortcut::ToggleRightSidebar, Shortcut::ToggleCommaChat,
   ]
 }
@@ -152,7 +150,6 @@ pub fn Shortcut::slug(self : Shortcut) -> String {
     Shortcut::GoTasks => "go-tasks"
     Shortcut::GoPlugins => "go-plugins"
     Shortcut::NewTask => "new-task"
-    Shortcut::ToggleLeftSidebar => "toggle-left-sidebar"
     Shortcut::HistoryBack => "history-back"
     Shortcut::HistoryForward => "history-forward"
     Shortcut::ToggleRightSidebar => "toggle-right-sidebar"

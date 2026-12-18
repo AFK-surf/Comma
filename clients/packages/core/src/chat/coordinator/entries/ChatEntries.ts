@@ -4,6 +4,7 @@ import type {
   ChatLeasedTarget,
   ChatMessage as ContractChatMessage,
   ChatTarget,
+  ChatThreadScope,
 } from "@comma/chat-contract";
 import { baseLocale } from "@comma/i18n";
 import { draftMarkdown } from "../../../markdown/stream";
@@ -51,6 +52,7 @@ export class ChatEntries {
       | "onInitialCanonicalSnapshot"
       | "onLocalFilesCommitted"
       | "onStateChanged"
+      | "onThreadEvent"
       | "store"
       | "transcodeAttachment"
     >
@@ -61,6 +63,7 @@ export class ChatEntries {
       onInitialCanonicalSnapshot,
       onLocalFilesCommitted,
       onStateChanged,
+      onThreadEvent,
       transcodeAttachment,
     } = options;
     this.#channelHost = {
@@ -74,6 +77,7 @@ export class ChatEntries {
       onCanonicalMessagesAppended,
       onInitialCanonicalSnapshot,
       onLocalFilesCommitted,
+      onThreadEvent,
       transcodeAttachment,
       store: options.store,
     };
@@ -89,7 +93,7 @@ export class ChatEntries {
     return this.#entries.values();
   }
 
-  ensure(target: ChatTarget) {
+  ensure(target: ChatTarget, initialScope?: ChatThreadScope) {
     const key = chatKey(target);
     const boundary = this.openBoundary();
     boundary.assertCurrent();
@@ -105,8 +109,12 @@ export class ChatEntries {
       );
     }
 
-    const entry = createChatEntry(target, boundary, this.#channelHost, (changed) =>
-      this.#onChannelChanged(changed)
+    const entry = createChatEntry(
+      target,
+      boundary,
+      this.#channelHost,
+      (changed) => this.#onChannelChanged(changed),
+      initialScope
     );
     this.#entries.set(key, entry);
     boundary.assertCurrent();

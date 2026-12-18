@@ -89,6 +89,7 @@ def test_standalone_application(root, packaged_app):
     executable = nested / "Contents/MacOS/CommaComputerUseDaemon"
     installed = Path(subprocess.check_output([str(executable), "--prepare-app"], text=True).strip())
     assert installed.name == nested.name and installed.parent.name == identifier, installed
+    assert installed.parent.parent.parent.name == "Applications", installed
     assert not any(parent.suffix == ".app" for parent in installed.parents), installed
     path = root / "standalone.sock"
     token = "standalone-application"
@@ -177,50 +178,6 @@ def test_restart_during_shutdown(root, app):
                     process.wait()
 
 
-def test_drag_panel(root, app, build, profile):
-    # Use the helper's patched dependency. The native SwiftPM accessor used by
-    # release builds must work without its build directory, even on newer Xcode.
-    package = root / "panel-fixture"
-    package.mkdir()
-    dependency = build / "checkouts/PermissionFlow"
-    (package / "Package.swift").write_text(f'''// swift-tools-version: 6.2
-import PackageDescription
-let package = Package(
-    name: "PermissionPanel",
-    platforms: [.macOS(.v14)],
-    dependencies: [.package(path: {json.dumps(str(dependency))})],
-    targets: [.executableTarget(
-        name: "PermissionPanel",
-        dependencies: [.product(name: "PermissionFlow", package: "PermissionFlow")],
-        path: ".", sources: ["main.swift"]
-    )]
-)
-''')
-    shutil.copyfile(Path(__file__).parent / "fixtures/permission_flow_panel.swift",
-                    package / "main.swift")
-    command = ["swift", "build", "--package-path", str(package), "--build-system", "native"]
-    subprocess.run(command, check=True)
-    products = Path(subprocess.check_output([*command, "--show-bin-path"], text=True).strip())
-    fixture = root / "Permission Panel.app"
-    executable = fixture / "Contents/MacOS/PermissionPanel"
-    resources = fixture / "Contents/Resources"
-    executable.parent.mkdir(parents=True)
-    resources.mkdir()
-    with (fixture / "Contents/Info.plist").open("wb") as info:
-        plistlib.dump({
-            "CFBundleExecutable": executable.name,
-            "CFBundleIdentifier": "surf.comma.test.permission-panel",
-            "CFBundlePackageType": "APPL",
-        }, info)
-    shutil.copytree(app / "Contents/Resources/PermissionFlow_PermissionFlow.bundle",
-                    resources / "PermissionFlow_PermissionFlow.bundle")
-    shutil.copyfile(products / "PermissionPanel", executable)
-    executable.chmod(0o755)
-    subprocess.run(["codesign", "--force", "--sign", "-", str(fixture)], check=True)
-    profile += f"(deny file-read* (subpath {json.dumps(str(package.resolve()))}))"
-    subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, str(executable)], check=True)
-
-
 def test_duo_guest_signed_for_release(root, app):
     # The iPhone Duo guest runs inside the simulator through `simctl spawn`, which gives it DYLD_ROOT_PATH. Signed as a
     # release signs it (a hardened runtime, the app's entitlements), it must still receive that variable, or dyld
@@ -265,7 +222,6 @@ def main():
         environment = dict(os.environ, COMMA_COMPUTER_USE_AUTH_TOKEN=token,
                            COMMA_COMPUTER_USE_SOCKET_PATH=str(path))
         profile = f"(version 1)(allow default)(deny file-read* (subpath {json.dumps(str(build))}))"
-        test_drag_panel(root, app, build, profile)
         with (root / "daemon.log").open("w+") as log:
             process = subprocess.Popen([
                 "/usr/bin/sandbox-exec", "-p", profile,

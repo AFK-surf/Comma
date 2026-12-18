@@ -2018,7 +2018,7 @@ pub fn empty_thread(parent : view::View) -> view::View {
 // Chat, a message sent following its foot again. Its composer lit
 // while files are held over it (ConversationView.tsx `conversationDrop`); words the host gave back (its chat could not
 // be resolved) put back in its composer.
-fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }, refocus_when~ : () -> Bool = fn() { false }, pill_over~ : () -> Bool = fn() { false }) -> Unit {
+fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }, refocus_when~ : () -> Bool = fn() { false }) -> Unit {
   let m = f.model
   chat_narrow.provide_by(col, narrow)
   let messages = if live { fn() { m.chat.get() } } else { fn() { chat } }
@@ -2043,10 +2043,10 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", r.1))))
     }
   })
-  // (out of date and retrying: its quiet status in the row over the conversation, `flex h-11 justify-end gap-sm px-xl`;
-  // at its start while the decisions pill stands over that row's end, so the pill never covers it)
+  // (out of date and retrying: its quiet status in the top-right row over the conversation, `flex h-11 justify-end gap-sm px-xl`;
+  // clear of the top-left decisions pill, matching Electron)
   col.show(fn() { m.chat_sync_paused.get().contains("home") }, fn(row : view::View) -> Unit {
-    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::By(fn() { if pill_over() { view::Lies::Start } else { view::Lies::End } })).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).shrink(view::Live::Is(0.0))
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).shrink(view::Live::Is(0.0))
     chat_sync_paused_node(row, m, "home")
   })
   let _ = col.box(fn(t : view::View) -> Unit {
@@ -2239,7 +2239,7 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       let _ = desk.alpha(view::Live::By(fn() { fade.shown(desk) }))
     }
     // (Home's own route width: Home's content minimum width is constant (`home_content_min_width`), so computing it from
-    // `window`, `left_rail_open`, `right_sidebar_open`, and `sidebar_width` avoids transitively subscribing every
+    // `window`, `right_sidebar_open`, and `sidebar_width` avoids transitively subscribing every
     // decision card and composer binding on Home to `m.route`)
     let last_rw = signals::ref_new(0.0)
     let route_w = desk.memo_by(fn() {
@@ -2248,9 +2248,8 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       }
       let (w, _) = m.window.get()
       let side_open = m.right_sidebar_open.get()
-      let rail = m.left_rail_open.get() && comma_app_state::rail_fits_frame(w, comma_app_state::home_content_min_width, chat_sidebar_open=side_open)
-      let side = if side_open { comma_app_state::sidebar_drawn_width(m.sidebar_width.get(), w, rail, comma_app_state::home_content_min_width) + comma_app_state::split_panel_gap } else { 0.0 }
-      let rw = comma_app_state::route_width_for(w, rail, comma_tokens::space_xs) - side
+      let side = if side_open { comma_app_state::sidebar_drawn_width(m.sidebar_width.get(), w, comma_app_state::home_content_min_width) + comma_app_state::split_panel_gap } else { 0.0 }
+      let rw = comma_app_state::route_width_for(w, comma_tokens::space_xs) - side
       last_rw.v = rw
       rw
     }, fn(a, b) { a == b })
@@ -2276,7 +2275,6 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
     // Decisions open as a horizontal row of cards (`HomeReel`, `#7112` `d4b3369244`); Home keeps its two-column layout
     // (greeting rail + Router Chat, matching `HomeFirstPrinciples.tsx:1169-1170`).
     let reel_open : signals::Signal[Bool] = signals::signal(false)
-    let reel_origin : signals::Signal[Option[(Double, Double)]] = signals::signal(None)
     let reel_active_id : signals::Signal[String] = signals::signal("")
     let reel_just_cleared : signals::Signal[Bool] = signals::signal(false)
     let reel_prev_count : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { deck_count(m) }))
@@ -2311,7 +2309,6 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       if n != focus_seen.v && id != "" {
         focus_seen.v = n
         reel_active_id.set(id)
-        reel_origin.set(None)
         reel_open.set(true)
       }
     }, at_start=false)
@@ -2397,9 +2394,8 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
             route_w,
             deck_folded=fn() { true },
             deck_shown=fn() { reel_open.get() },
-            expand_deck_at=fn(orig : Option[(Double, Double)]) {
+            expand_deck=fn() {
               comma_ui::cause(fn() {
-                reel_origin.set(orig)
                 reel_open.set(true)
               })
             },
@@ -2467,15 +2463,33 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
     // (Router Chat's narrow threshold matches Electron `@container comma-home (width < 560px)`: measured on Home's route width)
     home_chat_column(chat_inner, f, chat, live, narrow=fn() {
       route_w() < home_chat_narrow_width
-    }, refocus_when=active, pill_over=fn() { !greet_open() })
-    // When greeting rail is folded (narrow auto-fold or manual collapse), keep the decisions entry pill over Router Chat
-    // (`HomeFirstPrinciples.tsx:2363-2382` `.comma-fp-deck-pill`).
-    chat_col.show(fn() { !greet_open() }, fn(pill_slot : view::View) -> Unit {
+    }, refocus_when=active)
+    // When greeting rail is folded (narrow auto-fold or manual collapse), anchor the decisions pill
+    // 12px x 12px (`space_lg`) from the top-left edge of the content panel, matching Electron `.comma-fp-deck-pill`.
+    // During a manual collapse spring, reveal the pill only once the greeting column has faded and cleared the edge.
+    desk.show(fn() { !greet_open() }, fn(pill_slot : view::View) -> Unit {
+      let pill_reveal = fn() -> Double {
+        if m.folds.get().greet || ui::reduced_motion() {
+          1.0
+        } else {
+          let p = home_rail_fold_clamp(greet_fold.shown(pill_slot))
+          let r = (p - 0.78) / 0.22
+          if r <= 0.0 { 0.0 } else if r >= 1.0 { 1.0 } else { r }
+        }
+      }
       let _ = pill_slot
-      .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_lg), Some(comma_tokens::space_xl), None))
+      .over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None, None))
+      .alpha(view::Live::By(pill_reveal))
+      .points(view::Live::By(fn() { pill_reveal() > 0.5 }))
+      .offset(view::Live::By(fn() {
+        if m.folds.get().greet {
+          (0.0, 0.0)
+        } else {
+          (clamped_greet() * (1.0 - home_rail_fold_clamp(greet_fold.shown(pill_slot))), 0.0)
+        }
+      }))
       let _ = plain_button(pill_slot, fn() { msg("home_deck_title") }, fn() {
         comma_ui::cause(fn() {
-          reel_origin.set(None)
           reel_open.set(true)
         })
       }, fn(b : view::View) {
@@ -2485,8 +2499,14 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(comma_tokens::space_sm))
-        .height(view::Live::Is(Some(32.0)))
-        .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+        .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+        .padding(view::Live::By(fn() {
+          if deck_count(m) > 0 {
+            (comma_tokens::space_lg, 0.0, comma_tokens::space_md, 0.0)
+          } else {
+            (comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)
+          }
+        }))
         comma_ui::face(
           b,
           fn() { comma_tokens::radius_full },
@@ -2494,9 +2514,16 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
           edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
           shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
         )
-        let _ = words_node(b, fn() { msg("home_deck_title") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(b, fn() { msg("home_deck_title") }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
         b.show(fn() { deck_count(m) > 0 }, fn(cnt : view::View) -> Unit {
-          let _ = words_node(cnt, fn() { "\{deck_count(m)}" }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
+          let _ = cnt
+          .min_width(view::Live::Is(Some(comma_tokens::space_2xl)))
+          .height(view::Live::Is(Some(comma_tokens::space_2xl)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+          comma_ui::face(cnt, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_secondary })
+          let _ = words_node(cnt, fn() { "\{deck_count(m)}" }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
         })
       })
     })
@@ -2505,7 +2532,6 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       f,
       fn() { reel_open.get() },
       fn() { reel_open.set(false) },
-      fn() { reel_origin.get() },
       drafts,
       active_id=reel_active_id,
       celebrate=fn() { reel_just_cleared.get() },

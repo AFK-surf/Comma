@@ -717,6 +717,16 @@ pub fn velo_main_instance(app_id : String) -> Bool {
 }
 
 ///|
+/// Invar's single-instance window class prefix (`mbui <app id>`, matched by `native/velopack.c`).
+pub let INVAR_WINDOW_CLASS_PREFIX : String = "mbui "
+
+///|
+/// The Windows single-instance class name for `app_id` (`mbui <app id>`).
+pub fn velo_window_class(app_id : String) -> String {
+  INVAR_WINDOW_CLASS_PREFIX + app_id
+}
+
+///|
 /// Whether the main instance's window is up (Invar's single-instance class `mbui <app id>`).
 pub fn velo_window_up(app_id : String) -> Bool {
   let up = comma_velo_window(app_id.as_cstr()) == 1

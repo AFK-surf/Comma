@@ -1,7 +1,6 @@
 import AppKit
 import CUShared
 import Combine
-import PermissionFlow
 import SwiftUI
 
 /// Single-window unified authorization UX. Lists every required pane with
@@ -14,7 +13,7 @@ final class PermissionAuthWindowController {
     var onClose: (() -> Void)?
     private var windowController: NSWindowController?
     private let viewModel = PermissionAuthViewModel()
-    private let flow: PermissionFlowController
+    private let guide = PermissionGuideController()
 
     /// Snapshot of whatever application was frontmost when the user invoked
     /// `ComputerUse permissions` — typically the terminal they typed into.
@@ -24,25 +23,18 @@ final class PermissionAuthWindowController {
     private var previousFrontmostPID: pid_t?
     private var previousFrontmostBundleID: String?
 
-    init() {
-        flow = PermissionFlow.makeController(
-            configuration: .init(
-                promptForAccessibilityTrust: false
-            )
-        )
-    }
+    init() {}
 
     func show() {
         viewModel.onRowsChanged = { [weak self] rows in
-            self?.flow.guidanceSteps = rows.map { (pane: Self.translate($0.pane), granted: $0.granted) }
+            self?.guide.guidanceSteps = rows.map { (pane: $0.pane, granted: $0.granted) }
         }
-        flow.guidanceSteps = viewModel.rows.map { (pane: Self.translate($0.pane), granted: $0.granted) }
+        guide.guidanceSteps = viewModel.rows.map { (pane: $0.pane, granted: $0.granted) }
         viewModel.onAuthorize = { [weak self] pane in
             guard let self else { return }
-            flow.resetDroppedApps()
-            flow.authorize(
-                pane: Self.translate(pane),
-                suggestedAppURLs: [Bundle.main.bundleURL]
+            guide.authorize(
+                pane: pane,
+                appURL: Bundle.main.bundleURL
             )
         }
         viewModel.onAllGranted = { [weak self] in
@@ -114,10 +106,10 @@ final class PermissionAuthWindowController {
         viewModel.stopPolling()
         windowController = nil
 
-        // If the floating drag panel is still attached to System Settings
+        // If the floating guide panel is still attached to System Settings
         // from an Allow click, tear it down too. We handle the focus
         // restoration ourselves below, so pass false.
-        flow.closePanel(returnToPreviousApp: false)
+        guide.closePanel(returnToPreviousApp: false)
 
         restorePreviousFrontmost()
         onClose?()
@@ -166,13 +158,6 @@ final class PermissionAuthWindowController {
     }
 
     private lazy var windowDelegate = AuthWindowDelegate()
-
-    private static func translate(_ pane: PermissionPane) -> PermissionFlowPane {
-        switch pane {
-        case .accessibility: .accessibility
-        case .screenRecording: .screenRecording
-        }
-    }
 }
 
 private final class AuthWindowDelegate: NSObject, NSWindowDelegate {

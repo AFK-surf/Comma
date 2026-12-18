@@ -92,7 +92,7 @@ test "Add device: the Linux server's Get command: held while asked, a failure sa
   debug_assert(t.query(view::Role::Alert, label=msg("settings_devices_install_failed")) is None, "no failure")
   t.click(view::Role::Button, label=msg("common_copy"))
   t.run_for(200.0)
-  debug_assert(shows(t, msg("common_copied")), "copied")
+  debug_assert(t.query(view::Role::Button, label=msg("common_copied")) is Some(_), "copied")
   t.click(view::Role::Button, label=msg("common_close"))
   t.run_for(600.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearEnrollment), "closing lets it go")
@@ -276,11 +276,7 @@ test "Add device: More options says whether it is unfolded; of its two commands 
   ui::clipboard_set("")
   linux_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, enrollment: Some(comma_app_state::DeviceEnrollmentView::{ command: enrolled, expires_at: 1797438600L }), linux_command: Some(comma_app_state::DeviceEnrollmentView::{ command: cmd, expires_at: 1797438600L }) }, t)
   let copies = fn() {
-    let mut n = 0
-    for w in drawn_words(t) {
-      if w == msg("common_copied") { n += 1 }
-    }
-    n
+    t.all(view::Role::Button, label=msg("common_copied")).length()
   }
   // (the n-th Copy, top down: the computer's, then the Linux server's)
   let copy = fn(n : Int) {

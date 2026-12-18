@@ -467,6 +467,76 @@ defmodule Comma.RecommendationMemberSelection do
     do: {List.wrap(data["messages"]) ++ List.wrap(data["items"]), "subject", "webUrl"}
 
   defp records("googledrive", %{"files" => records}), do: {records, "name", "webViewLink"}
+
+  defp records("app_store_connect", data) when is_map(data) do
+    review_records =
+      data["negativeReviews"]
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.map(fn review ->
+        review_title =
+          [review["title"], review["body"]]
+          |> Enum.find(&(is_binary(&1) and String.trim(&1) != ""))
+          |> case do
+            nil -> "#{review["rating"] || "Low"}-star review"
+            text -> text
+          end
+
+        headline =
+          if is_binary(review["appName"]) and String.trim(review["appName"]) != "",
+            do: "#{review["appName"]} (#{review["rating"]}★): #{review_title}",
+            else: review_title
+
+        %{
+          "title" => headline,
+          "text" => review["body"] || headline,
+          "webUrl" => review["webUrl"],
+          "updatedAt" => review["createdDate"],
+          "memberRelation" => "app_review"
+        }
+      end)
+
+    app_records =
+      (data["appStatuses"] || data["apps"])
+      |> List.wrap()
+      |> Enum.filter(fn
+        %{"editableVersion" => editable} when is_map(editable) -> map_size(editable) > 0
+        %{"editableVersion" => editable} when is_binary(editable) -> String.trim(editable) != ""
+        _ -> false
+      end)
+      |> Enum.map(fn app ->
+        editable = app["editableVersion"]
+
+        version_str =
+          case editable do
+            %{} -> editable["version_string"] || editable["versionString"]
+            v when is_binary(v) -> v
+            _ -> nil
+          end
+
+        state_str =
+          case editable do
+            %{} -> editable["app_store_state"] || editable["appStoreState"]
+            _ -> nil
+          end
+
+        app_label = app["name"] || app["appId"] || "App Store app"
+
+        version_part =
+          if is_binary(version_str) and version_str != "", do: " v#{version_str}", else: ""
+
+        state_part = if is_binary(state_str) and state_str != "", do: " (#{state_str})", else: ""
+
+        %{
+          "title" => "#{app_label}#{version_part}#{state_part}",
+          "webUrl" => app["webUrl"],
+          "memberRelation" => "app_version"
+        }
+      end)
+
+    {review_records ++ app_records, "title", "webUrl"}
+  end
+
   defp records(_, _), do: {[], "title", "url"}
 
   # Resolve only the verified recipient mention. Preserve other people

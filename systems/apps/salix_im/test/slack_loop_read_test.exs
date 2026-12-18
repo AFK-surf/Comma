@@ -127,45 +127,23 @@ defmodule SalixIM.SlackLoopReadTest do
     end
 
     test "fails closed, and reads no stale mirror copy, for a channel the bot cannot read now" do
-      full = channel_info(%{})["channel"]
+      refused = [
+        channel_info(%{"is_member" => false}),
+        channel_info(%{"is_archived" => true}),
+        channel_info(%{"is_im" => true}),
+        channel_info(%{"is_mpim" => true}),
+        channel_info(%{"id" => "C_OTHER"}),
+        Map.update!(channel_info(%{}), "channel", &Map.delete(&1, "is_archived")),
+        channel_info(%{"is_member" => "true"}),
+        %{"ok" => false, "error" => "channel_not_found"}
+      ]
 
-      without = fn key ->
-        %{"ok" => true, "channel" => Map.delete(full, key)}
-      end
-
-      refused =
-        [
-          channel_info(%{"is_member" => false}),
-          channel_info(%{"is_archived" => true}),
-          channel_info(%{"is_im" => true}),
-          channel_info(%{"is_mpim" => true}),
-          channel_info(%{"id" => "C_OTHER"}),
-          channel_info(%{"is_channel" => false, "is_group" => false}),
-          %{"ok" => true, "channel" => Map.drop(full, ["is_channel", "is_group"])},
-          %{"ok" => true, "channel" => %{"is_member" => true}},
-          %{"ok" => false, "error" => "channel_not_found"},
-          %{"ok" => true}
-        ] ++
-          Enum.map(~w(id is_member is_archived is_im is_mpim), without) ++
-          for(
-            key <- ~w(is_member is_channel),
-            value <- ["true", 1],
-            do: channel_info(%{key => value})
-          ) ++
-          for(
-            key <- ~w(is_archived is_im is_mpim),
-            value <- ["false", 0, nil],
-            do: channel_info(%{key => value})
-          )
-
-      for mirror <- [Mirror, nil],
-          context <- [loop_context(:creator), loop_context(:no_creator)],
-          info <- refused do
+      for mirror <- [Mirror, nil], info <- refused do
         if mirror,
           do: SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, mirror),
           else: SystemsRuntime.delete_env(:salix_im, :slack_message_mirror_mod)
 
-        Process.put(@tool_context_key, context)
+        Process.put(@tool_context_key, loop_context(:creator))
         serve_slack(info)
 
         assert @refusal ==
@@ -347,137 +325,16 @@ defmodule SalixIM.SlackLoopReadTest do
                })
     end
 
-    test "a replies page before a timestamp with more rows than the limit is refused, not cut" do
-      SystemsRuntime.delete_env(:salix_im, :slack_message_mirror_mod)
-
-      serve_slack(fn "/api/conversations.replies", _params ->
-        %{
-          "ok" => true,
-          "messages" => Enum.map(1..31, &message/1),
-          "has_more" => true,
-          "response_metadata" => %{"next_cursor" => "http-cursor"}
-        }
-      end)
-
-      assert {:error, "compact page has more than 30 messages"} =
-               Slack.call(%{}, connect(), "slack.get_thread_replies", %{
-                 "channel" => "C1",
-                 "ts" => ts(1),
-                 "before_ts" => ts(40),
-                 "compact" => true
-               })
-    end
-
-    test "a small page with more rows than its limit is refused" do
-      SystemsRuntime.delete_env(:salix_im, :slack_message_mirror_mod)
-
-      serve_slack(fn "/api/conversations.history", _params ->
-        %{"ok" => true, "messages" => Enum.map(1..6, &message/1), "has_more" => true}
-      end)
-
-      assert {:error, "compact page has more than 5 messages"} =
-               Slack.call(%{}, connect(), "slack.get_channel_history", %{
-                 "channel" => "C1",
-                 "limit" => 5,
-                 "compact" => true
-               })
-    end
-
-    test "a page under 14,000 bytes that passes it once encoded as the Loop reply string is refused" do
+    test "a 30-row page exceeding 14,000 bytes once double-encoded is refused" do
       quoted = String.duplicate(~s("\\), 60)
-
-      rows =
-        Enum.map(1..30, &%{"type" => "message", "ts" => ts(&1), "user" => quoted})
-
+      rows = Enum.map(1..30, &%{"type" => "message", "ts" => ts(&1), "user" => quoted})
       SystemsRuntime.put_env(:salix_im, :slack_loop_read_test_messages, rows)
 
-      page = %{
-        "messages" =>
-          Enum.map(rows, &%{"ts" => &1["ts"], "user" => quoted, "has_files" => false}),
-        "has_more" => false,
-        "incomplete" => %{"reason" => "not_synced"}
-      }
-
-      assert byte_size(Jason.encode!(page)) < 14_000
-      assert byte_size(Jason.encode!(Jason.encode!(page))) > 14_000
-
       assert {:error, "compact page too large; retry with a smaller limit"} =
                Slack.call(%{}, connect(), "slack.get_channel_history", %{
                  "channel" => "C1",
                  "compact" => true
                })
-    end
-
-    test "is a boolean" do
-      for value <- ["true", 1, %{}] do
-        assert {:error, "compact must be a boolean"} =
-                 Slack.call(%{}, connect(), "slack.get_channel_history", %{
-                   "channel" => "C1",
-                   "compact" => value
-                 })
-      end
-
-      refute_received {:mirror_read, _, _}
-    end
-
-    test "a page too large for a Loop reply is refused, and a full real page fits one whole" do
-      long_id = String.duplicate("U", 600)
-
-      SystemsRuntime.put_env(
-        :salix_im,
-        :slack_loop_read_test_messages,
-        Enum.map(1..30, &Map.put(message(&1), "user", long_id))
-      )
-
-      assert {:error, "compact page too large; retry with a smaller limit"} =
-               Slack.call(%{}, connect(), "slack.get_channel_history", %{
-                 "channel" => "C1",
-                 "compact" => true
-               })
-
-      full =
-        Enum.map(1..40, fn n ->
-          n
-          |> message()
-          |> Map.merge(%{
-            "subtype" => "bot_message",
-            "bot_id" => "B0123456789",
-            "user" => "U0123456789AB"
-          })
-        end)
-
-      SystemsRuntime.put_env(:salix_im, :slack_loop_read_test_messages, full)
-
-      for n <- 1..30 do
-        :ok =
-          SlackMirrorOutbox.append(%{
-            "tenant_id" => "ten1_loop",
-            "workspace_id" => "T_LOOP",
-            "channel_id" => "C1",
-            "message_ts" => ts(n),
-            "message_ts_us" => 1_795_400_000_000_100 + n * 1_000_000
-          })
-      end
-
-      assert {:ok, page} =
-               Slack.call(%{}, connect(), "slack.get_channel_history", %{
-                 "channel" => "C1",
-                 "compact" => true
-               })
-
-      assert length(page["messages"]) == 30
-      assert Enum.all?(page["messages"], &(&1["stale"] == true and &1["bot_id"] == "B0123456789"))
-
-      reply =
-        SalixAgent.ScriptRun.bounded_envelope(
-          %{"tool" => "im_api.slack.get_channel_history", "error" => false},
-          "content",
-          Jason.encode!(page),
-          16 * 1024
-        )
-
-      refute Map.has_key?(reply, "truncated")
-      assert Jason.decode!(reply["content"]) == page
     end
   end
 

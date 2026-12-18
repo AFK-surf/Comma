@@ -22,32 +22,32 @@ defmodule Comma.DesktopFeatureFlagsTest do
   test "cache expires at five seconds and an unavailable policy uses the live config" do
     SystemsClock.manual(epoch: ~U[2026-12-12 00:00:00Z])
     on_exit(&SystemsClock.reset/0)
-    refute Ask.enabled_for?("member")
-    {1, _} = Repo.update_all(Flags, set: [point_to_ask_enabled: true, revision: 1])
+    refute Proactivity.enabled_for?("member")
+    {1, _} = Repo.update_all(Flags, set: [proactivity_enabled: true, revision: 1])
     SystemsClock.advance(4_999)
-    refute Ask.enabled_for?("member")
+    refute Proactivity.enabled_for?("member")
     SystemsClock.advance(1)
-    assert Ask.enabled_for?("member")
+    assert Proactivity.enabled_for?("member")
     {1, _} = Repo.delete_all(Flags)
     SystemsClock.advance(5_000)
-    refute Ask.enabled_for?("member")
+    refute Proactivity.enabled_for?("member")
     assert {:error, :desktop_flags_unavailable} = Flags.get_policy()
-    SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_user_ids, ["member"])
-    assert Ask.enabled_for?("member")
-    refute Ask.enabled_for?("other")
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_user_ids, ["member"])
+    assert Proactivity.enabled_for?("member")
+    refute Proactivity.enabled_for?("other")
   end
 
   test "a node that cannot see the table uses config without exposing stale overrides" do
     Ecto.Adapters.SQL.query!(Repo, "SET LOCAL search_path TO pg_catalog")
     assert {:error, :desktop_flags_unavailable} = Flags.get_policy()
-    refute Ask.enabled_for?("member")
-    SystemsRuntime.Test.put_env(:comma_core, :point_to_ask_enabled, true)
-    assert Ask.enabled_for?("member")
+    refute Proactivity.enabled_for?("member")
+    SystemsRuntime.Test.put_env(:comma_core, :proactivity_enabled, true)
+    assert Proactivity.enabled_for?("member")
   end
 
   test "local writes take effect immediately and rolled back overrides do not escape" do
-    refute Ask.enabled_for?("member")
-    attrs = %{"expected_revision" => 0, "overrides" => %{"point_to_ask_enabled" => true}}
+    refute Proactivity.enabled_for?("member")
+    attrs = %{"expected_revision" => 0, "overrides" => %{"proactivity_enabled" => true}}
 
     assert {:error, :abort} =
              Repo.transaction(fn ->
@@ -55,18 +55,18 @@ defmodule Comma.DesktopFeatureFlagsTest do
                Repo.rollback(:abort)
              end)
 
-    refute Ask.enabled_for?("member")
+    refute Proactivity.enabled_for?("member")
     assert {:ok, _} = Flags.update_policy(attrs)
-    assert Ask.enabled_for?("member")
+    assert Proactivity.enabled_for?("member")
     assert {:error, :revision_conflict} = Flags.update_policy(attrs)
 
     assert {:ok, _} =
              Flags.update_policy(%{
                "expected_revision" => 1,
-               "overrides" => %{"point_to_ask_enabled" => nil}
+               "overrides" => %{"proactivity_enabled" => nil}
              })
 
-    refute Ask.enabled_for?("member")
+    refute Proactivity.enabled_for?("member")
   end
 
   test "reads policy and personal switches outside a transaction and caches personal lookups" do
@@ -100,12 +100,12 @@ defmodule Comma.DesktopFeatureFlagsTest do
         after_write = :counters.get(counter, 1)
 
         assert Proactivity.enabled_for?(user)
-        refute Ask.enabled_for?(user)
+        assert Ask.enabled_for?(user)
         assert :counters.get(counter, 1) - after_write == 1
 
         after_first = :counters.get(counter, 1)
         assert Proactivity.enabled_for?(user)
-        refute Ask.enabled_for?(user)
+        assert Ask.enabled_for?(user)
         assert :counters.get(counter, 1) == after_first
 
         assert :ok = Flags.update_personal(user, %{"proactivity_enabled" => false})
@@ -191,7 +191,7 @@ defmodule Comma.DesktopFeatureFlagsTest do
     # Live full table evicts one personal entry and keeps :policy.
     before_live = :counters.get(counter, 1)
     assert Proactivity.enabled_for?(user)
-    refute Ask.enabled_for?(user)
+    assert Ask.enabled_for?(user)
     assert :counters.get(counter, 1) - before_live == 1
     assert :ets.info(Flags, :size) == 4_096
     assert :ets.member(Flags, :policy)
@@ -200,14 +200,14 @@ defmodule Comma.DesktopFeatureFlagsTest do
     SystemsClock.advance(5_000)
     before_expired = :counters.get(counter, 1)
     assert Proactivity.enabled_for?(user)
-    refute Ask.enabled_for?(user)
+    assert Ask.enabled_for?(user)
     assert :counters.get(counter, 1) - before_expired == 1
     assert :ets.info(Flags, :size) == 2
     assert :ets.member(Flags, :policy)
 
     after_refill = :counters.get(counter, 1)
     assert Proactivity.enabled_for?(user)
-    refute Ask.enabled_for?(user)
+    assert Ask.enabled_for?(user)
     assert :counters.get(counter, 1) == after_refill
   end
 

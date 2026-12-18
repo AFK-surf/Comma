@@ -70,6 +70,15 @@ export function projectionToChannelState(
     ),
     status: projection.status,
     syncWarning: projection.syncWarning,
+    ...(projection.unreadThreadCount !== undefined
+      ? { unreadThreadCount: projection.unreadThreadCount }
+      : {}),
+    ...(projection.threadsIndexed !== undefined
+      ? { threadsIndexed: projection.threadsIndexed }
+      : {}),
+    ...(projection.appliedScope !== undefined
+      ? { appliedScope: projection.appliedScope }
+      : {}),
     taskActivity: projection.taskActivity,
     ...(projection.originMessages && projection.originMessages.length > 0
       ? {

@@ -453,6 +453,17 @@ describe("client CI CLI", () => {
     expect(electronBuildChanged(files)).toBe(false);
   });
 
+  it("runs Workflow Checks for the macOS signing setup and its test", () => {
+    for (const file of [
+      "clients/apps/electron/scripts/configure-macos-signing.sh",
+      "clients/apps/electron/scripts/test_configure_macos_signing.py",
+    ]) {
+      expect(clientCiOutputs([file], { pullRequest: true })).toMatchObject({
+        workflows: true,
+      });
+    }
+  });
+
   it("runs only Workflow Checks for the Actions cache cleanup", () => {
     const files = [
       ".github/workflows/comma-pion-pr-cache-cleanup.yml",

@@ -170,6 +170,297 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert kept_key =~ "ca_outlook"
   end
 
+  test "dedupe_cross_mailbox_handoffs collapses cross-source GitHub PR copies and same-mailbox burst duplicates" do
+    t0 = ~U[2026-12-18 07:00:00Z]
+
+    gh_item = %{
+      "id" => "gh1",
+      "sourceId" => "ca_github",
+      "toolkit" => "github",
+      "title" => "Fix Windows installer path (#12541)",
+      "url" => "https://github.com/AFK-surf/Cue/pull/12541",
+      "arrivedAt" => t0,
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    slack_copy = %{
+      "id" => "sl1",
+      "sourceId" => "ca_slack",
+      "toolkit" => "slack",
+      "title" => "PR #12541 ready for review",
+      "url" => "https://afk-ai.slack.com/archives/C01234567/p1797500001000100",
+      "excerpt" => "Please check https://github.com/AFK-surf/Cue/pull/12541/files",
+      "arrivedAt" => DateTime.add(t0, 60, :second),
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    burst_a = %{
+      "id" => "b1",
+      "sourceId" => "ca_gmail",
+      "toolkit" => "gmail",
+      "title" => "Alert: DeepSeek balance below threshold",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/burst1",
+      "excerpt" => "Current balance is 994.8 CNY on production account.",
+      "facts" => %{
+        "sender" => "alerts@company.test",
+        "messageTimestamp" => DateTime.to_iso8601(t0)
+      },
+      "arrivedAt" => t0,
+      "urgency" => "high",
+      "assessment" => %{"role" => "act"}
+    }
+
+    burst_b = %{
+      burst_a
+      | "id" => "b2",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/burst2",
+        "facts" => %{
+          "sender" => "alerts@company.test",
+          "messageTimestamp" => DateTime.to_iso8601(DateTime.add(t0, 120, :second))
+        },
+        "arrivedAt" => DateTime.add(t0, 120, :second)
+    }
+
+    burst_diff_excerpt = %{
+      burst_b
+      | "id" => "b3",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/burst3",
+        "excerpt" => "Current balance dropped to 100.0 CNY on production account."
+    }
+
+    {kept, dups} =
+      ProactiveCheck.dedupe_cross_mailbox_handoffs([
+        {gh_item, "GH msg"},
+        {slack_copy, "Slack copy"},
+        {burst_a, "Burst A"},
+        {burst_b, "Burst B"},
+        {burst_diff_excerpt, "Burst C"}
+      ])
+
+    assert Enum.map(kept, fn {item, _} -> item["id"] end) == ["gh1", "b1", "b3"]
+    assert Enum.map(dups, fn {item, _} -> item["id"] end) == ["sl1", "b2"]
+
+    # R2 regressions:
+    # 1. Same-mailbox emails with identical title where excerpt == title (real Gmail/Outlook selection
+    #    behavior) and different context.text MUST both be kept; identical context.text collapses.
+    approval_a = %{
+      "id" => "ap1",
+      "sourceId" => "ca_gmail",
+      "toolkit" => "gmail",
+      "title" => "Approval required",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/ap1",
+      "excerpt" => "Approval required",
+      "context" => %{"text" => "sender: finance@co.test\nmessageText: Approve vendor A $100"},
+      "facts" => %{
+        "sender" => "finance@co.test",
+        "messageTimestamp" => DateTime.to_iso8601(t0)
+      },
+      "arrivedAt" => t0,
+      "urgency" => "high",
+      "assessment" => %{"role" => "act"}
+    }
+
+    approval_b = %{
+      approval_a
+      | "id" => "ap2",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/ap2",
+        "context" => %{"text" => "sender: finance@co.test\nmessageText: Approve vendor B $900"},
+        "facts" => %{
+          "sender" => "finance@co.test",
+          "messageTimestamp" => DateTime.to_iso8601(DateTime.add(t0, 120, :second))
+        },
+        "arrivedAt" => DateTime.add(t0, 120, :second)
+    }
+
+    approval_b_dup = %{
+      approval_b
+      | "id" => "ap3",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/ap3"
+    }
+
+    approval_no_body_a = Map.delete(approval_a, "context") |> Map.put("id", "nb1")
+    approval_no_body_b = Map.delete(approval_b, "context") |> Map.put("id", "nb2")
+
+    # 2. Cross-source GitHub dedup MUST NOT cross trust partitions, match /pull/42abc as 42,
+    #    or collapse multi-PR ambiguous messages.
+    junk_mention = %{
+      "id" => "junk-pr42",
+      "sourceId" => "ca_gmail",
+      "toolkit" => "gmail",
+      "title" => "Check https://github.com/AFK-surf/Cue/pull/42",
+      "url" => "https://mail.google.com/mail/u/0/#spam/j1",
+      "facts" => %{"trust" => "untrusted"},
+      "arrivedAt" => t0,
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    trusted_pr42 = %{
+      "id" => "gh-pr42",
+      "sourceId" => "ca_github",
+      "toolkit" => "github",
+      "title" => "Real PR #42",
+      "url" => "https://github.com/AFK-surf/Cue/pull/42",
+      "arrivedAt" => DateTime.add(t0, 30, :second),
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    malformed_pr42 = %{
+      "id" => "sl-pr42abc",
+      "sourceId" => "ca_slack",
+      "toolkit" => "slack",
+      "title" => "Bad path",
+      "url" => "https://afk-ai.slack.com/archives/C01234567/p1797500001000200",
+      "excerpt" => "See https://github.com/AFK-surf/Cue/pull/42abc",
+      "arrivedAt" => DateTime.add(t0, 45, :second),
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    multi_pr_slack = %{
+      "id" => "sl-multi",
+      "sourceId" => "ca_slack",
+      "toolkit" => "slack",
+      "title" => "Follow-up referencing two PRs",
+      "url" => "https://afk-ai.slack.com/archives/C01234567/p1797500001000300",
+      "excerpt" =>
+        "Compare https://github.com/afk-surf/cue/pull/42 with https://github.com/afk-surf/cue/pull/99.",
+      "arrivedAt" => DateTime.add(t0, 50, :second),
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    multi_pr_comma_slack = %{
+      multi_pr_slack
+      | "id" => "sl-multi-comma",
+        "url" => "https://afk-ai.slack.com/archives/C01234567/p1797500001000301",
+        "excerpt" =>
+          "See https://github.com/afk-surf/cue/pull/42, https://github.com/afk-surf/cue/pull/99!"
+    }
+
+    # R3/R4 regressions: unread attachments (even with identical substantive body!),
+    # pure header-only contexts, truncated bodies, and distinct body Date: lines never collapse.
+    header_only_a = %{
+      approval_a
+      | "id" => "ho1",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/ho1",
+        "context" => %{
+          "text" => "sender: finance@co.test\nmessageText: Please review attached PDF.",
+          "attachments" => "unread"
+        }
+    }
+
+    header_only_b = %{
+      header_only_a
+      | "id" => "ho2",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/ho2"
+    }
+
+    headers_no_att_a = %{
+      approval_a
+      | "id" => "ho3",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/ho3",
+        "context" => %{
+          "text" => "sender: finance@co.test\nto: owner@co.test\nsubject: Approval required"
+        }
+    }
+
+    headers_no_att_b = %{
+      headers_no_att_a
+      | "id" => "ho4",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/ho4"
+    }
+
+    booking_20 = %{
+      approval_a
+      | "id" => "bk1",
+        "title" => "Booking confirmation",
+        "excerpt" => "Booking confirmation",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/bk1",
+        "context" => %{
+          "scope" => "record_excerpt",
+          "truncated" => false,
+          "text" =>
+            "sender: finance@co.test\nmessageText: Please confirm your booking.\nDate: 2026-12-20"
+        }
+    }
+
+    booking_21 = %{
+      booking_20
+      | "id" => "bk2",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/bk2",
+        "context" => %{
+          "scope" => "record_excerpt",
+          "truncated" => false,
+          "text" =>
+            "sender: finance@co.test\nmessageText: Please confirm your booking.\nDate: 2026-12-21"
+        }
+    }
+
+    truncated_a = %{
+      approval_a
+      | "id" => "tr1",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/tr1",
+        "context" => %{
+          "text" => "sender: finance@co.test\nmessageText: Shared prefix for contract...",
+          "truncated" => true
+        }
+    }
+
+    truncated_b = %{
+      truncated_a
+      | "id" => "tr2",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/tr2"
+    }
+
+    {kept2, dups2} =
+      ProactiveCheck.dedupe_cross_mailbox_handoffs([
+        {approval_a, "A"},
+        {approval_b, "B"},
+        {approval_b_dup, "B dup"},
+        {approval_no_body_a, "NB A"},
+        {approval_no_body_b, "NB B"},
+        {header_only_a, "HO A"},
+        {header_only_b, "HO B"},
+        {headers_no_att_a, "HO3"},
+        {headers_no_att_b, "HO4"},
+        {booking_20, "BK 20"},
+        {booking_21, "BK 21"},
+        {truncated_a, "TR A"},
+        {truncated_b, "TR B"},
+        {junk_mention, "Junk"},
+        {trusted_pr42, "PR 42"},
+        {malformed_pr42, "42abc"},
+        {multi_pr_slack, "Multi"},
+        {multi_pr_comma_slack, "Multi comma"}
+      ])
+
+    assert Enum.map(kept2, fn {item, _} -> item["id"] end) == [
+             "ap1",
+             "ap2",
+             "nb1",
+             "nb2",
+             "ho1",
+             "ho2",
+             "ho3",
+             "ho4",
+             "bk1",
+             "bk2",
+             "tr1",
+             "tr2",
+             "junk-pr42",
+             "gh-pr42",
+             "sl-pr42abc",
+             "sl-multi",
+             "sl-multi-comma"
+           ]
+
+    assert Enum.map(dups2, fn {item, _} -> item["id"] end) == ["ap3"]
+  end
+
   test "pull request link evidence preserves draft status and Routine excludes settled terminal outcomes" do
     matter = %{
       "url" => "https://github.com/acme/cue/pull/4973",

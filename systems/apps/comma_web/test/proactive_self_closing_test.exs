@@ -474,6 +474,209 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
              })
   end
 
+  test "resolved matter whose linked evidence shows owner_replied closes silently without noisy close_advice",
+       f do
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    slack_url = "https://acme.slack.com/archives/C01234567/p1797500010000100"
+
+    item =
+      insert_item!(f.profile, %{
+        "sourceId" => "ca_slack",
+        "sourceVersion" => "v-replied-1",
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "title" => "Deploy check on staging",
+        "url" => slack_url,
+        "excerpt" => "Can you confirm staging deploy?",
+        "relationship" => "mentioned_you",
+        "arrivedAt" => now
+      })
+
+    sl_key = MailInteraction.key("ca_slack", "slack:C01234567/1797500010.000100")
+
+    {:ok, presented} =
+      ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+        "action" => "present",
+        "key" => sl_key,
+        "owner_id" => f.user["id"],
+        "account_id" => "ca_slack",
+        "channel" => "slack",
+        "thread_id" => "slack:C01234567/1797500010.000100",
+        "message_id" => "v-replied-1",
+        "subject" => "Deploy check on staging",
+        "text" => "Deploy check on staging",
+        "automatic" => true,
+        "urgency" => "high",
+        "pool" => "ordinary",
+        "source_url" => slack_url,
+        "request_id" => "present:owner-replied-1"
+      })
+
+    {:ok, _} =
+      ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+        "action" => "notify",
+        "key" => sl_key,
+        "generation" => presented["generation"],
+        "request_id" => "notify:owner-replied-1",
+        "reason" => "Asked for deploy confirmation"
+      })
+
+    {:ok, _} =
+      ConversationServer.append_group_conversation_message(f.group, f.home_id, %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => f.router_id,
+        "content" => [
+          %{"type" => "text", "text" => "Deploy check on staging needs confirmation."}
+        ]
+      })
+
+    {:ok, conv} = Conversations.get_group_conversation_record(f.group, f.home_id)
+    known = ProactiveCheck.matters(conv, f.user["id"], now)
+    m_sl = Enum.find(known, &(&1["key"] == sl_key))
+    assert is_map(m_sl)
+
+    item_with_evidence =
+      Map.put(item, "linked", [
+        %{"kind" => "slack", "url" => slack_url, "owner_replied" => true}
+      ])
+
+    {:ok, {:settle, "resolved", assessment}} =
+      ProactiveCheck.decide(
+        %{
+          "id" => item["id"],
+          "continues" => m_sl["id"],
+          "repeats" => false,
+          "code" => false,
+          "role" => "reference",
+          "link" => "conversation",
+          "cost" => "",
+          "due" => nil,
+          "reversible" => true,
+          "decision" => "resolved",
+          "reason" => "Owner already replied in the Slack thread.",
+          "message" => nil
+        },
+        item_with_evidence,
+        now,
+        known
+      )
+
+    assert {:ok, :quiet} =
+             ProactiveCheck.route_screened(
+               f.workspace_map,
+               f.ctx,
+               f.home_id,
+               f.profile,
+               conv,
+               [{item_with_evidence, {:ok, {:settle, "resolved", assessment}}}],
+               now_ms
+             )
+
+    assert close_advice_events(f.group, f.home_id) == []
+    {:ok, conv_after} = Conversations.get_group_conversation_record(f.group, f.home_id)
+    entry_after = MailInteraction.entries(conv_after)[sl_key]
+    assert entry_after["state"] == "handled"
+    refute entry_after["resolution"]["advice_closed"] == true
+
+    # Negative control: slack_channel_after (unrelated channel chatter) does NOT suppress close_advice.
+    ch_url = "https://acme.slack.com/archives/C01234567/p1797500020000200"
+    ch_key = MailInteraction.key("ca_slack", "slack:C01234567/1797500020.000200")
+
+    ch_item =
+      insert_item!(f.profile, %{
+        "sourceId" => "ca_slack",
+        "sourceVersion" => "v-ch-after-1",
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "title" => "Release blocker check",
+        "url" => ch_url,
+        "excerpt" => "Did release unblock?",
+        "relationship" => "mentioned_you",
+        "arrivedAt" => now
+      })
+
+    {:ok, p_ch} =
+      ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+        "action" => "present",
+        "key" => ch_key,
+        "owner_id" => f.user["id"],
+        "account_id" => "ca_slack",
+        "channel" => "slack",
+        "thread_id" => "slack:C01234567/1797500020.000200",
+        "message_id" => "v-ch-after-1",
+        "subject" => "Release blocker check",
+        "text" => "Release blocker check",
+        "automatic" => true,
+        "urgency" => "high",
+        "pool" => "ordinary",
+        "source_url" => ch_url,
+        "request_id" => "present:ch-after-1"
+      })
+
+    {:ok, _} =
+      ConversationServer.mail_interaction(f.group, f.home_id, f.user["id"], f.router_id, %{
+        "action" => "notify",
+        "key" => ch_key,
+        "generation" => p_ch["generation"],
+        "request_id" => "notify:ch-after-1",
+        "reason" => "Flagged release blocker"
+      })
+
+    {:ok, _} =
+      ConversationServer.append_group_conversation_message(f.group, f.home_id, %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => f.router_id,
+        "content" => [%{"type" => "text", "text" => "Release blocker needs confirmation."}]
+      })
+
+    {:ok, conv2} = Conversations.get_group_conversation_record(f.group, f.home_id)
+    known2 = ProactiveCheck.matters(conv2, f.user["id"], now)
+    m_ch = Enum.find(known2, &(&1["key"] == ch_key))
+
+    ch_item_ev =
+      Map.put(ch_item, "linked", [
+        %{"kind" => "slack_channel_after", "owner_replied" => true}
+      ])
+
+    {:ok, {:settle, "resolved", ch_assessment}} =
+      ProactiveCheck.decide(
+        %{
+          "id" => ch_item["id"],
+          "continues" => m_ch["id"],
+          "repeats" => false,
+          "code" => false,
+          "role" => "reference",
+          "link" => "conversation",
+          "cost" => "",
+          "due" => nil,
+          "reversible" => true,
+          "decision" => "resolved",
+          "reason" => "Release unblocked externally.",
+          "message" => nil
+        },
+        ch_item_ev,
+        now,
+        known2
+      )
+
+    assert {:ok, :quiet} =
+             ProactiveCheck.route_screened(
+               f.workspace_map,
+               f.ctx,
+               f.home_id,
+               f.profile,
+               conv2,
+               [{ch_item_ev, {:ok, {:settle, "resolved", ch_assessment}}}],
+               now_ms
+             )
+
+    assert length(close_advice_events(f.group, f.home_id)) == 1
+  end
+
   defp insert_item!(profile, attrs) do
     raw_arrived = attrs["arrivedAt"] || SystemsClock.utc_now()
     arrived = %{raw_arrived | microsecond: {elem(raw_arrived.microsecond, 0), 6}}

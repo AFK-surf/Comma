@@ -122,12 +122,12 @@ fn cc_global_patch_schema() -> json::Json {
   let props : Array[(String, json::Json)] = [("airDropName", cs_null(json::Json::obj([("type", json::Json::str("string")), ("minLength", json::Json::int(1L)), ("maxLength", json::Json::int(64L)), ("pattern", json::Json::str("^\\P{Cc}+$"))])))]
   for k in ["keepAwakeWhenLidClosed", "launchAtLogin"] { props.push((k, cs_t("boolean"))) }
   props.push(("notchSideWidth", cs_num(32.0, 240.0, int=true)))
-  for k in ["notificationSound", "notifyRouterMessages", "quickChatEnabled", "showInAirDrop", "showInDock", "showInMenuBar", "showComputerUseInNotch", "showInNotch"] { props.push((k, cs_t("boolean"))) }
+  for k in ["notificationSound", "notifyRouterMessages", "quickChatEnabled", "showInAirDrop", "showInDock", "showInMenuBar", "showInNotch"] { props.push((k, cs_t("boolean"))) }
   cs_obj(props)
 }
 
 fn cc_client_patch_schema() -> json::Json {
-  let ids = ["go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task", "toggle-left-sidebar", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat"]
+  let ids = ["go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat"]
   let overrides : Array[(String, json::Json)] = []
   for id in ids { overrides.push((id, cs_app_binding())) }
   let fam = json::Json::obj([("type", json::Json::str("string")), ("minLength", json::Json::int(1L)), ("maxLength", json::Json::int(256L))])
@@ -146,7 +146,7 @@ fn cc_client_patch_schema() -> json::Json {
   cs_obj(props)
 }
 
-let cc_global_update_words : String = "Update one or more global application preferences. keepAwakeWhenLidClosed keeps the user's Mac awake with the lid closed. That drains the battery and can overheat a Mac in a bag, so turn it on only when the user asks, and turn it off when that work ends. macOS runs it only after the user allows Comma in System Settings › General › Login Items. If the result has keepAwakeWhenLidClosedStatus \"requires-approval\", tell the user to allow Comma there. Only the user can give that approval. showInNotch shows running Tasks and AirDrop around the Mac's notch; showComputerUseInNotch runs Computer Use on a virtual desktop with a top notch island (off falls back to plain background mode); notchSideWidth (32 to 240 points, default 156) is how far it reaches past each side. notifyRouterMessages and notificationSound control the notifications the user's Router sends them; both apply only while systemNotifications is on, which only the user changes. showInAirDrop lets nearby devices see Comma as an AirDrop receiver, and airDropName is the name they see (at most 64 characters; null returns to the default, the user's name followed by ’s Comma). quickChatEnabled turns Quick Chat and its shortcut on or off."
+let cc_global_update_words : String = "Update one or more global application preferences. keepAwakeWhenLidClosed keeps the user's Mac awake with the lid closed. That drains the battery and can overheat a Mac in a bag, so turn it on only when the user asks, and turn it off when that work ends. macOS runs it only after the user allows Comma in System Settings › General › Login Items. If the result has keepAwakeWhenLidClosedStatus \"requires-approval\", tell the user to allow Comma there. Only the user can give that approval. showInNotch shows running Tasks and AirDrop around the Mac's notch; notchSideWidth (32 to 240 points, default 156) is how far it reaches past each side. notifyRouterMessages and notificationSound control the notifications the user's Router sends them; both apply only while systemNotifications is on, which only the user changes. showInAirDrop lets nearby devices see Comma as an AirDrop receiver, and airDropName is the name they see (at most 64 characters; null returns to the default, the user's name followed by ’s Comma). quickChatEnabled turns Quick Chat and its shortcut on or off."
 
 let cc_restart_words : String = "Quit Comma through its ordinary shutdown and start it again. Use it only when the user asks to restart Comma, or when a setting applies only after a restart. relaunching false means this build cannot restart itself: tell the user to restart Comma. The station and every command that runs through it stop with Comma, so this answer is the last thing you receive. To check, start a new command after Comma is back: wait, then run comma modules. Never quit, kill or start Comma in a different way (osascript, kill, open, launchctl, a background script). Such a job can outlive the request and restart Comma again and again."
 

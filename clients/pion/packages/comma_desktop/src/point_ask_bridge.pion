@@ -22,11 +22,23 @@ fn point_path(path : String) -> String {
   (if path.starts_with("/") { "/" } else { "" }) + parts.join("/")
 }
 
+fn point_join_posix(a : String, b : String) -> String {
+  if a == "" || a == "." {
+    b
+  } else if a == "/" {
+    "/" + b
+  } else if a.ends_with("/") {
+    a + b
+  } else {
+    a + "/" + b
+  }
+}
+
 fn point_socket(root : String, temp : String) -> String {
-  let preferred = notch_join_posix(root,"computer-use/point-to-ask.sock")
+  let preferred = point_join_posix(root,"computer-use/point-to-ask.sock")
   if preferred.to_bytes().length() <= 103 { return preferred }
   let file = "/" + crypto::sha256_hex(root.to_bytes()).slice(0,16) + ".sock"
-  let candidate = notch_join_posix(temp, "comma-pta") + file
+  let candidate = point_join_posix(temp, "comma-pta") + file
   if candidate.to_bytes().length() <= 103 { return candidate }
   "/tmp/comma-pta-" + crypto::sha256_hex(temp.to_bytes()).slice(0,12) + file
 }
@@ -130,7 +142,7 @@ struct PointServer {
 
 fn point_listen(root : String, temp : String) -> Option[PointServer] {
   let socket = point_socket(root,temp)
-  let dir = notch_join_posix(root,"computer-use")
+  let dir = point_join_posix(root,"computer-use")
   let other = parent_dir(socket)
   if comma_point_private_dir(dir.as_cstr()) != 1 || comma_point_private_dir(other.as_cstr()) != 1 { return None }
   let pairing = dir + "/point-to-ask-bridge.json"

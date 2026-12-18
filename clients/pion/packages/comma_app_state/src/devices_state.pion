@@ -264,6 +264,10 @@ pub enum RouterAsk {
 // go and a failure it said goes with it, as useDeviceSettingsCategory aborts its attempt as it unmounts)
 fn AppModel::set_settings_tab(self : AppModel, next : Option[SettingsTab]) -> Unit {
   self.settings.set(next)
+  // (Model & API's own page goes with it: shown again, the rows)
+  if signals::untracked(fn() { self.models_page.get() }) != ModelsPage::ModelsRoot {
+    self.models_page.set(ModelsPage::ModelsRoot)
+  }
   if next != Some(SettingsTab::Devices) {
     self.devices_router.set(RouterAsk::AskIdle)
   }

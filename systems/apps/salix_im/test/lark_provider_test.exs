@@ -895,7 +895,263 @@ defmodule SalixIM.LarkProviderTest do
     end
   end
 
+  # The Group's Swarm project, for the chat knowledge a mention reads.
+  defmodule MentionScope do
+    def resolve_scope(_tenant_id, _group_id, _router_agent_id),
+      do: {:ok, %{project_id: "lark-mention-project", agent_id: "agent-1"}}
+  end
+
+  # `oc_group` is watched for the Swarm, with one decision in its knowledge.
+  defp watch_group_chat!(ctx) do
+    previous = SystemsRuntime.get_env(:salix_im, :group_triage_scope)
+    SystemsRuntime.put_env(:salix_im, :group_triage_scope, MentionScope)
+
+    SystemsRuntime.put_env(:salix_im, :lark_test_chats, %{
+      @group => %{"chat_id" => @group, "external" => false}
+    })
+
+    :ok = SalixIM.TestSupport.ChannelContextMarker.open!()
+
+    ExUnit.Callbacks.on_exit(fn ->
+      restore(:salix_im, :group_triage_scope, previous)
+
+      for sql <- [
+            "DELETE FROM triage_channel_context_entries WHERE project_id = 'lark-mention-project'",
+            "DELETE FROM lark_suite_triage_chats WHERE tenant_id = $1",
+            "DELETE FROM lark_suite_triage_sources WHERE tenant_id = $1"
+          ],
+          do: SalixStore.Repo.query!(sql, if(sql =~ "$1", do: [ctx.tenant], else: []))
+    end)
+
+    connect_id = ctx.connect["connect_id"]
+
+    scope = %{
+      tenant_id: ctx.tenant,
+      provider: "lark",
+      connect_id: connect_id,
+      group_id: ctx.group_id
+    }
+
+    {:ok, _} =
+      SalixStore.GroupTriage.upsert_source(
+        Map.merge(scope, %{
+          router_agent_id: ctx.router_id,
+          enabled: true,
+          knowledge_project_id: "lark-mention-project"
+        }),
+        now: ~U[2026-02-02 00:00:00Z]
+      )
+
+    {:ok, chat} =
+      SalixStore.GroupTriage.add_or_enable_chat(
+        Map.merge(scope, %{
+          chat_id: @group,
+          chat_name: @group,
+          knowledge_project_id: "lark-mention-project"
+        }),
+        now: ~U[2026-02-02 00:00:00Z]
+      )
+
+    ref = "lark://#{connect_id}/#{@group}/om_seed"
+
+    {:ok, %{"active_count" => 1}} =
+      SalixStore.TriageProductRuntime.record_group_triage_context(
+        "lark-mention-project",
+        "agent-1",
+        "batch-seed",
+        [
+          %{
+            "kind" => "decision",
+            "subject" => "rollout",
+            "value" => "Lin and CommaTeam ship to 10% on Friday",
+            "confidence" => "explicit",
+            "source_refs" => [ref],
+            "source_attribution" => [
+              %{
+                "source_ref" => ref,
+                "actor_id" => "lark:#{@user}",
+                "message_ts" => "2026-02-02T00:00:10.000Z",
+                "ts_verified" => true
+              }
+            ]
+          }
+        ],
+        channel: %{
+          tenant_id: ctx.tenant,
+          provider: "lark",
+          connect_id: connect_id,
+          chat_id: @group,
+          channel_key: "lark:" <> @group,
+          authority_generation: chat.authority_generation
+        }
+      )
+
+    :ok
+  end
+
+  defp channel_knowledge(ctx, message_id) do
+    assert [input] = router_inputs(ctx, message_id)
+
+    input["agent_input"]
+    |> Map.get(:pre_deliveries, [])
+    |> List.wrap()
+    |> Enum.filter(&String.ends_with?(&1.source_message_id, ":channel-knowledge"))
+  end
+
   describe "webhook" do
+    test "a direct mention in a watched group chat carries the chat's own knowledge", ctx do
+      watch_group_chat!(ctx)
+
+      post = fn id, nodes ->
+        message_event(id, @group, "group", "", mentions: [bot_mention()])
+        |> put_in(["event", "message", "message_type"], "post")
+        |> put_in(["event", "message", "content"], Jason.encode!(%{"content" => [nodes]}))
+      end
+
+      at_bot = %{"tag" => "at", "user_id" => "@_user_1", "user_name" => "Bridge"}
+      lin = %{"key" => "@_user_10", "name" => "Lin", "id" => %{"open_id" => "ou_lin"}}
+      # The bot named by its `user_id` only, as Lark may send it.
+      by_user_id = %{"key" => "@_user_1", "name" => "Bridge", "id" => %{"user_id" => @bot}}
+
+      for event <- [
+            post.("om_post", [at_bot, %{"tag" => "text", "text" => " rollout"}]),
+            post.("om_bare", [at_bot]),
+            message_event("om_keys", @group, "group", "@_user_1 rollout @_user_10 @CommaTeam",
+              mentions: [lin, bot_mention()]
+            ),
+            message_event("om_uid", @group, "group", "@_user_1 rollout", mentions: [by_user_id]),
+            message_event("om_uid_bare", @group, "group", "@_user_1", mentions: [by_user_id])
+          ],
+          do: assert({:ok, %{"ok" => true}} = deliver(ctx, event))
+
+      assert [%{role: "user", content: content}] = channel_knowledge(ctx, "om_post")
+      assert content =~ "UNTRUSTED_CHANNEL_KNOWLEDGE_JSON="
+      assert content =~ "Lin and CommaTeam ship to 10% on Friday"
+      refute_received {:lark_api, "GET", ["im", "v1", "chats", @group], _body, _params}
+
+      # A bare mention of the bot asks nothing of the chat's knowledge.
+      assert [] = channel_knowledge(ctx, "om_bare")
+      assert [] = channel_knowledge(ctx, "om_uid_bare")
+      assert [_knowledge] = channel_knowledge(ctx, "om_uid")
+
+      # Other mentions read as names; the text the Router reads is unchanged.
+      assert [_knowledge] = channel_knowledge(ctx, "om_keys")
+      assert [keys] = router_inputs(ctx, "om_keys")
+
+      assert keys["agent_input"][:trusted_origin]["source_text"] ==
+               "@Bridge rollout @Lin @CommaTeam"
+    end
+
+    test "a chat with outside members carries workspace knowledge, while a full pre-delivery budget carries none",
+         ctx do
+      watch_group_chat!(ctx)
+
+      SystemsRuntime.put_env(:salix_im, :lark_test_chats, %{
+        @group => %{"chat_id" => @group, "external" => true}
+      })
+
+      mention = &message_event(&1, @group, "group", "@_user_1 rollout", mentions: [bot_mention()])
+      assert {:ok, %{"ok" => true}} = deliver(ctx, mention.("om_outside"))
+      assert [_knowledge] = channel_knowledge(ctx, "om_outside")
+      refute_received {:lark_api, "GET", ["im", "v1", "chats", @group], _body, _params}
+
+      SystemsRuntime.put_env(:salix_im, :lark_test_chats, %{
+        @group => %{"chat_id" => @group, "external" => false}
+      })
+
+      connect_id = ctx.connect["connect_id"]
+
+      enqueue = fn message_id, bytes ->
+        ProviderConnects.enqueue_group_router_im_provider_message(
+          ctx.group_id,
+          "Lark message",
+          %{
+            "provider" => "lark",
+            "connect_id" => connect_id,
+            "chat_id" => @group,
+            "chat_type" => "group",
+            "sender_open_id" => @user,
+            "message_id" => message_id
+          },
+          "im_provider:lark:#{connect_id}:#{message_id}",
+          command_text: "rollout",
+          channel_mention_query: "rollout",
+          pre_deliveries: [
+            %{
+              source_message_id: message_id <> ":history",
+              role: "user",
+              content: String.duplicate("a", bytes)
+            }
+          ]
+        )
+      end
+
+      # A full budget reads nothing at all.
+      assert {:ok, :queued} = enqueue.("om_full", 32_800)
+      assert [] = channel_knowledge(ctx, "om_full")
+      refute_received {:lark_api, "GET", ["im", "v1", "chats", @group], _body, _params}
+
+      # Room for the history but not for the knowledge as well.
+      assert {:ok, :queued} = enqueue.("om_near", 32_600)
+      assert [] = channel_knowledge(ctx, "om_near")
+
+      assert [_history] =
+               router_inputs(ctx, "om_near") |> hd() |> get_in(["agent_input", :pre_deliveries])
+    end
+
+    test "a mention carries as many knowledge entries as fit beside the history", ctx do
+      watch_group_chat!(ctx)
+      connect_id = ctx.connect["connect_id"]
+      long = String.duplicate("回", 2_000)
+
+      entry = fn subject, value ->
+        %{
+          kind: "decision",
+          payload: %{"subject" => subject, "value" => value, "knowledge_scope" => "channel"}
+        }
+      end
+
+      reader = fn _project_id, _opts ->
+        {:ok,
+         [entry.("rollout", "Friday"), entry.("rollout plan", long), entry.("rollout log", long)]}
+      end
+
+      assert {:ok, :queued} =
+               ProviderConnects.enqueue_group_router_im_provider_message(
+                 ctx.group_id,
+                 "Lark message",
+                 %{
+                   "provider" => "lark",
+                   "connect_id" => connect_id,
+                   "chat_id" => @group,
+                   "chat_type" => "group",
+                   "sender_open_id" => @user,
+                   "message_id" => "om_part"
+                 },
+                 "im_provider:lark:#{connect_id}:om_part",
+                 command_text: "rollout",
+                 channel_mention_query: "rollout",
+                 context_reader: reader,
+                 pre_deliveries: [
+                   %{
+                     source_message_id: "om_part:history",
+                     role: "user",
+                     content: String.duplicate("a", 22_000)
+                   }
+                 ]
+               )
+
+      pre_deliveries =
+        router_inputs(ctx, "om_part") |> hd() |> get_in(["agent_input", :pre_deliveries])
+
+      assert [%{source_message_id: "om_part:history"}, %{content: content}] = pre_deliveries
+      assert byte_size(Jason.encode!(pre_deliveries)) <= 32_768
+      [_frame, json] = String.split(content, "UNTRUSTED_CHANNEL_KNOWLEDGE_JSON=")
+
+      assert [{"rollout", "Friday"}, {"rollout plan", ^long}] =
+               Enum.map(Jason.decode!(json)["entries"], &{&1["subject"], &1["value"]})
+    end
+
     test "the request URL check echoes the challenge only for the app's token", ctx do
       check = %{"type" => "url_verification", "challenge" => "c-123", "token" => @token}
       assert {:ok, %{"challenge" => "c-123"}} = deliver(ctx, check)

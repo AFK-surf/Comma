@@ -1428,26 +1428,11 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         DashboardOperators.show(org, user, project)
       end)
 
-  def update_project_operator(conn, %{"org" => slug, "id" => id} = params),
-    do:
-      swarm_action(conn, slug, id, fn org, user, project, _role ->
-        DashboardOperators.update(org, user, project, params)
-      end)
-
   def pause_project_operator(conn, %{"org" => slug, "id" => id} = params),
     do:
       swarm_action(conn, slug, id, fn org, user, project, _role ->
         DashboardOperators.pause(org, user, project, params)
       end)
-
-  def update_project_operator_doc(
-        conn,
-        %{"org" => slug, "id" => id, "doc" => doc} = params
-      ),
-      do:
-        swarm_action(conn, slug, id, fn org, user, project, _role ->
-          DashboardOperators.update_doc(org, user, project, doc, params)
-        end)
 
   # ---- Agent Swarm creation requests (strict Swarm governance) ----
 

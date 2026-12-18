@@ -121,6 +121,44 @@ defmodule SalixIM.Provider.LarkSuite.Message do
   def text(message) when is_map(message), do: message |> decoded_content() |> content_text()
   def text(_message), do: ""
 
+  @doc """
+  A message's text without the mentions of the bot of `connect` (rich-text
+  `at` nodes and mention keys), for a query only; every other mention key
+  reads as `@name`. `""` when no visible text is left.
+  """
+  def mention_query(connect, message) when is_map(connect) and is_map(message) do
+    bot = str(connect["bot_open_id"])
+
+    names =
+      for %{"key" => key} = mention <- List.wrap(message["mentions"]),
+          is_binary(key) and key != "",
+          into: %{} do
+        cond do
+          SalixIM.Provider.LarkSuite.Addressee.self_mention?(connect, mention) -> {key, ""}
+          str(mention["name"]) == "" -> {key, key}
+          true -> {key, "@" <> str(mention["name"])}
+        end
+      end
+
+    own = [bot | for({key, ""} <- names, do: key)] -- [""]
+    text = message |> decoded_content() |> drop_at_nodes(own) |> content_text()
+    # A key is `@_user_<n>`: the whole number names it, so `@_user_1` never
+    # reads into `@_user_10`.
+    query = ~r/@_user_\d+/ |> Regex.replace(text, &Map.get(names, &1, &1)) |> String.trim()
+    if SalixIM.Provider.Feishu.Message.visible_text?(query), do: query, else: ""
+  end
+
+  defp drop_at_nodes(%{"tag" => "at"} = node, own),
+    do: if(str(node["user_id"]) in own, do: nil, else: node)
+
+  defp drop_at_nodes(map, own) when is_map(map),
+    do: Map.new(map, fn {key, value} -> {key, drop_at_nodes(value, own)} end)
+
+  defp drop_at_nodes(list, own) when is_list(list),
+    do: list |> Enum.map(&drop_at_nodes(&1, own)) |> Enum.reject(&is_nil/1)
+
+  defp drop_at_nodes(value, _own), do: value
+
   def attachments(message) when is_map(message),
     do: content_attachments(message, decoded_content(message))
 

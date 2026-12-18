@@ -796,7 +796,7 @@ fn open_task_of(m : comma_app_state::AppModel) -> (String) -> Unit {
 // cleared once a briefing was made; sm tertiary, `xxs` under it) and the day's reminders (`one`: the single column's
 // rhythm). While the deck is folded (`deck_folded`) and holds cards, what waits is a button (`expand_deck`) that
 // brings the deck back (`.comma-fp-greeting-subtitle-button`), told expanded while `deck_shown` says so.
-fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, deck_folded~ : () -> Bool = fn() { false }, deck_shown~ : () -> Bool = fn() { false }, expand_deck~ : () -> Unit = fn() { () }, expand_deck_at~ : (Option[(Double, Double)]) -> Unit = fn(_o) { () }) -> Unit {
+fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, deck_folded~ : () -> Bool = fn() { false }, deck_shown~ : () -> Bool = fn() { false }, expand_deck~ : () -> Unit = fn() { () }) -> Unit {
   let m = f.model
   let _ = col.min_width(view::Live::Is(Some(0.0)))
   let _ = col.box(fn(head : view::View) -> Unit {
@@ -817,24 +817,14 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
         // rounded sm; under the pointer bg-secondary-hover and text-primary over state-change, pressed to 0.98; the
         // grey focus ring)
         let _ = s.margin(view::Live::Is((-comma_tokens::space_sm, 0.0, 0.0, 0.0)))
-        let btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
         let b = plain_button(s, fn() { greeting_subtitle(m) }, fn() {
-          let orig = match btn_ref.v {
-            Some(bv) => {
-              let (bx, by, bw, bh) = bv.rect()
-              Some((bx + bw * 0.5, by + bh * 0.5))
-            }
-            None => None
-          }
           expand_deck()
-          expand_deck_at(orig)
         }, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
           let _ = b.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs))).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
           comma_ui::press_scale(b, 0.98)
           let _ = words_node(b, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }, wrap=true)
         })
-        btn_ref.v = Some(b)
         let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=greeting_subtitle(m), expanded=deck_shown())) }))
       })
     })
@@ -1009,10 +999,53 @@ fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meeting
     .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("home_daily_title")))))
     hairline(d)
     let side_by_side = fn() { one && rw() >= desk_split_groups_width }
+    let has_calendar = fn() -> Bool {
+      if f.model.upcoming_meetings.get().calendar_connected {
+        return true
+      }
+      for s in sources() {
+        if calendar_capable_app(s) {
+          return true
+        }
+      }
+      false
+    }
+    let upcoming_settled = fn() -> Bool {
+      let u = f.model.upcoming_meetings.get()
+      !u.loading && !u.error
+    }
     let render_groups = fn(host : view::View) {
-      host.switch_by(fn() { (side_by_side(), true, f.model.people_enabled() || collabs().length() > 0) }, fn(groups : view::View, st : (Bool, Bool, Bool)) -> Unit {
-        let (split, show_meetings, show_collabs) = st
+      host.switch_by(fn() {
+        let cal = has_calendar()
+        let show_meetings = meetings().length() > 0 || !cal
+        let show_todos = todos().length() > 0
+        let show_loops = loops().length() > 0
+        let show_collabs = collabs().length() > 0
+        let has_any = show_meetings || show_todos || show_loops || show_collabs
+        let show_all_clear = !has_any && (!cal || upcoming_settled())
+        (side_by_side(), show_meetings, show_todos, show_loops, show_collabs, show_all_clear)
+      }, fn(groups : view::View, st : (Bool, Bool, Bool, Bool, Bool, Bool)) -> Unit {
+        let (split, show_meetings, show_todos, show_loops, show_collabs, show_all_clear) = st
         let _ = groups.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(if one { comma_tokens::space_2xl } else { comma_tokens::space_3xl }))
+        let visible : Array[(view::View) -> Unit] = []
+        if show_meetings {
+          visible.push(fn(c) { meetings_group(c, f, meetings, sources) })
+        }
+        if show_todos {
+          visible.push(fn(c) { todos_group(c, f, todos) })
+        }
+        if show_loops {
+          visible.push(fn(c) { loops_group(c, f, loops) })
+        }
+        if show_collabs {
+          visible.push(fn(c) { collabs_group(c, f, collabs, leave_collab) })
+        }
+        if visible.length() == 0 {
+          if show_all_clear {
+            daily_all_clear(groups)
+          }
+          return
+        }
         let pair_row = fn(left : (view::View) -> Unit, right : Option[(view::View) -> Unit]) {
           let _ = groups.box(fn(r : view::View) -> Unit {
             let _ = r.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_4xl))
@@ -1029,39 +1062,18 @@ fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meeting
             })
           })
         }
-        if split {
-          if show_meetings {
-            pair_row(fn(c) { meetings_group(c, f, meetings, sources) }, Some(fn(c) { todos_group(c, f, todos) }))
-            if show_collabs {
-              pair_row(fn(c) { loops_group(c, f, loops) }, Some(fn(c) { collabs_group(c, f, collabs, leave_collab) }))
-            } else {
-              pair_row(fn(c) { loops_group(c, f, loops) }, None)
-            }
-          } else {
-            pair_row(fn(c) { todos_group(c, f, todos) }, Some(fn(c) { loops_group(c, f, loops) }))
-            if show_collabs {
-              pair_row(fn(c) { collabs_group(c, f, collabs, leave_collab) }, None)
-            }
+        if split && visible.length() > 1 {
+          let mut i = 0
+          while i < visible.length() {
+            let right : Option[(view::View) -> Unit] = if i + 1 < visible.length() { Some(visible[i + 1]) } else { None }
+            pair_row(visible[i], right)
+            i = i + 2
           }
         } else {
-          if show_meetings {
+          for render_group in visible {
             let _ = groups.box(fn(c : view::View) -> Unit {
               let _ = c.min_width(view::Live::Is(Some(0.0)))
-              meetings_group(c, f, meetings, sources)
-            })
-          }
-          let _ = groups.box(fn(c : view::View) -> Unit {
-            let _ = c.min_width(view::Live::Is(Some(0.0)))
-            todos_group(c, f, todos)
-          })
-          let _ = groups.box(fn(c : view::View) -> Unit {
-            let _ = c.min_width(view::Live::Is(Some(0.0)))
-            loops_group(c, f, loops)
-          })
-          if show_collabs {
-            let _ = groups.box(fn(c : view::View) -> Unit {
-              let _ = c.min_width(view::Live::Is(Some(0.0)))
-              collabs_group(c, f, collabs, leave_collab)
+              render_group(c)
             })
           }
         }
@@ -1112,11 +1124,21 @@ fn group_head(g : view::View, label : String, count : () -> Int) -> Unit {
   })
 }
 
-// (`.comma-fp-daily-empty`: xs quaternary, `sm` above and below)
-fn daily_empty(g : view::View, words : String) -> Unit {
+// (`.comma-fp-daily-all-clear`: single quiet empty state when every group is hidden and settled; 16 glyph column
+// centred on the title's 20px first line with CircleCheckIcon 14 quaternary, `10px` to title sm medium secondary
+// and body xs quaternary `xxs` apart)
+fn daily_all_clear(g : view::View) -> Unit {
   let _ = g.box(fn(e : view::View) -> Unit {
-    let _ = e.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
-    let _ = words_node(e, fn() { words }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+    let _ = e.row(view::Live::Is(true)).gap(view::Live::Is(daily_gap)).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs))).min_width(view::Live::Is(Some(0.0)))
+    let _ = e.box(fn(gl : view::View) -> Unit {
+      let _ = gl.width(view::Live::Is(Some(daily_glyph))).height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = comma_ui::icon_node(gl, ic("CircleCheckIcon"), 14.0, fn() { comma_ui::colors().text_quaternary })
+    })
+    let _ = e.box(fn(copy : view::View) -> Unit {
+      let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(copy, fn() { msg("home_daily_all_clear_title") }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, wrap=true)
+      let _ = words_node(copy, fn() { msg("home_daily_all_clear_body") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+    })
   })
 }
 
@@ -1191,8 +1213,8 @@ fn daily_list(g : view::View, body : (view::View) -> Unit) -> Unit {
   })
 }
 
-// Meetings: today's, each opening its meeting; none, with a calendar read, No more meetings today; with none read,
-// Connect calendar for meetings (`daily_calendar_connect`).
+// Meetings: today's, each opening its meeting; with no calendar read, Connect calendar for meetings
+// (`daily_calendar_connect`). Hidden by `daily_lists` when a calendar is connected and no meetings remain.
 fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting], sources : () -> Array[String]) -> Unit {
   let m = f.model
   group_head(g, msg("home_daily_meetings"), fn() { meetings().length() })
@@ -1207,12 +1229,8 @@ fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting
     }
     false
   }
-  let upcoming_settled = fn() {
-    let u = m.upcoming_meetings.get()
-    !u.loading && !u.error
-  }
-  g.switch_by(fn() { (meetings(), calendar(), upcoming_settled()) }, fn(v : view::View, k : (Array[DailyMeeting], Bool, Bool)) -> Unit {
-    let (ms, cal, settled) = k
+  g.switch_by(fn() { (meetings(), calendar()) }, fn(v : view::View, k : (Array[DailyMeeting], Bool)) -> Unit {
+    let (ms, cal) = k
     if ms.length() > 0 {
       daily_list(v, fn(list) {
         for x in ms {
@@ -1240,11 +1258,7 @@ fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting
           })
         }
       })
-    } else if !settled {
-      ()
-    } else if cal {
-      daily_empty(v, msg("home_daily_meetings_empty"))
-    } else {
+    } else if !cal {
       daily_calendar_connect(v, f)
     }
   })
@@ -1301,14 +1315,13 @@ fn daily_calendar_connect(v : view::View, f : Frame) -> Unit {
   }, label=msg("home_daily_meetings_connect"))
 }
 
-// In progress: the running Tasks, each with the turning loader and what its Agent last said, opening the Task; none,
-// No tasks running.
+// In progress: the running Tasks, each with the turning loader and what its Agent last said, opening the Task.
+// Hidden by `daily_lists` when empty.
 fn todos_group(g : view::View, f : Frame, todos : () -> Array[comma_app_state::TaskItem]) -> Unit {
   let m = f.model
   group_head(g, msg("home_daily_todos"), fn() { todos().length() })
   g.switch_by(todos, fn(v : view::View, ts : Array[comma_app_state::TaskItem]) -> Unit {
     if ts.length() == 0 {
-      daily_empty(v, msg("home_daily_todos_empty"))
       return
     }
     daily_list(v, fn(list) {
@@ -1333,7 +1346,7 @@ struct DailyLoopRow {
 }
 
 // Scheduled & Loops: the scheduled and event-triggered Loop Tasks, each with its trigger or stop glyph and cadence or
-// pause reason, opening the Task; none, No scheduled or loop tasks.
+// pause reason, opening the Task. Hidden by `daily_lists` when empty.
 fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::TaskItem]) -> Unit {
   let m = f.model
   group_head(g, msg("home_daily_loops"), fn() { loops().length() })
@@ -1360,7 +1373,6 @@ fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::T
   }
   g.switch_by(rows, fn(v : view::View, rs : Array[DailyLoopRow]) -> Unit {
     if rs.length() == 0 {
-      daily_empty(v, msg("home_daily_loops_empty"))
       return
     }
     daily_list(v, fn(list) {
@@ -1379,8 +1391,8 @@ fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::T
 }
 
 // Collaborations: People collaborative Tasks (hosted active + joined/invited), invited first opening Inbox, active
-// opening the Task; active member collaborations also offer Leave task via context menu and trailing `⋯` (#7080);
-// none, No collaborations.
+// opening the Task; active member collaborations also offer Leave task via context menu and trailing `⋯` (#7080).
+// Hidden by `daily_lists` when empty.
 fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], leave_collab : (String, String) -> Unit) -> Unit {
   let m = f.model
   let confirming : signals::Signal[Bool] = signals::signal(false)
@@ -1390,7 +1402,6 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
   group_head(g, msg("home_daily_collabs"), fn() { collabs().length() })
   g.switch_by(collabs, fn(v : view::View, cs : Array[DailyCollab]) -> Unit {
     if cs.length() == 0 {
-      daily_empty(v, msg("home_daily_collabs_empty"))
       return
     }
     daily_list(v, fn(list) {
@@ -1433,7 +1444,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
         }
         let draw_glyph = fn(gl : view::View) {
           if status == "invited" {
-            let _ = comma_ui::icon_node(gl, ic("InviteIcon"), 14.0, fn() { comma_ui::colors().fg_warning_primary })
+            let _ = comma_ui::icon_node(gl, ic("NoteTextIcon"), 14.0, fn() { comma_ui::colors().fg_warning_primary })
           } else if status == "in_progress" {
             let spinner = comma_ui::icon_node(gl, ic("LoaderIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
             comma_ui::task_status_spin(spinner)

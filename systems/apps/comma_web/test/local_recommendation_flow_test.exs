@@ -1947,13 +1947,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     handled_url = "https://team.slack.com/archives/C123/p100"
     open_url = "https://team.slack.com/archives/C123/p300"
 
-    slack_state = fn next_text ->
+    slack_state = fn text, next_text ->
       %{
         workspace: workspace,
         account: account,
         mentions: [
           %{
-            "text" => "<@UCOMMALOCAL> confirm PR merge",
+            "text" => text,
             "next" => %{"text" => next_text, "ts" => "101"},
             "user" => "U999",
             "ts" => "100.000100",
@@ -1971,7 +1971,12 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       }
     end
 
-    SystemsRuntime.put_env(:comma_web, :member_slack_test, slack_state.("Initial context"))
+    SystemsRuntime.put_env(
+      :comma_web,
+      :member_slack_test,
+      slack_state.("<@UCOMMALOCAL> confirm PR merge", "Initial context")
+    )
+
     {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
     {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
 
@@ -1990,15 +1995,14 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                reason: "handled"
              )
 
-    # A later bot reply or neighbor message changes Slack search_neighbors context,
-    # bumping MemberSourceItem.changed_at past handled_at. Because Slack permalinks
-    # identify one immutable message, the handled card must not reappear.
+    # A later bot reply or neighbor message refreshes stored Slack context in place
+    # without bumping MemberSourceItem.changed_at, and the handled card stays hidden.
     SystemsClock.advance(:timer.minutes(2))
 
     SystemsRuntime.put_env(
       :comma_web,
       :member_slack_test,
-      slack_state.("Comma bot posted reply in #general")
+      slack_state.("<@UCOMMALOCAL> confirm PR merge", "Comma bot posted reply in #general")
     )
 
     DraftLLM.mode(:normal)
@@ -2013,7 +2017,43 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
         )
       )
 
-    assert DateTime.to_unix(updated_item.changed_at, :millisecond) > handled_at_ms
+    assert updated_item.context["text"] =~ "Comma bot posted reply"
+    assert DateTime.to_unix(updated_item.changed_at, :millisecond) <= handled_at_ms
+
+    {messages, [], _} = List.last(DraftLLM.requests())
+    candidates = Jason.decode!(List.last(messages).content)["candidates"]
+    refute Enum.any?(candidates, &(&1["url"] == handled_url))
+    assert Enum.any?(candidates, &(&1["url"] == open_url))
+
+    assert {:ok, %{"snapshot" => snapshot}} = Recommendations.get(user, %{}, workspace["id"])
+    refute Enum.any?(snapshot["attentionItems"] || [], &(&1["sourceUrl"] == handled_url))
+    assert Enum.any?(snapshot["attentionItems"] || [], &(&1["sourceUrl"] == open_url))
+
+    # Even when a later message edit bumps MemberSourceItem.changed_at past handled_at,
+    # the handled Slack permalink must still stay hidden.
+    SystemsClock.advance(:timer.minutes(2))
+
+    SystemsRuntime.put_env(
+      :comma_web,
+      :member_slack_test,
+      slack_state.(
+        "<@UCOMMALOCAL> confirm PR merge (edited)",
+        "Comma bot posted reply in #general"
+      )
+    )
+
+    {:ok, %{run: third_run}} = Recommendations.request_refresh(user, %{}, workspace["id"])
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => third_run["id"]}})
+    assert {:ok, %{run: %{status: "published"}}} = Recommendations.run_context(third_run["id"])
+
+    [edited_item] =
+      Comma.Repo.all(
+        from(i in Comma.Data.MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.url == ^handled_url
+        )
+      )
+
+    assert DateTime.to_unix(edited_item.changed_at, :millisecond) > handled_at_ms
 
     {messages, [], _} = List.last(DraftLLM.requests())
     candidates = Jason.decode!(List.last(messages).content)["candidates"]
@@ -4419,8 +4459,14 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     [earlier] =
       Comma.Repo.all(from(i in Comma.Data.MemberSourceItem, where: like(i.url, "%p460")))
 
+    neighbor_only =
+      Map.put(request, "next", %{"text" => "Later channel chatter after mention", "ts" => "461"})
+
+    f.collect.([neighbor_only])
+    assert [] == Comma.MemberSourceItems.pending(earlier.profile_id, 24)
+
     changed =
-      Map.put(request, "next", %{"text" => "We need your approval tomorrow", "ts" => "461"})
+      Map.put(request, "previous", %{"text" => "We need your approval tomorrow", "ts" => "459"})
 
     f.collect.([changed])
     [pending] = Comma.MemberSourceItems.pending(earlier.profile_id, 24)
@@ -4789,8 +4835,20 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                )
              )
 
-    # The full text was read before the screening: one screening decided it.
-    assert [_] = DraftLLM.requests()
+    # The full text was read before the screening: one screening decided it
+    # (an optional second call synthesizes the post-decision direct Home briefing).
+    screening_requests =
+      Enum.filter(DraftLLM.requests(), fn {messages, _, _} ->
+        case List.last(messages) do
+          %{content: body} when is_binary(body) ->
+            match?({:ok, %{"candidates" => _}}, Jason.decode(body))
+
+          _ ->
+            false
+        end
+      end)
+
+    assert [_] = screening_requests
   end
 
   test "an Outlook trigger collects its source and the mail is judged with its attached file" do
@@ -10498,6 +10556,293 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       from(w in Comma.Data.Workspace, where: w.id == ^f.workspace["id"]),
       set: [status: "active"]
     )
+  end
+
+  test "MemberPortrait billing denial activates shared cooldown, binds attempt verification, suppresses pre-queued portrait/glossary runs, and dormant zero-source ingest skips background enqueues" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    agent = workspace["router_agent_id"]
+    now = SystemsClock.utc_now()
+
+    previous_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    on_exit(fn -> restore_env(:salix_agent, :llm_metering_mod, previous_meter) end)
+
+    {:ok, profile} =
+      profile
+      |> Ecto.Changeset.change(sources: [], relevance_mode: "member")
+      |> Comma.Repo.update()
+
+    # Seed real evidence in `/memory/semantic/people.md` so BOTH MemberPortrait and MemberGlossary
+    # invoke the LLM whenever not gated by billing cooldown (positive control).
+    {:ok, people_event} =
+      SalixAgent.AgentWorkspace.prepare_write(
+        agent,
+        "/memory/semantic/people.md",
+        "- Heyang Zhou: colleague\n"
+      )
+
+    {:ok, _} =
+      SalixAgent.AgentActor.commit_workspace_operation(agent, "seed:people", %{}, [people_event],
+        storage_authorized: true
+      )
+
+    grant_credits = fn tag ->
+      {:ok, _grant} =
+        BillingCore.Credits.issue_grant(%{
+          repo: BillingCore.Repo,
+          billing_account_id: workspace["billing_account_id"],
+          credits: 100,
+          valid_from: ~U[2026-06-17 00:00:00Z],
+          expires_at: DateTime.add(SystemsClock.utc_now(), 30, :day),
+          source_type: "manual_contract",
+          source_id: "billing-churn-#{tag}:#{workspace["id"]}",
+          source_event_id: "billing-churn-#{tag}:#{workspace["id"]}",
+          idempotency_key: "billing-churn-#{tag}:#{workspace["id"]}"
+        })
+    end
+
+    revoke_credits = fn ->
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "UPDATE credit_grants SET status = 'revoked', updated_at = now() WHERE billing_account_id = $1",
+        [workspace["billing_account_id"]]
+      )
+    end
+
+    # 1) Attempt 1 of a MemberPortrait job succeeds with credits and stamps billing_verified for
+    #    attempt 1, then stays executing (simulating timeout/crash before Oban persists completed).
+    grant_credits.("initial")
+    asked_before = length(DraftLLM.requests())
+
+    retried_portrait =
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.MemberPortrait",
+        args: %{"profile_id" => profile.id},
+        state: "executing",
+        attempt: 1,
+        max_attempts: 3,
+        attempted_at: now,
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+
+    assert :ok = CommaWeb.MemberPortrait.perform(retried_portrait)
+    assert length(DraftLLM.requests()) == asked_before + 1
+    attempt1_meta = Comma.Repo.get!(Oban.Job, retried_portrait.id).meta
+    assert attempt1_meta["billing_verified"] == true
+    assert attempt1_meta["billing_verified_attempt"] == 1
+
+    # 2) Revoking credits causes a real MemberPortrait billing denial that records
+    #    billing_streak, billing_denied_at_ms, and billing_denied_attempt = 1.
+    revoke_credits.()
+    SystemsClock.advance(60_000)
+    denied_now = SystemsClock.utc_now()
+
+    denied_portrait =
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.MemberPortrait",
+        args: %{"profile_id" => profile.id},
+        state: "executing",
+        attempt: 1,
+        max_attempts: 3,
+        attempted_at: denied_now,
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+
+    assert {:cancel, {:billing_unavailable, %{reason: "insufficient_credits"}}} =
+             CommaWeb.MemberPortrait.perform(denied_portrait)
+
+    denied_meta = Comma.Repo.get!(Oban.Job, denied_portrait.id).meta
+    assert denied_meta["billing_streak"] == 1
+    assert is_integer(denied_meta["billing_denied_at_ms"])
+    assert denied_meta["billing_denied_attempt"] == 1
+
+    # While still executing at attempt 1, peers immediately see the 2h cooldown.
+    assert CommaWeb.ProactiveCheck.billing_cooldown_active?(profile.id, denied_now)
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(profile.id, denied_now) ==
+             2 * 3_600
+
+    # If the executing row is retried at attempt 2, it does NOT self-match attempt 1's stale
+    # executing denial timestamp.
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^denied_portrait.id),
+      set: [attempt: 2]
+    )
+
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(profile.id, denied_now)
+
+    # Transition the denied job to cancelled (as Oban does on {:cancel, _}).
+    portrait_cancel_err = [
+      %{
+        "attempt" => 1,
+        "error" =>
+          "** (Oban.PerformError) CommaWeb.MemberPortrait failed with {:cancel, {:billing_unavailable, %BillingCore.FeeControl.Decision{allowed?: false, reason: \"insufficient_credits\"}}}"
+      }
+    ]
+
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^denied_portrait.id),
+      set: [
+        attempt: 1,
+        state: "cancelled",
+        cancelled_at: denied_now,
+        errors: portrait_cancel_err
+      ]
+    )
+
+    SystemsClock.advance(15 * 60_000)
+    cooldown_now = SystemsClock.utc_now()
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_active?(profile.id, cooldown_now)
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(profile.id, cooldown_now) ==
+             105 * 60
+
+    assert {:ok, :billing_cooldown} = CommaWeb.MemberPortrait.enqueue(profile)
+    assert {:ok, :billing_cooldown} = CommaWeb.MemberGlossary.enqueue(workspace["id"])
+
+    # 3) Attempt 2 of the earlier-verified portrait job (carrying stale meta from attempt 1) and
+    #    a pre-queued glossary job both skip cleanly during cooldown with 0 LLM calls despite the
+    #    seeded people.md evidence; completing attempt 2 must NOT clear the newer cooldown.
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^retried_portrait.id),
+      set: [attempt: 2, attempted_at: cooldown_now]
+    )
+
+    retried_attempt2 = Comma.Repo.get!(Oban.Job, retried_portrait.id)
+
+    prequeued_glossary =
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.MemberGlossary",
+        args: %{
+          "workspace_id" => workspace["id"],
+          "date" => Date.to_iso8601(DateTime.to_date(cooldown_now))
+        },
+        state: "executing",
+        attempt: 1,
+        max_attempts: 3,
+        attempted_at: cooldown_now,
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+
+    asked_during_cooldown = length(DraftLLM.requests())
+    assert :ok = CommaWeb.MemberPortrait.perform(retried_attempt2)
+    assert :ok = CommaWeb.MemberGlossary.perform(prequeued_glossary)
+    assert length(DraftLLM.requests()) == asked_during_cooldown
+
+    # Even after attempt 2 completes strictly after the denial, stale attempt-1 verification
+    # (`billing_verified_attempt == 1 != 2`) and unverified completions do NOT clear cooldown.
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^retried_portrait.id),
+      set: [state: "completed", completed_at: DateTime.add(cooldown_now, 10, :second)]
+    )
+
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.MemberPortrait",
+      args: %{"profile_id" => profile.id},
+      state: "completed",
+      attempt: 1,
+      completed_at: DateTime.add(cooldown_now, 20, :second),
+      meta: %{}
+    }
+    |> Comma.Repo.insert!()
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_active?(
+             profile.id,
+             DateTime.add(cooldown_now, 30, :second)
+           )
+
+    # 4) Once billing recovers, current-attempt verification runs the LLM, updates
+    #    billing_verified_attempt to the current attempt, and clears cooldown; glossary also runs
+    #    its LLM call (confirming the positive control for both pre-queued perform gates).
+    grant_credits.("recovered")
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, AllowedCredits)
+    SystemsClock.advance(60_000)
+    recovered_now = SystemsClock.utc_now()
+
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^retried_portrait.id),
+      set: [state: "executing", attempt: 3, attempted_at: recovered_now, completed_at: nil]
+    )
+
+    retried_attempt3 = Comma.Repo.get!(Oban.Job, retried_portrait.id)
+    assert :ok = CommaWeb.MemberPortrait.perform(retried_attempt3)
+    assert length(DraftLLM.requests()) == asked_during_cooldown + 1
+    attempt3_meta = Comma.Repo.get!(Oban.Job, retried_portrait.id).meta
+    assert attempt3_meta["billing_verified"] == true
+    assert attempt3_meta["billing_verified_attempt"] == 3
+
+    assert :ok = CommaWeb.MemberGlossary.perform(prequeued_glossary)
+    assert length(DraftLLM.requests()) == asked_during_cooldown + 2
+
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^retried_portrait.id),
+      set: [state: "completed", completed_at: DateTime.add(recovered_now, 10, :second)]
+    )
+
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(
+             profile.id,
+             DateTime.add(recovered_now, 20, :second)
+           )
+
+    # 5) Zero-source activity gate:
+    #    - Fresh Home conversation alone (even with no AuthSession) stays active.
+    #    - Once both AuthSession and Home conversation are >7d inactive, skips background enqueues.
+    #    - Recording a fresh AuthSession while Home is still >7d old re-enables background enqueues.
+    Comma.Repo.delete_all(
+      from(j in Oban.Job,
+        where: j.worker in ["CommaWeb.MemberPortrait", "CommaWeb.MemberGlossary"]
+      )
+    )
+
+    Comma.Repo.delete_all(from(s in Comma.Accounts.AuthSession, where: s.user_id == ^user["id"]))
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], proactive: true)
+
+    assert_enqueued(worker: CommaWeb.MemberPortrait, args: %{"profile_id" => profile.id})
+    assert_enqueued(worker: CommaWeb.MemberGlossary, args: %{"workspace_id" => workspace["id"]})
+
+    Comma.Repo.delete_all(
+      from(j in Oban.Job,
+        where: j.worker in ["CommaWeb.MemberPortrait", "CommaWeb.MemberGlossary"]
+      )
+    )
+
+    SystemsClock.advance(8 * 86_400_000)
+    later = SystemsClock.utc_now()
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], proactive: true)
+
+    refute_enqueued(worker: CommaWeb.MemberPortrait, args: %{"profile_id" => profile.id})
+    refute_enqueued(worker: CommaWeb.MemberGlossary, args: %{"workspace_id" => workspace["id"]})
+
+    # Recording a fresh AuthSession re-enables zero-source portrait/glossary enqueue.
+    %Comma.Accounts.AuthSession{
+      id: SystemsRuntime.Proc.uuid(),
+      user_id: user["id"],
+      token_hash: SystemsRuntime.Proc.random_bytes(32),
+      session_source: "user_login",
+      authenticated_at: later,
+      last_seen_at: later,
+      expires_at: DateTime.add(later, 86_400, :second),
+      user_auth_epoch: 0,
+      restricted: false
+    }
+    |> Comma.Repo.insert!()
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             CommaWeb.MemberSourceIngest.ingest(workspace, user["id"], proactive: true)
+
+    assert_enqueued(worker: CommaWeb.MemberPortrait, args: %{"profile_id" => profile.id})
+    assert_enqueued(worker: CommaWeb.MemberGlossary, args: %{"workspace_id" => workspace["id"]})
   end
 
   defp authorized_preview(workspace, sources, href, source_id) do

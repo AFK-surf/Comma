@@ -7,8 +7,9 @@ defmodule SalixVoice.Voices do
   """
 
   # GPT-Live's documented preset voices (API names).
-  @presets ~w(quartz ripple vesper willow stone gleam meridian bossa tempo beacon delta
-    cinder nuri juni flitz brise sillage nira harema shida noeul)
+  @presets ~w(yomna nader pearl quartz ripple halo vesper aabha willow stone gleam meridian
+    bossa tempo beacon delta cinder calandria compas hornero luciernaga destello senda lino
+    nuri juni flitz brise sillage nira harema shida noeul sandeul bailin tanyang yaz orkun)
 
   @doc "The preset voice names."
   @spec presets() :: [String.t()]

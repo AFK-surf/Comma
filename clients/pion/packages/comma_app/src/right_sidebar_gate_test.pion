@@ -72,13 +72,13 @@ test "right sidebar P1-028: a narrow window draws it as wide as leaves the route
   let t = page(m, w=960.0, h=800.0)
   t.run_for(400.0)
   let side = rs_side(t).rect
-  // (the window less the rail, the window's gutter, the route's minimum and the gap between the cards: 320)
-  debug_assert(side.2 == 960.0 - 4.0 - 68.0 - 560.0 - comma_app_state::split_panel_gap, "drawn \{side.2} wide")
+  // (the window less the rail, the window's gutter, the route's minimum and the gap between the cards: 344)
+  debug_assert(side.2 == 960.0 - 4.0 - comma_app_state::left_rail_width - 560.0 - comma_app_state::split_panel_gap, "drawn \{side.2} wide")
   // (the route's card keeps its 560 (the conversation its 240 beside the 320 rail), the gap 8 before the sidebar's)
   let cards = split_cards(t)
   debug_assert(cards.length() == 2, "two cards: \{rs4(cards)}")
   let (rx, _, rw, _) = cards[0]
-  debug_assert(rx == 68.0 && rw == 560.0 && rx + rw + comma_app_state::split_panel_gap == side.0, "the route's card 68 + 560, then the gap: \{rs4(cards)}")
+  debug_assert(rx == comma_app_state::left_rail_width && rw == 560.0 && rx + rw + comma_app_state::split_panel_gap == side.0, "the route's card 44 + 560, then the gap: \{rs4(cards)}")
   debug_assert(rw - comma_app_state::inbox_conversation_rail_width >= 240.0, "the conversation keeps 240: \{rw}")
   debug_assert(m.route_width() == rw, "the model's route width is the card's: \{m.route_width()}")
   // (a press on its divider moves nothing)
@@ -96,7 +96,8 @@ test "right sidebar P1-028: a narrow window draws it as wide as leaves the route
   let td = page(md, w=960.0, h=800.0)
   td.run_for(400.0)
   let pv = td.get(view::Role::Group, label=msg("drive_preview_sidebar")).rect
-  debug_assert(pv.2 > 0.0 && pv.2 <= 328.0 && pv.0 + pv.2 <= 960.0, "the preview all in sight: \{pv.0} + \{pv.2}")
+  let pv_want = 960.0 - 4.0 - comma_app_state::left_rail_width - 560.0 - comma_app_state::split_panel_gap
+  debug_assert((pv.2 - pv_want).abs() < 0.5 && pv.0 + pv.2 <= 960.0, "the preview all in sight: \{pv.0} + \{pv.2} (want \{pv_want})")
   td.dispose()
 }
 

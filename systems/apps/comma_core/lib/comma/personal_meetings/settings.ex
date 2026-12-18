@@ -31,7 +31,7 @@ defmodule Comma.PersonalMeetings.Settings do
 
   schema "comma_personal_meeting_settings" do
     field(:user_id, :string)
-    field(:enabled, :boolean, default: false)
+    field(:enabled, :boolean, default: true)
     field(:bot_name, :string)
     field(:caption_language, :string, default: "auto")
     field(:calendar_autojoin_mode, :string, default: "off")

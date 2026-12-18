@@ -23,6 +23,7 @@ import type {
   ChatRuntimeSnapshot,
   ChatSkill,
   ChatTarget,
+  ChatThreadScope,
   ChatWorkspaceResolution,
   ChatWorkspaceSkillsInput,
 } from "@comma/chat-contract";
@@ -33,6 +34,7 @@ import type {
   AttachmentTranscoder,
   ChatMessage,
   ConversationChannelState,
+  ConversationThreadEvent,
 } from "../runtime";
 import type { ChatEnv } from "../env";
 
@@ -64,6 +66,10 @@ export type ChatCoordinatorOptions = {
     committedAtMs: number | undefined
   ) => void;
   onStateChanged?: (snapshot: ChatRuntimeSnapshot) => Promise<void> | void;
+  onThreadEvent?: (input: {
+    target: ChatTarget;
+    event: ConversationThreadEvent;
+  }) => void;
   releaseDelayMs?: number;
   renderGroupImagePreview?: GroupImagePreviewRenderer;
   /** Installed only on hosts that can decode HEIC/HEIF into JPEG before upload. */
@@ -79,7 +85,8 @@ export interface ChatConversationStore {
    * `state.serverMessages` must hold canonical server rows (not display-projected rows from `getSnapshot()`).
    */
   seed(
-    target: ChatTarget
+    target: ChatTarget,
+    scope?: ChatThreadScope
   ): { state: ConversationChannelState; resend: string[] } | undefined;
   /**
    * `target` changed: keep it (the store decides when to write). `canonicalServerMessages` must be the channel's raw
@@ -90,7 +97,8 @@ export interface ChatConversationStore {
     target: ChatTarget,
     state: ConversationChannelState,
     canonicalServerMessages: ChatMessage[],
-    receivedCanonicalSnapshot: boolean
+    receivedCanonicalSnapshot: boolean,
+    scope?: ChatThreadScope
   ): void;
 }
 

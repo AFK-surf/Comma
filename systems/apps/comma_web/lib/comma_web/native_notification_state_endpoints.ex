@@ -13,7 +13,13 @@ defmodule CommaWeb.NativeNotificationStateEndpoints do
   def read(conn, group_id) do
     authorized(
       conn,
-      &Comma.RouterNotifications.read(&1, &2, group_id, conn.body_params["message_id"])
+      &Comma.RouterNotifications.read(
+        &1,
+        &2,
+        group_id,
+        conn.body_params["message_id"],
+        scope: conn.body_params["scope"]
+      )
     )
   end
 
@@ -26,8 +32,11 @@ defmodule CommaWeb.NativeNotificationStateEndpoints do
 
   defp respond(conn, {:ok, body}), do: json(conn, 200, body)
   defp respond(conn, {:error, :forbidden}), do: json(conn, 403, %{error: "forbidden"})
-  defp respond(conn, {:error, reason}) when reason in [:revoked, :expired, :invalid_token, :disabled],
-    do: json(conn, 401, %{error: "unauthorized"})
+
+  defp respond(conn, {:error, reason})
+       when reason in [:revoked, :expired, :invalid_token, :disabled],
+       do: json(conn, 401, %{error: "unauthorized"})
+
   defp respond(conn, {:error, :not_found}), do: json(conn, 404, %{error: "not_found"})
 
   defp respond(conn, {:error, {:bad_request, message}}),

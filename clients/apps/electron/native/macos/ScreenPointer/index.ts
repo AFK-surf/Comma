@@ -50,6 +50,7 @@ export type ScreenPointerSnapshot = {
 export type ScreenPointerPlatform = {
   beginSession(): void;
   endSession(): void;
+  requestScreenCaptureAccess?(): boolean;
   hitTestAsync(
     x: number,
     y: number,

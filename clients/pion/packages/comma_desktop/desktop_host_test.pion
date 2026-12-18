@@ -556,10 +556,10 @@ test "shortcuts: the one listener of the host's shortcuts brings the window forw
     fronted.push(id)
     true
   }
-  t.post("mbui.hotkey", "{\"id\":\"quick-chat\"}")
+  t.post("invar.hotkey", "{\"id\":\"quick-chat\"}")
   t.frame(ms=16.0)
   let after_quick = fronted.length()
-  t.post("mbui.hotkey", "{\"id\":\"open-comma\"}")
+  t.post("invar.hotkey", "{\"id\":\"open-comma\"}")
   t.frame(ms=16.0)
   native.window_front_id = prior_front
   comma_app::set_web_views(None)

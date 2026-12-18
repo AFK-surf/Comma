@@ -288,11 +288,14 @@
   box-shadow: var(--shadow-focus-gray-shadow-xs);
 }
 
-/* The window's button over Router Chat while the greeting is folded away. */
+/* The window's button over Router Chat while the greeting is folded away.
+   `.comma-home-layout` already carries `--spacing-xl` (16px) left padding at
+   >= 560px (shell-layout.css), so offset back by that gutter to sit symmetrically
+   12px (`--spacing-lg`) from both top and left edges of the content panel. */
 .comma-fp-deck-pill {
   position: absolute;
   top: var(--spacing-lg);
-  left: var(--spacing-lg);
+  left: calc(var(--spacing-lg) - var(--spacing-xl));
   z-index: 2;
   display: inline-flex;
   height: var(--spacing-4xl);
@@ -311,6 +314,12 @@
     transform var(--motion-duration-press-recoil)
       var(--motion-easing-surface-smooth-out),
     background-color var(--motion-duration-state-change) ease;
+}
+
+@container comma-home (width < 560px) {
+  .comma-fp-deck-pill {
+    left: var(--spacing-lg);
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -749,12 +758,37 @@
   line-height: var(--text-sm--line-height);
 }
 
-.comma-fp-daily-empty {
-  margin: 0;
-  padding: var(--spacing-sm) 0;
+.comma-fp-daily-all-clear {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fp-daily-gap);
+  padding: var(--spacing-xxs) 0;
+}
+
+.comma-fp-daily-all-clear-glyph {
+  color: var(--color-text-quaternary);
+}
+
+.comma-fp-daily-all-clear-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--spacing-xxs);
+}
+
+.comma-fp-daily-all-clear-title {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-fp-daily-all-clear-body {
   color: var(--color-text-quaternary);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
+  text-wrap: pretty;
 }
 
 .comma-fp-daily-inline-connect {

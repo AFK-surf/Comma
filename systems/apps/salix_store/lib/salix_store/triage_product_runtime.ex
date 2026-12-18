@@ -407,10 +407,18 @@ defmodule SalixStore.TriageProductRuntime do
       length(source_refs) == length(Enum.uniq(source_refs)) and
       Enum.all?(source_refs, &(is_binary(&1) and nonempty?(&1) and byte_size(&1) <= 512)) and
       valid_source_attribution?(candidate["source_attribution"], source_refs) and
+      valid_supersedes_entry_id?(candidate["supersedes_entry_id"], channel) and
       candidate["knowledge_scope"] in allowed_scopes
   end
 
   defp valid_group_triage_candidate?(_candidate, _channel), do: false
+
+  defp valid_supersedes_entry_id?(nil, _channel), do: true
+
+  defp valid_supersedes_entry_id?(id, nil) when is_binary(id),
+    do: nonempty?(id) and byte_size(id) <= 256
+
+  defp valid_supersedes_entry_id?(_other, _channel), do: false
 
   defp prepare_context_candidate(project_id, candidate, idx, channel) do
     normalized =
@@ -507,7 +515,8 @@ defmodule SalixStore.TriageProductRuntime do
       evidence_key: evidence_key,
       entry_id: entry_id,
       source_refs: source_refs,
-      evidence_bounds: extract_evidence_timestamp_bounds(normalized)
+      evidence_bounds: extract_evidence_timestamp_bounds(normalized),
+      supersedes_entry_id: candidate["supersedes_entry_id"]
     }
   end
 
@@ -609,7 +618,7 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  # The query keeps at most 24 ASCII words and 24 non-ASCII bigrams, each in
+  # The query keeps at most 24 ASCII words and 48 non-ASCII bigrams, each in
   # the order they first occur in the question. `triage_context_search_terms`
   # sorts its terms, so a plain slice would let ASCII words crowd out every CJK
   # bigram. The selected terms go to the entry query as one array parameter,
@@ -634,7 +643,7 @@ defmodule SalixStore.TriageProductRuntime do
                FROM unnest(triage_context_search_terms($1)) AS term
              ) AS split
            ) AS ranked
-           WHERE rank <= 24
+           WHERE (ascii AND rank <= 24) OR (NOT ascii AND rank <= 48)
            """,
            [query]
          ) do
@@ -652,7 +661,7 @@ defmodule SalixStore.TriageProductRuntime do
   @doc false
   def combined_matching_context_query(pid, lim, terms, ids, k, s, %{} = ch) do
     ctes = "#{pinned_union_cte("$4", "$5", "$6")}, #{matching_union_ctes("$2", "$3", "$5", "$6")}"
-    tail = combined_sql("hits DESC, updated_at DESC, entry_id DESC")
+    tail = combined_sql("score DESC, hits DESC, updated_at DESC, entry_id DESC")
     ch_query(ch, 7, [pid, lim, terms, ids, k, s], ctes, tail)
   end
 
@@ -661,7 +670,7 @@ defmodule SalixStore.TriageProductRuntime do
     ctes = matching_union_ctes("$2", "$3", "$4", "$5")
 
     tail =
-      "SELECT #{@ctx_cols} FROM relevant_all ORDER BY hits DESC, updated_at DESC, entry_id DESC LIMIT $2"
+      "SELECT #{@ctx_cols} FROM relevant_all ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC LIMIT $2"
 
     ch_query(ch, 6, [pid, lim, terms, k, s], ctes, tail)
   end
@@ -670,21 +679,51 @@ defmodule SalixStore.TriageProductRuntime do
     {channel_sql, channel_params} = channel_read_filter_sql(channel, 6)
 
     sql = """
-    SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
-           extract(epoch FROM inserted_at) * 1000,
-           extract(epoch FROM updated_at) * 1000
-    FROM triage_context_entries,
-         LATERAL (
-           SELECT count(*) AS hits FROM unnest($3::text[]) AS term
-           WHERE term = ANY(search_terms)
-         ) AS matched
-    WHERE project_id = $1 AND state = 'active' AND search_terms && $3::text[]
-      AND matched.hits >= LEAST(2, cardinality($3::text[]))
-      AND ($4::text[] IS NULL OR kind = ANY($4::text[]))
-      AND ($5::text[] IS NULL OR payload->>'knowledge_scope' = ANY($5::text[]))
-      #{channel_sql}
-    ORDER BY matched.hits DESC, updated_at DESC, entry_id DESC
-    LIMIT $2
+    WITH candidates AS (
+      SELECT entry_id, updated_at, search_terms,
+             triage_context_search_terms(coalesce(payload->>'subject', '')) AS subject_terms,
+             matched.hits
+      FROM triage_context_entries,
+           LATERAL (
+             SELECT count(*) AS hits FROM unnest($3::text[]) AS term
+             WHERE term = ANY(search_terms)
+           ) AS matched
+      WHERE project_id = $1 AND state = 'active' AND search_terms && $3::text[]
+        AND matched.hits >= LEAST(2, cardinality($3::text[]))
+        AND ($4::text[] IS NULL OR kind = ANY($4::text[]))
+        AND ($5::text[] IS NULL OR payload->>'knowledge_scope' = ANY($5::text[]))
+        #{channel_sql}
+    ),
+    term_df AS MATERIALIZED (
+      SELECT term, count(*) AS df
+      FROM candidates, LATERAL unnest($3::text[]) AS term
+      WHERE term = ANY(candidates.search_terms)
+      GROUP BY term
+    ),
+    scored AS (
+      SELECT c.entry_id, c.updated_at, c.hits,
+             COALESCE((
+               SELECT sum(
+                 (CASE WHEN t.term = ANY(c.subject_terms) THEN 2.0 ELSE 1.0 END)
+                 / (1.0 + t.df)
+               )
+               FROM term_df t
+               WHERE t.term = ANY(c.search_terms)
+             ), 0.0) AS score
+      FROM candidates c
+    ),
+    top_ids AS (
+      SELECT entry_id, updated_at, hits, score
+      FROM scored
+      ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC
+      LIMIT $2
+    )
+    SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at,
+           extract(epoch FROM t.inserted_at) * 1000,
+           extract(epoch FROM t.updated_at) * 1000
+    FROM top_ids
+    JOIN triage_context_entries t ON t.project_id = $1 AND t.entry_id = top_ids.entry_id
+    ORDER BY top_ids.score DESC, top_ids.hits DESC, top_ids.updated_at DESC, top_ids.entry_id DESC
     """
 
     {sql, [project_id, limit, terms, kinds, scopes] ++ channel_params}
@@ -725,21 +764,21 @@ defmodule SalixStore.TriageProductRuntime do
     do:
       "JOIN auth a ON c.tenant_id = a.tenant_id AND c.provider = a.provider AND c.connect_id = a.connect_id AND c.chat_id = a.chat_id AND c.authority_generation = a.authority_generation AND c.project_id = a.project_id"
 
-  defp shadow_sql,
+  defp ch_fallback_sql,
     do:
-      "AND NOT (t.payload->>'knowledge_scope' = 'project' AND t.payload->>'channel_key' IS NULL AND t.payload->>'channel_id' IS NULL AND t.payload->>'visibility' IS DISTINCT FROM 'project' AND EXISTS (SELECT 1 FROM triage_channel_context_entries ch JOIN auth a ON ch.tenant_id = a.tenant_id AND ch.provider = a.provider AND ch.connect_id = a.connect_id AND ch.chat_id = a.chat_id AND ch.authority_generation = a.authority_generation AND ch.project_id = a.project_id WHERE ch.state = 'active' AND ch.kind = t.kind AND lower(btrim(COALESCE(ch.payload->>'subject', ''))) = lower(btrim(COALESCE(t.payload->>'subject', '')))))"
+      "AND NOT EXISTS (SELECT 1 FROM triage_context_entries t WHERE t.project_id = c.project_id AND t.state = 'active' AND t.payload->>'knowledge_scope' = 'project' AND t.kind = c.kind AND lower(btrim(COALESCE(t.payload->>'subject', ''))) = lower(btrim(COALESCE(c.payload->>'subject', ''))))"
 
   defp pinned_union_cte(p_ids, p_k, p_s),
     do:
-      "pinned_all AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at FROM triage_context_entries t WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND t.entry_id = ANY(#{p_ids}::text[]) AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel' #{shadow_sql()} UNION ALL SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at FROM triage_channel_context_entries c #{ch_join()} WHERE c.state = 'active' AND c.entry_id = ANY(#{p_ids}::text[]) AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])))"
+      "pinned_all AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at FROM triage_context_entries t WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND t.entry_id = ANY(#{p_ids}::text[]) AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel' UNION ALL SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at FROM triage_channel_context_entries c #{ch_join()} WHERE c.state = 'active' AND c.entry_id = ANY(#{p_ids}::text[]) AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) #{ch_fallback_sql()})"
 
   defp active_union_ctes(p_lim, p_k, p_s),
     do:
-      "proj_rows AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at FROM triage_context_entries t WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel' #{shadow_sql()} ORDER BY t.updated_at DESC, t.entry_id DESC LIMIT #{p_lim}), ch_rows AS (SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at FROM triage_channel_context_entries c #{ch_join()} WHERE c.state = 'active' AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) ORDER BY c.updated_at DESC, c.entry_id DESC LIMIT #{p_lim}), relevant_all AS (SELECT * FROM (SELECT * FROM proj_rows UNION ALL SELECT * FROM ch_rows) u ORDER BY updated_at DESC, entry_id DESC LIMIT #{p_lim})"
+      "proj_rows AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at FROM triage_context_entries t WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel' ORDER BY t.updated_at DESC, t.entry_id DESC LIMIT #{p_lim}), ch_rows AS (SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at FROM triage_channel_context_entries c #{ch_join()} WHERE c.state = 'active' AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) #{ch_fallback_sql()} ORDER BY c.updated_at DESC, c.entry_id DESC LIMIT #{p_lim}), relevant_all AS (SELECT * FROM (SELECT * FROM proj_rows UNION ALL SELECT * FROM ch_rows) u ORDER BY updated_at DESC, entry_id DESC LIMIT #{p_lim})"
 
   defp matching_union_ctes(p_lim, p_t, p_k, p_s),
     do:
-      "proj_rows AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at, matched.hits FROM triage_context_entries t, LATERAL (SELECT count(*) AS hits FROM unnest(#{p_t}::text[]) AS term WHERE term = ANY(t.search_terms)) AS matched WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND t.search_terms && #{p_t}::text[] AND matched.hits >= LEAST(2, cardinality(#{p_t}::text[])) AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel' #{shadow_sql()} ORDER BY matched.hits DESC, t.updated_at DESC, t.entry_id DESC LIMIT #{p_lim}), ch_rows AS (SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at, matched.hits FROM triage_channel_context_entries c #{ch_join()}, LATERAL (SELECT count(*) AS hits FROM unnest(#{p_t}::text[]) AS term WHERE term = ANY(c.search_terms)) AS matched WHERE c.state = 'active' AND c.search_terms && #{p_t}::text[] AND matched.hits >= LEAST(2, cardinality(#{p_t}::text[])) AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) ORDER BY matched.hits DESC, c.updated_at DESC, c.entry_id DESC LIMIT #{p_lim}), relevant_all AS (SELECT * FROM (SELECT * FROM proj_rows UNION ALL SELECT * FROM ch_rows) u ORDER BY hits DESC, updated_at DESC, entry_id DESC LIMIT #{p_lim})"
+      "proj_cand AS (SELECT 'p'::text AS src, t.entry_id, t.updated_at, triage_context_search_terms(coalesce(t.payload->>'subject', '')) AS subject_terms, t.search_terms, matched.hits FROM triage_context_entries t, LATERAL (SELECT count(*) AS hits FROM unnest(#{p_t}::text[]) AS term WHERE term = ANY(t.search_terms)) AS matched WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND t.search_terms && #{p_t}::text[] AND matched.hits >= LEAST(2, cardinality(#{p_t}::text[])) AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel'), ch_cand AS (SELECT 'c'::text AS src, c.entry_id, c.updated_at, triage_context_search_terms(coalesce(c.payload->>'subject', '')) AS subject_terms, c.search_terms, matched.hits FROM triage_channel_context_entries c #{ch_join()}, LATERAL (SELECT count(*) AS hits FROM unnest(#{p_t}::text[]) AS term WHERE term = ANY(c.search_terms)) AS matched WHERE c.state = 'active' AND c.search_terms && #{p_t}::text[] AND matched.hits >= LEAST(2, cardinality(#{p_t}::text[])) AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) #{ch_fallback_sql()}), all_cand AS (SELECT * FROM proj_cand UNION ALL SELECT * FROM ch_cand), term_df AS MATERIALIZED (SELECT term, count(*) AS df FROM all_cand, LATERAL unnest(#{p_t}::text[]) AS term WHERE term = ANY(all_cand.search_terms) GROUP BY term), scored AS (SELECT c.src, c.entry_id, c.updated_at, c.hits, COALESCE((SELECT sum((CASE WHEN t.term = ANY(c.subject_terms) THEN 2.0 ELSE 1.0 END) / (1.0 + t.df)) FROM term_df t WHERE t.term = ANY(c.search_terms)), 0.0) AS score FROM all_cand c), top_rows AS (SELECT src, entry_id, updated_at, hits, score FROM scored ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC LIMIT #{p_lim}), relevant_all AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at, r.hits, r.score FROM top_rows r JOIN triage_context_entries t ON r.src = 'p' AND t.project_id = $1 AND t.entry_id = r.entry_id UNION ALL SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at, r.hits, r.score FROM top_rows r JOIN triage_channel_context_entries c ON r.src = 'c' AND c.project_id = $1 AND c.entry_id = r.entry_id)"
 
   defp lock_subject_xact!(project_id, kind, subject_key, ch) do
     parts =
@@ -776,7 +815,8 @@ defmodule SalixStore.TriageProductRuntime do
       evidence_key: evidence_key,
       entry_id: entry_id,
       source_refs: source_refs,
-      evidence_bounds: evidence_bounds
+      evidence_bounds: evidence_bounds,
+      supersedes_entry_id: supersedes_entry_id
     } = item
 
     evidence_ts =
@@ -864,6 +904,7 @@ defmodule SalixStore.TriageProductRuntime do
                    source_refs,
                    obligation_id,
                    evidence_ts,
+                   supersedes_entry_id,
                    channel
                  ) do
               :retry when retries > 0 ->
@@ -904,10 +945,16 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp can_supersede?(active, evidence_ts) do
+  defp can_supersede?(active, evidence_ts, supersedes_entry_id) do
     case {evidence_ts, active_evidence_watermark(active)} do
-      {{:ok, in_ms}, {:ok, act_ms}} -> in_ms > act_ms
-      _ -> false
+      {{:ok, in_ms}, {:ok, act_ms}} ->
+        in_ms > act_ms
+
+      {{:ok, _in_ms}, :unknown} ->
+        is_binary(supersedes_entry_id) and supersedes_entry_id == active.entry_id
+
+      _ ->
+        false
     end
   end
 
@@ -924,15 +971,18 @@ defmodule SalixStore.TriageProductRuntime do
          source_refs,
          obligation_id,
          evidence_ts,
+         supersedes_entry_id,
          channel
        ) do
-    if can_supersede?(active, evidence_ts) do
+    effective_supersedes = if is_nil(channel), do: supersedes_entry_id, else: nil
+
+    if can_supersede?(active, evidence_ts, effective_supersedes) do
       case lock_active_for_update!(active.entry_id, channel) do
         nil ->
           :retry
 
         fresh ->
-          if can_supersede?(fresh, evidence_ts) do
+          if can_supersede?(fresh, evidence_ts, effective_supersedes) do
             supersede_context_entry(
               fresh,
               entry_id,
@@ -1266,7 +1316,8 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp parse_message_ts_ms(n) when is_integer(n) and n >= 0 do
+  @doc false
+  def parse_message_ts_ms(n) when is_integer(n) and n >= 0 do
     cond do
       n < @max_seconds_epoch -> {:ok, n * 1000}
       n < @max_millis_epoch -> {:ok, n}
@@ -1275,11 +1326,11 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp parse_message_ts_ms(f) when is_float(f) and f >= 0.0 and f < 10_000_000_000.0 do
+  def parse_message_ts_ms(f) when is_float(f) and f >= 0.0 and f < 10_000_000_000.0 do
     {:ok, trunc(f * 1000)}
   end
 
-  defp parse_message_ts_ms(raw) when is_binary(raw) do
+  def parse_message_ts_ms(raw) when is_binary(raw) do
     trimmed = String.trim(raw)
 
     cond do
@@ -1305,7 +1356,7 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp parse_message_ts_ms(_other), do: :error
+  def parse_message_ts_ms(_other), do: :error
 
   defp build_entry_payload(entry_id, obligation_id, kind, candidate, source_refs, evidence_ts) do
     base =

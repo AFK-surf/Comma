@@ -1366,7 +1366,12 @@ const matchesPlugin = (plugin: PluginDefinition, query: string) => {
 
 export const PluginResourceRow = ({ resource }: { resource: PluginResource }) => (
   <li className="flex items-center gap-md rounded-xl px-md py-sm">
-    <PluginArtwork icon={resource.icon} size="sm" />
+    <PluginArtwork
+      icon={resource.icon}
+      size="sm"
+      // With a second line, the mark sits on the name's line, not between the two.
+      {...(resource.detail ? { className: "-mt-xxs self-start" } : {})}
+    />
     {resource.detail ? (
       <span className="flex min-w-0 flex-1 flex-col gap-xxs text-sm">
         <span className="truncate text-secondary">{resource.name}</span>

@@ -65,7 +65,7 @@ test "local models: a server in use is among the profiles; a new one's form asks
   debug_assert(t.find(msg("settings_providers_group_popular")) is Some(_), "the Add profile page")
   t.click(view::Role::Button, label=msg("settings_providers_local_model"))
   t.run_for(200.0)
-  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::LocalModelConnect("claude"), "Claude Code, the one without a server")
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsLocalConnect("claude", false), "Claude Code, the one without a server")
   debug_assert(t.find(msg("settings_providers_local_model_agent")) is Some(_) && t.find(msg("settings_providers_local_model_agent_hint")) is Some(_), "its Agent asked")
   debug_assert(t.find(msg("settings_providers_local_model_replaces_local_title", args=[("agent", "Claude Code")])) is Some(_), "it replaces this computer's Claude Code sign-in")
   t.dispose()

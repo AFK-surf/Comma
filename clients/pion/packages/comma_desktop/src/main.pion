@@ -767,10 +767,29 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   // (a chat file the cache does not hold is written to Downloads by the net worker as it arrives, whatever its size)
   bridge.on_stream_downloads(downloads_dir(w) != "")
   desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""), inherit=inherited_layout)
-  hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
+  // (the main window as it was last kept: its size first, maximized again once it is up: main_window_size.pion)
+  let saved_win_size = load_main_window_size(w, dir)
+  let (init_w, init_h) = match saved_win_size {
+    Some(s) => (s.width, s.height)
+    None => (MAIN_WINDOW_DEFAULT_W, MAIN_WINDOW_DEFAULT_H)
+  }
+  hostapi::window_setup(MAIN_WINDOW_MIN_W.to_double(), MAIN_WINDOW_MIN_H.to_double(), init_w.to_double(), init_h.to_double(), inset=true)
+  let win_size = MainWindowSizeTracker::new(saved_win_size, MAIN_WINDOW_DEFAULT_W, MAIN_WINDOW_DEFAULT_H)
+  let keep_win_size = fn(t : Option[String]) {
+    match t {
+      Some(p) => desk_worker.send(DeskCmd::SaveWindowSize(dir, p)) |> ignore
+      None => ()
+    }
+  }
+  // (a resize kept once it has settled: asked before each frame, a frame asked for when it is due)
+  let _ = ui::on_before_frame(fn() {
+    if win_size.has_pending() {
+      keep_win_size(win_size.poll(clock_monotonic_us() / 1000L))
+    }
+  })
   configure_window_backdrop(desktop_os())
   // (the net worker opens the vault and the cache only once the window is up: on Windows and Linux a second launch
-  // hands over to the running app inside `ui::run` (MBUI_SINGLE_INSTANCE=gui) and never reaches it, so it touches
+  // hands over to the running app inside `ui::run` (INVAR_SINGLE_INSTANCE=gui) and never reaches it, so it touches
   // neither the session nor the cache)
   let window_up : Channel[Bool] = Channel::new(1)
   let mut said_up = false
@@ -942,7 +961,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
         if !said_up {
           said_up = true
           // (what was said before the log began, in order, then the handoff's retry let go. On Windows the host's
-          // log file begins in the host's run, after this tree is built (MBUI_SINGLE_INSTANCE=gui: `mb_host_run`),
+          // log file begins in the host's run, after this tree is built (INVAR_SINGLE_INSTANCE=gui: `mb_host_run`),
           // and drops what is said before it: there, before the first frame. Elsewhere the host's log is written at
           // once: here)
           let begin_log = fn() {
@@ -957,6 +976,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
             begin_log()
           }
           window_up.send(true)
+          // (kept maximized: the window maximized again once it is drawn, once)
+          if saved_win_size is Some(sw) && sw.maximized {
+            ui::after_drawn_frame(fn() {
+              if !hostapi::window_zoomed() {
+                hostapi::window_act(2)
+              }
+            })
+          }
           // (the main window's first frame drawn: usage analytics' ready waits for it)
           ui::after_drawn_frame(fn() { bridge.analytics_ui_committed() })
           // (this instance owns the window: it brings up the local Drive node, and only it stops it)
@@ -990,6 +1017,20 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
             None => ()
           }
         }
+        // (the main window's size as a person makes it, kept: its first, the system's layout, is not)
+        root.reacts(fn() -> MainWindowSeen {
+          let (ww, wh) = ui::window_size_now()
+          MainWindowSeen::{ w: ww, h: wh, zoomed: hostapi::window_zoomed(), full: hostapi::full_screen(), shown: ui::window_visible_of(0), put_away: ui::window_put_away_of(0) }
+        }, fn(seen : MainWindowSeen) {
+          if seen.put_away {
+            keep_win_size(win_size.flush())
+          } else {
+            keep_win_size(win_size.observe(seen.w, seen.h, seen.zoomed, seen.full, !seen.shown, clock_monotonic_us() / 1000L))
+            if win_size.has_pending() {
+              ui::wake_after((MAIN_WINDOW_RESIZE_DEBOUNCE_MS + 10L).to_double())
+            }
+          }
+        })
         comma_bridge::render_app(root, bridge)
         comma_bridge::install_keys(root, bridge)
         shell.follow(root)
@@ -1016,6 +1057,9 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
       sleep_ms(w, 20)
     }
     apply_at_quit()
+    // (a resize still settling kept before the app ends: on the desk worker, after what it has been told already; its
+    // thread ends only once that is done, and the scope waits for it)
+    keep_win_size(win_size.flush())
     station_worker.close()
     station_aux_worker.close()
     desk_worker.close()

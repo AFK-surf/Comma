@@ -169,9 +169,11 @@ test.describe("onboarding window", () => {
 
         // A failed plugin authorization reports through a toast, which stays
         // in the sheet: the sheet covers the Dock, so all of it is usable. Start
-        // ends the intro once the screen has dimmed, and the greeting hands over
-        // to the apps card on its own.
+        // ends the intro once the screen has dimmed. While Comma talks, the
+        // full-window Continue brings the rest of the greeting and the apps
+        // card at once, as a person's click does.
         await onboarding.getByRole("button", { name: "Start", exact: true }).click();
+        await onboarding.getByRole("button", { name: "Continue", exact: true }).click();
         await onboarding.getByRole("button", { name: "Connect Linear" }).click();
         const toast = onboarding
           .locator("[data-sonner-toast]")

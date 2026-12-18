@@ -19,6 +19,39 @@ defmodule SalixMeetNative.ASRTest.Provider do
   end
 end
 
+defmodule SalixMeetNative.ASRTest.SlowCloseProvider do
+  def name, do: "slow_close"
+  def retryable?(_reason), do: true
+
+  def recognize(audio, emit, %{"test" => test, "outcome" => outcome}) do
+    send(test, {:attempt_started, self()})
+
+    case outcome do
+      :early_final ->
+        # Emit a final before consuming all audio (unsealed / partial read): must wait for exit.
+        Enum.take(audio, 1)
+        emit.(%{text: "partial", start_ms: 0, end_ms: 100, final: true})
+        send(test, {:emitted_partial, self()})
+
+        receive do
+          :finish_read ->
+            Enum.each(audio, fn _ -> :ok end)
+            emit.(%{text: "full", start_ms: 0, end_ms: 200, final: true})
+            :ok
+        end
+
+      _ ->
+        Enum.each(audio, fn _ -> :ok end)
+        emit.(%{text: "instant", start_ms: 0, end_ms: 300, final: true})
+        emit.(%{text: "late-interim", start_ms: 0, end_ms: 360, final: false})
+
+        receive do
+          :release -> outcome
+        end
+    end
+  end
+end
+
 defmodule SalixMeetNative.ASRTest do
   use ExUnit.Case, async: false
   use SystemsClock.Test, scope: ["Elixir.SalixMeetNative"]
@@ -110,6 +143,90 @@ defmodule SalixMeetNative.ASRTest do
     assert {:ok, %{audio: _}} = settled_await(Task.async(fn -> Recorder.finish(recorder) end))
     assert_received {:meet_asr, %{"speaker" => "Alice", "text" => "hello", "source" => "live"}}
     refute_received {:meet_asr, _}
+  end
+
+  test "Segment delivers final immediately when sealed and fully read, never duplicates or retries on teardown error" do
+    alias SalixMeetNative.ASR.Segment
+
+    for outcome <- [:ok, {:error, :ws_teardown}] do
+      {:ok, seg} =
+        Segment.start(
+          provider: SalixMeetNative.ASRTest.SlowCloseProvider,
+          config: %{"test" => self(), "outcome" => outcome},
+          interim: true
+        )
+
+      mon = Process.monitor(seg)
+      assert {:attempt_started, worker} = settle_receive_msg(:attempt_started)
+
+      Segment.audio(seg, tone(0.08))
+      Segment.seal(seg)
+
+      # Owner gets {:final, seg, ...} immediately while provider worker is still blocked on teardown.
+      assert {:final, ^seg, %{text: "instant", final: true}} = settle_receive_msg(:final)
+      assert Process.alive?(worker)
+
+      # Release provider teardown (even with retryable error): stops :normal, no duplicate final, no retry.
+      send(worker, :release)
+      assert {:DOWN, ^mon, :process, ^seg, :normal} = settle_receive_msg(:down, mon)
+      refute_received {:final, ^seg, _}
+      refute_received {:interim, ^seg, _}
+      refute_received {:attempt_started, _}
+    end
+  end
+
+  test "Segment with unsealed or unread audio waits for seal and full read before delivering final" do
+    alias SalixMeetNative.ASR.Segment
+
+    {:ok, seg} =
+      Segment.start(
+        provider: SalixMeetNative.ASRTest.SlowCloseProvider,
+        config: %{"test" => self(), "outcome" => :early_final}
+      )
+
+    mon = Process.monitor(seg)
+    assert {:attempt_started, worker} = settle_receive_msg(:attempt_started)
+
+    Segment.audio(seg, tone(0.16))
+    assert {:emitted_partial, ^worker} = settle_receive_msg(:emitted_partial)
+    SystemsClock.settle()
+    refute_received {:final, ^seg, _}
+
+    Segment.seal(seg)
+    send(worker, :finish_read)
+    assert {:final, ^seg, %{text: "full", final: true}} = settle_receive_msg(:final)
+    assert {:DOWN, ^mon, :process, ^seg, :normal} = settle_receive_msg(:down, mon)
+    refute_received {:final, ^seg, _}
+  end
+
+  defp settle_receive_msg(tag) when tag in [:attempt_started, :emitted_partial] do
+    settle_until(fn ->
+      receive do
+        {^tag, _} = msg -> msg
+      after
+        0 -> nil
+      end
+    end)
+  end
+
+  defp settle_receive_msg(:final) do
+    settle_until(fn ->
+      receive do
+        {:final, _, _} = msg -> msg
+      after
+        0 -> nil
+      end
+    end)
+  end
+
+  defp settle_receive_msg(:down, ref) do
+    settle_until(fn ->
+      receive do
+        {:DOWN, ^ref, :process, _, _} = msg -> msg
+      after
+        0 -> nil
+      end
+    end)
   end
 
   defp start_asr(failures) do

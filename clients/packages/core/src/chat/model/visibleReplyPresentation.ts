@@ -15,6 +15,7 @@ export type VisibleReplyDraftFrame = {
   revision?: number | undefined;
   sourceMessageIds: readonly string[];
   text: string;
+  threadRootMessageId?: string | undefined;
 };
 
 type CancelledReplyFence = {
@@ -133,7 +134,8 @@ export function reduceVisibleReplyDraft(
       frame,
       merged.text,
       frame.kind === "completed" ? "completed" : "streaming",
-      merged.revision
+      merged.revision,
+      frame.threadRootMessageId ?? active.threadRootMessageId
     );
     if (sameDraft(active, nextDraft)) {
       return unchanged(state);
@@ -168,7 +170,7 @@ export function reduceVisibleReplyDraft(
 
   return changed(
     state,
-    toDraft(frame, frame.text, "streaming", frame.revision),
+    toDraft(frame, frame.text, "streaming", frame.revision, frame.threadRootMessageId),
     incarnation
   );
 }
@@ -326,7 +328,8 @@ function toDraft(
   frame: VisibleReplyDraftFrame,
   text: string,
   status: ChatAssistantDraft["status"],
-  revision: number | undefined
+  revision: number | undefined,
+  threadRootMessageId: string | undefined
 ): ChatAssistantDraft {
   return {
     conversationId: frame.conversationId,
@@ -336,6 +339,7 @@ function toDraft(
     sourceMessageIds: [...frame.sourceMessageIds],
     status,
     text,
+    ...(threadRootMessageId ? { threadRootMessageId } : {}),
   };
 }
 
@@ -362,6 +366,7 @@ function sameDraft(left: ChatAssistantDraft, right: ChatAssistantDraft) {
     left.revision === right.revision &&
     left.status === right.status &&
     left.text === right.text &&
+    left.threadRootMessageId === right.threadRootMessageId &&
     sameOrderedIds(left.sourceMessageIds, right.sourceMessageIds)
   );
 }

@@ -59,17 +59,31 @@ struct PhoneVoiceOption: Identifiable {
             voiceText($0.female ? "settings_voice_voice_female" : "settings_voice_voice_male",
                       ["language": locale.localizedString(forIdentifier: $0.locale) ?? $0.locale])
         } ?? ""
-        return Self(id: name, title: name.prefix(1).uppercased() + name.dropFirst(), detail: detail)
+        let title = presetLabels[name] ?? (name.prefix(1).uppercased() + name.dropFirst())
+        return Self(id: name, title: title, detail: detail)
     }
 
+    private static let presetLabels: [String: String] = [
+        "compas": "Compás",
+        "luciernaga": "Luciérnaga",
+    ]
+
     private static let presets: [String: (locale: String, female: Bool)] = [
-        "quartz": ("en-AU", true), "ripple": ("en-AU", false), "vesper": ("en-GB", false),
+        "yomna": ("ar-EG", true), "nader": ("ar-EG", false),
+        "pearl": ("en-AU", true), "quartz": ("en-AU", true), "ripple": ("en-AU", false),
+        "halo": ("en-GB", true), "vesper": ("en-GB", false), "aabha": ("en-IN", true),
         "willow": ("en-IE", true), "stone": ("en-IE", false), "gleam": ("en-US", true),
         "meridian": ("en-US", false), "bossa": ("pt-BR", true), "tempo": ("pt-BR", false),
         "beacon": ("en-PH", false), "delta": ("en-US", true), "cinder": ("en-US", false),
-        "nuri": ("de", true), "juni": ("de", true), "flitz": ("de", false), "brise": ("fr", true),
-        "sillage": ("fr", false), "nira": ("hi", true), "harema": ("ja", true),
-        "shida": ("ja", false), "noeul": ("ko", true),
+        "calandria": ("es-AR", true), "compas": ("es-AR", false), "hornero": ("es-AR", false),
+        "luciernaga": ("es-MX", true), "destello": ("es-MX", false),
+        "senda": ("es-ES", true), "lino": ("es-ES", false),
+        "nuri": ("de", true), "juni": ("de", true), "flitz": ("de", false),
+        "brise": ("fr", true), "sillage": ("fr", false), "nira": ("hi", true),
+        "harema": ("ja", true), "shida": ("ja", false),
+        "noeul": ("ko", true), "sandeul": ("ko", false),
+        "bailin": ("zh", true), "tanyang": ("zh", false),
+        "yaz": ("tr", true), "orkun": ("tr", false),
     ]
 }
 

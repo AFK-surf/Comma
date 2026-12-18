@@ -92,7 +92,7 @@ import {
   type CommaHomeRailState,
 } from "./HomeRailFolds";
 import { HomeRailCollapseHandle } from "./HomeRailHandle";
-import { HomeReel, type HomeReelOrigin, reelOriginOf } from "./HomeReel";
+import { HomeReel } from "./HomeReel";
 import {
   HomeEditableDraft,
   HomeFieldDiffTable,
@@ -2216,13 +2216,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     />
   );
 
-  // The reel grows out of what opened it.
-  const [reelOrigin, setReelOrigin] = useState<HomeReelOrigin>();
-  const openDeckFrom = (element: Element) => {
-    setReelOrigin(reelOriginOf(element));
-    openDeck();
-  };
-
   // The decisions deck in the reel: the deck draws its card and keeps its
   // place; the reel runs the card's actions from their keys.
   const decisionActions = (item: HomeReviewItem | undefined) => {
@@ -2298,7 +2291,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         aria-haspopup="dialog"
         className="comma-fp-greeting-subtitle comma-fp-greeting-subtitle-button"
         data-testid="fp-greeting-subtitle"
-        onClick={(event) => openDeckFrom(event.currentTarget)}
+        onClick={openDeck}
         type="button"
       >
         {greetingSubtitle}
@@ -2377,7 +2370,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
                 aria-haspopup="dialog"
                 className="comma-fp-deck-pill"
                 data-testid="fp-deck-pill"
-                onClick={(event) => openDeckFrom(event.currentTarget)}
+                onClick={openDeck}
                 type="button"
               >
                 <span>{deckLabel}</span>
@@ -2395,7 +2388,6 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
           label={deckLabel}
           onClose={() => setDeckOpen(false)}
           open={deckOpen}
-          origin={reelOrigin}
           stage={{
             node: decisionDeckView,
             current: activeIndex,

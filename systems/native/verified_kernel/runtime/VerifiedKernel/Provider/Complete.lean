@@ -16,8 +16,14 @@ def response (protocol : String) (resp model : Term) (compact := false) : Kernel
   if err != nil then return err
   let usage := Usage.responses (get resp "usage")
   let model := coalesce [get resp "model", model]
-  if compact then return .tuple [a "ok", list (wrap (get resp "output")), obj [("usage", coalesce [usage, obj [("usage_reported", a "false")]]), ("model", model)]]
-  return Usage.attach (← Response.responsesOutput (coalesce [get resp "output", list []])) usage model
+  let incomplete := get resp "status" == b "incomplete"
+  if compact then
+    let trace := obj [("usage", coalesce [usage, obj [("usage_reported", a "false")]]), ("model", model)]
+    let trace := if incomplete then trace.put (b "status") (b "incomplete") else trace
+    return .tuple [a "ok", list (wrap (get resp "output")), trace]
+  let out ← Response.responsesOutput (coalesce [get resp "output", list []])
+  let out := if incomplete then attachTrace out (obj [("status", b "incomplete")]) else out
+  return Usage.attach out usage model
 
 -- HTTP completion alone does not establish completion of the model response.
 private def chatCompletion (raw : ByteArray) (events : List Term) : Term := Id.run do

@@ -123,7 +123,7 @@ func TestDialCannotReachAServerThatListsClients(t *testing.T) {
 	defer peer.Close()
 	g, sock := startGateway(t, Config{DERPMapURL: peer.Relay.MapURL, Logf: t.Logf})
 
-	_, reply := dial(t, sock, Request{Token: token, Address: string(peer.Address), Port: 22})
+	_, reply := dial(t, sock, Request{Token: token, Address: string(peer.Address), Port: 22, TimeoutMS: 1500})
 	if reply.OK || reply.Code != "tailcat_unreachable" || !strings.Contains(reply.Message, "--allow") {
 		t.Fatalf("got %+v, want tailcat_unreachable that names --allow", reply)
 	}

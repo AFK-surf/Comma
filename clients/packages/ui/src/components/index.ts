@@ -694,6 +694,7 @@ export {
   InboxDeleteIcon,
   InboxMarkUnreadIcon,
   InviteIcon,
+  NoteTextIcon,
   ArrowTopBottomIcon,
   BranchIcon,
   CloudSimpleUploadIcon,
@@ -722,11 +723,13 @@ export {
   TelegramBrandIcon,
   WechatBrandIcon,
   DiscordBrandIcon,
+  BubblesIcon,
   ChatBubbleIcon,
 } from "./icons";
 export type { IconProps } from "./icons";
 export { brandMarks, isBrandKey, type BrandKey } from "./icons/brandMarks";
 export {
+  AppStoreConnectProviderLogo,
   GithubProviderLogo,
   GmailProviderLogo,
   GoogleCalendarProviderLogo,

@@ -443,4 +443,210 @@ defmodule SalixVerifiedKernel.ProviderTransportTest do
              )
     end
   end
+
+  describe "truncation trace metadata" do
+    test "anthropic max_tokens attaches stop_reason in trace metadata across parse, complete, and stream" do
+      usage = %{"input_tokens" => 5, "output_tokens" => 10}
+
+      base = %{
+        "content" => [%{"type" => "text", "text" => "cut"}],
+        "stop_reason" => "max_tokens"
+      }
+
+      assert {:final, "cut", %{"stop_reason" => "max_tokens"} = parsed_meta} =
+               call(:parse_anthropic, {base, "claude-sonnet-5-5"})
+
+      assert map_size(parsed_meta) == 1
+
+      assert {:final, "cut",
+              %{"stop_reason" => "max_tokens", "model" => "claude-sonnet-5-5", "usage" => _}} =
+               call(
+                 :complete,
+                 {"anthropic", Map.put(base, "usage", usage), "claude-sonnet-5-5", false}
+               )
+
+      thinking = %{
+        "content" => [
+          %{"type" => "thinking", "thinking" => "plan", "signature" => "sig"},
+          %{"type" => "text", "text" => "cut"}
+        ],
+        "stop_reason" => "max_tokens",
+        "usage" => usage
+      }
+
+      assert {:final, "cut", %{"anthropic_thinking" => [_]} = provider_meta,
+              %{"stop_reason" => "max_tokens", "usage" => _}} =
+               call(:complete, {"anthropic", thinking, "claude-sonnet-5-5", false})
+
+      refute Map.has_key?(provider_meta, "stop_reason")
+
+      with_tool = %{
+        "content" => [
+          %{"type" => "tool_use", "id" => "t1", "name" => "echo", "input" => %{"a" => 1}}
+        ],
+        "stop_reason" => "max_tokens",
+        "usage" => usage
+      }
+
+      assert {:assistant, "", [%{id: "t1", name: "echo", args: %{"a" => 1}}], nil,
+              %{"stop_reason" => "max_tokens", "usage" => _}} =
+               call(:complete, {"anthropic", with_tool, "claude-sonnet-5-5", false})
+
+      events = [
+        %{
+          "type" => "message_start",
+          "message" => %{"model" => "claude-sonnet-5-5", "content" => [], "usage" => usage}
+        },
+        %{
+          "type" => "content_block_start",
+          "index" => 0,
+          "content_block" => %{"type" => "text", "text" => ""}
+        },
+        %{
+          "type" => "content_block_delta",
+          "index" => 0,
+          "delta" => %{"type" => "text_delta", "text" => "cut"}
+        },
+        %{"type" => "content_block_stop", "index" => 0},
+        %{
+          "type" => "message_delta",
+          "delta" => %{"stop_reason" => "max_tokens"},
+          "usage" => usage
+        },
+        %{"type" => "message_stop"}
+      ]
+
+      raw = Enum.map_join(events, &("data: " <> IO.iodata_to_binary(:json.encode(&1)) <> "\n\n"))
+
+      assert {:final, "cut", %{"stop_reason" => "max_tokens", "usage" => _}} =
+               call(:decode_stream, {"anthropic", raw, "claude-sonnet-5-5"})
+
+      assert {:final, "ok"} =
+               call(:parse_anthropic, {
+                 %{
+                   "content" => [%{"type" => "text", "text" => "ok"}],
+                   "stop_reason" => "end_turn"
+                 },
+                 "claude-sonnet-5-5"
+               })
+    end
+
+    test "openai chat non-streaming finish_reason length attaches finish_reason in trace metadata" do
+      usage = %{"prompt_tokens" => 3, "completion_tokens" => 7, "total_tokens" => 10}
+
+      base = %{
+        "choices" => [
+          %{
+            "message" => %{"role" => "assistant", "content" => "cut"},
+            "finish_reason" => "length"
+          }
+        ]
+      }
+
+      assert {:final, "cut", %{"finish_reason" => "length"} = parsed_meta} =
+               call(:parse_chat, base)
+
+      assert map_size(parsed_meta) == 1
+
+      assert {:final, "cut", %{"finish_reason" => "length", "model" => "gpt-5", "usage" => _}} =
+               call(:complete, {"chat", Map.put(base, "usage", usage), "gpt-5", false})
+
+      reasoning = %{
+        "choices" => [
+          %{
+            "message" => %{
+              "role" => "assistant",
+              "content" => "cut",
+              "reasoning_content" => "think"
+            },
+            "finish_reason" => "length"
+          }
+        ],
+        "usage" => usage
+      }
+
+      assert {:final, "cut",
+              %{"chat_message_extra" => %{"reasoning_content" => "think"}} = provider_meta,
+              %{"finish_reason" => "length", "usage" => _}} =
+               call(:complete, {"chat", reasoning, "gpt-5", false})
+
+      refute Map.has_key?(provider_meta, "finish_reason")
+
+      assert {:final, "ok"} =
+               call(:parse_chat, %{
+                 "choices" => [
+                   %{
+                     "message" => %{"role" => "assistant", "content" => "ok"},
+                     "finish_reason" => "stop"
+                   }
+                 ]
+               })
+    end
+
+    test "openai responses text-only incomplete attaches status in trace metadata" do
+      msg = %{
+        "type" => "message",
+        "content" => [%{"type" => "output_text", "text" => "cut"}]
+      }
+
+      base = %{
+        "status" => "incomplete",
+        "incomplete_details" => %{"reason" => "max_output_tokens"},
+        "output" => [msg]
+      }
+
+      assert {:final, "cut", %{"status" => "incomplete"} = parsed_meta} =
+               call(:parse_responses, base)
+
+      assert map_size(parsed_meta) == 1
+
+      assert {:final, "cut", %{"status" => "incomplete"} = no_usage_meta} =
+               call(:complete, {"responses", base, "resp-model", false})
+
+      assert map_size(no_usage_meta) == 1
+
+      with_reasoning = %{
+        "status" => "incomplete",
+        "incomplete_details" => %{"reason" => "max_output_tokens"},
+        "output" => [%{"type" => "reasoning", "id" => "r1", "summary" => []}, msg],
+        "usage" => %{"input_tokens" => 2, "output_tokens" => 4}
+      }
+
+      assert {:final, "cut", %{"responses_items" => [_, _]} = provider_meta,
+              %{"status" => "incomplete", "usage" => _}} =
+               call(:complete, {"responses", with_reasoning, "resp-model", false})
+
+      refute Map.has_key?(provider_meta, "status")
+
+      assert {:ok, [^msg],
+              %{
+                "status" => "incomplete",
+                "model" => "resp-model",
+                "usage" => %{"usage_reported" => false}
+              }} = call(:complete, {"responses", base, "resp-model", true})
+
+      assert {:ok, [^msg], %{"model" => "resp-model", "usage" => _} = completed_compact_meta} =
+               call(
+                 :complete,
+                 {"responses", %{"status" => "completed", "output" => [msg]}, "resp-model", true}
+               )
+
+      refute Map.has_key?(completed_compact_meta, "status")
+
+      assert {:final, "ok"} =
+               call(
+                 :complete,
+                 {"responses",
+                  %{
+                    "status" => "completed",
+                    "output" => [
+                      %{
+                        "type" => "message",
+                        "content" => [%{"type" => "output_text", "text" => "ok"}]
+                      }
+                    ]
+                  }, "resp-model", false}
+               )
+    end
+  end
 end

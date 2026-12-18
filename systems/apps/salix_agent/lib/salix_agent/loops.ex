@@ -234,13 +234,13 @@ defmodule SalixAgent.Loops do
   count, checkpoint) belongs to the Task, and its program is replaceable.
   When the Task requested its Loop, the program binds to that `pending`
   row, which keeps the requested trigger and limits. When the Task's Loop
-  already has a program (`active`, `paused` for any reason but `archive`,
-  or `failed`), `create` replaces it (`replace/2`) and restarts the Loop at
-  a new incarnation. A trigger argument is refused in both cases
-  (`{:invalid, "trigger"}`: the Loop keeps its trigger); an `ended` Loop is
-  refused with `{:error, {:not_active, "ended"}}` and one paused by archive
-  with `{:error, :agent_archived}`. Outside a Task every call makes a new
-  Loop.
+  already has a program (`active`, `paused` for any reason except `archive`,
+  `user`, or `admin`, or `failed`), `create` replaces it (`replace/2`) and
+  restarts the Loop at a new incarnation. A trigger argument is refused in both
+  cases (`{:invalid, "trigger"}`: the Loop keeps its trigger); an `ended` Loop
+  is refused with `{:error, {:not_active, "ended"}}`, one paused by archive
+  with `{:error, :agent_archived}`, and one paused by a person with
+  `{:error, :user_paused}`. Outside a Task every call makes a new Loop.
   """
   @spec create(ctx(), map()) :: {:ok, map()} | {:error, term()}
   def create(%{agent_id: agent_id} = ctx, attrs) when is_map(attrs) do
@@ -253,6 +253,7 @@ defmodule SalixAgent.Loops do
          {:ok, elf} <- read_artifact(ctx, path),
          {:ok, name} <- optional_name(attrs["name"]),
          {:ok, config} <- validate_config(attrs["config"]),
+         {:ok, read_only} <- optional_read_only(Map.get(attrs, "read_only", attrs[:read_only])),
          {:ok, trigger} <- trigger(attrs, ctx),
          {:ok, task} <- round_task(ctx),
          {:ok, existing} <- task_loop(agent, task) do
@@ -269,6 +270,7 @@ defmodule SalixAgent.Loops do
           |> put_present("creator", SalixAgent.Principal.creator(ctx))
           # The chat it was asked in, for the CFT dashboard (`SalixAgent.OriginChat`).
           |> put_present("origin_chat", SalixAgent.OriginChat.from_ctx(ctx))
+          |> then(&if(read_only, do: Map.put(&1, "read_only", true), else: &1))
       }
 
       # A replacement keeps the name and config the call leaves out.
@@ -338,10 +340,20 @@ defmodule SalixAgent.Loops do
   # the quota and again under the row's lock.
   defp task_program(%{"agent_id" => agent_id} = row, agent_id, trigger) do
     cond do
-      row["status"] == "ended" -> {:error, {:not_active, "ended"}}
-      row["status"] == "paused" and row["paused_by"] == "archive" -> {:error, :agent_archived}
-      not is_nil(trigger) -> {:error, {:invalid, "trigger"}}
-      true -> :ok
+      row["status"] == "ended" ->
+        {:error, {:not_active, "ended"}}
+
+      row["status"] == "paused" and row["paused_by"] == "archive" ->
+        {:error, :agent_archived}
+
+      row["status"] == "paused" and row["paused_by"] in ["user", "admin"] ->
+        {:error, :user_paused}
+
+      not is_nil(trigger) ->
+        {:error, {:invalid, "trigger"}}
+
+      true ->
+        :ok
     end
   end
 
@@ -352,15 +364,21 @@ defmodule SalixAgent.Loops do
       {:ok, "pending"} ->
         {:ok,
          current
-         |> Map.merge(program)
+         |> Map.merge(preserve_read_only(current, program))
          |> Map.merge(%{"status" => "active", "started_at" => now, "updated_at" => now})}
 
       {:ok, _has_program} ->
-        replace(current, replacement)
+        replace(current, preserve_read_only(current, replacement))
 
       {{:error, _} = error, _status} ->
         error
     end
+  end
+
+  defp preserve_read_only(current, changes) do
+    if read_only?(current),
+      do: Map.put(changes, "ifc", Map.put(changes["ifc"] || %{}, "read_only", true)),
+      else: changes
   end
 
   # A new program for the Task's Loop. The row keeps its id, trigger,
@@ -562,6 +580,13 @@ defmodule SalixAgent.Loops do
 
   def creator(_record), do: nil
 
+  @doc "Whether the Loop row or ref is restricted to read-only capabilities."
+  @spec read_only?(map() | nil) :: boolean()
+  def read_only?(%{read_only: true}), do: true
+  def read_only?(%{"read_only" => true}), do: true
+  def read_only?(%{"ifc" => %{"read_only" => true}}), do: true
+  def read_only?(_record), do: false
+
   @spec get(owner(), String.t()) :: {:ok, map()} | {:error, term()}
   def get(owner, loop_id) when is_binary(loop_id) do
     with {:ok, record} <- owned(loop_id, owner),
@@ -578,6 +603,13 @@ defmodule SalixAgent.Loops do
                  {:error, {:not_active, row["status"]}}
 
                row["paused_by"] == "archive" ->
+                 {:ok, row}
+
+               row["status"] == "paused" and row["paused_by"] in ["user", "admin"] and
+                   paused_by not in ["user", "admin", "archive"] ->
+                 {:error, :user_paused}
+
+               row["status"] == "paused" and row["paused_by"] == "admin" and paused_by == "user" ->
                  {:ok, row}
 
                true ->
@@ -2092,6 +2124,7 @@ defmodule SalixAgent.Loops do
     }
     |> Enum.reject(fn {_k, v} -> is_nil(v) end)
     |> Map.new()
+    |> put_present("read_only", if(read_only?(record), do: true, else: nil))
   end
 
   defp runtime_view(%{"object_id" => object_id, "incarnation_node" => node} = record)
@@ -2212,6 +2245,10 @@ defmodule SalixAgent.Loops do
       _ -> nil
     end)
   end
+
+  defp optional_read_only(nil), do: {:ok, false}
+  defp optional_read_only(value) when is_boolean(value), do: {:ok, value}
+  defp optional_read_only(_value), do: {:error, {:invalid, "read_only"}}
 
   defp optional_name(nil), do: {:ok, nil}
 

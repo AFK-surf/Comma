@@ -297,7 +297,6 @@ fn cc_global_pairs(b : comma_bridge::Bridge, with_client : Bool) -> Array[(Strin
       ("notificationSound", flag("notificationSound", true)),
       ("notifyRouterMessages", flag("routerNotifications", true)),
       ("quickChatEnabled", flag("quickChatEnabled", true)),
-      ("showComputerUseInNotch", flag("showComputerUseInNotch", false)),
       ("showInAirDrop", flag("showInAirDrop", true)),
       ("showInDock", flag("showInDock", true)),
       ("showInMenuBar", json::Json::bool(d.in_menu_bar)),
@@ -458,7 +457,7 @@ fn cc_set_flags(b : comma_bridge::Bridge, p : json::Json, keys : Array[(String, 
 
 /// A checked global settings patch (`global_settings_patch_ok`) made.
 pub fn cc_apply_global(b : comma_bridge::Bridge, p : json::Json) -> Unit {
-  cc_set_flags(b, p, [("keepAwakeWhenLidClosed", "keepAwakeWhenLidClosed"), ("notificationSound", "notificationSound"), ("notifyRouterMessages", "routerNotifications"), ("quickChatEnabled", "quickChatEnabled"), ("showInAirDrop", "showInAirDrop"), ("showInDock", "showInDock"), ("showComputerUseInNotch", "showComputerUseInNotch"), ("showInNotch", "showInNotch")])
+  cc_set_flags(b, p, [("keepAwakeWhenLidClosed", "keepAwakeWhenLidClosed"), ("notificationSound", "notificationSound"), ("notifyRouterMessages", "routerNotifications"), ("quickChatEnabled", "quickChatEnabled"), ("showInAirDrop", "showInAirDrop"), ("showInDock", "showInDock"), ("showInNotch", "showInNotch")])
   match p.get_bool("launchAtLogin") { Some(on) => b.act(comma_app_state::AppAction::SetLaunchAtLogin(on)); None => () }
   match p.get_bool("showInMenuBar") { Some(on) => b.act(comma_app_state::AppAction::SetMenuBarIcon(on)); None => () }
   match p.get("notchSideWidth") { Some(n) => cc_set(b, "notchSideWidth", cc_int_pref(comma_protocol::encode(n), 0).to_string()); None => () }

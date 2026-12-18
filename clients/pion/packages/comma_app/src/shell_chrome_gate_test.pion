@@ -1,4 +1,4 @@
-// Shell chrome gate tests: collapsed left rail preserves 4px left margin (P2-080), right sidebar toggle swaps outlined
+// Shell chrome gate tests: fixed left rail preserves the right window inset (P2-080), right sidebar toggle swaps outlined
 // and filled icon (P2-086), Chinese locale localizes window bar and menu close backdrop labels (P2-381), and unread or
 // locale changes keep the left rail and open account menu alive (P2-396).
 
@@ -9,25 +9,24 @@ import "comma_ui"
 import "ui"
 import "view"
 
-test "collapsed left rail keeps space_xs left inset matching right edge" {
+test "narrow viewport keeps fixed 44px left rail beside main panel with 4px right inset" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=450.0, h=700.0)
-  // Narrow enough that Home (425 + 68 = 493) hides the left rail.
   let t = tester(m, w=450.0, h=700.0)
   t.run_for(300.0)
-  debug_assert(!m.rail_shown(), "rail collapsed at 450px on Home")
+  debug_assert(t.query(view::Role::Button, label=msg("nav_home")) is Some(_), "left rail stays visible at 450px on Home")
   // The main panel surface is the large rounded white card under the window bar.
   let mut panel_x = -1.0
   let mut panel_r = -1.0
   for d in t.drawn() {
-    if d.w > 400.0 && d.h > 500.0 && d.ground != 0L {
+    if d.w > 350.0 && d.h > 500.0 && d.ground != 0L {
       if panel_x < 0.0 || d.w < (panel_r - panel_x) {
         panel_x = d.x
         panel_r = d.x + d.w
       }
     }
   }
-  debug_assert(panel_x >= comma_tokens::space_xs - 0.5, "collapsed rail keeps 4px left inset: x=\{panel_x}")
-  debug_assert((450.0 - panel_r - comma_tokens::space_xs).abs() < 1.0, "right inset is also 4px: right=\{450.0 - panel_r}")
+  debug_assert((panel_x - comma_app_state::left_rail_width).abs() < 0.5, "panel starts right of fixed 44px rail: x=\{panel_x}")
+  debug_assert((450.0 - panel_r - comma_tokens::space_xs).abs() < 1.0, "right inset is 4px: right=\{450.0 - panel_r}")
   t.dispose()
 }
 

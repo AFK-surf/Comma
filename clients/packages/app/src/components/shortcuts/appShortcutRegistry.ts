@@ -14,7 +14,6 @@ export type AppShortcutId =
   | "go-tasks"
   | "go-plugins"
   | "new-task"
-  | "toggle-left-sidebar"
   | "history-back"
   | "history-forward"
   | "toggle-right-sidebar"
@@ -35,7 +34,6 @@ export const appShortcutDefinitions = [
   { id: "go-tasks", settingsItemId: "keyboard.go-tasks" },
   { id: "go-plugins", settingsItemId: "keyboard.go-plugins" },
   { id: "new-task", settingsItemId: "keyboard.new-task" },
-  { id: "toggle-left-sidebar", settingsItemId: "keyboard.toggle-left-sidebar" },
   { id: "history-back", settingsItemId: "keyboard.history-back" },
   { id: "history-forward", settingsItemId: "keyboard.history-forward" },
   { id: "toggle-right-sidebar", settingsItemId: "keyboard.toggle-right-sidebar" },
@@ -62,7 +60,6 @@ export const createDefaultAppShortcutBindings = (
     "go-plugins": sequenceKeybinding("KeyG", "KeyP"),
     // A browser keeps ⌘/Ctrl+N for its own new window: the page never sees it.
     "new-task": browser ? null : chordKeybinding("KeyN", primary),
-    "toggle-left-sidebar": chordKeybinding("KeyB", primary),
     "history-back": chordKeybinding("BracketLeft", primary),
     "history-forward": chordKeybinding("BracketRight", primary),
     "toggle-right-sidebar": chordKeybinding("KeyB", {

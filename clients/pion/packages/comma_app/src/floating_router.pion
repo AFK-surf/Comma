@@ -85,7 +85,7 @@ pub fn floating_router(f : Frame) -> Unit {
           let (_, _, lw, lh) = l.rect()
           let (rw, rh) = if lw > 0.0 && lh > 0.0 {
             let right = router_corner_right(m)
-            let left = if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
+            let left = comma_app_state::left_rail_width
             (lw - left - right, lh - comma_app_state::window_bar_height - comma_tokens::space_xs)
           } else {
             router_room(m)

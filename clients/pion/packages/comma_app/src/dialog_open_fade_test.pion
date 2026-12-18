@@ -72,6 +72,6 @@ test "New task comes in as one group: on its first frames its words are seen as 
   let t = dof_moving(m)
   t.run_shown(600.0)
   m.act(comma_app_state::AppAction::OpenNewTask)
-  dof_check(t, msg("station_task_new"), "New task")
+  dof_check(t, "Task", "New task")
   t.dispose()
 }

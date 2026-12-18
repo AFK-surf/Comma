@@ -855,16 +855,23 @@ describe("DynamicUiWidget host boundary", () => {
       replies.push((event as MessageEvent).data)
     );
     act(() =>
-      port.postMessage({ type: "brand-icons", names: ["linear", "not-a-brand", 7] })
+      port.postMessage({
+        type: "brand-icons",
+        names: ["linear", "app-store-connect", "not-a-brand", 7],
+      })
     );
 
     await waitFor(() =>
       expect(replies.find((reply) => reply.type === "brand-icons")).toBeDefined()
     );
     const { icons } = replies.find((reply) => reply.type === "brand-icons")!;
-    expect(Object.keys(icons!)).toEqual(["linear", "not-a-brand"]);
+    expect(Object.keys(icons!)).toEqual(["linear", "app-store-connect", "not-a-brand"]);
     expect(icons!["not-a-brand"]).toBe("");
     expect(icons!.linear).toMatch(/^<svg/);
+    // A connected service's card shows the logo its plugin has.
+    expect(icons!["app-store-connect"]).toMatch(
+      /^<svg[^>]*data-provider-logo="app-store-connect"/
+    );
   });
 
   it("rejects forged window initialization and falls back for unknown protocols", async () => {

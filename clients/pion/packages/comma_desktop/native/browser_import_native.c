@@ -2250,13 +2250,14 @@ int64_t comma_fs_size(const char *path) {
 }
 
 // What the program was packed as, as NAME=VALUE lines (src/release.pion `packed_identity`): on Windows its own settings,
-// RCDATA "MBUI_ENV", which Invar's host takes its AppUserModelID, single run and shader folder from (win_life.h
-// own_env_load); on macOS its bundle's identifier as MBUI_APP_ID (what the system knows the app by), when it runs from
-// an `.app`; nothing elsewhere. Malloc'd, *out_len its length.
+// RCDATA "INVAR_ENV" (a program packed before the rename: "MBUI_ENV"), which Invar's host takes its AppUserModelID,
+// single run and shader folder from (win_life.h own_env_load); on macOS its bundle's identifier as INVAR_APP_ID (what
+// the system knows the app by), when it runs from an `.app`; nothing elsewhere. Malloc'd, *out_len its length.
 uint8_t *comma_packed_identity(int64_t *out_len) {
   *out_len = 0;
 #if defined(_WIN32)
-  HRSRC r = FindResourceW(NULL, L"MBUI_ENV", MAKEINTRESOURCEW(10));  // RT_RCDATA
+  HRSRC r = FindResourceW(NULL, L"INVAR_ENV", MAKEINTRESOURCEW(10));  // RT_RCDATA
+  if (!r) r = FindResourceW(NULL, L"MBUI_ENV", MAKEINTRESOURCEW(10));
   HGLOBAL g = r ? LoadResource(NULL, r) : NULL;
   const char *p = g ? (const char *)LockResource(g) : NULL;
   DWORD n = r ? SizeofResource(NULL, r) : 0;
@@ -2276,10 +2277,10 @@ uint8_t *comma_packed_identity(int64_t *out_len) {
     CFStringGetCString(bid, id, sizeof id, kCFStringEncodingUTF8);
   if (ext) CFRelease(ext);
   if (url) CFRelease(url);
-  size_t n = id[0] ? strlen("MBUI_APP_ID=") + strlen(id) + 1 : 0;
+  size_t n = id[0] ? strlen("INVAR_APP_ID=") + strlen(id) + 1 : 0;
   uint8_t *out = (uint8_t *)malloc(n + 1);
   if (!out) return NULL;
-  if (n) snprintf((char *)out, n + 1, "MBUI_APP_ID=%s\n", id);
+  if (n) snprintf((char *)out, n + 1, "INVAR_APP_ID=%s\n", id);
   *out_len = (int64_t)n;
   return out;
 #else

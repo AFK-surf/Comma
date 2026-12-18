@@ -1216,7 +1216,8 @@ defmodule Comma.Conversations do
          do: {:ok, workspace}
   end
 
-  defp authorize_conversation_read(user, session, group_id, conversation_id) do
+  @doc false
+  def authorize_conversation_read(user, session, group_id, conversation_id) do
     with {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
          :ok <- Workspaces.group_session_scope(session, group_id, conversation_id),
          {:ok, workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
@@ -1722,7 +1723,26 @@ defmodule Comma.Conversations do
                  salix_conversation_id(binding),
                  page_opts
                ) do
-          {:ok, if(slim, do: Map.update(page, "messages", [], &Enum.map(&1, slim)), else: page)}
+          page =
+            cond do
+              slim ->
+                Map.update(page, "messages", [], &Enum.map(&1, slim))
+
+              binding["kind"] == "user_chat" ->
+                Map.update(page, "messages", [], fn msgs ->
+                  Comma.RouterThreads.attach_thread_summaries(
+                    user["id"],
+                    workspace,
+                    salix_conversation_id(binding),
+                    msgs
+                  )
+                end)
+
+              true ->
+                page
+            end
+
+          {:ok, page}
         end
       else
         {:error, :salix_conversation_read_not_supported}
@@ -2184,12 +2204,20 @@ defmodule Comma.Conversations do
          {:ok, binding} <- authorized_binding(user, workspace, conversation_id),
          :ok <- ensure_events_kind(binding),
          {:ok, subscription} <- subscribe_user_chat(workspace, binding),
-         {:ok, conversation} <- read_user_chat_conversation(workspace, binding, opts) do
+         {:ok, conversation} <-
+           read_user_chat_conversation(workspace, binding, Keyword.put(opts, :user, user)) do
+      salix_id = salix_conversation_id(binding)
+
+      unread_thread_count =
+        Comma.RouterThreads.unread_thread_count(user["id"], workspace, salix_id)
+
       stream_context =
         %{
           conversation_id: binding["id"],
+          kind: binding["kind"],
           owner_pid: subscription["owner_pid"],
-          source_conversation_id: salix_conversation_id(binding),
+          source_conversation_id: salix_id,
+          user_id: user["id"],
           workspace: workspace
         }
         |> maybe_put_participant_stream(workspace, binding)
@@ -2197,9 +2225,121 @@ defmodule Comma.Conversations do
       {:ok,
        conversation
        |> Map.put("type", "snapshot")
+       |> Map.put("unread_thread_count", unread_thread_count)
        |> messages_after(Keyword.get(opts, :after_seq)), [], stream_context}
     end
   end
+
+  @doc false
+  def live_message_event(stream_context, message_id)
+      when is_map(stream_context) and is_binary(message_id) and message_id != "" do
+    workspace = stream_context[:workspace]
+    salix_id = stream_context[:source_conversation_id]
+    user_id = stream_context[:user_id] || (workspace && workspace["owner_user_id"])
+    client = Comma.Salix.Client.impl()
+
+    with true <- stream_context[:kind] == "user_chat",
+         true <- is_map(workspace) and is_binary(salix_id),
+         {:ok, message} <- fetch_live_message(client, workspace, salix_id, message_id),
+         true <- visible_user_chat_message?(message) do
+      root_id = message["thread_root_message_id"] || message["message_id"]
+
+      thread_summary =
+        if is_binary(user_id) and is_binary(root_id) do
+          Comma.RouterThreads.live_thread_summary(user_id, workspace, salix_id, root_id)
+        end
+
+      message =
+        if is_map(thread_summary),
+          do: Map.put(message, "thread_summary", thread_summary),
+          else: message
+
+      %{
+        "type" => "message",
+        "conversation_id" => stream_context[:conversation_id],
+        "message" => message
+      }
+      |> then(fn event ->
+        if is_map(thread_summary),
+          do: Map.put(event, "thread_summary", thread_summary),
+          else: event
+      end)
+    else
+      _ -> nil
+    end
+  end
+
+  def live_message_event(_stream_context, _message_id), do: nil
+
+  defp fetch_live_message(client, workspace, salix_id, message_id) do
+    if callback_exported?(client, :get_group_conversation_message_with_previews, 3) do
+      client.get_group_conversation_message_with_previews(workspace, salix_id, message_id)
+    else
+      Comma.Salix.Client.get_group_conversation_message(workspace, salix_id, message_id)
+    end
+  end
+
+  @doc false
+  def visible_user_chat_message?(message) when is_map(message) do
+    is_integer(message["seq"]) and message["seq"] > 0 and
+      is_binary(message["message_id"]) and message["message_id"] != "" and
+      message["visibility"] not in ["hidden", "private"] and
+      not is_map(message["provider_status"]) and
+      not is_map(message["provider_effect"]) and
+      if is_map(message["agent_input"]) do
+        is_map(message["platform_message"])
+      else
+        visible_stream_actor_or_event?(message)
+      end
+  end
+
+  def visible_user_chat_message?(_), do: false
+
+  defp visible_stream_actor_or_event?(%{"actor_type" => actor_type})
+       when actor_type in ["user", "agent", "provider_user"],
+       do: true
+
+  defp visible_stream_actor_or_event?(%{
+         "actor_type" => "system",
+         "kind" => "app_event",
+         "metadata" => %{"event_type" => "provider.message"},
+         "platform_message" => %{}
+       }),
+       do: true
+
+  defp visible_stream_actor_or_event?(%{"actor_type" => "system", "kind" => kind})
+       when kind in [nil, "message"],
+       do: true
+
+  defp visible_stream_actor_or_event?(_), do: false
+
+  @doc false
+  def resolve_draft_thread_root_message_id(draft, canonical_source_message_ids, stream_context)
+      when is_map(draft) and is_map(stream_context) do
+    workspace = stream_context[:workspace]
+    salix_id = stream_context[:source_conversation_id]
+
+    target_id =
+      nonempty_string(draft["reply_to_message_id"]) ||
+        List.last(canonical_source_message_ids || [])
+
+    cond do
+      is_binary(draft["thread_root_message_id"]) and draft["thread_root_message_id"] != "" ->
+        draft["thread_root_message_id"]
+
+      is_map(workspace) and is_binary(salix_id) and is_binary(target_id) ->
+        case Comma.Salix.Client.get_group_conversation_message(workspace, salix_id, target_id) do
+          {:ok, %{"thread_root_message_id" => root}} when is_binary(root) and root != "" -> root
+          {:ok, %{"message_id" => id}} when is_binary(id) and id != "" -> id
+          _ -> target_id
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  def resolve_draft_thread_root_message_id(_draft, _source_ids, _stream_context), do: nil
 
   defp messages_after(snapshot, nil), do: snapshot
 
@@ -2785,6 +2925,20 @@ defmodule Comma.Conversations do
            ),
          true <- salix_conversation["kind"] == "user_chat",
          {:ok, refreshed} <- project_binding_from_salix(binding, salix_conversation) do
+      user_id =
+        case Keyword.get(opts, :user) do
+          %{"id" => id} when is_binary(id) -> id
+          _ -> workspace["owner_user_id"]
+        end
+
+      messages =
+        Comma.RouterThreads.attach_thread_summaries(
+          user_id,
+          workspace,
+          salix_conversation_id(binding),
+          messages
+        )
+
       {:ok,
        refreshed
        |> public_summary()
@@ -3015,10 +3169,16 @@ defmodule Comma.Conversations do
           [tail: tail]
       end
 
-    if Keyword.get(opts, :reply_previews, true) == false do
-      base
-    else
-      base ++ [reply_previews: true]
+    base =
+      if Keyword.get(opts, :reply_previews, true) == false do
+        base
+      else
+        base ++ [reply_previews: true]
+      end
+
+    case Keyword.get(opts, :scope) do
+      scope when scope in ["main", "all"] -> base ++ [scope: scope]
+      _ -> base
     end
   end
 

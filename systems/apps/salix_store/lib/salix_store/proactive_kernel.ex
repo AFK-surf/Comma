@@ -511,10 +511,10 @@ defmodule SalixStore.ProactiveKernel do
     outcome = attention["outcome"]
     role = attention["role"]
     link = get_in(attention, ["assessment", "link"])
+    brief_only? = get_in(attention, ["assessment", "scope_brief_only"]) == true
 
     outcome not in ~w(resolved dismissed duplicate) and
-      role != "reference" and
-      link not in ~w(subscribed none)
+      (brief_only? or (role != "reference" and link not in ~w(subscribed none)))
   end
 
   def routine_candidate?(_other), do: true

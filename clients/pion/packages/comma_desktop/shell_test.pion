@@ -47,7 +47,7 @@ test "desktop shell: system events route and Drive saves go through the native h
     fronted.push(id)
     true
   }
-  tester.post("mbui.hotkey", "{\"id\":\"open-comma\"}")
+  tester.post("invar.hotkey", "{\"id\":\"open-comma\"}")
   tester.frame(ms=16.0)
   native.window_front_id = prior_front
   native_ext.window_set_visible = prior_visible
@@ -62,7 +62,7 @@ test "desktop shell: system events route and Drive saves go through the native h
   bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   // (a Drive file kept where downloads go through the native host's keep, its row told where it landed once the
   // system has it; a host that keeps nothing and whose save refuses fails the row)
-  tester.set_env("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")
+  tester.set_env("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")
   let download = comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("synch:comma-drive:greet.ts"))
   bridge.act(download)
   tester.frame(ms=16.0)
@@ -71,12 +71,11 @@ test "desktop shell: system events route and Drive saves go through the native h
   for k in tester.kept() {
     saved.push((k.0, k.2.to_string()))
   }
-  let prior_begin = native.kp_begin
   let prior_save = native.save_file
-  native.kp_begin = fn(_name : String, _mime : String, _way : Int) { 0 }
+  hostapi::set_test_keep_enabled(false)
   native.save_file = fn(_name : String, _bytes : Bytes) { false }
   bridge.act(download)
-  native.kp_begin = prior_begin
+  hostapi::set_test_keep_session(native.test_keep_session, "/home/lin/Downloads")
   native.save_file = prior_save
   let transfers = signals::untracked(fn() { bridge.model.ui.transfers.get() })
   let prior_auto_launch = native.auto_launch
@@ -419,7 +418,7 @@ fn saved_on_a_new_window() -> String {
   })
   tester.frame(ms=16.0)
   bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  tester.set_env("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")
+  tester.set_env("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")
   bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("synch:comma-drive:greet.ts")))
   tester.frame(ms=16.0)
   tester.frame(ms=16.0)

@@ -18,7 +18,7 @@ fn umd_drawn_w(t : ui::Tester, w : String) -> Double {
 test "upcoming meeting: its card at the window's top right, Join over Record locally across it, its X at its top right" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let now = m.clock.get()
-  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
   let t = page(m)

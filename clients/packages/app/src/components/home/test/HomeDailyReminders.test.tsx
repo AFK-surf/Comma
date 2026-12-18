@@ -800,7 +800,7 @@ describe("HomeDailyReminders", () => {
     expect(crossDayModel.meetings).toEqual([]);
   });
 
-  it("hides the empty meetings copy while upcomingMeetings is loading or errored", () => {
+  it("stays quiet while upcomingMeetings is loading or errored and shows a single all-clear state once every group is empty and settled", () => {
     const calendarSource = {
       appId: "googlecalendar",
       appName: "Google Calendar",
@@ -822,7 +822,11 @@ describe("HomeDailyReminders", () => {
         />
       </CommaI18nProvider>
     );
-    expect(screen.queryByText("No more meetings today")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-meetings")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-todos")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-loops")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-collabs")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-all-clear")).toBeNull();
 
     rerender(
       <CommaI18nProvider locale="en">
@@ -836,7 +840,8 @@ describe("HomeDailyReminders", () => {
         />
       </CommaI18nProvider>
     );
-    expect(screen.queryByText("No more meetings today")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-meetings")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-all-clear")).toBeNull();
 
     rerender(
       <CommaI18nProvider locale="en">
@@ -849,7 +854,60 @@ describe("HomeDailyReminders", () => {
         />
       </CommaI18nProvider>
     );
-    expect(screen.getByText("No more meetings today")).toBeVisible();
+    expect(screen.queryByTestId("fp-daily-meetings")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-todos")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-loops")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-collabs")).toBeNull();
+    const allClear = screen.getByTestId("fp-daily-all-clear");
+    expect(allClear).toBeVisible();
+    expect(allClear).toHaveTextContent("All clear for today");
+    expect(allClear).toHaveTextContent(
+      "Meetings, running tasks, and loops will appear here when active."
+    );
+  });
+
+  it("omits empty sections when only Scheduled & Loops has items", () => {
+    const calendarSource = {
+      appId: "googlecalendar",
+      appName: "Google Calendar",
+      connectionId: "conn-gcal",
+      enabled: true,
+      kind: "composio" as const,
+      label: "Google Calendar",
+    };
+    const dailyLoop = makeTask({
+      conversationId: "t-loop-daily",
+      id: "t-loop-daily",
+      loopStanding: {
+        kind: "scheduled",
+        text: "Every day at 8:00 AM",
+      },
+      statusBucket: "loops",
+      title: "Daily 8am: PR status briefing",
+      updatedAt: 500,
+    });
+
+    render(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          calendarConnected
+          envelope={makeEnvelope([calendarSource])}
+          items={[]}
+          onConnectApps={vi.fn()}
+          peopleEnabled
+          tasks={[dailyLoop]}
+          upcomingMeetings={[]}
+        />
+      </CommaI18nProvider>
+    );
+
+    expect(screen.queryByTestId("fp-daily-meetings")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-todos")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-collabs")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-all-clear")).toBeNull();
+    const loopsSection = screen.getByTestId("fp-daily-loops");
+    expect(loopsSection).toBeVisible();
+    expect(loopsSection).toHaveTextContent("Daily 8am: PR status briefing");
   });
 
   it("lists scheduled and event-triggered loop tasks below in-progress tasks and opens them on click", () => {
@@ -970,16 +1028,16 @@ describe("HomeDailyReminders", () => {
     const footerBtn = screen.getByTestId("fp-daily-footer-action");
     expect(footerBtn.tagName).toBe("BUTTON");
     const scrollRegion = screen.getByTestId("fp-daily-scroll");
-    expect(scrollRegion.contains(screen.getByTestId("fp-daily-todos"))).toBe(true);
-    expect(scrollRegion.contains(screen.getByTestId("fp-daily-loops"))).toBe(true);
+    expect(scrollRegion.contains(screen.getByTestId("fp-daily-meetings"))).toBe(true);
+    expect(screen.queryByTestId("fp-daily-todos")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-loops")).toBeNull();
+    expect(screen.queryByTestId("fp-daily-all-clear")).toBeNull();
     expect(scrollRegion.contains(footerBtn)).toBe(false);
     const logo = container.querySelector<HTMLElement>(".comma-fp-daily-footer-logo");
     expect(logo).not.toBeNull();
     expect(footerBtn.contains(logo)).toBe(true);
     expect(footerBtn).toHaveTextContent("管理");
-    expect(screen.getByTestId("fp-daily-loops")).toHaveTextContent(
-      "暂无定时或 Loop 任务"
-    );
+    expect(screen.getByTestId("fp-daily-connect-calendar")).toBeVisible();
 
     fireEvent.click(logo!);
     expect(onConnectApps).toHaveBeenCalledTimes(1);
@@ -1360,7 +1418,7 @@ describe("HomeDailyReminders", () => {
     expect(byId.get("collab:host:t-unknown")?.faceTotal).toBe(3);
   });
 
-  it("shows empty Collaborations section only when peopleEnabled is true, and hides it when disabled and empty", () => {
+  it("omits Collaborations when empty even with peopleEnabled true and shows the Chinese all-clear state", () => {
     const github = {
       appId: "github",
       appName: "GitHub",
@@ -1381,6 +1439,7 @@ describe("HomeDailyReminders", () => {
       </CommaI18nProvider>
     );
     expect(screen.queryByTestId("fp-daily-collabs")).not.toBeInTheDocument();
+    expect(screen.getByTestId("fp-daily-all-clear")).toHaveTextContent("今日暂无提醒");
 
     rerender(
       <CommaI18nProvider locale="zh-CN">
@@ -1392,7 +1451,8 @@ describe("HomeDailyReminders", () => {
         />
       </CommaI18nProvider>
     );
-    expect(screen.getByTestId("fp-daily-collabs")).toHaveTextContent("暂无协作任务");
+    expect(screen.queryByTestId("fp-daily-collabs")).not.toBeInTheDocument();
+    expect(screen.getByTestId("fp-daily-all-clear")).toHaveTextContent("今日暂无提醒");
   });
 
   it("offers Leave task in the ... menu for active member collaborations and hides them once confirmed", async () => {

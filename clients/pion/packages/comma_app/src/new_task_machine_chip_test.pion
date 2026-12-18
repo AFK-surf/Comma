@@ -47,13 +47,13 @@ test "New task Machine chip: the computer kept is not named by its id while the 
     comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" },
   ] }))
   t.run_for(300.0)
-  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create waits for the machines")
+  debug_assert(t.get(view::Role::Button, label=msg("common_create")).disabled, "Create waits for the machines")
   // The machines read: the computer reached, named; its long name cut short before Close; Create can be pressed.
   src.machines.set((true, [NewTaskMachine::{ id: ntm_id, name: ntm_name, online: true }], []))
   m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([(ntm_id, true)]), true))
   t.run_for(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetComputer(ntm_id)), "kept")
-  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create once the computer is listed")
+  debug_assert(!t.get(view::Role::Button, label=msg("common_create")).disabled, "Create once the computer is listed")
   debug_assert(t.query(view::Role::Button, label=ntm_name) is Some(_), "the chip named: \{joined(drawn_words(t))}")
   let over2 = ntm_clear_of_close(t)
   debug_assert(over2 == "", "its name cut short before Close: \{over2}")

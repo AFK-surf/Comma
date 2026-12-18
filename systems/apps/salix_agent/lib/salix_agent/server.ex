@@ -208,6 +208,17 @@ defmodule SalixAgent.Server do
   @impl true
   def callback_mode, do: :state_functions
 
+  # The Registry partition drops an exited Server's entry only after it
+  # handles the exit signal. Leave the Registry before exiting so a caller
+  # that observes this Server's exit never reads its dead pid there.
+  @impl true
+  def terminate(_reason, _state, %Data{agent_id: agent_id}) do
+    if SystemsRuntime.Proc.whereis(SalixAgent.Registry),
+      do: SystemsRuntime.Registry.unregister(SalixAgent.Registry, agent_id)
+
+    :ok
+  end
+
   @impl true
   def init(opts) do
     data = %Data{

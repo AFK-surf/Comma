@@ -2,7 +2,8 @@
 // Fast behavioral preflight for comma-pion-windows-drill.yml (plan job) and local checks:
 // 1. Validates workflow dispatch input combinations (fail-fast in seconds before spinning up Windows runners)
 //    and writes trimmed, normalized values to GITHUB_OUTPUT.
-// 2. Verifies package filename/version parsing against real live-shape/releases.staging.json and -staging-full.nupkg samples.
+// 2. Verifies package filename/version parsing against real live-shape/releases.staging.json and
+//    live-shape/prod/releases.prod.json and -staging-full.nupkg / -prod-full.nupkg samples.
 // 3. When pwsh is installed (e.g. GitHub ubuntu-latest), runs PowerShell parse + Set-StrictMode behavioral checks.
 // 4. On workflow_run (a completed push run of Comma Pion Desktop Staging on main): plans realhop only when that run's
 //    publish-inherit job succeeded (autoRealhopWanted); a run that published nothing (superseded, or the Windows build
@@ -11,7 +12,8 @@
 //
 // Usage:
 //   node preflight.mjs --self-test
-//   ASKED=... TRANSITION_RUN=... HOP1_OVERRIDE=true node preflight.mjs --github-output "$GITHUB_OUTPUT"
+//   ASKED=... TRANSITION_RUN=... HOP1_OVERRIDE=true [CHANNEL=staging|prod] node preflight.mjs --github-output "$GITHUB_OUTPUT"
+// CHANNEL (default staging): the Electron app and feeds the twohop scenarios drill; prod runs twohop scenarios only.
 //   EVENT_NAME=workflow_run TRIGGER_RUN_ID=... TRIGGER_RUN_NUMBER=... GITHUB_REPOSITORY=... GITHUB_TOKEN=... \
 //     node preflight.mjs --github-output "$GITHUB_OUTPUT"
 //   TRIGGER_RUN_NUMBER=... PUBLIC_BASE=https://... node preflight.mjs --resolve-auto-realhop --github-output "$GITHUB_OUTPUT"
@@ -24,6 +26,8 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TWOHOP = resolve(HERE, "twohop.ps1");
 const DEFAULT_LIVE_RELEASES = resolve(HERE, "../inherit-switch/live-shape/releases.staging.json");
+const PROD_LIVE_RELEASES = resolve(HERE, "../inherit-switch/live-shape/prod/releases.prod.json");
+export const CHANNELS = ["staging", "prod"];
 
 export const FULL_NUPKG_RE = /-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)(?:-[a-z]+)?-full\.nupkg$/;
 export const PION_VERSION_RE = /^2\.0\.0-pion\.([1-9][0-9]*)$/;
@@ -121,12 +125,21 @@ export function planAndValidateInputs(raw) {
   const realCapRaw = String(raw.realhop_cap_minutes ?? "25").trim() || "25";
   const realExpectRaw = String(raw.realhop_expect ?? "").trim();
   let realExpectClean = realExpectRaw;
+  const channel = String(raw.channel ?? "").trim() || "staging";
+  if (!CHANNELS.includes(channel)) {
+    throw new Error(`channel must be staging or prod (got '${channel}')`);
+  }
+  // (drill.ps1's scenarios install the staging app only: a prod run of them would drill staging and say prod)
+  if (channel === "prod" && scenarios.length > 0) {
+    throw new Error(`channel=prod supports twohop scenarios only (asked: ${scenarios.join(", ")})`);
+  }
 
   if (twohop.length === 0) {
     return {
       scenarios,
       twohop,
       normalized: {
+        channel,
         transition_run: transitionRun,
         fix_run: fixRun,
         third_run: thirdRun,
@@ -200,6 +213,7 @@ export function planAndValidateInputs(raw) {
     scenarios,
     twohop,
     normalized: {
+      channel,
       transition_run: transitionRun,
       fix_run: fixRun,
       third_run: thirdRun,
@@ -289,7 +303,7 @@ export async function resolveAutoRealhop({ fetchJson, sleep, log = () => {}, run
 const emptyPlan = (twohop, cap) => ({
   scenarios: [],
   twohop,
-  normalized: { transition_run: "", fix_run: "", third_run: "", hop1_override: "false", realhop_cap_minutes: cap, realhop_expect: "" },
+  normalized: { channel: "staging", transition_run: "", fix_run: "", third_run: "", hop1_override: "false", realhop_cap_minutes: cap, realhop_expect: "" },
 });
 
 // The plan job's outputs for any event: workflow_dispatch reads the inputs; workflow_run plans realhop (its
@@ -311,13 +325,14 @@ export async function planFromEnv(env, deps) {
     hop1_override: env.HOP1_OVERRIDE ?? "false",
     realhop_cap_minutes: env.REALHOP_CAP_MINUTES ?? "25",
     realhop_expect: env.REALHOP_EXPECT ?? "",
+    channel: env.CHANNEL ?? "",
   });
 }
 
-export function verifyPackageParsing(liveReleasesJson) {
+export function verifyPackageParsing(liveReleasesJson, label = "live-shape/releases.staging.json") {
   const assets = Array.isArray(liveReleasesJson?.Assets) ? liveReleasesJson.Assets : [];
   if (assets.length === 0) {
-    throw new Error("live-shape/releases.staging.json has no Assets");
+    throw new Error(`${label} has no Assets`);
   }
   let fullChecked = 0;
   let deltaChecked = 0;
@@ -336,7 +351,7 @@ export function verifyPackageParsing(liveReleasesJson) {
     }
   }
   if (fullChecked === 0 || deltaChecked === 0) {
-    throw new Error(`expected both Full and Delta assets in live-shape/releases.staging.json (full=${fullChecked}, delta=${deltaChecked})`);
+    throw new Error(`expected both Full and Delta assets in ${label} (full=${fullChecked}, delta=${deltaChecked})`);
   }
 
   const realPionSamples = [
@@ -345,6 +360,8 @@ export function verifyPackageParsing(liveReleasesJson) {
     ["surf.comma.desktop.staging-2.0.0-pion.10-staging-full.nupkg", "2.0.0-pion.10"],
     ["surf.comma.desktop.staging-2.0.0-pion.11-staging-full.nupkg", "2.0.0-pion.11"],
     ["surf.comma.desktop.staging-2.0.0-pion.42-full.nupkg", "2.0.0-pion.42"],
+    ["surf.comma.desktop-2.0.0-pion.1-prod-full.nupkg", "2.0.0-pion.1"],
+    ["surf.comma.desktop-2.0.0-pion.12-prod-full.nupkg", "2.0.0-pion.12"],
   ];
   for (const [fileName, expectedVer] of realPionSamples) {
     const parsed = parseFullNupkgVersion(fileName);
@@ -354,8 +371,11 @@ export function verifyPackageParsing(liveReleasesJson) {
   }
   for (const bad of [
     "surf.comma.desktop.staging-2.0.0-pion.11-staging-delta.nupkg",
+    "surf.comma.desktop-2.0.0-pion.1-prod-delta.nupkg",
     "Comma-1.0.24-staging.6271-Setup.exe",
+    "Comma-1.0.24-Setup.exe",
     "releases.staging.json",
+    "releases.prod.json",
   ]) {
     if (parseFullNupkgVersion(bad) !== null) {
       throw new Error(`unexpectedly matched non-full filename '${bad}'`);
@@ -388,7 +408,12 @@ if ($errors -and $errors.Count -gt 0) {
   $msg = ($errors | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
   throw "PowerShell syntax error(s): $msg"
 }
-$funcs = @("Test-IsMainAppProcess", "Test-RestWindowComplete", "Format-Invariant", "Pion-Number", "Ver-Compare", "Test-RealHop2", "Real-ReadCap")
+foreach ($dep in @("hop2-faults.ps1", "quickchat-probe.ps1", "settings-check.ps1", "firewall.ps1")) {
+  $depErrors = $null
+  $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $path) $dep), [ref]$null, [ref]$depErrors)
+  if ($depErrors -and $depErrors.Count -gt 0) { throw "PowerShell syntax error(s) in $($dep): $(($depErrors | ForEach-Object { $_.Message }) -join '; ')" }
+}
+$funcs = @("Test-IsMainAppProcess", "Test-RestWindowComplete", "Format-Invariant", "Pion-Number", "Ver-Compare", "Test-RealHop2", "Real-ReadCap", "Channel-Paths")
 foreach ($fn in $funcs) {
   $node = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
   if (-not $node) { throw "missing function $fn in twohop.ps1" }
@@ -444,6 +469,14 @@ if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true $moved ""
 if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $false $moved $s260).ok) { throw "T7 by hand must stay exact with a published package" }
 if ((Test-RealHop2 "2.0.0-pion.258" $s258 "2.0.0-pion.259" $s259 $true $moved $s258).ok) { throw "T7 an older follow-up must fail with a published package" }
 if ((Test-RealHop2 "2.0.0-pion.259" $bad "2.0.0-pion.259" $s259 $true $moved $bad).ok) { throw "T7 expected version with another SHA-256 must fail with a published package" }
+# (the channel's names: staging as before, prod the production app's, anything else refused)
+$st = Channel-Paths "staging"
+if ($st.AppId -cne "surf.comma.desktop.staging" -or $st.ExeName -cne "comma-staging.exe" -or $st.ElectronDir -cne "@comma-staging" -or $st.ApiHost -cne "salix-staging.comma.surf" -or $st.FeedFile -cne "releases.staging.json" -or $st.OldPath -cne "/comma/electron/staging/win32" -or $st.InheritPath -cne "/comma/pion/staging-inherit/win-x64") { throw "Channel-Paths staging: $($st | ConvertTo-Json -Compress)" }
+$pr = Channel-Paths "prod"
+if ($pr.AppId -cne "surf.comma.desktop" -or $pr.ExeName -cne "comma.exe" -or $pr.ElectronDir -cne "@comma" -or $pr.ApiHost -cne "salix.comma.surf" -or $pr.FeedFile -cne "releases.prod.json" -or $pr.OldPath -cne "/comma/electron/prod/win32" -or $pr.InheritPath -cne "/comma/pion/prod-inherit/win-x64") { throw "Channel-Paths prod: $($pr | ConvertTo-Json -Compress)" }
+if (("$($pr.NupkgPrefix)2.0.0-pion.1$($pr.NupkgSuffix)") -cne "surf.comma.desktop-2.0.0-pion.1-prod-full.nupkg") { throw "Channel-Paths prod nupkg name" }
+if (("$($st.NupkgPrefix)2.0.0-pion.1$($st.NupkgSuffix)") -cne "surf.comma.desktop.staging-2.0.0-pion.1-staging-full.nupkg") { throw "Channel-Paths staging nupkg name" }
+$refused = $false; try { $null = Channel-Paths "production" } catch { $refused = $true }; if (-not $refused) { throw "Channel-Paths must refuse another channel" }
 Write-Output "pwsh-preflight-ok"
 `;
   const res = spawnSync("pwsh", ["-NoProfile", "-Command", psCheck], {
@@ -739,10 +772,42 @@ async function runSelfTest() {
     "unknown scenario",
   );
 
+  // Channel: staging by default, prod for twohop scenarios only
+  if (p1.normalized.channel !== "staging") throw new Error(`self-test FAIL [default channel]: ${JSON.stringify(p1.normalized)}`);
+  const pProd = planAndValidateInputs({
+    scenarios: "twohop, twohoplent",
+    transition_run: "48864534597",
+    hop1_override: "true",
+    channel: " prod ",
+  });
+  if (pProd.normalized.channel !== "prod" || pProd.twohop.length !== 2 || pProd.scenarios.length !== 0) {
+    throw new Error(`self-test FAIL [prod twohop]: ${JSON.stringify(pProd)}`);
+  }
+  const pProdReal = planAndValidateInputs({
+    scenarios: "realhop",
+    hop1_override: "false",
+    channel: "prod",
+    realhop_expect:
+      "2.0.0-pion.1,b2ac3a8a442b9196c1160d2db7372a3f609f2a87f6c5a7a1f89d27f26a385ef5,2.0.0-pion.2,432fe8960000000000000000000000000000000000000000000000003f6b7741",
+  });
+  if (pProdReal.normalized.channel !== "prod" || pProdReal.twohop[0] !== "realhop") {
+    throw new Error(`self-test FAIL [prod realhop]: ${JSON.stringify(pProdReal)}`);
+  }
+  mustThrow("prod with drill scenarios", () => planAndValidateInputs({ scenarios: "all", channel: "prod" }), "channel=prod supports twohop scenarios only");
+  mustThrow(
+    "prod with a drill scenario beside twohop",
+    () => planAndValidateInputs({ scenarios: "twohop,leakcheck", transition_run: "48864534597", hop1_override: "true", channel: "prod" }),
+    "channel=prod supports twohop scenarios only",
+  );
+  mustThrow("unknown channel", () => planAndValidateInputs({ scenarios: "twohop", transition_run: "1", hop1_override: "true", channel: "production" }), "channel must be staging or prod");
+  const envPlan = await planFromEnv({ EVENT_NAME: "workflow_dispatch", ASKED: "twohop", TRANSITION_RUN: "1", HOP1_OVERRIDE: "true", CHANNEL: "prod" }, {});
+  if (envPlan.normalized.channel !== "prod") throw new Error(`self-test FAIL [CHANNEL env]: ${JSON.stringify(envPlan.normalized)}`);
+
   await autoRealhopSelfTest();
 
   const liveReleases = JSON.parse(readFileSync(DEFAULT_LIVE_RELEASES, "utf8"));
   const parseCheck = verifyPackageParsing(liveReleases);
+  const prodParseCheck = verifyPackageParsing(JSON.parse(readFileSync(PROD_LIVE_RELEASES, "utf8")), "live-shape/prod/releases.prod.json");
   const pwshResult = verifyWithPwshIfAvailable(DEFAULT_TWOHOP);
   console.log(
     JSON.stringify(
@@ -750,6 +815,7 @@ async function runSelfTest() {
         ok: true,
         selfTest: "passed",
         parseCheck,
+        prodParseCheck,
         pwsh: pwshResult,
       },
       null,
@@ -835,6 +901,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         log: (l) => console.log(l),
       });
       const outLines = [
+        `channel=${planned.normalized.channel}`,
         `scenarios=${JSON.stringify(planned.scenarios)}`,
         `twohop=${JSON.stringify(planned.twohop)}`,
         `transition_run=${planned.normalized.transition_run}`,

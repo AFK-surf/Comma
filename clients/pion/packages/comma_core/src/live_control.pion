@@ -3,10 +3,10 @@
 import "comma_protocol"
 import "json"
 
-pub enum LiveControlCmd { Open(String, String, Option[String]); Send(String); Close; Disconnect }
+pub enum LiveControlCmd { Open(String, String, Option[String]); OpenWithAudio(String, String, Option[String], Bool); Send(String); SendAudio(ImmBytes); Close; Disconnect }
 #derive(Eq)
 pub enum LiveControlEvent { Opened(Int); Frame(Int, String); Closed(Int, Int, String) }
-enum LiveControlReq { MintKey(Int, String, String, Option[String], Int64); DeleteKey }
+enum LiveControlReq { MintKey(Int, String, String, Option[String], Bool, Int64); DeleteKey }
 struct LiveControlState {
   mut ver : Int; mut generation : Int; mut conn_id : Int; mut open : Bool
   mut key_ws : String; mut key_id : String; mut key_secret : String; mut key_url : String
@@ -41,25 +41,31 @@ fn Core::lc_close_inner(self : Core, emit_close : Bool, revoke_key~ : Bool = tru
   if emit_close && cid > 0 { self.emit(Effect::LiveControlClose(cid)) }
   if revoke_key { self.lc_revoke_key() }
 }
+fn Core::lc_open_cmd(self : Core, ws : String, dev : String, model : Option[String], audio : Bool) -> Unit {
+  self.lc_close_inner(true, revoke_key=false); let gen = self.live_control.generation
+  let first = comma_protocol::encode_live_control_start(dev, model_override=model, audio~)
+  let ok = self.voice_call.view.available && self.voice_call_reject_reason(ws).is_none() && comma_protocol::voice_id_ok(dev, 128) && first.is_some()
+  if !ok { self.lc_revoke_key(); self.lc_push(LiveControlEvent::Closed(gen, 0, "unavailable")); return }
+  let lc = self.live_control; let lgen = self.lease_gen()
+  if lc.key_ws == ws && lc.key_id != "" && lc.key_secret != "" && lc.key_url != "" && lgen >= 0 && lc.key_lease == lgen && lc.key_expires_at - self.now > 60000L {
+    let cid = self.fresh_id(); lc.conn_id = cid
+    if first is Some(f) { self.emit(Effect::LiveControlOpen(cid, gen, lc.key_url, lc.key_secret, f)) }
+    return
+  }
+  self.lc_revoke_key(); let expires_at = ((self.now / 1000L) + 900L) * 1000L
+  let body = comma_protocol::voice_call_key_create_body("Live Control", expires_at)
+  let req = Pending::LiveControl(lgen, LiveControlReq::MintKey(gen, ws, dev, model, audio, expires_at))
+  if self.api_request("POST", comma_protocol::voice_keys_path(ws), Some(body), req).is_none() { self.lc_push(LiveControlEvent::Closed(gen, 0, "unauthorized")) }
+}
 fn Core::on_live_control_cmd(self : Core, cmd : LiveControlCmd) -> Unit {
   match cmd {
-    LiveControlCmd::Open(ws, dev, model) => {
-      self.lc_close_inner(true, revoke_key=false); let gen = self.live_control.generation
-      let first = comma_protocol::encode_live_control_start(dev, model_override=model)
-      let ok = self.voice_call.view.available && self.voice_call_reject_reason(ws).is_none() && comma_protocol::voice_id_ok(dev, 128) && first.is_some()
-      if !ok { self.lc_revoke_key(); self.lc_push(LiveControlEvent::Closed(gen, 0, "unavailable")); return }
-      let lc = self.live_control; let lgen = self.lease_gen()
-      if lc.key_ws == ws && lc.key_id != "" && lc.key_secret != "" && lc.key_url != "" && lgen >= 0 && lc.key_lease == lgen && lc.key_expires_at - self.now > 60000L {
-        let cid = self.fresh_id(); lc.conn_id = cid
-        if first is Some(f) { self.emit(Effect::LiveControlOpen(cid, gen, lc.key_url, lc.key_secret, f)) }
-        return
-      }
-      self.lc_revoke_key(); let expires_at = ((self.now / 1000L) + 900L) * 1000L
-      let body = comma_protocol::voice_call_key_create_body("Live Control", expires_at)
-      let req = Pending::LiveControl(lgen, LiveControlReq::MintKey(gen, ws, dev, model, expires_at))
-      if self.api_request("POST", comma_protocol::voice_keys_path(ws), Some(body), req).is_none() { self.lc_push(LiveControlEvent::Closed(gen, 0, "unauthorized")) }
-    }
+    LiveControlCmd::Open(ws, dev, model) => self.lc_open_cmd(ws, dev, model, false)
+    LiveControlCmd::OpenWithAudio(ws, dev, model, audio) => self.lc_open_cmd(ws, dev, model, audio)
     LiveControlCmd::Send(t) => if self.live_control.open && self.live_control.conn_id > 0 && t != "" { self.emit(Effect::LiveControlSend(self.live_control.conn_id, t)) }
+    LiveControlCmd::SendAudio(b) =>
+      if self.live_control.open && self.live_control.conn_id > 0 && b.length() > 0 && b.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && b.length() % 2 == 0 {
+        self.emit(Effect::LiveControlSendBinary(self.live_control.conn_id, b))
+      }
     LiveControlCmd::Close => self.lc_close_inner(true)
     LiveControlCmd::Disconnect => {
       let keep = self.live_control.key_id != "" && self.live_control.key_expires_at - self.now > 60000L
@@ -68,7 +74,7 @@ fn Core::on_live_control_cmd(self : Core, cmd : LiveControlCmd) -> Unit {
   }
 }
 fn Core::on_live_control_http(self : Core, gen : Int, req : LiveControlReq, r : HttpResult, timed_out : Bool) -> Unit {
-  if req is LiveControlReq::MintKey(lc_gen, ws, dev, model, expires_at) {
+  if req is LiveControlReq::MintKey(lc_gen, ws, dev, model, audio, expires_at) {
     self.on_product(gen, r, timed_out, fn(v : json::Json) -> Unit {
       let created = match comma_protocol::decode_voice_key_created(v, "live_control_key") {
         Ok(c) => c
@@ -76,7 +82,7 @@ fn Core::on_live_control_http(self : Core, gen : Int, req : LiveControlReq, r : 
       }
       // Same-lease orphans revoke immediately; cross-signout/switch mints drop on lease_gen mismatch (15m TTL expires server-side).
       if lc_gen != self.live_control.generation { self.lc_del_key(ws, created.key_id, gen); return }
-      match (comma_protocol::live_control_url_from_voice_url(created.sessions_url), comma_protocol::encode_live_control_start(dev, model_override=model)) {
+      match (comma_protocol::live_control_url_from_voice_url(created.sessions_url), comma_protocol::encode_live_control_start(dev, model_override=model, audio~)) {
         (Some(url), Some(first)) => {
           let cid = self.fresh_id(); let lc = self.live_control
           lc.key_ws = ws; lc.key_id = created.key_id; lc.key_secret = created.key; lc.key_url = url

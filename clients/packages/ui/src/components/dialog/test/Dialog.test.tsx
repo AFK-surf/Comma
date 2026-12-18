@@ -154,6 +154,37 @@ describe("Dialog", () => {
     expect(onSave).toHaveBeenCalledTimes(1);
   });
 
+  it("runs an ink primary action on Enter with no keycap shown when the footer asks for none", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <Dialog
+        defaultOpen
+        title="Submit for review"
+        actions={[
+          { label: "Not now", hierarchy: "secondary-gray", keycap: false },
+          {
+            label: "Submit",
+            hierarchy: "primary-gray",
+            keycap: false,
+            onPress: onSubmit,
+          },
+        ]}
+      />
+    );
+
+    for (const name of ["Not now", "Submit"])
+      expect(
+        screen
+          .getByRole("button", { name })
+          .querySelector('[data-slot="dialog-shortcut"]')
+      ).toBeNull();
+
+    screen.getByRole("dialog").focus();
+    await user.keyboard("{Enter}");
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
   it("turns an action on its way, and takes no press or Enter for it", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn();

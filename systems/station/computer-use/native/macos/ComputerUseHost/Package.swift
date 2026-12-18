@@ -11,10 +11,6 @@ let package = Package(
         .executable(name: "CommaComputerUseDaemon", targets: ["CommaComputerUseDaemon"]),
     ],
     dependencies: [
-        .package(
-            url: "https://github.com/EYHN/PermissionFlow.git",
-            revision: "9b02967a8b47133204c2456c56a1bfb393d4bd95"
-        ),
         .package(path: "../../../../vendor/serve-sim"),
     ],
     targets: [
@@ -34,6 +30,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("SwiftUI"),
@@ -64,8 +62,6 @@ let package = Package(
                 "CUShared",
                 "CUBackground",
                 "CUStream",
-                .product(name: "PermissionFlow", package: "PermissionFlow"),
-                .product(name: "SystemSettingsKit", package: "PermissionFlow"),
             ],
             resources: [.process("Resources")],
             swiftSettings: [
@@ -83,7 +79,6 @@ let package = Package(
             name: "CUTests",
             dependencies: [
                 "CUShared", "CUBackground", "CUStream", "CommaComputerUseDaemon",
-                .product(name: "PermissionFlow", package: "PermissionFlow"),
             ]
         ),
     ]

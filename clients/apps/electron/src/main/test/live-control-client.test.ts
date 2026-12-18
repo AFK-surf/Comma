@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QuickCuaCommand } from "../../quick-chat-host/messages";
 import {
   isLiveControlEnabled,
@@ -30,8 +30,8 @@ class Socket extends EventEmitter {
     super();
     connected(this, ...args);
   }
-  send(data: string) {
-    this.sent.push(JSON.parse(data));
+  send(data: string | Buffer) {
+    this.sent.push(Buffer.isBuffer(data) ? data : JSON.parse(data));
   }
   receive(frame: object) {
     this.emit("message", Buffer.from(JSON.stringify(frame)), false);
@@ -70,6 +70,7 @@ function setup(
     ...(checkVoice ? { canVoice } : {}),
     deviceId,
     tell: (command) => told.push(command),
+    audio: false,
     ...options,
   });
   const advance = (ms: number) => clock.advanceTo(clock.now() + ms);
@@ -490,15 +491,16 @@ it("bounds the history and keeps typed content, keys, URLs, and command echoes o
     { type: "open_app", name: "Spotify" },
     { type: "zoom" },
     { type: "wait" },
+    { type: "system" },
   ])
     socket.receive({ ...server.step, action });
   expect(t.status()?.steps.map((s) => s.text)).toEqual([
-    "Type",
     "Key",
     "Open URL",
     "Open Spotify",
     "Zoom",
     "Wait",
+    "System",
   ]);
   socket.receive({ ...server.done, say: client.command.text });
   expect(t.status()?.steps.at(-1)).toEqual({ state: "done", text: "Done" });
@@ -537,9 +539,14 @@ it("stops only the selected workspace and ignores stale replies and close events
   t.submit();
   await t.live.stop("other");
   expect(t.status()?.running).toBe(1);
-  await t.live.stop(workspace);
+  const count = t.told.length;
+  const stopping = t.live.stop(workspace);
+  t.live.warm(workspace, "late");
+  await stopping;
+  await t.advance(0);
+  expect(connected).toHaveBeenCalledOnce();
   expect(socket.sent.at(-1)).toEqual(client.stop);
-  expect(t.status()?.running).toBe(0);
+  expect(t.told).toHaveLength(count);
   expect(socket.close).toHaveBeenCalledOnce();
   const next = await t.open();
   next.receive(server.started);
@@ -550,13 +557,79 @@ it("stops only the selected workspace and ignores stale replies and close events
   next.emit("error", new Error(key));
   expect(t.status()?.steps.at(-1)?.text).toMatch(/unknown/);
   expect(JSON.stringify(t.told)).not.toContain("salix_vk_");
+  // Stop kept key-1 (15 minutes left) for the next listening; the lost socket after it revokes it.
   expect(t.call.mock.calls.map(([name]) => name)).toEqual([
-    "voice.createKey",
-    "voice.deleteKey",
     "voice.createKey",
     "voice.deleteKey",
   ]);
 });
+
+it("keeps a key with more than a minute left across stop and revokes it near expiry", async () => {
+  const minted = [created, { ...created, key: "salix_vk_fresh", key_id: "key-2" }];
+  const t = setup();
+  t.call.mockImplementation(async (method) =>
+    method === "voice.createKey" ? minted.shift() : null
+  );
+  const first = await t.open();
+  first.receive(server.started);
+  await t.live.stop(workspace);
+  expect(first.sent.at(-1)).toEqual(client.stop);
+  expect(first.close).toHaveBeenCalledOnce();
+  expect(t.call.mock.calls.map(([m]) => m)).toEqual(["voice.createKey"]);
+
+  // The next listening opens at once with the same key.
+  await t.advance(60_000);
+  const second = await t.open();
+  expect(connected.mock.calls.at(-1)?.[3]).toMatchObject({
+    headers: { Authorization: `Bearer ${created.key}` },
+  });
+  expect(t.call.mock.calls.map(([m]) => m)).toEqual(["voice.createKey"]);
+  second.receive(server.started);
+
+  // A minute or less left: stop revokes it, and the next listening mints a new one.
+  await t.advance(780_000);
+  await t.live.stop(workspace);
+  expect(t.call.mock.calls).toEqual([
+    ["voice.createKey", expect.objectContaining({ workspace })],
+    ["voice.deleteKey", { workspace, key: "key-1" }],
+  ]);
+  const third = await t.open();
+  expect(connected.mock.calls.at(-1)?.[3]).toMatchObject({
+    headers: { Authorization: "Bearer salix_vk_fresh" },
+  });
+  third.receive(server.started);
+  t.live.close();
+});
+
+it("revokes the key at stop when the focus left its workspace", async () => {
+  let active = workspace;
+  const t = setup({ workspace: () => active });
+  const socket = await t.open();
+  socket.receive(server.started);
+  active = "other";
+  await t.live.stop(workspace);
+  expect(socket.close).toHaveBeenCalledOnce();
+  expect(t.call).toHaveBeenLastCalledWith("voice.deleteKey", {
+    workspace,
+    key: created.key_id,
+  });
+});
+
+it.each(["close", "sessionEnded", "shutDown"] as const)(
+  "%s revokes a kept key",
+  async (end) => {
+    const t = setup();
+    const first = await t.open();
+    first.receive(server.started);
+    await t.live.stop(workspace);
+    expect(t.call.mock.calls.map(([m]) => m)).toEqual(["voice.createKey"]);
+    t.live[end]();
+    expect(t.call).toHaveBeenLastCalledWith("voice.deleteKey", {
+      workspace,
+      key: created.key_id,
+    });
+  }
+);
 
 it("revokes a late key without connecting after session replacement", async () => {
   const t = setup();
@@ -591,6 +664,21 @@ it("rejects an unavailable device and expires a pending command without replay",
   expect(socket.sent).toHaveLength(1);
   expect(socket.close).toHaveBeenCalledOnce();
   expect(t.clock.nextDue()).toBeUndefined();
+});
+
+it("reports an unavailable model and accepts the next command on the same socket", async () => {
+  const t = setup();
+  const socket = await t.open();
+  socket.receive(server.started);
+  t.submit();
+  socket.receive({ ...server.error, code: "model_unavailable" });
+  expect(t.status()).toMatchObject({
+    running: 0,
+    steps: [{ state: "failed", text: "Live Control model is unavailable." }],
+  });
+  t.live.submit("c2", "Another command", workspace);
+  expect(socket.sent.at(-1)).toMatchObject({ type: "user.command", command_id: "c2" });
+  t.live.close();
 });
 
 it("keeps the session after a recoverable error and closes quietly on handoff", async () => {
@@ -1166,15 +1254,209 @@ it.each(["prewarm failure", "socket loss", "stop"])(
     const socket = await t.open();
     t.live.submit("app", "open Safari", workspace);
     await t.advance(0);
+    const count = t.told.length;
     if (event === "stop") await t.live.stop();
     else if (event === "socket loss") socket.emit("close");
     else socket.receive({ type: "error", code: "permission_denied" });
     opened.resolve();
     await t.advance(0);
-    expect(t.status()?.steps.map((step) => step.state)).toEqual([
-      "past",
-      event === "stop" ? "stopped" : "done",
-    ]);
+    if (event === "stop") expect(t.told).toHaveLength(count);
+    else expect(t.status()?.steps.map((step) => step.state)).toEqual(["past", "done"]);
     t.live.close();
   }
 );
+
+const keys = (t: ReturnType<typeof setup>) =>
+  t.call.mock.calls.filter(([method]) => method === "voice.createKey").length;
+const audioErrors = (t: ReturnType<typeof setup>) =>
+  t.told.filter((m) => m.type === "cuaTranscriptError");
+
+describe("with Quick CUA's microphone on the socket", () => {
+  const pcm = Buffer.alloc(1_280, 7);
+  const said = (t: ReturnType<typeof setup>, type: string, extra: object = {}) =>
+    t.live.audio({ type, epoch: 7, ...extra }, workspace);
+  const utter = (t: ReturnType<typeof setup>, commandId: string) => {
+    said(t, "cuaAudioBegin", { commandId });
+    said(t, "cuaAudioChunk", { pcm: pcm.toString("base64") });
+    said(t, "cuaAudioEnd", { commandId });
+  };
+  const start = { ...client.start, model_override: null };
+
+  it("asks for audio and sends an utterance said before session.started in order once it starts", async () => {
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    utter(t, "u1");
+    expect(socket.sent).toEqual([{ ...start, audio: { format: "pcm16_16k" } }]);
+    socket.receive(server.started);
+    expect(socket.sent.slice(1)).toEqual([
+      { type: "audio.begin", command_id: "u1" },
+      pcm,
+      { type: "audio.end", command_id: "u1" },
+    ]);
+    utter(t, "u2");
+    expect(socket.sent.at(-2)).toEqual(pcm);
+    t.live.close();
+  });
+
+  it("runs only final words, hands every transcript to the helper, and logs none of them", async () => {
+    log.mockClear();
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    socket.receive(server.started);
+    socket.receive({ type: "transcript.partial", command_id: "u1", text: "Click Ex" });
+    socket.receive({ type: "transcript.error", command_id: "u1", code: "asr_failed" });
+    socket.receive({
+      type: "transcript.final",
+      command_id: "u2",
+      text: "Click Example",
+    });
+    socket.receive({ ...server.step, command_id: "u2" });
+    socket.receive({ ...server.done, command_id: "u2" });
+    expect(t.told.filter((m) => m.type !== "cuaStatus")).toEqual([
+      {
+        type: "cuaTranscript",
+        epoch: 7,
+        commandId: "u1",
+        text: "Click Ex",
+        final: false,
+      },
+      { type: "cuaTranscriptError", epoch: 7, commandId: "u1", code: "asr_failed" },
+      {
+        type: "cuaTranscript",
+        epoch: 7,
+        commandId: "u2",
+        text: "Click Example",
+        final: true,
+      },
+      { type: "result", requestId: "u2", ok: true },
+    ]);
+    expect(t.status()?.steps.at(-1)?.state).toBe("done");
+    // The server ran it: nothing is sent as a typed command.
+    expect(
+      socket.sent.some((frame) => (frame as { type?: string }).type === "user.command")
+    ).toBe(false);
+    expect(JSON.stringify(log.mock.calls)).not.toContain("Click Ex");
+    t.live.close();
+  });
+
+  it.each(["audio_unavailable", "audio_limit"])(
+    "starts the same socket without audio on %s and lets the helper transcribe",
+    async (code) => {
+      const t = setup({ audio: true });
+      const socket = await t.open();
+      utter(t, "u1");
+      socket.receive({ type: "error", code, message: code });
+      expect(socket.sent).toEqual([
+        { ...start, audio: { format: "pcm16_16k" } },
+        start,
+      ]);
+      expect(t.told).toContainEqual({ type: "listenCua", epoch: 7 });
+      expect(t.live.liveAudio).toBe(false);
+      socket.receive(server.started);
+      utter(t, "u2");
+      expect(socket.sent).toHaveLength(2);
+      expect(socket.close).not.toHaveBeenCalled();
+      expect(connected.mock.calls.at(-1)![0]).toBe(socket);
+      t.live.close();
+    }
+  );
+
+  it("cancels what was said when the overlay closes, and hears nothing after", async () => {
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    socket.receive(server.started);
+    utter(t, "u1");
+    t.live.dismiss();
+    expect(socket.sent.at(-1)).toEqual({ type: "audio.cancel" });
+    const sent = socket.sent.length;
+    utter(t, "u2");
+    expect(socket.sent).toHaveLength(sent);
+    t.live.close();
+  });
+
+  it("gives up a start with more than 8 s of audio waiting, and opens nothing more for audio", async () => {
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    said(t, "cuaAudioBegin", { commandId: "u1" });
+    for (let i = 0; i <= 204; i++)
+      said(t, "cuaAudioChunk", { pcm: pcm.toString("base64") });
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(t.call).toHaveBeenCalledWith("voice.deleteKey", { workspace, key: "key-1" });
+    said(t, "cuaAudioChunk", { pcm: pcm.toString("base64") });
+    said(t, "cuaAudioEnd", { commandId: "u1" });
+    said(t, "cuaAudioCancel", {});
+    utter(t, "u2");
+    await t.advance(0);
+    expect(keys(t)).toBe(1);
+    expect(connected.mock.calls.at(-1)![0]).toBe(socket);
+    expect(audioErrors(t)).toEqual([
+      {
+        type: "cuaTranscriptError",
+        epoch: 7,
+        commandId: "u1",
+        code: "audio_unavailable",
+      },
+      {
+        type: "cuaTranscriptError",
+        epoch: 7,
+        commandId: "u2",
+        code: "audio_unavailable",
+      },
+    ]);
+    t.live.close();
+  });
+
+  it("opens nothing for audio after secure input paused the session, until the next listening", async () => {
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    socket.receive(server.started);
+    socket.receive({ type: "status", state: "paused_secure_input" });
+    expect(socket.close).toHaveBeenCalledOnce();
+    utter(t, "u1");
+    await t.advance(0);
+    expect(keys(t)).toBe(1);
+    expect(audioErrors(t)).toHaveLength(1);
+    const next = await t.open();
+    expect(next).not.toBe(socket);
+    t.live.close();
+  });
+
+  it("without a device in the workspace, says no utterance was heard and asks no key", async () => {
+    const t = setup({ audio: true });
+    t.deviceId.mockReturnValue(undefined);
+    t.live.listen(7, workspace);
+    utter(t, "u1");
+    await t.advance(0);
+    expect(keys(t)).toBe(0);
+    expect(audioErrors(t)).toHaveLength(1);
+    t.live.close();
+  });
+
+  it("stops final words that come after the overlay closed", async () => {
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    socket.receive(server.started);
+    utter(t, "u1");
+    t.live.dismiss();
+    const told = t.told.length;
+    socket.receive({
+      type: "transcript.final",
+      command_id: "u1",
+      text: "Click Example",
+    });
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel" });
+    expect(t.told).toHaveLength(told);
+    t.live.close();
+  });
+
+  it("sends audio said before session.started only from the device it was said on", async () => {
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    utter(t, "u1");
+    t.deviceId.mockReturnValue("device-2");
+    socket.receive(server.started);
+    expect(socket.sent).toEqual([{ ...start, audio: { format: "pcm16_16k" } }]);
+    expect(socket.close).toHaveBeenCalledOnce();
+    t.live.close();
+  });
+});

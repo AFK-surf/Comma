@@ -9,12 +9,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { startChatSmokeStub } from "../../../p0/chat-stub";
 import { realmOrigin, type NodeRealmEntry } from "../../../ui-runtime/node-realm";
 import { agentBrowserRoutes } from "./routes/agent-browser";
+import { appStoreConnectRoutes } from "./routes/app-store-connect";
 import { recommendationsRoutes } from "./routes/recommendations";
 
 // The APIs a spec adds to the stub's own, by name: they run in the stub's
 // process, so a spec names them and reaches them through `calls`.
 const routeSets = {
   "agent-browser": agentBrowserRoutes,
+  "app-store-connect": appStoreConnectRoutes,
   recommendations: recommendationsRoutes,
 };
 

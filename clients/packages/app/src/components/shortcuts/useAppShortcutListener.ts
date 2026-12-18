@@ -20,7 +20,6 @@ import {
 } from "../search/CommandPaletteContext";
 import { isOnboardingOpen } from "../onboarding/onboardingPresence";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
-import { useCommaSidebar } from "../sidebar/SidebarContext";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
 import type { AppShortcutId } from "./appShortcutRegistry";
@@ -48,11 +47,7 @@ type NavigationShortcutId =
   | "history-back"
   | "history-forward";
 
-type ShellShortcutId =
-  | "new-task"
-  | "toggle-left-sidebar"
-  | "toggle-right-sidebar"
-  | "toggle-comma-chat";
+type ShellShortcutId = "new-task" | "toggle-right-sidebar" | "toggle-comma-chat";
 
 const navigationShortcutIds = [
   "go-settings",
@@ -68,7 +63,6 @@ const navigationShortcutIds = [
 
 const shellShortcutIds = [
   "new-task",
-  "toggle-left-sidebar",
   "toggle-right-sidebar",
   "toggle-comma-chat",
 ] as const satisfies readonly ShellShortcutId[];
@@ -302,7 +296,6 @@ function useAppNavigationShortcutRunner() {
 }
 
 function useAppShellShortcutRunner() {
-  const { toggleCollapsed } = useCommaSidebar();
   const { toggleActive } = useChatSidebar();
   const newTask = useNewTaskDialog();
   const navigate = useNavigate();
@@ -320,15 +313,11 @@ function useAppShellShortcutRunner() {
         else void navigate({ to: "/" });
         return;
       }
-      if (id === "toggle-left-sidebar") {
-        toggleCollapsed();
-        return;
-      }
       if (id === "toggle-right-sidebar") {
         toggleActive();
       }
     },
-    [navigate, newTask, routerFloating, toggleActive, toggleCollapsed]
+    [navigate, newTask, routerFloating, toggleActive]
   );
 }
 
@@ -350,7 +339,6 @@ export function useAppProductShortcutListener() {
   const { bindings } = useCommaAppShortcuts();
   const guest = useIsGuestSession();
   const navigate = useNavigate();
-  const sidebar = useCommaSidebar();
   const rightSidebar = useChatSidebar();
   const history = useWindowHistory();
   const newTask = useNewTaskDialog();
@@ -386,7 +374,6 @@ export function useAppProductShortcutListener() {
         ...(binding?.kind === "sequence"
           ? { shortcutLabel: formatAppKeybinding(binding).replaceAll(" ", " → ") }
           : {}),
-        ...(id === "toggle-left-sidebar" ? { checked: !sidebar.collapsed } : {}),
         ...(id === "toggle-right-sidebar" ? { checked: rightSidebar.isOpen } : {}),
       };
     }),

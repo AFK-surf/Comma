@@ -66,8 +66,8 @@ Live ASR (`meetings.live_asr`) adds a transcript section per provider without fa
 
 ## Personal Comma Google Meet bot
 
-Opt-in `comma_personal_meeting_settings.enabled` (default `false`, personal Workspaces only):
-- `POST .../personal-meetings/join` and Telegram/Signal joins return `403 personal_meeting_bot_disabled` when off; over the concurrency cap `429`.
+Enabled for all personal Workspaces (`calendar_autojoin_mode` defaults to `"off"`):
+- `POST .../personal-meetings/join` and Telegram/Signal joins are allowed on personal Workspaces; over the concurrency cap returns `429`.
 - Router `meeting.join` accepts an explicit valid `meet_url`, or reads the unique Meet link from the current or a recent (< 15 min) human message when omitted; `meeting.leave` works from `user_chat` and Meeting Tasks.
 - Results: `summary.md`, `transcript.txt`, `transcript.json`, optional `audio.ogg`. `GET .../upcoming-meetings` lists ≤ 20 meetings in the next 24 h from collected sources without provider calls.
 Never run online replay against real meetings without owner approval.

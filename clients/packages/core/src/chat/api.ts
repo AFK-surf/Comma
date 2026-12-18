@@ -2,6 +2,7 @@
 // The core answers them through the host (chat/http.ts), for the account's session; nothing here holds a credential.
 import type {
   ChatTaskRunChoice,
+  ChatThreadScope,
   ManualTaskStatus,
   ScreenContext,
 } from "@comma/chat-contract";
@@ -14,6 +15,10 @@ import type {
   CommaGroupFile,
   CommaSkill,
   CommaTaskParticipantStatuses,
+  CommaThreadMessagesPage,
+  CommaThreadsPage,
+  CommaThreadsReadAll,
+  CommaThreadStateMutation,
   CommaWorkspace,
   CommaWorkspaceBootstrap,
   SalixBlobRef,
@@ -25,8 +30,13 @@ export type {
   CommaConversationEvent,
   CommaConversationKind,
   CommaConversationListEvent,
+  CommaThreadMessagesPage,
+  CommaThreadsPage,
+  CommaThreadsReadAll,
+  CommaThreadStateMutation,
   SalixContentBlock,
   SalixMessage,
+  SalixThreadSummary,
 } from "../comma/api-schemas.ts";
 
 /** A body the server refused, as it said why. */
@@ -140,8 +150,48 @@ export interface ChatApi {
   listMessages(
     task: TaskRef,
     /** `view: "activity"` cuts each message to what a Task's Activity reads. */
-    query: { limit: number; before?: number; after?: number; view?: "activity" }
+    query: {
+      limit: number;
+      before?: number;
+      after?: number;
+      view?: "activity";
+      scope?: ChatThreadScope;
+    }
   ): Effect.Effect<CommaMessagePage, Error>;
+  listThreads?(
+    task: TaskRef,
+    query?: {
+      limit?: number;
+      cursor?: string;
+      unreadOnly?: boolean;
+      platform?: string;
+      includeMuted?: boolean;
+    }
+  ): Effect.Effect<CommaThreadsPage, Error>;
+  listThreadMessages?(
+    task: TaskRef,
+    rootMessageId: string,
+    query?: {
+      limit?: number;
+      before?: number;
+      after?: number;
+      around?: number;
+    }
+  ): Effect.Effect<CommaThreadMessagesPage, Error>;
+  markThreadRead?(
+    task: TaskRef,
+    rootMessageId: string,
+    body: { readSeq: number } | { unread: true }
+  ): Effect.Effect<CommaThreadStateMutation, Error>;
+  setThreadMuted?(
+    task: TaskRef,
+    rootMessageId: string,
+    muted: boolean
+  ): Effect.Effect<CommaThreadStateMutation, Error>;
+  markAllThreadsRead?(
+    task: TaskRef,
+    body?: { upToSeq?: number }
+  ): Effect.Effect<CommaThreadsReadAll, Error>;
   listWorkspaceSkills(workspaceId: string): Effect.Effect<CommaSkill[], Error>;
   uploadGroupFile(
     target: string | TaskRef,
@@ -197,6 +247,8 @@ export interface ChatApi {
       waitMs?: number;
       /** The newest message seq held: the snapshot then carries only those after it. */
       afterSeq?: number;
+      /** Timeline scope for `user_chat`: `"main"` folds thread replies, `"all"` shows inline. */
+      scope?: ChatThreadScope;
       onEvent: (event: CommaConversationEvent, eventName: string) => void;
     }
   ): Effect.Effect<void, Error>;
@@ -221,4 +273,6 @@ export type CommaMessagePage = {
   covered: CommaSeqRange | undefined;
   bounds: CommaSeqRange | undefined;
   hasOlder: boolean;
+  threadsIndexed?: boolean | undefined;
+  appliedScope?: ChatThreadScope | undefined;
 };

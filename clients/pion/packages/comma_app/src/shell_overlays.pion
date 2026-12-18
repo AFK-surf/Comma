@@ -1767,7 +1767,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
         _ => false
       }
       let can_local = !local_recording && m.more.abilities.get().contains("meeting")
-      let bot_supported = !m.workspace_team.get() && m.pref_on("personalMeetingBotEnabled", false)
+      let bot_supported = !m.workspace_team.get()
       (items, rec, m.more.meeting_paused.get(), m.more.meeting_occurrence_key.get(), m.more.meeting_capture_issue.get(), m.more.meeting_silent_denied.get(), can_local, bot_supported, active_key.get(), m.personal_meeting_bots.get(), m.personal_meeting_joining_urls.get())
     }, fn(slot : view::View, st : (Array[comma_app_state::UpcomingMeetingItem], comma_app_state::MeetingRecorder, Bool, String, String, Bool, Bool, Bool, String, Array[comma_app_state::PersonalMeetingBot], Array[String])) -> Unit {
       let (items, rec, local_paused, local_occ_key, local_issue, local_silent, can_local, bot_supported, selected_key, bots, joining_urls) = st
@@ -2200,7 +2200,7 @@ pub fn in_window_slot(parent : view::View, title : () -> String, description : (
 // bot in progress, unless the reminder's deck shows it (a due meeting it may join, with a link, that it matches:
 // `findDueUpcomingMeetingForBot`); else the failed one the core picked, which no reminder shows)
 pub fn cloud_meeting_shown(m : comma_app_state::AppModel) -> Option[comma_app_state::PersonalMeetingBot] {
-  if !m.personal_meetings_here.get() || !m.pref_on("personalMeetingBotEnabled", false) {
+  if !m.personal_meetings_here.get() {
     return None
   }
   let mut active : Option[comma_app_state::PersonalMeetingBot] = None

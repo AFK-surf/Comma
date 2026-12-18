@@ -762,15 +762,34 @@ export const SettingsControlView = ({
 /**
  * A row's `content` slot. Holds on to what it last showed while it folds
  * shut, since by then the row has already stopped passing it.
+ *
+ * Bleeds into the row's horizontal padding so `Collapse`'s `overflow: hidden`
+ * does not clip hanging triggers or focus rings at the column edge, then
+ * restores the same inset inside.
  */
-const SettingsRowContent = ({ content }: { content: ReactNode }) => {
+const SettingsRowContent = ({
+  content,
+  inset,
+}: {
+  content: ReactNode;
+  inset: "lg" | "xl";
+}) => {
   const open = content !== null && content !== false;
   const [shown, setShown] = useState(content);
   if (open && shown !== content) setShown(content);
 
   return (
-    <Collapse className="w-full" open={open}>
-      <CollapseContent className="pt-xl">{open ? content : shown}</CollapseContent>
+    <Collapse
+      className={
+        inset === "lg"
+          ? "-mx-lg w-[calc(100%+var(--spacing-lg)*2)]"
+          : "-mx-xl w-[calc(100%+var(--spacing-xl)*2)]"
+      }
+      open={open}
+    >
+      <CollapseContent className={inset === "lg" ? "px-lg pt-xl" : "px-xl pt-xl"}>
+        {open ? content : shown}
+      </CollapseContent>
     </Collapse>
   );
 };
@@ -1178,7 +1197,12 @@ const SettingsRowView = ({
           {item.errorMessage}
         </p>
       ) : null}
-      {hasContent ? <SettingsRowContent content={item.content} /> : null}
+      {hasContent ? (
+        <SettingsRowContent
+          content={item.content}
+          inset={stacked && !field ? "lg" : "xl"}
+        />
+      ) : null}
     </div>
   );
 };

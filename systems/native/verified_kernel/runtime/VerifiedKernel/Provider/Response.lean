@@ -65,8 +65,9 @@ def chat (resp : Term) : KernelM Term := do
     calls := host [("id", get c "id"), ("name", get f "name"), ("args", value)] :: calls
     let extra := callExtra c
     if extra != nil && (get c "id").isBinary then extras := (get c "id", extra) :: extras
-  return result text calls.reverse (withCallExtras (chatMetadata m) extras.reverse)
-    (get choice "finish_reason" == b "tool_calls")
+  let finish := get choice "finish_reason"
+  let out := result text calls.reverse (withCallExtras (chatMetadata m) extras.reverse) (finish == b "tool_calls")
+  return if finish == b "length" then attachTrace out (obj [("finish_reason", b "length")]) else out
 
 def anthropic (resp model : Term) : KernelM Term := do
   let content := items (get resp "content")
@@ -79,7 +80,9 @@ def anthropic (resp model : Term) : KernelM Term := do
   let blocks := Messages.thinking content
   let metadata := if blocks.isEmpty then empty else
     putOptional (obj [("anthropic_thinking", list blocks)]) "anthropic_thinking_model" (if nonempty model then model else nil)
-  return result text calls metadata (get resp "stop_reason" == b "tool_use")
+  let stop := get resp "stop_reason"
+  let out := result text calls metadata (stop == b "tool_use")
+  return if stop == b "max_tokens" then attachTrace out (obj [("stop_reason", b "max_tokens")]) else out
 
 def responses (resp : Term) : KernelM Term := do
   let output := items (get resp "output")
@@ -93,7 +96,8 @@ def responses (resp : Term) : KernelM Term := do
       let some value := decoded | return Error.permanent "openai_responses" "invalid_tool_arguments"
       if !value.isMap then return Error.permanent "openai_responses" "invalid_tool_arguments"
       calls := host [("id", get c "call_id"), ("name", get c "name"), ("args", value)] :: calls
-  return result text calls.reverse
+  let out := result text calls.reverse
+  return if get resp "status" == b "incomplete" then attachTrace out (obj [("status", b "incomplete")]) else out
 
 def responsesState (resp : Term) : KernelM Term := do
   let status := get resp "status"

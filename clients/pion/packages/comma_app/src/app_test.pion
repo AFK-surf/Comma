@@ -292,7 +292,7 @@ test "Drive, Plugins, Apps, People: their lists, a preview, a plugin's page, an 
   t.run_for(300.0)
   t.tap_text("Kai")
   t.run_for(600.0)
-  debug_assert(shows(t, "kai@example.com") && shows(t, msg("people_task_together")) && shows(t, msg("people_detail_tasks")), "a person: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "kai@example.com") && shows(t, msg("people_task_together")) && t.query(view::Role::Button, label=msg("people_task_together")) is Some(_), "a person: \{joined(drawn_words(t))}")
   t.dispose()
 }
 

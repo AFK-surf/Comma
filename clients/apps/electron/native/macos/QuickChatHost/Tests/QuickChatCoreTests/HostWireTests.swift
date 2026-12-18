@@ -39,7 +39,6 @@ struct HostWireTests {
     }
 
     @Test func mainSummonsQuickCuaAndTellsItsRun() throws {
-        #expect(try decode(#"{"type":"listenCua","epoch":3}"#) == .listenCua(epoch: 3))
         #expect(try decode(#"{"type":"cuaClose"}"#) == .cuaClose)
         let line = #"{"type":"cuaStatus","steps":[{"text":"Opening Calendar","state":"past","taskId":"t1"},{"text":"Added","state":"done"}],"running":0,"epoch":3}"#
         guard case let .cuaStatus(run, epoch) = try decode(line) else { Issue.record(); return }
@@ -89,5 +88,23 @@ struct HostWireTests {
         #expect(try encode(.cuaStop(epoch: 3)) == ["type": "cuaStop", "epoch": 3])
         #expect(try encode(.cuaOpenTask(taskId: "t1")) == ["type": "cuaOpenTask", "taskId": "t1"])
         #expect(try encode(.cuaDismiss(epoch: 3)) == ["type": "cuaDismiss", "epoch": 3])
+        #expect(try encode(.cuaAudioBegin(epoch: 3, commandId: "u1")) ==
+            ["type": "cuaAudioBegin", "epoch": 3, "commandId": "u1"])
+        #expect(try encode(.cuaAudioChunk(epoch: 3, pcm: "AAE=")) == ["type": "cuaAudioChunk", "epoch": 3, "pcm": "AAE="])
+        #expect(try encode(.cuaAudioEnd(epoch: 3, commandId: "u1")) ==
+            ["type": "cuaAudioEnd", "epoch": 3, "commandId": "u1"])
+        #expect(try encode(.cuaAudioCancel(epoch: 3, commandId: nil)) == ["type": "cuaAudioCancel", "epoch": 3])
+    }
+
+    @Test func liveControlAudioIsOnlyForAMainThatAsksAndItsWordsComeBack() throws {
+        // An older Main's listenCua leaves the microphone to live dictation.
+        #expect(try decode(#"{"type":"listenCua","epoch":3}"#) == .listenCua(epoch: 3, liveAudio: false))
+        #expect(try decode(#"{"type":"listenCua","epoch":3,"liveAudio":true}"#) == .listenCua(epoch: 3, liveAudio: true))
+        #expect(try decode(#"{"type":"cuaTranscript","epoch":3,"commandId":"u1","text":"打开","final":false}"#) ==
+            .cuaTranscript(epoch: 3, commandId: "u1", text: "打开", isFinal: false))
+        #expect(try decode(#"{"type":"cuaTranscript","epoch":3,"commandId":"u1","text":"打开日历","final":true}"#) ==
+            .cuaTranscript(epoch: 3, commandId: "u1", text: "打开日历", isFinal: true))
+        #expect(try decode(#"{"type":"cuaTranscriptError","epoch":3,"commandId":"u1","code":"asr_failed"}"#) ==
+            .cuaTranscriptError(epoch: 3, commandId: "u1", code: "asr_failed"))
     }
 }

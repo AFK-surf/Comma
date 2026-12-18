@@ -619,109 +619,34 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
     Agent.stop(calls)
   end
 
-  test "T5: every untrusted single and grouped shape sets allow_card: false, omits card from schema, and drops any model-emitted card" do
+  test "T5: screening omits card from schema and every untrusted single and grouped shape blocks question cards" do
     schema_default = CommaWeb.RecommendationRenderer.attention_schema()
     assert %{"properties" => default_props} = schema_default
     assert Map.has_key?(default_props, "decision")
     refute Map.has_key?(default_props, "card")
 
-    schema_off = CommaWeb.RecommendationRenderer.attention_schema(allow_card: false)
-    assert %{"properties" => off_props} = schema_off
-    assert Map.has_key?(off_props, "decision")
-    refute Map.has_key?(off_props, "card")
+    [_, %{role: "user", content: payload}] =
+      CommaWeb.RecommendationRenderer.attention_messages(
+        %{"candidates" => []},
+        "en",
+        "UTC",
+        @now
+      )
 
-    schema_on = CommaWeb.RecommendationRenderer.attention_schema(allow_card: true)
-    assert %{"properties" => on_props} = schema_on
-    assert Map.has_key?(on_props, "card")
+    decoded = Jason.decode!(payload)
+    assert %{"properties" => msg_props} = decoded["contentSchema"]
+    assert is_map(msg_props)
+    refute Map.has_key?(msg_props, "card")
 
-    # attention_messages/5 embeds the exact opt-in contentSchema for omitted, false, and true.
-    for {opts, expected?} <- [
-          {[], false},
-          {[allow_card: false], false},
-          {[allow_card: true], true}
-        ] do
-      [_, %{role: "user", content: payload}] =
-        CommaWeb.RecommendationRenderer.attention_messages(
-          %{"candidates" => []},
-          "en",
-          "UTC",
-          @now,
-          opts
-        )
-
-      decoded = Jason.decode!(payload)
-      assert %{"properties" => msg_props} = decoded["contentSchema"]
-      assert is_map(msg_props)
-      assert Map.has_key?(msg_props, "card") == expected?
-    end
-
-    # Multi-round investigate -> forced final round keeps allow_card: false for untrusted
-    # and allow_card: true for trusted candidates.
-    for {matter, expected_card?} <- [
-          {junk_member("gmail", "https://mail.google.com/mail/u/0/#spam/j-loop"), false},
-          {inbox_member("gmail", "https://mail.google.com/mail/u/0/#inbox/i-loop"), true}
-        ] do
-      {:ok, round_agent} = Agent.start_link(fn -> 0 end)
-      {:ok, seen_opts} = Agent.start_link(fn -> [] end)
-
-      loop_ports = %{
-        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
-        decide: :skip,
-        sources: %{with_evidence: & &1, research_env: fn _ -> %{} end},
-        llm: fn _round_input, llm_opts ->
-          r = Agent.get_and_update(round_agent, fn c -> {c + 1, c + 1} end)
-
-          Agent.update(
-            seen_opts,
-            &[
-              {r, Keyword.get(llm_opts, :allow_card), Keyword.get(llm_opts, :allow_investigate)}
-              | &1
-            ]
-          )
-
-          if r <= 2 do
-            {:ok,
-             %{
-               "id" => matter["id"],
-               "repeats" => false,
-               "code" => false,
-               "role" => "act",
-               "link" => "named",
-               "cost" => "blocked",
-               "due" => nil,
-               "reversible" => true,
-               "decision" => "investigate",
-               "reason" => "Need more context",
-               "message" => nil,
-               "queries" => [%{"source" => "memory", "query" => "context-#{r}"}]
-             }}
-          else
-            {:ok,
-             %{
-               "id" => matter["id"],
-               "repeats" => false,
-               "code" => false,
-               "role" => "act",
-               "link" => "named",
-               "cost" => "blocked",
-               "due" => nil,
-               "reversible" => true,
-               "decision" => "briefing",
-               "reason" => "Settled after check",
-               "message" => nil
-             }}
-          end
-        end
-      }
-
-      _ = Pipeline.run([matter], %{allow_investigate: true, statements: []}, loop_ports)
-      rounds = Agent.get(seen_opts, &Enum.reverse/1)
-      assert length(rounds) >= 2
-      assert Enum.all?(rounds, fn {_r, ac, _ai} -> ac == expected_card? end)
-      assert List.last(rounds) |> elem(2) == false
-      Agent.stop(round_agent)
-      Agent.stop(seen_opts)
-    end
+    grounded_exec = %{
+      "actionable" => true,
+      "suggested_actions" => [
+        %{
+          "kind" => "sandbox_pr",
+          "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7730}
+        }
+      ]
+    }
 
     for {label, matter} <- untrusted_shapes() do
       refute ProactiveDirectHome.card_allowed?(matter), label
@@ -730,9 +655,7 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
         clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
         decide: :skip,
         sources: %{with_evidence: & &1, research_env: fn _ -> %{} end},
-        llm: fn _round_input, llm_opts ->
-          assert Keyword.get(llm_opts, :allow_card) == false, label
-
+        llm: fn _round_input, _llm_opts ->
           {:ok,
            %{
              "id" => matter["id"],
@@ -759,20 +682,12 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
 
       refute Map.has_key?(handoff, "card"), label
 
-      assert is_nil(
-               ProactiveDirectHome.sanitize_card(
-                 %{"prompt" => "Hi", "choices" => [%{"label" => "Go"}]},
-                 matter
-               )
-             ),
-             label
-
       built =
         ProactiveDirectHome.build(%{
           home: "cnv1_home",
           item: Map.put(handoff, "card", %{"prompt" => "Hi", "choices" => [%{"label" => "Go"}]}),
           message: "Junk folder note.",
-          evidence: %{},
+          evidence: %{"execution" => grounded_exec},
           profile: %{locale: "en", timezone: "UTC"},
           read_recipe: %{},
           channel: nil,

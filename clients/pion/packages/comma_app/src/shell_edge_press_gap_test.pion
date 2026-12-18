@@ -1,7 +1,5 @@
-// The shell's small parts as the React app has them: the left rail's edge (SidebarPanel.tsx SidebarEdgeToggle,
-// sidebar.css `.comma-sidebar-edge-toggle`) with its hairline and its hint by the pointer, the rail's places' tooltips
-// (SidebarChrome.tsx SidebarItemTooltip), the window bar's history glyphs' press (icon-press-motion.css
-// `.comma-icon-press`), and the gap between Drive's spaces (DriveSpaceRail.tsx `gap-xxs`).
+// The shell's small parts: the fixed 44px icon-only left rail and its immediate tooltips, the window bar's history
+// glyphs' press (icon-press-motion.css `.comma-icon-press`), and the gap between Drive's spaces (`gap-xxs`).
 
 import "comma_app_state"
 import "comma_tokens"
@@ -17,31 +15,6 @@ fn sep_page(m : comma_app_state::AppModel) -> ui::Tester {
 
 fn sep_pref(m : comma_app_state::AppModel, key : String, value : String) -> Unit {
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, value))))
-}
-
-// (how far the content panel's left edge is in: where the rail's slot ends, read from the window bar's foot down)
-fn sep_edge_x(m : comma_app_state::AppModel) -> Double {
-  if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
-}
-
-// (the edge's hairline as it is drawn now: 1 wide, centred on `x`, most of the window tall; its top, foot and opacity,
-// none drawn (0, 0, 0))
-fn sep_line(t : ui::Tester, x : Double) -> (Double, Double, Double) {
-  let mut out = (0.0, 0.0, 0.0)
-  let mut top = 1.0e9
-  let mut foot = -1.0
-  let mut seen = 0.0
-  for d in t.drawn() {
-    if (d.w - 1.0).abs() < 0.01 && (d.x + 0.5 - x).abs() < 0.01 && d.h > 100.0 {
-      if d.y < top { top = d.y }
-      if d.y + d.h > foot { foot = d.y + d.h }
-      if d.alpha > seen { seen = d.alpha }
-    }
-  }
-  if foot > 0.0 {
-    out = (top, foot, seen)
-  }
-  out
 }
 
 // (a tooltip's bubble where it is drawn: its box and opacity; none (0, 0, 0, 0, 0))
@@ -79,122 +52,124 @@ fn sep_caps(t : ui::Tester, label : String) -> String {
   out.join(" ")
 }
 
-test "left rail edge: its hairline and its hint follow the pointer, a press folds the rail and its gutter unfolds it" {
-  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
-  let t = sep_page(m)
-  let collapse = msg("shell_collapse_sidebar")
-  let expand = msg("shell_expand_sidebar")
-  let edge = comma_app_state::left_rail_width
-  // (`w-2` inside the rail's slot: the strip is the slot's last 8, nothing of it past the panel's edge)
-  let x = edge - 4.0
-  debug_assert(sep_line(t, edge).2 == 0.0, "no hairline at rest: \{sep_line(t, edge).2}")
-  let strip = t.get(view::Role::Button, label=collapse)
-  debug_assert((strip.rect.0 - (edge - 8.0)).abs() < 0.01 && (strip.rect.2 - 8.0).abs() < 0.01, "the strip is the slot's last 8: \{strip.rect.0} \{strip.rect.2}")
-  t.move_to(x, 400.0)
-  t.run_for(200.0)
-  // (`cursor-col-resize`, whatever Pointer cursors says of ordinary buttons)
-  debug_assert(t.cursor() == view::Cursor::ResizeX, "the sidebar-edge cursor")
-  let (top, foot, seen) = sep_line(t, edge)
-  debug_assert(seen == 1.0, "the hairline whole 140ms on: \{seen}")
-  // (short of the panel's corners by --comma-window-inner-corner-radius: the panel runs from the window bar's 42 to the
-  // window's gutter)
-  debug_assert((top - (42.0 + comma_tokens::radius_xl)).abs() < 0.01 && (foot - (900.0 - comma_tokens::space_xs - comma_tokens::radius_xl)).abs() < 0.01, "the hairline stops short of the panel's corners: \{top} \{foot}")
-  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None, "no hint before 300ms")
-  t.run_for(150.0)
-  t.run_for(200.0)
-  let (bx, by, _bw, bh, ba) = sep_bubble(t, collapse)
-  debug_assert(ba == 1.0, "the hint drawn whole: \{ba}")
-  // (`edgeTooltipPointerOffset` 14 to the pointer's right, its middle level with it)
-  debug_assert((bx - (x + 14.0)).abs() < 0.01 && (by + bh / 2.0 - 400.0).abs() < 0.01, "14 right of the pointer, level with it: \{bx} \{by} \{bh}")
-  debug_assert(sep_caps(t, collapse) == "⌘ B", "ToggleLeftSidebar's keycaps after its words: \{sep_caps(t, collapse)}")
-  // (it rides the pointer down the border)
-  t.move_to(x, 620.0)
-  t.run_for(32.0)
-  let (bx2, by2, _bw2, bh2, ba2) = sep_bubble(t, collapse)
-  debug_assert(ba2 == 1.0 && (bx2 - (x + 14.0)).abs() < 0.01 && (by2 + bh2 / 2.0 - 620.0).abs() < 0.01, "it follows the pointer: \{bx2} \{by2} \{ba2}")
-  // (a press hides it at once, and it stays away while the pointer stays)
-  t.press_at(x, 620.0)
-  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None, "gone at the press")
-  t.release(x, 620.0)
-  debug_assert(!m.left_rail_open.get() && !m.rail_shown(), "the press folds the rail")
-  t.run_for(800.0)
-  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None && t.query(view::Role::Tooltip, label=expand) is None, "no hint left behind")
-  debug_assert(sep_line(t, edge).2 == 0.0, "no hairline where the edge was")
-  // (folded, the strip fills the slot's gutter and no more: the panel's own first points are not it)
-  t.move_to(comma_tokens::space_xs + 6.0, 400.0)
-  t.run_for(500.0)
-  debug_assert(t.query(view::Role::Tooltip, label=expand) is None && t.cursor() != view::Cursor::ResizeX, "past the gutter is the panel's")
-  // (`w-2 max-w-full`: the slot's 4 and no more, nothing of it past the window's left edge)
-  let folded = t.get(view::Role::Button, label=expand)
-  debug_assert(folded.rect.0 == 0.0 && folded.rect.2 == comma_tokens::space_xs, "folded, the strip is the gutter's 4 from the window's edge: \{folded.rect.0} \{folded.rect.2}")
-  t.move_to(2.0, 400.0)
-  t.run_for(200.0)
-  debug_assert(t.cursor() == view::Cursor::ResizeX, "the gutter is the edge")
-  debug_assert(sep_line(t, comma_tokens::space_xs).2 == 1.0, "its hairline on the panel's edge: \{sep_line(t, comma_tokens::space_xs).2}")
-  t.run_for(350.0)
-  let (ex, _ey, _ew, _eh, ea) = sep_bubble(t, expand)
-  debug_assert(ea == 1.0 && (ex - 16.0).abs() < 0.01, "Expand sidebar by the pointer: \{ex} \{ea}")
-  debug_assert(sep_caps(t, expand) == "⌘ B", "the same keys unfold it: \{sep_caps(t, expand)}")
-  t.tap(2.0, 400.0)
-  debug_assert(m.left_rail_open.get() && m.rail_shown(), "the gutter unfolds the rail")
-  t.run_for(800.0)
-  debug_assert(t.query(view::Role::Tooltip, label=expand) is None, "its hint gone with the press")
-  t.dispose()
+// (the lit hover/selected slot drawn with `ground` inside `r`: box and corner radius, or all zeros if none)
+fn sep_lit_slot(t : ui::Tester, r : (Double, Double, Double, Double), ground : Int64) -> (Double, Double, Double, Double, Double) {
+  let mut out = (0.0, 0.0, 0.0, 0.0, 0.0)
+  for d in t.drawn() {
+    if d.ground == ground && d.x >= r.0 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y >= r.1 - 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 && d.w > out.2 {
+      out = (d.x, d.y, d.w, d.h, d.radius)
+    }
+  }
+  out
 }
 
-test "left rail edge: its hint shows the shortcut as it is bound now, and keeps its cursor with Pointer cursors on" {
+test "left rail places: icon-only 44px rail shows tooltips immediately on hover beside icon slot, with shortcut keycaps" {
   let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
   let t = sep_page(m)
-  let collapse = msg("shell_collapse_sidebar")
-  let x = comma_app_state::left_rail_width - 4.0
-  sep_pref(m, "pointerCursors", "true")
-  sep_pref(m, comma_app_state::shortcuts_pref, "toggle-left-sidebar=chord:cmd+shift:KeyL")
-  t.run_for(100.0)
-  t.move_to(x, 300.0)
-  t.run_for(500.0)
-  debug_assert(t.cursor() == view::Cursor::ResizeX, "the edge's cursor is not a button's hand")
-  debug_assert(sep_bubble(t, collapse).4 == 1.0, "the hint")
-  debug_assert(sep_caps(t, collapse) == "⇧ ⌘ L", "the keys it is bound to now: \{sep_caps(t, collapse)}")
-  t.move_to(700.0, 300.0)
-  t.run_for(100.0)
-  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None, "gone as the pointer leaves")
-  sep_pref(m, comma_app_state::shortcuts_pref, "toggle-left-sidebar=-")
-  t.move_to(x, 300.0)
-  t.run_for(500.0)
-  debug_assert(sep_bubble(t, collapse).4 == 1.0 && sep_caps(t, collapse) == "", "unbound: its words alone: \{sep_caps(t, collapse)}")
-  t.dispose()
-}
-
-test "left rail places: each says where it goes beside its icon slot, with its shortcut's keycaps" {
-  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
-  let t = sep_page(m)
+  debug_assert(comma_app_state::left_rail_width == 44.0 && comma_ui::left_rail_width == 44.0, "rail width is 44px")
   let inbox = t.get(view::Role::Button, label=msg("nav_inbox"))
   let (ix, iy, iw, ih) = inbox.rect
+  // (icon-only row: width 44 - 8 = 36 centred in 44px rail => x=4..40; height py-xs(4)*2 + icon slot 32 = 40)
+  debug_assert((ix - 4.0).abs() < 0.01 && (iw - 36.0).abs() < 0.01 && (ih - 40.0).abs() < 0.01, "icon-only row geometry: \{ix} \{iw} \{ih}")
+  // (no text label drawn inside the left rail)
+  for d in t.drawn() {
+    if d.words == msg("nav_home") || d.words == msg("nav_inbox") || d.words == msg("nav_tasks") {
+      debug_assert(d.x >= comma_app_state::left_rail_width, "no rail item text label drawn in rail: \{d.words} at \{d.x}")
+    }
+  }
+  // (cold hover-in shows tooltip immediately on the first frame with full opacity)
   t.move_to(ix + iw * 0.5, iy + ih * 0.5)
-  t.run_for(200.0)
   let tip = msg("nav_go_inbox")
-  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "not before 300ms")
-  t.run_for(400.0)
   let (bx, by, _bw, bh, ba) = sep_bubble(t, tip)
-  debug_assert(ba == 1.0, "the Inbox's tooltip drawn whole: \{ba}")
-  // (`placement="right"` of the icon slot (`triggerRef`), not of the row: its middle level with the slot's (the 28
-  // under the row's `py-sm`; the row's own middle is its name's first line, 10 lower), to the right of the slot)
+  debug_assert(ba == 1.0, "the Inbox's tooltip drawn whole on first frame: \{ba}")
+  // (`placement="right"` of the icon slot (`triggerRef`), level with the 32px slot centred in the 40px row)
   debug_assert(bx > ix + iw * 0.5 && bx < comma_app_state::left_rail_width + 12.0, "to the right of the slot: \{bx}")
-  debug_assert((by + bh / 2.0 - (iy + comma_tokens::space_sm + 14.0)).abs() < 0.6 && ih > 56.0, "level with the icon slot, not the row: \{by} \{bh} \{iy} \{ih}")
+  debug_assert((by + bh / 2.0 - (iy + comma_tokens::space_xs + 16.0)).abs() < 0.6, "level with the icon slot: \{by} \{bh} \{iy} \{ih}")
   let caps = comma_app_state::binding_caps(comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::GoInbox), m.platform)
   debug_assert(caps.length() > 0 && sep_caps(t, tip) == caps.join(" "), "the Inbox's shortcut's keycaps: \{sep_caps(t, tip)}")
   // (the next place's at once, the first one's gone: the handoff every tooltip has)
   let home = t.get(view::Role::Button, label=msg("nav_home"))
   t.move_to(home.rect.0 + home.rect.2 * 0.5, home.rect.1 + home.rect.3 * 0.5)
-  t.run_for(50.0)
-  debug_assert(sep_bubble(t, msg("nav_go_home")).4 > 0.0 && t.query(view::Role::Tooltip, label=tip) is None, "Home's at once, the Inbox's gone")
+  debug_assert(sep_bubble(t, msg("nav_go_home")).4 == 1.0 && t.query(view::Role::Tooltip, label=tip) is None, "Home's at once on first frame, the Inbox's gone")
   // (a press goes there and takes the tooltip with it)
   t.move_to(ix + iw * 0.5, iy + ih * 0.5)
-  t.run_for(50.0)
   t.tap(ix + iw * 0.5, iy + ih * 0.5)
   t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the press goes to the Inbox")
   debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "no tooltip left over the page")
+  // (selected nav slot is a 32x32 square centred inside the 36x40 row: x=6..38, y=iy+4..iy+36)
+  let lit_bg = comma_ui::colors().sidebar_bg_item
+  let (sx, sy, sw, sh, sr) = sep_lit_slot(t, inbox.rect, lit_bg)
+  debug_assert((sw - 32.0).abs() < 0.01 && (sh - 32.0).abs() < 0.01 && (sx - 6.0).abs() < 0.01 && (sy - (iy + comma_tokens::space_xs)).abs() < 0.01 && (sr - comma_tokens::radius_sm).abs() < 0.01, "selected nav slot is 32x32 square: \{sx} \{sy} \{sw}x\{sh} r=\{sr}")
+  t.dispose()
+}
+
+test "left rail bottom items: call and avatar align at 22px centre with immediate tooltips and fixed 44px rail" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  m.ui.workspace_id.set("ws-personal")
+  m.ui.workspaces.set([
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+  ])
+  m.more.desktop_call.set(comma_app_state::DesktopCallState::{ ..m.more.desktop_call.get(), available: true, call_ready: true })
+  sep_pref(m, "peopleEnabled", "true")
+  sep_pref(m, rail_order_pref, "nav_home,nav_tasks,nav_inbox,nav_people,nav_drive,nav_apps,nav_plugins")
+  let t = sep_page(m)
+  // (all 7 nav items + call + avatar share centre x = 22 and row width 36)
+  let home = t.get(view::Role::Button, label=msg("nav_home")).rect
+  let tasks = t.get(view::Role::Button, label=msg("nav_tasks")).rect
+  debug_assert((tasks.1 - home.1 - rail_pitch).abs() < 0.01 && (rail_pitch - 44.0).abs() < 0.01, "rail_pitch matches real row pitch (44px): \{tasks.1 - home.1} vs \{rail_pitch}")
+  let call_label = msg("voice_call_start")
+  let call_btn = t.get(view::Role::Button, label=call_label).rect
+  let acct_btn = t.get(view::Role::Button, label="Personal").rect
+  for r in [home, call_btn, acct_btn] {
+    debug_assert((r.0 + r.2 * 0.5 - 22.0).abs() < 0.01 && (r.2 - 36.0).abs() < 0.01, "centred at 22 with 36px width: \{r.0} \{r.2}")
+  }
+  debug_assert((call_btn.3 - 40.0).abs() < 0.01 && (acct_btn.3 - 40.0).abs() < 0.01, "call 40px and avatar 40px row heights kept: \{call_btn.3} \{acct_btn.3}")
+  // (24px avatar sits at x=10..34 inside 36px button at x=4..40)
+  let mut avatar_seen = false
+  for d in t.drawn() {
+    if (d.w - 24.0).abs() < 0.5 && (d.h - 24.0).abs() < 0.5 && d.x >= acct_btn.0 && d.x + d.w <= acct_btn.0 + acct_btn.2 && d.y >= acct_btn.1 && d.y + d.h <= acct_btn.1 + acct_btn.3 + 1.0 {
+      avatar_seen = true
+      debug_assert((d.x - 10.0).abs() < 0.5, "24px avatar centred at 10..34: \{d.x}..\{d.x + d.w}")
+    }
+  }
+  debug_assert(avatar_seen, "24px avatar rendered inside account button")
+  // (phone and avatar tooltips open immediately on cold hover-in; call stays a 32x32 square, avatar is a 32x32 circle)
+  let lit_bg = comma_ui::colors().sidebar_bg_item
+  t.move_to(call_btn.0 + call_btn.2 * 0.5, call_btn.1 + call_btn.3 * 0.5)
+  debug_assert(sep_bubble(t, call_label).4 == 1.0, "call tooltip opens on first frame")
+  t.run_shown(100.0)
+  let (cx, cy, cw, ch, cr) = sep_lit_slot(t, call_btn, lit_bg)
+  debug_assert((cw - 32.0).abs() < 0.01 && (ch - 32.0).abs() < 0.01 && (cx - 6.0).abs() < 0.01 && (cy - (call_btn.1 + comma_tokens::space_xs)).abs() < 0.01 && (cr - comma_tokens::radius_sm).abs() < 0.01, "call hover slot is 32x32 square: \{cx} \{cy} \{cw}x\{ch} r=\{cr}")
+  t.move_to(700.0, 400.0)
+  t.run_for(500.0)
+  t.move_to(acct_btn.0 + acct_btn.2 * 0.5, acct_btn.1 + acct_btn.3 * 0.5)
+  debug_assert(sep_bubble(t, "Personal").4 == 1.0, "avatar tooltip opens on first frame")
+  t.run_shown(100.0)
+  let (ax, ay, aw, ah, ar) = sep_lit_slot(t, acct_btn, lit_bg)
+  debug_assert((aw - 32.0).abs() < 0.01 && (ah - 32.0).abs() < 0.01 && (ax - 6.0).abs() < 0.01 && (ay - (acct_btn.1 + comma_tokens::space_xs)).abs() < 0.01 && ar >= aw * 0.5 - 0.01, "avatar hover slot is 32x32 circle: \{ax} \{ay} \{aw}x\{ah} r=\{ar}")
+  // (open account menu keeps the 32x32 circular selected slot even after the pointer leaves)
+  t.tap(acct_btn.0 + acct_btn.2 * 0.5, acct_btn.1 + acct_btn.3 * 0.5)
+  t.move_to(700.0, 400.0)
+  t.run_for(100.0)
+  let (oax, oay, oaw, oah, oar) = sep_lit_slot(t, acct_btn, lit_bg)
+  debug_assert((oaw - 32.0).abs() < 0.01 && (oah - 32.0).abs() < 0.01 && (oax - 6.0).abs() < 0.01 && (oay - (acct_btn.1 + comma_tokens::space_xs)).abs() < 0.01 && oar >= oaw * 0.5 - 0.01, "avatar open slot is 32x32 circle: \{oax} \{oay} \{oaw}x\{oah} r=\{oar}")
+  // (invitation unread dot sits on the button overlay at exact inset right=4, top=2 from the 32x32 slot)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Invitations([
+    comma_app_state::TeamInvitationRow::{ binding_id: "b-inv-1", binding_version: 1L, org_name: "Northwind Labs", invited_by: "Ray Ortiz", comma_email: "lin@example.com", invited_by_email: "ray@example.com" },
+  ], []))))
+  t.run_for(100.0)
+  let dot_bg = comma_ui::colors().bg_brand_solid
+  let mut dot_found = false
+  let mut dot_rect = (0.0, 0.0, 0.0, 0.0)
+  for d in t.drawn() {
+    if d.ground == dot_bg && (d.w - 7.2).abs() < 0.1 && (d.h - 7.2).abs() < 0.1 && d.x >= acct_btn.0 && d.x + d.w <= acct_btn.0 + acct_btn.2 && d.y >= acct_btn.1 && d.y + d.h <= acct_btn.1 + acct_btn.3 {
+      dot_found = true
+      dot_rect = (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(dot_found, "invitation unread dot drawn on account button")
+  debug_assert((dot_rect.0 + dot_rect.2 - (ax + aw - 4.0)).abs() < 0.05 && (dot_rect.1 - (ay + 2.0)).abs() < 0.05, "invitation dot keeps exact screen position (right=34, top=ay+2): got (\{dot_rect.0}, \{dot_rect.1}, \{dot_rect.2}x\{dot_rect.3}), expected right=\{ax + aw - 4.0} top=\{ay + 2.0}")
   t.dispose()
 }
 

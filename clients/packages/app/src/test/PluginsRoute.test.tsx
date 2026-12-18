@@ -2750,4 +2750,64 @@ describe("PluginsRoute Google Colab", () => {
       workspace: WS,
     });
   });
+
+  it("installs App Store Connect in one click with no manual credential dialog", async () => {
+    const ascPlugin: CommaPlugin = {
+      id: "app-store-connect",
+      name: "App Store Connect",
+      brand: "app-store-connect",
+      category: "Developer",
+      summary: "A better App Store page for your iOS app",
+      description:
+        "After each iOS release, Comma checks your App Store page and suggests better keywords, text and screenshots. When it needs your App Store Connect account, it asks you to sign in once, right in the Task. There are no keys to copy, and nothing changes on the App Store until you approve it.",
+      installed: false,
+      locked: false,
+      mcps: [],
+      // What the server sends: the skill's id.
+      skills: [{ id: "ios-aso", name: "ios-aso" }],
+    };
+    const iosAso: Skill = {
+      description: "Suggests keywords, text and screenshots for your App Store page.",
+      location: "skills/ios-aso/SKILL.md",
+      name: "ios-aso",
+      skill_id: "ios-aso",
+      source: "system",
+    };
+
+    say({
+      catalog: [...(script.catalog as readonly CommaPlugin[]), ascPlugin],
+      skills: { status: "ready", skills: [...skills, iosAso] },
+    });
+    answers["plugin.install"] = () => {
+      say({ catalog: withPlugin(installed(ascPlugin)), activity: {} });
+      return {};
+    };
+
+    render(
+      <>
+        <PluginsRoute />
+        <PluginNotices />
+      </>
+    );
+    await flush();
+
+    await press(screen.getByRole("button", { name: "Add App Store Connect" }));
+    await flush();
+
+    expect(core.sentTo("plugin.install")).toEqual([
+      { plugin: "app-store-connect", workspace: WS },
+    ]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await press(
+      screen.getByRole("button", { name: "View App Store Connect plugin details" })
+    );
+    await flush();
+
+    // The plugin names its skill by id; the page says what the skill does.
+    expect(
+      screen.getByText(
+        "Suggests keywords, text and screenshots for your App Store page."
+      )
+    ).toBeVisible();
+  });
 });

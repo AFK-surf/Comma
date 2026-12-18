@@ -1671,6 +1671,33 @@ defmodule SalixAgent.DirectScreenComputerUseTest do
       end
     end
 
+    test "a Task close notification marks the session closed and releases the screen",
+         %{agent_id: agent} do
+      session = SalixStore.Ids.new_session_id()
+      {:ok, _} = Fleet.ensure_started(agent, create: true)
+      {:ok, actor} = InternalSessionFleet.ensure_started(agent, session)
+      settle()
+      Mock.script([{:final, "ready"}])
+
+      {:ok, scope, token} =
+        DirectScreenComputerUse.begin_call(agent, session, @target, :activating)
+
+      :ok = DirectScreenComputerUse.finish_call(token, :acquired)
+      direct_turn(agent, session, 1)
+      assert DirectScreenComputerUse.active?(agent, session, @target)
+      assert %{quick_cua: true, screen_idle_timer: {_, _}} = :sys.get_state(actor)
+
+      SalixAgent.InternalSessionActor.release_quick_cua(agent, session)
+      assert %{quick_cua: :closed, screen_idle_timer: nil} = :sys.get_state(actor)
+      settle()
+
+      assert_received {:direct_screen_end, ^agent, @target,
+                       %{"environment" => "mac-env", "action" => "end", "session_scope" => ^scope}}
+
+      refute DirectScreenComputerUse.active?(agent, session, @target)
+      refute DirectScreenComputerUse.closing?(agent, session, @target)
+    end
+
     test "settling an InternalSessionActor round releases active direct-screen session", %{
       agent_id: agent_id
     } do

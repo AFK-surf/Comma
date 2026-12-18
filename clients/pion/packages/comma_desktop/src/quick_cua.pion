@@ -304,6 +304,9 @@ pub fn QuickCuaHost::attach_dictation(self : QuickCuaHost, d : QuickChatDictatio
   d.set_on_speech(fn(sid : Int, began : Bool, u : Int) { if mine(sid) { self.cua.speech(self.heard_n, began, slot_id=u) } })
   d.set_on_prewarm(fn(sid : Int, u : Int) { if mine(sid) { self.cua.prewarm(self.heard_n, slot_id=u) } })
   d.set_on_heard(fn(sid : Int) { if mine(sid) { self.cua.dictated(self.heard_n, d.pieces(sid)) } })
+  d.on_audio_begin = fn(sid : Int, u : Int, pre : Bytes) { if mine(sid) { self.cua.audio_begin(self.heard_n, u, pre) } }
+  d.on_audio_pcm = fn(sid : Int, u : Int, pcm : Bytes) { if mine(sid) { self.cua.audio_pcm(self.heard_n, u, pcm) } }
+  d.on_audio_end = fn(sid : Int, u : Int) { if mine(sid) { self.cua.audio_end(self.heard_n, u) } }
   d.set_divert(fn(a : comma_app_state::QuickChatAct) -> Bool {
     match a {
       comma_app_state::QuickChatAct::TranscriptUpdated(sid, _) => mine(sid)
@@ -383,7 +386,7 @@ fn QuickCuaHost::listen(self : QuickCuaHost, n : Int) -> Unit {
       self.heard_n = n
       // (Quick Chat's listening, if any, ends: one opens over the other only after it closed)
       self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
-      d.start(self.sid)
+      d.start(self.sid, direct_audio=self.cua.use_direct_audio())
     }
     None => ()
   }

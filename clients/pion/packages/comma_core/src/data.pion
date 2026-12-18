@@ -238,8 +238,7 @@ fn Core::request_workspaces(self : Core) -> Unit {
 
 // Cached lists may restore workspace names, but only live answers can enable screen selection.
 pub fn Core::point_to_ask_enabled(self : Core) -> Bool {
-  self.point_to_ask_enabled && self.desktop_flags_ready() &&
-    self.lost_ws.is_none() && self.current_ws().is_some()
+  self.desktop_flags_ready() && self.lost_ws.is_none() && self.current_ws().is_some()
 }
 
 fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit {
@@ -685,6 +684,8 @@ fn Core::invalidate_task_list_reads(self : Core) -> Unit {
   self.tasks.loading = false
   self.tasks.error = None
   self.cancel_task_list_retry()
+  // (the list's loading and error are read by version: the workspace switched or lost moves it)
+  self.ver_tasks = self.ver_tasks + 1
 }
 
 fn Core::cancel_task_list_retry(self : Core, reset_backoff~ : Bool = true) -> Unit {

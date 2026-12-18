@@ -95,12 +95,22 @@ struct FollowLink {
   mut focus_asks_seen : (Int, Array[(String, String)])
   mut focus_scan_key : (Bool, Int, Int, String, Int, Int)
   mut focus_scan_cache : Array[(String, String)]
+  // The versions the cards' metas (the bridge's `tasks_ver`), the Workers asked (that and whether they are
+  // followed) and the facets' hits and options (the core's `version_tasks`, whether a facet is chosen) were last made
+  // under: -1 makes them again.
+  mut meta_ver : Int
+  mut asks_key : (Int, Bool)
+  mut asks_made : Array[comma_core::WorkerAsk]
+  mut facets_key : (Int, Bool)
   mut load_seen : comma_app_state::TasksLoad
   mut order_failures : Int
   mut hits_seen : Option[Array[String]]
   mut options_seen : comma_app_state::TaskFacetOptions
   mut loading_seen : Bool
   mut new_task_open : Bool
+  // Whether Add device (or the Comma device setup it went on to) was open as the window last looked (comma_app
+  // `place_menu`'s Add device).
+  mut adding_device : Bool
   mut new_task_draft_key : String
   // The workspace whose stations the open New task window holds ("" none).
   mut new_task_stations_ws : String
@@ -160,12 +170,17 @@ fn FollowLink::new() -> FollowLink {
     focus_asks_seen: (-1, []),
     focus_scan_key: (false, -1, -1, "", -1, -1),
     focus_scan_cache: [],
+    meta_ver: -1,
+    asks_key: (-1, false),
+    asks_made: [],
+    facets_key: (-1, false),
     load_seen: comma_app_state::tasks_load_none,
     order_failures: 0,
     hits_seen: None,
     options_seen: comma_app_state::task_facet_options_none,
     loading_seen: false,
     new_task_open: false,
+    adding_device: false,
     new_task_draft_key: "",
     new_task_stations_ws: "",
     devices_seen: [],
@@ -214,11 +229,16 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.focus_asks_seen = (-1, [])
   self.focus_scan_key = (false, -1, -1, "", -1, -1)
   self.focus_scan_cache = []
+  self.meta_ver = -1
+  self.asks_key = (-1, false)
+  self.asks_made = []
+  self.facets_key = (-1, false)
   self.load_seen = comma_app_state::tasks_load_none
   self.hits_seen = None
   self.options_seen = comma_app_state::task_facet_options_none
   self.loading_seen = false
   self.new_task_open = false
+  self.adding_device = false
   self.new_task_draft_key = ""
   self.devices_seen = []
   self.computer_asked = ""
@@ -421,25 +441,30 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
     f.paging_seen = paging
     self.model_do(comma_app_state::AppAction::TasksPaging(paging))
   }
-  let hits = if tv.facets.is_empty() {
-    None
-  } else {
-    let ids : Array[String] = []
-    for t in core.tasks_matching(None) {
-      ids.push(t.id)
+  // (the hits and the options are the core's Tasks and facets: made again only when its Task list moved)
+  let facets_key = (core.version_tasks(), tv.facets.is_empty())
+  if facets_key != f.facets_key {
+    f.facets_key = facets_key
+    let hits = if tv.facets.is_empty() {
+      None
+    } else {
+      let ids : Array[String] = []
+      for t in core.tasks_matching(None) {
+        ids.push(t.id)
+      }
+      Some(ids)
     }
-    Some(ids)
-  }
-  if hits != f.hits_seen {
-    f.hits_seen = hits
-    self.model_do(comma_app_state::AppAction::TaskFacetHits(hits))
-  }
-  // (what the filter offers: each label, origin and client platform of the Tasks there are)
-  let o = core.task_facet_options()
-  let options = comma_app_state::TaskFacetOptions::{ labels: o.labels, origins: o.origins, client_platforms: o.client_platforms }
-  if options != f.options_seen {
-    f.options_seen = options
-    self.model_do(comma_app_state::AppAction::TaskFacetOptionsLoaded(options))
+    if hits != f.hits_seen {
+      f.hits_seen = hits
+      self.model_do(comma_app_state::AppAction::TaskFacetHits(hits))
+    }
+    // (what the filter offers: each label, origin and client platform of the Tasks there are)
+    let o = core.task_facet_options()
+    let options = comma_app_state::TaskFacetOptions::{ labels: o.labels, origins: o.origins, client_platforms: o.client_platforms }
+    if options != f.options_seen {
+      f.options_seen = options
+      self.model_do(comma_app_state::AppAction::TaskFacetOptionsLoaded(options))
+    }
   }
   // Home's Routines.
   if f.recs_open {
@@ -555,18 +580,16 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
     f.places_rev.set(f.places_rev.untracked() + 1)
   }
   f.default_pending = false
-  // (each computer's Connector device, for a Team Workspace's Task bound to it; the account's stations once known, each
-  // reached where it is online and this host has the mesh to reach it (`reached`: the stations linked); a host with no
-  // mesh knows at once that it reaches none (`known` where the workspace has no local computers))
+  // (each computer online and its Connector device, for a Team Workspace's Task bound to it (`new_task_computer_devices`);
+  // the account's stations once known, each reached where it is online and this host has the mesh to reach it
+  // (`reached`: the stations linked); a host with no mesh knows at once that it reaches none (`known` where the
+  // workspace has no local computers))
   let machines = core.task_machines()
   let mesh = core.station_mesh()
   let preview = self.warm_new_task_computer(machines, mesh)
-  let devices : Array[(String, String)] = []
+  let devices = new_task_computer_devices(machines)
   let roster : Array[(String, Bool)] = []
   for s in machines.stations {
-    if machines.live && s.device_id != "" {
-      devices.push((s.id, s.device_id))
-    }
     roster.push((s.id, s.online && mesh && machines.verified))
   }
   if devices != f.devices_of_seen {
@@ -619,6 +642,35 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
     }
     return
   }
+}
+
+///|
+/// The computers a Team Workspace's Task can be bound to now, each place's id with its Connector device (what
+/// `NewTaskComputerDevices` tells the model, and so the one source for Create and the Task made): each station online
+/// with a Connector device once the machines were read from the server (`live`; the device's presence alone: a Team's
+/// Task runs in the cloud, so this host's mesh is not asked), and each connected computer without a station that may
+/// take one (`work-device:` and its device; one whose access is off or read-only is left out) once the Devices list was
+/// read from the server (`computers_live`: it needs no station list, so a host without the mesh offers it too). A
+/// computer gone offline is left out, so a place kept on it makes no Task until it is back; one only kept from before
+/// makes none.
+fn new_task_computer_devices(machines : comma_core::TaskMachinesView) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if machines.live {
+    for s in machines.stations {
+      if s.online && s.device_id != "" {
+        out.push((s.id, s.device_id))
+      }
+    }
+  }
+  if !machines.computers_live {
+    return out
+  }
+  for d in machines.installs {
+    if !d.needs_access && d.device_id != "" {
+      out.push((comma_app_state::work_device_prefix + d.device_id, d.device_id))
+    }
+  }
+  out
 }
 
 // Warm one online station in parallel with the machines read when a roster was restored.
@@ -772,6 +824,13 @@ fn Bridge::install_new_task_source(self : Bridge) -> Unit {
       }
       (v.known, stations, installs)
     },
+    add_device: fn() {
+      let _ = f.places_rev.get()
+      match core.current_workspace() {
+        Some(ws) => ws != "" && core.workspace_local_computers(ws)
+        None => false
+      }
+    },
     runs: fn() {
       let _ = f.places_rev.get()
       let v = core.sandbox_runs()
@@ -896,9 +955,9 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     send(comma_core::CoreCmd::CloseUpcomingMeetings)
   }
   // Personal meeting bot auto-sync shared by Desktop & Web (`usePersonalMeetings.ts:45`, `UpcomingMeetingReminderHost.tsx:58`):
-  // active only when personal workspace + personalMeetingBotEnabled=true + at least one visible due reminder card.
+  // active only when personal workspace + at least one visible due reminder card.
   let has_reminder = has_visible_upcoming_reminder(self.model)
-  let bot_cap = signed_in_ws && !self.model.workspace_team.get() && self.model.pref_on("personalMeetingBotEnabled", false) && has_reminder
+  let bot_cap = signed_in_ws && !self.model.workspace_team.get() && has_reminder
   let bot_key = if bot_cap { self.workspace_seen + ":1" } else { "" }
   if bot_key != "" && bot_key != f.bot_sync_key {
     f.bot_sync_key = bot_key
@@ -942,6 +1001,17 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
   if !open {
     f.default_pending = false
   }
+  // (Add device closed over the open window: the account's machines read once more, so a computer added there is
+  // offered; read as the window opens otherwise, never polled)
+  // (its Comma device's setup goes on in a dialog of its own: the whole of it ends first)
+  let adding = match self.model.settings_dialog.get() {
+    comma_app_state::SettingsDialog::AddDevice | comma_app_state::SettingsDialog::SetUpCommaDevice => true
+    _ => false
+  }
+  if open && f.new_task_open && f.adding_device && !adding {
+    send(comma_core::CoreCmd::ReadTaskMachines)
+  }
+  f.adding_device = adding
   f.new_task_open = open
   // (Code chosen: its repositories read, each time it is chosen; a repository named: its branches)
   match draft {
@@ -1076,7 +1146,7 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
       send(comma_core::CoreCmd::DismissRecommendation(src, url))
     }
     comma_app_state::Effect::JoinPersonalMeeting(meet_url, title) => {
-      let bot_cap = !signals::untracked(fn() { self.model.workspace_team.get() }) && signals::untracked(fn() { self.model.pref_on("personalMeetingBotEnabled", false) })
+      let bot_cap = !signals::untracked(fn() { self.model.workspace_team.get() })
       if bot_cap {
         send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::JoinPersonalMeeting(meet_url, title)))
       }
@@ -1303,13 +1373,17 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
     f.load_seen = load
     self.fed(comma_app_state::MoreFeed::TasksLoad(load))
   }
-  let metas : Array[comma_app_state::TaskMeta] = []
-  for t in self.tasks_seen {
-    metas.push(task_meta(t))
-  }
-  if metas != f.meta_seen {
-    f.meta_seen = metas
-    self.fed(comma_app_state::MoreFeed::TaskMeta(metas))
+  // (made again only when the bridge's Tasks moved: O(1) per sync otherwise)
+  if self.tasks_ver != f.meta_ver {
+    f.meta_ver = self.tasks_ver
+    let metas : Array[comma_app_state::TaskMeta] = []
+    for t in self.tasks_seen {
+      metas.push(task_meta(t))
+    }
+    if metas != f.meta_seen {
+      f.meta_seen = metas
+      self.fed(comma_app_state::MoreFeed::TaskMeta(metas))
+    }
   }
   // The running Tasks' Workers, followed while the Tasks page shows their cards, or always on the desktop as the
   // Notch follows them (NotchTaskSync.tsx), and each one's step in the reader's words (TaskSteps).
@@ -1318,7 +1392,12 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
     comma_app_state::Route::Tasks(_, _, _) => true
     _ => false
   }
-  let asks = if watched || core.follows_workers_unwatched() { worker_asks(self.tasks_seen) } else { [] }
+  let follows = watched || core.follows_workers_unwatched()
+  if (self.tasks_ver, follows) != f.asks_key {
+    f.asks_key = (self.tasks_ver, follows)
+    f.asks_made = if follows { worker_asks(self.tasks_seen) } else { [] }
+  }
+  let asks = f.asks_made
   let gen = match core.lease() {
     Some(l) => l.generation
     None => -1

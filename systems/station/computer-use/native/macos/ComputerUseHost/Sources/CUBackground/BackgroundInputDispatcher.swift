@@ -23,7 +23,10 @@ extension MouseButton {
 /// Cache hits never renew the TTL, and `generation` fences stale writes after `invalidate()`.
 public final class BackgroundClickPrimerCache: @unchecked Sendable {
     public static let shared = BackgroundClickPrimerCache()
-    public static let defaultTTL: TimeInterval = 5.0
+    /// LLM turns routinely span 3–10 seconds; `beginClick` already verifies
+    /// live AX focus before honoring a cache hit, so 30s avoids paying a 166ms
+    /// `primeClick` on every consecutive turn against the same window.
+    public static let defaultTTL: TimeInterval = 30.0
 
     private struct Entry {
         let pid: pid_t
@@ -157,14 +160,32 @@ struct BackgroundMouseDispatcher {
         if let error = interruption() { throw error }
     }
 
+    enum AXFocusedWindowCheck: Equatable { case focused(Int), absent, unavailable }
+    static func isFrontmostWindowFocused(
+        targetPID: pid_t, windowNumber: Int, frontmostPID: pid_t?,
+        axCheck: AXFocusedWindowCheck, topmostCGWindowID: () -> Int?
+    ) -> Bool {
+        guard windowNumber != 0, frontmostPID == targetPID else { return false }
+        if case let .focused(id) = axCheck { return id == windowNumber }
+        return axCheck == .absent && topmostCGWindowID() == windowNumber
+    }
+    static func topmostLayerZeroWindowID(for pid: pid_t, in rawWindows: [[CFString: Any]]?) -> Int? {
+        rawWindows?.first {
+            ($0[kCGWindowOwnerPID] as? NSNumber)?.int32Value == pid && ($0[kCGWindowLayer] as? NSNumber)?.intValue == 0
+                && (($0[kCGWindowAlpha] as? NSNumber)?.doubleValue ?? 1) > 0
+                && ($0[kCGWindowBounds].flatMap { CGRect(dictionaryRepresentation: $0 as! CFDictionary) }.map { $0.width >= 40 && $0.height >= 40 } ?? false)
+        }.flatMap { ($0[kCGWindowNumber] as? NSNumber)?.intValue }
+    }
     private func defaultIsFrontmostFocused() -> Bool {
-        guard windowNumber != 0,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
-        else { return false }
-        guard Self.isAXWindowStillFocused(pid: targetPID, windowNumber: windowNumber, timeout: 0.03) else {
-            return false
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let focused = Self.isFrontmostWindowFocused(
+            targetPID: targetPID, windowNumber: windowNumber, frontmostPID: front,
+            axCheck: Self.queryAXFocusedWindow(pid: targetPID, timeout: 0.03)
+        ) {
+            let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]]
+            return Self.topmostLayerZeroWindowID(for: targetPID, in: raw)
         }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+        return focused && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
     }
 
     func click(at windowLocalPoint: CGPoint, button: MouseButton = .left, clicks: Int = 1) throws {
@@ -403,16 +424,19 @@ struct BackgroundMouseDispatcher {
         return true
     }
 
-    private static func isAXWindowStillFocused(pid: pid_t, windowNumber: Int, timeout: Float? = nil) -> Bool {
-        guard windowNumber != 0 else { return false }
+    private static func queryAXFocusedWindow(pid: pid_t, timeout: Float? = nil) -> AXFocusedWindowCheck {
         let appElement = AXUIElementCreateApplication(pid)
         if let timeout { AXUIElementSetMessagingTimeout(appElement, timeout) }
-        guard let focusedWindow = cuAttribute(appElement, name: kAXFocusedWindowAttribute as String) as AXUIElement?,
-              let focusedID = BackgroundSkyLight.cgWindowID(forAXWindow: focusedWindow)
-        else {
-            return false
-        }
-        return Int(focusedID) == windowNumber
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &ref)
+        if err == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID(),
+           let id = BackgroundSkyLight.cgWindowID(forAXWindow: ref as! AXUIElement) { return .focused(Int(id)) }
+        return (err == .attributeUnsupported || err == .notImplemented || err == .noValue) ? .absent : .unavailable
+    }
+
+    private static func isAXWindowStillFocused(pid: pid_t, windowNumber: Int, timeout: Float? = nil) -> Bool {
+        guard windowNumber != 0, case let .focused(id) = queryAXFocusedWindow(pid: pid, timeout: timeout) else { return false }
+        return id == windowNumber
     }
 
     /// Makes the window take a press at the point: it is focused without being raised, and the press that an inactive
@@ -907,7 +931,7 @@ struct GlobalKeyDispatcher {
     }
 }
 
-private struct KeyCombination {
+internal struct KeyCombination {
     let modifiers: [KeyModifier]
     let keyCode: CGKeyCode
 
@@ -944,7 +968,7 @@ private struct KeyCombination {
     }
 }
 
-private struct KeyModifier {
+internal struct KeyModifier {
     let flags: CGEventFlags
     let virtualKey: CGKeyCode
 
@@ -1012,6 +1036,7 @@ private let digitKeyCodes: [String: CGKeyCode] = [
 
 private let namedKeyCodes: [String: CGKeyCode] = [
     "space": CGKeyCode(kVK_Space),
+    "spacebar": CGKeyCode(kVK_Space),
     "tab": CGKeyCode(kVK_Tab),
     "return": CGKeyCode(kVK_Return),
     "enter": CGKeyCode(kVK_Return),
@@ -1027,7 +1052,12 @@ private let namedKeyCodes: [String: CGKeyCode] = [
     "home": CGKeyCode(kVK_Home),
     "end": CGKeyCode(kVK_End),
     "pageup": CGKeyCode(kVK_PageUp),
+    "pgup": CGKeyCode(kVK_PageUp),
     "pagedown": CGKeyCode(kVK_PageDown),
+    "pgdn": CGKeyCode(kVK_PageDown),
+    "f1": CGKeyCode(kVK_F1), "f2": CGKeyCode(kVK_F2), "f3": CGKeyCode(kVK_F3), "f4": CGKeyCode(kVK_F4),
+    "f5": CGKeyCode(kVK_F5), "f6": CGKeyCode(kVK_F6), "f7": CGKeyCode(kVK_F7), "f8": CGKeyCode(kVK_F8),
+    "f9": CGKeyCode(kVK_F9), "f10": CGKeyCode(kVK_F10), "f11": CGKeyCode(kVK_F11), "f12": CGKeyCode(kVK_F12),
     // Punctuation, for shortcuts such as cmd+, (an app's Settings).
     ",": CGKeyCode(kVK_ANSI_Comma),
     "comma": CGKeyCode(kVK_ANSI_Comma),

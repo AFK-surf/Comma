@@ -894,15 +894,21 @@ defmodule Comma.Release do
     end
   end
 
-  defp find_bft_peer(bft_repo) do
+  defp find_bft_peer(bft_repo, deadline \\ nil) do
     case SystemsRuntime.get_env(:comma, :group_ownership_markers_bft_peer_fn, nil) do
       fun when is_function(fun, 0) ->
         fun.()
 
       _ ->
         Enum.find(Node.list(:visible), fn node ->
+          # With a `deadline`, each node is asked only for what is left of it.
+          timeout =
+            if deadline,
+              do: min(1_500, deadline - SystemsClock.monotonic_time(:millisecond)),
+              else: 1_500
+
           try do
-            :erpc.call(node, Process, :whereis, [bft_repo], 1_500) != nil
+            timeout > 0 and :erpc.call(node, Process, :whereis, [bft_repo], timeout) != nil
           rescue
             _ -> false
           catch
@@ -1086,6 +1092,12 @@ defmodule Comma.Release do
 
   # Queue one bounded page of AI colleague instruction and default-schedule
   # refreshes after core rollout so existing Operators converge idempotently.
+  # The stage keeps its name; each page retires the fixed schedules of up to
+  # 25 AI colleagues (`BridgeForTeams.Operators.retire_page/2`) within a 20 s
+  # budget. The budget travels as a duration: the node that runs the page
+  # starts its own clock.
+  @operator_page_budget_ms 20_000
+
   defp operator_prompt_refresh_page(cursor) do
     operators =
       SystemsRuntime.get_env(
@@ -1101,24 +1113,65 @@ defmodule Comma.Release do
         Module.concat([BridgeForTeams, Repo])
       )
 
-    if enabled?(:bridge_for_teams, enabled_subsystems()) and Code.ensure_loaded?(operators) and
-         SystemsRuntime.Proc.whereis(repo) != nil do
-      case apply(operators, :enqueue_prompt_refresh, [[after: cursor]]) do
-        {:ok, %{enqueued: enqueued, next: nil}} ->
-          {:ok, %{processed: enqueued, next_cursor: nil}}
+    deadline = SystemsClock.monotonic_time(:millisecond) + @operator_page_budget_ms
+    remaining = fn -> deadline - SystemsClock.monotonic_time(:millisecond) end
 
-        {:ok, %{enqueued: enqueued, next: next}} ->
-          {:ok,
-           %{
-             processed: enqueued,
-             next_cursor: %{"stage" => "operator_prompt_refresh", "source" => next}
-           }}
+    result =
+      cond do
+        not enabled?(:bridge_for_teams, deployed_subsystems()) ->
+          {:ok, %{processed: 0, next: nil}}
 
-        {:error, reason} ->
-          {:error, {:operator_prompt_refresh, reason}}
+        Code.ensure_loaded?(operators) and SystemsRuntime.Proc.whereis(repo) != nil ->
+          case remaining.() do
+            remaining_ms when remaining_ms > 0 ->
+              apply(operators, :retire_page, [cursor, remaining_ms])
+
+            _none_left ->
+              {:error, :page_budget_exhausted}
+          end
+
+        peer = find_bft_peer(repo, deadline) ->
+          # The peer starts its own clock from what is left here.
+          case remaining.() do
+            remaining_ms when remaining_ms > 0 ->
+              try do
+                :erpc.call(
+                  peer,
+                  operators,
+                  :retire_page,
+                  [cursor, remaining_ms],
+                  remaining_ms
+                )
+              rescue
+                err -> {:error, {:bft_peer_failed, err}}
+              catch
+                _, reason -> {:error, {:bft_peer_failed, reason}}
+              end
+
+            _none_left ->
+              {:error, :page_budget_exhausted}
+          end
+
+        remaining.() <= 0 ->
+          {:error, :page_budget_exhausted}
+
+        true ->
+          {:error, :bft_repo_unavailable}
       end
-    else
-      {:ok, %{processed: 0, next_cursor: nil}}
+
+    case result do
+      {:ok, %{processed: processed, next: nil}} ->
+        {:ok, %{processed: processed, next_cursor: nil}}
+
+      {:ok, %{processed: processed, next: next}} ->
+        {:ok,
+         %{
+           processed: processed,
+           next_cursor: %{"stage" => "operator_prompt_refresh", "source" => next}
+         }}
+
+      {:error, reason} ->
+        {:error, {:operator_prompt_refresh, reason}}
     end
   end
 

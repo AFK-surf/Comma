@@ -73,13 +73,14 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
   if self.signed_in && vc.available && !core.is_guest() {
     let ws_id = core.current_workspace().unwrap_or("")
     let is_personal = ws_id != "" && comma_workspace::workspace_grants(core.workspace_kind(ws_id)).voice
-    let tv = core.tasks_view()
+    // (the list's stream and error alone: `tasks_view()` would build every Task's row on each sync)
+    let (live, error) = core.tasks_status()
     let session_ver = core.version_session()
     let tasks_ver = core.version_tasks()
-    let reconnected = !w.last_live && tv.live
+    let reconnected = !w.last_live && live
     let session_changed = w.last_session_ver >= 0 && session_ver != w.last_session_ver
-    let tasks_refreshed = w.last_tasks_ver >= 0 && tasks_ver != w.last_tasks_ver && tv.error.is_none()
-    w.last_live = tv.live
+    let tasks_refreshed = w.last_tasks_ver >= 0 && tasks_ver != w.last_tasks_ver && error.is_none()
+    w.last_live = live
     w.last_session_ver = session_ver
     w.last_tasks_ver = tasks_ver
     if is_personal {

@@ -231,7 +231,31 @@ test "new task state: a Team Workspace's computer makes a cloud Task bound to it
     Effect::StartWorkDeviceTask(_, words, device, model, _) => debug_assert(words == "Run the tests" && device == "dev_lab" && model == "", "bound to the computer's device, on the workspace's model")
     _ => debug_assert(false, "a cloud Task on the computer")
   }
-  debug_assert(m.new_task_work_device("work-device:dev_air") == Some("dev_air"), "a computer with no station named by its device")
+  debug_assert(m.new_task_work_device("work-device:dev_air") is None, "a computer with no station the bridge did not say online: none, whatever its id says")
+  let _ = m.dispatch(AppAction::NewTaskComputerDevices([("st_lab", "dev_lab"), ("work-device:dev_air", "dev_air")]))
+  debug_assert(m.new_task_work_device("work-device:dev_air") == Some("dev_air"), "a computer with no station, online, named by its device")
+}
+
+test "new task state: a Team Workspace's computer gone offline stays chosen and makes no Task; back online, it does (#8121)" {
+  for place in ["st_lab", "work-device:dev_air"] {
+    let device = if place == "st_lab" { "dev_lab" } else { "dev_air" }
+    let m = nt_model()
+    m.workspace_team.set(true)
+    let _ = m.dispatch(AppAction::NewTaskType("Run the tests"))
+    let _ = m.dispatch(AppAction::NewTaskModelsLoaded([NewTaskModel::{ id: "", name: "Comma", vendor: "", family: "", efforts: [], explicit: false, default: true }]))
+    let _ = m.dispatch(AppAction::NewTaskComputerDevices([(place, device)]))
+    let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetComputer(place)))
+    let _ = m.dispatch(AppAction::NewTaskComputerDevices([]))
+    debug_assert(m.new_task_place_now() == NewTaskPlaceNow::PlaceReady(NewTaskTarget::TargetComputer(place)), place + ": still the place chosen")
+    debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], place + ": offline, nothing made")
+    let _ = m.dispatch(AppAction::NewTaskComputerDevices([(place, device)]))
+    let made = m.dispatch(AppAction::NewTaskSubmit)
+    debug_assert(made.length() == 1, place + ": back online, one Task")
+    match made[0] {
+      Effect::StartWorkDeviceTask(_, _, d, _, _) => debug_assert(d == device, place + ": bound to its device")
+      _ => debug_assert(false, place + ": a cloud Task on the computer")
+    }
+  }
 }
 
 test "A removed Swarm cannot be submitted as a personal grant" {

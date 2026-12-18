@@ -213,10 +213,10 @@ pub fn meeting_bot_autojoin_items() -> Array[(String, String)] {
 }
 
 ///|
-/// Whether Settings › Meeting shows the cloud meeting bot (usePersonalMeetings.ts `supported`): turned on in Debug, in
-/// a personal workspace, not a guest's.
+/// Whether Settings › Meeting shows the cloud meeting bot (usePersonalMeetings.ts `supported`): in a personal
+/// workspace, not a guest's.
 pub fn meeting_bot_shown(m : comma_app_state::AppModel) -> Bool {
-  m.pref_on("personalMeetingBotEnabled", false) && !m.workspace_team.get() && !m.more.guest_session.get() && m.user_id.get() != ""
+  !m.workspace_team.get() && !m.more.guest_session.get() && m.user_id.get() != ""
 }
 
 // (usePersonalMeetingSettings.tsx `statusBadge`: waiting warning, in the meeting success, leaving gray, joining blue)

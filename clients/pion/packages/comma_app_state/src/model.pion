@@ -328,7 +328,6 @@ pub enum AppAction {
   ResizeSettled
   PointerDown
   Tick(Double)
-  ToggleLeftRail
   ToggleRightSidebar
   SetTasksView(TasksView)
   SetTaskFilter(Option[TaskState])
@@ -616,7 +615,8 @@ pub enum AppAction {
   // What can run a new Task on a computer, as its station said (`stations.profiles`); the one chosen (its key).
   NewTaskComputerRunsLoaded(NewTaskComputerRuns)
   NewTaskComputerRun(String)
-  // Each of the account's computers' station and its Connector device (`deviceOfStation`).
+  // The computers a Team Workspace's Task can be bound to now: each online station's id, or a `work-device:` place,
+  // with its Connector device (`deviceOfStation`); one offline is not among them.
   NewTaskComputerDevices(Array[(String, String)])
   // An OAuth resume handle the app was opened with (resumed once signed in; anything not a UUID dropped).
   OauthHandleCaptured(String)
@@ -680,7 +680,6 @@ pub struct AppModel {
   forward_stack : Array[Route]
   window : signals::Signal[(Double, Double)]
   folds : signals::Signal[RailFolds]
-  left_rail_open : signals::Signal[Bool]
   right_sidebar_open : signals::Signal[Bool]
   resize : signals::Signal[ResizeState]
   keys : signals::Signal[KeyState]
@@ -811,6 +810,8 @@ pub struct AppModel {
   pref_by : Map[String, signals::Signal[Option[String]]]
   settings_query : signals::Signal[String]
   settings_dialog : signals::Signal[SettingsDialog]
+  // Settings › Model & API's page (models_page.pion): its rows, or one of its second-level pages in their place.
+  models_page : signals::Signal[ModelsPage]
   // A picture picked for the avatar was not one it can be (Settings › Profile's avatar row says so).
   avatar_refused : signals::Signal[Bool]
   // The Chat Sidebar's tabs of each conversation (sidebar.pion).
@@ -984,7 +985,6 @@ pub fn AppModel::new(
     forward_stack: [],
     window: signals::signal((w, h)),
     folds: signals::signal(rail_folds_open),
-    left_rail_open: signals::signal(true),
     right_sidebar_open: signals::signal(false),
     resize: signals::signal(resize_still),
     keys: signals::signal(keys_idle),
@@ -1075,6 +1075,7 @@ pub fn AppModel::new(
     pref_by: Map::new(),
     settings_query: signals::signal(""),
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
+    models_page: signals::signal(ModelsPage::ModelsRoot),
     avatar_refused: signals::signal(false),
     rev: signals::signal(0),
     ui: SurfaceState::new(),
@@ -1161,24 +1162,21 @@ pub fn AppModel::new(
 }
 
 ///|
-/// The Chat Sidebar's clamped width for the current window, left rail visibility, and route content minimum width.
+/// The Chat Sidebar's clamped width for the current window and route content minimum width.
 /// Recomputed dynamically on window resize, sidebar open, or route change so narrow viewports never crush route content.
 pub fn AppModel::clamped_sidebar_width(self : AppModel) -> Double {
   let (w, _) = self.window.get()
   let r = self.route.get()
-  let rail = self.left_rail_open.get() && rail_fits_frame(w, r.content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
-  sidebar_drawn_width(self.sidebar_width.get(), w, rail, r.content_min_width())
+  sidebar_drawn_width(self.sidebar_width.get(), w, r.content_min_width())
 }
 
 ///|
-/// The route's width now: the window less the rail's column (when the rail keeps it) and the content panel's insets
+/// The route's width now: the window less the fixed rail's column and the content panel's insets
 /// (`space-xs` on its right; the Chat Sidebar's clamped width and the gap before its card while open).
 pub fn AppModel::route_width(self : AppModel) -> Double {
   let (w, _) = self.window.get()
-  let r = self.route.get()
-  let rail = self.left_rail_open.get() && rail_fits_frame(w, r.content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
   let side = if self.right_sidebar_open.get() { self.clamped_sidebar_width() + split_panel_gap } else { 0.0 }
-  route_width_for(w, rail, comma_tokens::space_xs) - side
+  route_width_for(w, comma_tokens::space_xs) - side
 }
 
 ///|
@@ -1226,13 +1224,6 @@ pub fn AppModel::forget_attachment_order(self : AppModel, key : String) -> Unit 
   if key != "" {
     self.attachment_order.remove(key)
   }
-}
-
-///|
-/// Whether the rail keeps its column now.
-pub fn AppModel::rail_shown(self : AppModel) -> Bool {
-  let (w, _) = self.window.get()
-  self.left_rail_open.get() && rail_fits_frame(w, self.route.get().content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
 }
 
 // (send `words` with any staged attachments to an explicit `thread`, never depending on the background route)
@@ -1456,7 +1447,6 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
     Shortcut::GoTasks => self.dispatch(AppAction::Navigate(route_of_nav(Nav::Tasks, view=tasks_view)))
     Shortcut::GoPlugins => self.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
     Shortcut::NewTask => self.dispatch(AppAction::OpenNewTask)
-    Shortcut::ToggleLeftSidebar => self.dispatch(AppAction::ToggleLeftRail)
     Shortcut::HistoryBack => self.dispatch(AppAction::Back)
     Shortcut::HistoryForward => self.dispatch(AppAction::Forward)
     Shortcut::ToggleRightSidebar => self.dispatch(AppAction::ToggleRightSidebar)
@@ -1531,7 +1521,12 @@ pub fn AppModel::dispatch_said(self : AppModel, a : AppAction) -> (Array[Effect]
   // open where the route never showed it is the place's that shows it, let go as that goes: `ReplyThreadLayer`)
   let replying_here = self.reply_open_here()
   let replying_in = self.reply_conversation()
+  let models_was = signals::untracked(fn() { self.models_page.get() })
   let fx = self.apply(a)
+  // (Model & API's page left, however it was: what it began lets go (models_page.pion))
+  for x in self.models_page_follow(models_was) {
+    fx.push(x)
+  }
   // (never the thread `a` itself chose in another conversation, one that shows it elsewhere: only the one that was
   // open here, no longer shown here)
   if replying_here && self.reply_conversation() == replying_in && !self.reply_open_here() {
@@ -1772,14 +1767,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if after != before {
         self.resize.set(after)
       }
-      none
-    }
-    AppAction::ToggleLeftRail => {
-      // (SidebarContext.tsx toggleCollapsed: aims at the opposite of what currently shows, so
-      // two toggles in the same batch never drop the second and a narrow auto-fold restores cleanly.)
-      let next_open = !signals::untracked(fn() { self.rail_shown() })
-      self.left_rail_open.set(next_open)
-      self.refold()
       none
     }
     AppAction::ToggleRightSidebar => {
@@ -2597,8 +2584,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::ResizeSidebar(want) => {
       let (w, _) = signals::untracked(fn() { self.window.get() })
       let r = signals::untracked(fn() { self.route.get() })
-      let rail = signals::untracked(fn() { self.rail_shown() })
-      self.sidebar_width.set(sidebar_width_for(want, w, rail, r.content_min_width()))
+      self.sidebar_width.set(sidebar_width_for(want, w, r.content_min_width()))
       self.refold()
       none
     }

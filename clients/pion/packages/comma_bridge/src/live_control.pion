@@ -84,9 +84,11 @@ fn live_control_error_text(code : String) -> String {
     "screen_locked" => "Stopped: screen is locked"
     "outcome_unknown" => "Stopped: last action outcome unknown; verify before retrying"
     "transport_error" => "Connection interrupted; verify screen before retrying"
+    "model_unavailable" => "Live Control model is unavailable."
     "capture_failed" => "Screen capture failed"; "unsupported_action" => "Action not supported"
     "command_timeout" => "Command timed out; verify screen before retrying"; "max_steps" => "Stopped: reached step limit"
-    "too_many_rejections" => "Stopped: target kept changing"; _ => "Live control error"
+    "too_many_rejections" => "Stopped: target kept changing"
+    "audio_unavailable" => "Live audio unavailable"; "audio_limit" => "Audio limit reached"; _ => "Live control error"
   }
 }
 
@@ -160,7 +162,10 @@ pub fn LiveControlReducer::apply(self : LiveControlReducer, frame : comma_protoc
         self.push_step(lc_step(live_control_error_text(code), comma_app_state::QuickCuaStepState::CuaFailed))
       }
     }
-    comma_protocol::LiveControlServerFrame::Pong => ()
+    comma_protocol::LiveControlServerFrame::Pong
+    | comma_protocol::LiveControlServerFrame::TranscriptPartial(_, _)
+    | comma_protocol::LiveControlServerFrame::TranscriptFinal(_, _)
+    | comma_protocol::LiveControlServerFrame::TranscriptError(_, _) => ()
   }
 }
 
@@ -176,6 +181,11 @@ pub fn LiveControlReducer::overlay_steps(self : LiveControlReducer) -> Array[com
 let LC_UNAVAILABLE_TEXT : String = "Live Control is unavailable on this device."
 let LC_INTERRUPTED_TEXT : String = "Connection interrupted; verify screen before retrying"
 let LC_UNCERTAIN_TEXT : String = "Result unknown. Check the screen before trying again."
+let LC_AUDIO_BUF_MAX : Int = 262144
+enum LcAudioItem { Begin(String); Pcm(ImmBytes); End(String) }
+fn lc_transcript_error_text(code : String) -> String {
+  match code { "empty_transcript" => "Didn't catch that"; "audio_limit" => "Audio limit reached"; "audio_unavailable" => "Live audio unavailable"; _ => "Speech recognition failed" }
+}
 fn lc_unknown_result(code : String) -> Bool {
   code == "outcome_unknown" || code == "transport_error" || code == "command_timeout"
 }
@@ -208,6 +218,8 @@ pub struct LiveControlClient {
   mut cmd_id : String; mut cmd_text : String; mut cmd_sent : Bool; mut cancelled_cid : String; mut uncertain_halt : Bool
   typed : Array[String]; mut deadline_at : Int64; mut ping_at : Int64; mut awaiting_pong : Bool
   mut feedback : Option[String]; mut pending_draft : Option[String]; pub mut step_count : Int; pub mut step_elapsed_ms_total : Int
+  audio_buf : Array[LcAudioItem]; mut audio_buf_bytes : Int; mut audio_overflow : Bool; pub mut audio_ok : Bool; mut audio_fallback : Bool
+  mut audio_cmd_id : String; audio_sealed_ids : Array[String]
 }
 pub fn LiveControlClient::new(
   core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit, device_of : (String) -> Option[String], model_override~ : Option[String] = None,
@@ -217,34 +229,51 @@ pub fn LiveControlClient::new(
     core, dispatch, device_of, reducer: LiveControlReducer::new(), model_override, ws: "", device: "", core_gen: 0, started: false, seen_ver: -1, dismissed: false,
     cmd_id: "", cmd_text: "", cmd_sent: false, cancelled_cid: "", uncertain_halt: false, typed: [],
     deadline_at: -1L, ping_at: -1L, awaiting_pong: false, feedback: None, pending_draft: None, step_count: 0, step_elapsed_ms_total: 0,
+    audio_buf: [], audio_buf_bytes: 0, audio_overflow: false, audio_cmd_id: "", audio_sealed_ids: [], audio_ok: true, audio_fallback: false,
   }
 }
 pub fn LiveControlClient::workspace(self : LiveControlClient) -> String { self.ws }
 pub fn LiveControlClient::running_count(self : LiveControlClient) -> Int { if self.cmd_id != "" { 1 } else { 0 } }
-pub fn LiveControlClient::has_output(self : LiveControlClient) -> Bool { self.cmd_id != "" || self.reducer.steps.length() > 0 || self.feedback.is_some() }
+pub fn LiveControlClient::has_output(self : LiveControlClient) -> Bool {
+  self.cmd_id != "" || self.reducer.steps.length() > 0 || self.feedback.is_some()
+}
 pub fn LiveControlClient::clear_steps(self : LiveControlClient) -> Unit { if self.cmd_id == "" { self.reducer.steps = []; self.feedback = None } }
 pub fn LiveControlClient::take_uncertain_halt(self : LiveControlClient) -> Bool {
   let v = self.uncertain_halt; self.uncertain_halt = false; v
+}
+pub fn LiveControlClient::take_audio_fallback(self : LiveControlClient) -> Bool { let v = self.audio_fallback; self.audio_fallback = false; v }
+fn LiveControlClient::drop_sealed(self : LiveControlClient, cid : String) -> Unit {
+  let mut i = 0; while i < self.audio_sealed_ids.length() { if self.audio_sealed_ids[i] == cid { let _ = self.audio_sealed_ids.remove(i) } else { i += 1 } }
+}
+fn LiveControlClient::drop_buf_utterance(self : LiveControlClient) -> Unit {
+  while !self.audio_buf.is_empty() { match self.audio_buf.remove(self.audio_buf.length() - 1) {
+    LcAudioItem::Pcm(b) => self.audio_buf_bytes -= b.length(); LcAudioItem::Begin(_) => break
+    LcAudioItem::End(id) => { self.audio_buf.push(LcAudioItem::End(id)); break }
+  } }
 }
 fn LiveControlClient::ws_valid(self : LiveControlClient) -> Bool {
   self.core.current_workspace() == Some(self.ws) && self.core.voice_call_allowed(self.ws) && (self.device_of)(self.ws) == Some(self.device)
 }
 fn LiveControlClient::lc_send(self : LiveControlClient, j : String) -> Unit { (self.dispatch)(comma_core::CoreCmd::LiveControl(comma_core::LiveControlCmd::Send(j))) }
+fn LiveControlClient::lc_send_audio(self : LiveControlClient, b : ImmBytes) -> Unit { (self.dispatch)(comma_core::CoreCmd::LiveControl(comma_core::LiveControlCmd::SendAudio(b))) }
+fn LiveControlClient::clear_audio_buf(self : LiveControlClient) -> Unit { self.audio_buf.clear(); self.audio_buf_bytes = 0 }
 fn LiveControlClient::fail_step(self : LiveControlClient, msg : String) -> Unit { self.reducer.push_step(lc_step(msg, comma_app_state::QuickCuaStepState::CuaFailed)) }
-fn LiveControlClient::clear_cmd(self : LiveControlClient) -> Unit { self.cmd_id = ""; self.cmd_text = ""; self.cmd_sent = false; self.feedback = None; self.typed.clear() }
+fn LiveControlClient::clear_cmd(self : LiveControlClient) -> Unit {
+  self.cmd_id = ""; self.cmd_text = ""; self.cmd_sent = false; self.feedback = None; self.typed.clear()
+}
 fn LiveControlClient::reset_conn(self : LiveControlClient) -> Unit {
   self.core_gen = 0; self.ws = ""; self.device = ""; self.started = false; self.dismissed = false; self.cancelled_cid = ""
   self.deadline_at = -1L; self.ping_at = -1L; self.awaiting_pong = false; self.pending_draft = None
+  self.clear_audio_buf(); self.audio_overflow = false; self.audio_cmd_id = ""; self.audio_sealed_ids.clear()
   self.clear_cmd(); self.reducer.ready = false; self.reducer.running = false
 }
+// `keep_key`: the core keeps a key with more than a minute left (`LiveControlCmd::Disconnect`); a workspace switch revokes it.
 fn LiveControlClient::close_conn(self : LiveControlClient, send_stop : Bool, keep_key~ : Bool = false) -> Unit {
-  if self.core_gen != 0 {
-    if send_stop && self.started { if comma_protocol::encode_live_control_stop() is Some(f) { self.lc_send(f) } }
-    let cmd = if keep_key { comma_core::LiveControlCmd::Disconnect } else { comma_core::LiveControlCmd::Close }
-    (self.dispatch)(comma_core::CoreCmd::LiveControl(cmd))
-  } else if !keep_key {
-    (self.dispatch)(comma_core::CoreCmd::LiveControl(comma_core::LiveControlCmd::Close))
+  if self.core_gen != 0 && send_stop && self.started {
+    if comma_protocol::encode_live_control_stop() is Some(f) { self.lc_send(f) }
   }
+  let cmd = if keep_key { comma_core::LiveControlCmd::Disconnect } else { comma_core::LiveControlCmd::Close }
+  (self.dispatch)(comma_core::CoreCmd::LiveControl(cmd))
   self.reset_conn()
 }
 pub fn LiveControlClient::steps(self : LiveControlClient) -> Array[comma_app_state::QuickCuaStep] {
@@ -252,19 +281,21 @@ pub fn LiveControlClient::steps(self : LiveControlClient) -> Array[comma_app_sta
     let r = LiveControlReducer::{ ..self.reducer, steps: self.reducer.steps.copy() }; r.push_step(lc_step(f, comma_app_state::QuickCuaStepState::CuaWorking)); r.steps
   } else { self.reducer.overlay_steps() }
 }
+pub fn LiveControlClient::reopen(self : LiveControlClient) -> Unit { self.dismissed = false }
 pub fn LiveControlClient::ensure(self : LiveControlClient, ws : String, dev : String, now : Int64) -> Bool {
   if ws == "" || dev == "" || !self.core.voice_call_allowed(ws) { return false }
   self.dismissed = false
   if self.core_gen != 0 && self.ws == ws && self.device == dev { if self.started { self.deadline_at = -1L }; return true }
-  if self.core_gen != 0 { self.close_conn(false) }
-  (self.dispatch)(comma_core::CoreCmd::LiveControl(comma_core::LiveControlCmd::Open(ws, dev, self.model_override)))
+  if self.core_gen != 0 { if self.ws != ws { self.audio_ok = true; self.audio_fallback = false }; self.close_conn(false) }
+  let cmd = if self.audio_ok { comma_core::LiveControlCmd::OpenWithAudio(ws, dev, self.model_override, true) } else { comma_core::LiveControlCmd::Open(ws, dev, self.model_override) }
+  (self.dispatch)(comma_core::CoreCmd::LiveControl(cmd))
   self.core_gen = self.core.live_control_gen(); self.ws = ws; self.device = dev; self.started = false
   self.deadline_at = now + 10000L; self.ping_at = -1L; self.awaiting_pong = false; true
 }
 pub fn LiveControlClient::warm(
   self : LiveControlClient, ws : String, dev : String, now : Int64, draft~ : Option[String] = None,
 ) -> Unit {
-  if self.cmd_id != "" || !self.ensure(ws, dev, now) { return }
+  if self.dismissed || self.cmd_id != "" || !self.ensure(ws, dev, now) { return }
   let hint = match draft {
     Some(d) => { let t = comma_protocol::js_trim(d); if t != "" && t.length() <= 4096 { Some(t) } else { None } }
     None => None
@@ -282,6 +313,40 @@ fn LiveControlClient::flush(self : LiveControlClient) -> Unit {
   if comma_protocol::encode_live_control_command(self.cmd_id, self.cmd_text) is Some(f) { self.lc_send(f); self.cmd_sent = true; self.reducer.running = true }
   else { self.clear_cmd(); self.fail_step(LC_UNAVAILABLE_TEXT) }
 }
+fn LiveControlClient::flush_audio(self : LiveControlClient) -> Unit {
+  if self.audio_buf.is_empty() { return }
+  if !self.ws_valid() { self.close_conn(true); return }
+  let items = self.audio_buf.copy(); self.clear_audio_buf()
+  for item in items {
+    match item {
+      LcAudioItem::Begin(id) => if comma_protocol::encode_live_control_audio_begin(id) is Some(f) { self.lc_send(f) }
+      LcAudioItem::Pcm(b) => self.lc_send_audio(b)
+      LcAudioItem::End(id) => if comma_protocol::encode_live_control_audio_end(id) is Some(f) { self.lc_send(f) }
+    }
+  }
+}
+pub fn LiveControlClient::audio_begin(self : LiveControlClient, id : String, ws : String, dev : String, now : Int64) -> Bool {
+  let frame = comma_protocol::encode_live_control_audio_begin(id)
+  if !self.audio_ok || ws == "" || dev == "" || !self.core.voice_call_allowed(ws) || frame is None || !self.ensure(ws, dev, now) { return false }
+  self.pending_draft = None; self.audio_cmd_id = id; self.audio_overflow = false
+  if self.started { if frame is Some(f) { self.lc_send(f) } }
+  else { self.audio_buf.push(LcAudioItem::Begin(id)); self.deadline_at = now + 10000L }
+  true
+}
+pub fn LiveControlClient::audio_pcm(self : LiveControlClient, id : String, pcm : Bytes) -> Unit {
+  if self.core_gen == 0 || id == "" || id != self.audio_cmd_id || self.audio_overflow { return }
+  if pcm.length() <= 0 || pcm.length() > comma_protocol::MAX_VOICE_FRAME_BYTES || pcm.length() % 2 != 0 { return }
+  let imm = pcm.to_imm()
+  if self.started { self.lc_send_audio(imm) }
+  else if self.audio_buf_bytes + imm.length() <= LC_AUDIO_BUF_MAX { self.audio_buf.push(LcAudioItem::Pcm(imm)); self.audio_buf_bytes += imm.length() }
+  else { self.audio_overflow = true; self.drop_buf_utterance() }
+}
+pub fn LiveControlClient::audio_end(self : LiveControlClient, id : String) -> Unit {
+  if self.core_gen == 0 || id == "" || id != self.audio_cmd_id { return }
+  self.audio_cmd_id = ""; if self.audio_overflow { self.audio_overflow = false; return }; self.audio_sealed_ids.push(id)
+  if self.started { if comma_protocol::encode_live_control_audio_end(id) is Some(f) { self.lc_send(f) } }
+  else { self.audio_buf.push(LcAudioItem::End(id)) }
+}
 pub fn LiveControlClient::submit(self : LiveControlClient, id : String, text : String, ws : String, dev : String, now : Int64) -> Bool {
   let valid = ws != "" && dev != "" && self.core.voice_call_allowed(ws) && comma_protocol::encode_live_control_command(id, text) is Some(_)
   if !valid || !self.ensure(ws, dev, now) { self.fail_step(LC_UNAVAILABLE_TEXT); return false }
@@ -295,7 +360,7 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
     comma_core::LiveControlEvent::Opened(_) => false
     comma_core::LiveControlEvent::Closed(gen, _, _) => if gen != self.core_gen || self.core_gen == 0 { false } else {
       let msg = if self.started { LC_INTERRUPTED_TEXT } else { LC_UNAVAILABLE_TEXT }
-      let active = self.cmd_id != "" || self.cancelled_cid != "" || (!self.dismissed && self.started)
+      let active = self.cmd_id != "" || self.cancelled_cid != "" || self.audio_cmd_id != "" || !self.audio_sealed_ids.is_empty() || (!self.dismissed && self.started)
       let show = active || !self.started
       if active { self.uncertain_halt = true }
       self.reset_conn(); if show { self.fail_step(msg) }; show
@@ -316,9 +381,10 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
         comma_protocol::LiveControlServerFrame::SessionStarted(_, _, _) => {
           self.reducer.apply(frame)
           if !self.started {
-            self.started = true; self.deadline_at = -1L; self.ping_at = now + 20000L; self.awaiting_pong = false; self.flush()
-            if self.core_gen != 0 && self.dismissed && self.cmd_id == "" { self.deadline_at = now + 15000L }
-            if self.core_gen != 0 && !self.dismissed && self.cmd_id == "" && self.ws_valid() {
+            self.started = true; self.deadline_at = -1L; self.ping_at = now + 20000L; self.awaiting_pong = false
+            self.flush(); self.flush_audio()
+            if self.core_gen != 0 && self.dismissed && self.cmd_id == "" && self.audio_sealed_ids.is_empty() { self.deadline_at = now + 15000L }
+            if self.core_gen != 0 && !self.dismissed && self.cmd_id == "" && self.audio_cmd_id == "" && self.audio_sealed_ids.is_empty() && self.ws_valid() {
               if self.pending_draft is Some(d) {
                 self.pending_draft = None
                 self.lc_send(comma_protocol::encode_live_control_prefetch(draft=Some(d)))
@@ -330,6 +396,10 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
         comma_protocol::LiveControlServerFrame::Error(code, _) => {
           if lc_unknown_result(code) {
             self.uncertain_halt = true; self.reducer.last_error = Some(code); self.close_conn(false); self.fail_step(LC_UNCERTAIN_TEXT); return true
+          }
+          if !self.started && self.audio_ok && (code == "audio_unavailable" || code == "audio_limit") {
+            self.audio_ok = false; self.clear_audio_buf(); self.audio_overflow = false; self.audio_cmd_id = ""; self.audio_sealed_ids.clear(); self.audio_fallback = true
+            self.deadline_at = now + 10000L; if comma_protocol::encode_live_control_start(self.device, model_override=self.model_override) is Some(f) { self.lc_send(f) }; return true
           }
           let paused = code == "secure_input" || code == "user_takeover" || code == "screen_locked" || code == "lease_lost"
           if paused || !self.started { self.reducer.apply(frame); self.close_conn(false); return true }
@@ -363,8 +433,10 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
           self.reducer.apply(comma_protocol::LiveControlServerFrame::Step(n, atype, safe_lbl, outcome, reason, ms))
           true
         }
-        comma_protocol::LiveControlServerFrame::Say(_) =>
-          if matches_cmd { self.feedback = Some(lc_safe_for_cmd(lc_raw_str(text, "text"), self.cmd_text, self.typed, "Working")); true } else { false }
+        comma_protocol::LiveControlServerFrame::Say(_) => if matches_cmd {
+          self.feedback = Some(lc_safe_for_cmd(lc_raw_str(text, "text"), self.cmd_text, self.typed, "Working"))
+          true
+        } else { false }
         comma_protocol::LiveControlServerFrame::Done(cid, _, steps) => if !self.cmd_sent || cid != self.cmd_id {
           if cid == self.cancelled_cid { self.cancelled_cid = "" }; false
         } else {
@@ -379,12 +451,37 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
           self.reducer.apply(comma_protocol::LiveControlServerFrame::Handoff(cid, reason, c))
           self.close_conn(false); true
         }
+        comma_protocol::LiveControlServerFrame::TranscriptPartial(cid, _) => {
+          let _ = cid == self.audio_cmd_id || self.audio_sealed_ids.contains(cid); false
+        }
+        comma_protocol::LiveControlServerFrame::TranscriptFinal(cid, txt) => {
+          if !self.audio_sealed_ids.contains(cid) && cid != self.audio_cmd_id { return false }
+          if self.audio_cmd_id == cid { self.audio_cmd_id = "" }
+          self.drop_sealed(cid)
+          self.cancelled_cid = ""; self.pending_draft = None; self.reducer.steps = []; self.feedback = None; self.typed.clear()
+          self.step_count = 0; self.step_elapsed_ms_total = 0; self.cmd_id = cid; self.cmd_text = txt; self.cmd_sent = true; self.reducer.running = true
+          true
+        }
+        comma_protocol::LiveControlServerFrame::TranscriptError(cid, code) => {
+          if cid != self.audio_cmd_id && !self.audio_sealed_ids.contains(cid) { return false }
+          if self.audio_cmd_id == cid { self.audio_cmd_id = "" }
+          self.drop_sealed(cid)
+          if code == "empty_transcript" || code == "superseded" {
+            if self.dismissed && self.cmd_id == "" && self.audio_sealed_ids.is_empty() && self.started { self.deadline_at = now + 15000L }
+            return true
+          }
+          self.fail_step(lc_transcript_error_text(code))
+          if code == "audio_limit" { self.close_conn(false) } else if self.dismissed && self.cmd_id == "" && self.started { self.deadline_at = now + 15000L }
+          true
+        }
       }
     }
   }
 }
 pub fn LiveControlClient::poll(self : LiveControlClient, now : Int64) -> Bool {
-  if self.core_gen != 0 && !self.ws_valid() { let had = self.cmd_id != ""; self.close_conn(true); return had }
+  if self.core_gen != 0 && !self.ws_valid() {
+    let had = self.cmd_id != ""; if self.core.current_workspace() != Some(self.ws) { self.audio_ok = true; self.audio_fallback = false }; self.close_conn(true); return had
+  }
   let mut changed = false
   if self.core.version_live_control() != self.seen_ver {
     self.seen_ver = self.core.version_live_control()
@@ -414,8 +511,13 @@ pub fn LiveControlClient::cancel_unsent(self : LiveControlClient, now : Int64) -
   }
 }
 pub fn LiveControlClient::cancel(self : LiveControlClient, now : Int64) -> Unit {
-  self.pending_draft = None
-  if self.cmd_id == "" { return }
+  self.pending_draft = None; self.clear_audio_buf()
+  let had_audio = self.audio_cmd_id != "" || !self.audio_sealed_ids.is_empty()
+  self.audio_cmd_id = ""; self.audio_sealed_ids.clear(); self.audio_overflow = false
+  if self.cmd_id == "" {
+    if had_audio && self.started { self.lc_send(comma_protocol::encode_live_control_cancel()) }
+    return
+  }
   if self.started && self.cmd_sent {
     self.cancelled_cid = self.cmd_id
     self.lc_send(comma_protocol::encode_live_control_cancel())
@@ -424,12 +526,21 @@ pub fn LiveControlClient::cancel(self : LiveControlClient, now : Int64) -> Unit 
   if self.dismissed && self.started { self.deadline_at = now + 15000L }
   self.reducer.push_step(lc_step("Stopped", comma_app_state::QuickCuaStepState::CuaStopped))
 }
+// The session stops and its socket closes at once; its key stays for the next listening while it has over a minute left.
 pub fn LiveControlClient::stop(self : LiveControlClient) -> Unit {
-  let run = self.cmd_id != ""; self.close_conn(true); if run { self.reducer.push_step(lc_step("Stopped", comma_app_state::QuickCuaStepState::CuaStopped)) }
+  let run = self.cmd_id != ""
+  self.close_conn(true, keep_key=true)
+  self.dismissed = true
+  if run { self.reducer.push_step(lc_step("Stopped", comma_app_state::QuickCuaStepState::CuaStopped)) }
 }
 pub fn LiveControlClient::dismiss(self : LiveControlClient, now : Int64) -> Unit {
   self.dismissed = true; self.pending_draft = None
-  if self.core_gen != 0 && self.cmd_id != "" && !self.cmd_sent { self.close_conn(false) }
-  else if self.core_gen != 0 && self.cmd_id == "" && self.started { self.deadline_at = now + 15000L }
+  if self.audio_cmd_id != "" {
+    let aid = self.audio_cmd_id; self.audio_cmd_id = ""; self.audio_overflow = false
+    if self.started { if comma_protocol::encode_live_control_audio_cancel(cmd_id=Some(aid)) is Some(f) { self.lc_send(f) } }
+    else { self.clear_audio_buf(); self.audio_sealed_ids.clear() }
+  }
+  if self.core_gen != 0 && ((self.cmd_id != "" && !self.cmd_sent) || (!self.started && !self.audio_buf.is_empty())) { self.close_conn(false) }
+  else if self.core_gen != 0 && self.cmd_id == "" && self.audio_sealed_ids.is_empty() && self.started { self.deadline_at = now + 15000L }
 }
-pub fn LiveControlClient::close(self : LiveControlClient) -> Unit { self.close_conn(true); self.reducer.stop() }
+pub fn LiveControlClient::close(self : LiveControlClient) -> Unit { self.audio_ok = true; self.audio_fallback = false; self.close_conn(true); self.reducer.stop() }

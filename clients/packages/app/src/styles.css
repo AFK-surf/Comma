@@ -1,3 +1,4 @@
+@import "./components/app-store-connect/asc.css";
 @import "./components/chat/session-history/sessionHistory.css";
 @import "./components/chat/share-image/textShareImageDialog.css";
 @import "./components/chat/suggestions/suggestionAcceptance.css";

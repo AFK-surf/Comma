@@ -36,8 +36,14 @@ defmodule SalixIM.QuickCuaTaskTest do
     end
 
     @impl true
-    def release_quick_cua(agent, session),
-      do: SalixAgent.InternalSessionActor.release_quick_cua(agent, session)
+    def release_quick_cua(agent, session) do
+      case SystemsRuntime.PersistentTerm.get({__MODULE__, :owner}, nil) do
+        nil -> :ok
+        owner -> SystemsRuntime.Proc.send(owner, {:release_quick_cua, agent, session})
+      end
+
+      SalixAgent.InternalSessionActor.release_quick_cua(agent, session)
+    end
 
     @impl true
     def task_worker(_scope) do
@@ -420,9 +426,7 @@ defmodule SalixIM.QuickCuaTaskTest do
 
     review.()
 
-    alias SalixAgent.{DirectScreenComputerUse, InternalSessionActor}
-    key = InternalSessionActor.key(worker, original_session)
-    {:ok, _} = SystemsRuntime.Registry.register(SalixAgent.Registry, key, nil)
+    alias SalixAgent.DirectScreenComputerUse
     target = %{device_id: "mac", environment_id: "screen"}
 
     {:ok, _, token} =
@@ -434,7 +438,7 @@ defmodule SalixIM.QuickCuaTaskTest do
              Conversations.get_group_conversation_record(group, task)
 
     assert DirectScreenComputerUse.active?(worker, original_session, target)
-    refute_received :quick_cua_closed
+    refute_received {:release_quick_cua, ^worker, ^original_session}
 
     next =
       Map.merge(first, %{
@@ -456,7 +460,7 @@ defmodule SalixIM.QuickCuaTaskTest do
 
     assert original_session == session.()
     assert DirectScreenComputerUse.active?(worker, original_session, target)
-    refute_received :quick_cua_closed
+    refute_received {:release_quick_cua, ^worker, ^original_session}
     :ok = DirectScreenComputerUse.finish_call(token, :not_started)
     review.()
 
@@ -464,8 +468,7 @@ defmodule SalixIM.QuickCuaTaskTest do
       assert {:ok, "completed"} = QuickCuaTask.close(group, task)
     end)
 
-    assert_received :quick_cua_closed
-    SystemsRuntime.Registry.unregister(SalixAgent.Registry, key)
+    assert_received {:release_quick_cua, ^worker, ^original_session}
     assert {:error, :task_closed} = QuickCuaTask.append_turn(group, task, router, next)
   end
 

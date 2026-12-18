@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { findElectronWindowByNativeRole } from "../../apps/electron/src/test-support/electron-native-window";
 import { recordElectronOnboardingCompleted } from "../helpers/electron-profile";
+import { electronVideoOptions } from "../helpers/electron-video";
 import { createE2eSessionProjection } from "../helpers/session-fixture";
 import {
   chatSmokeWorkspaceChat,
@@ -68,10 +69,7 @@ test("electron app boots with an isolated native bridge", async ({
     args: [electronMain, "--lang=en-US"],
     cwd: electronAppDir,
     env: electronTestEnv(),
-    recordVideo: {
-      dir: testInfo.outputPath("electron-video"),
-      size: { width: 1280, height: 800 },
-    },
+    ...electronVideoOptions(testInfo),
   });
   let failed = false;
   let video: { path(): Promise<string> } | null = null;
@@ -156,10 +154,7 @@ test("electron routes one Chat send through the Main-owned /v1 proxy", async ({
     args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
     cwd: electronAppDir,
     env: electronChatEnv(stub.baseUrl),
-    recordVideo: {
-      dir: testInfo.outputPath("electron-video"),
-      size: { width: 1280, height: 800 },
-    },
+    ...electronVideoOptions(testInfo),
   });
   await app.context().addInitScript(installAssetsFetchRecorder);
   let failed = false;
@@ -264,10 +259,7 @@ test("electron assets proxy streams SSE chunks incrementally", async ({
     args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
     cwd: electronAppDir,
     env: electronChatEnv(stub.baseUrl),
-    recordVideo: {
-      dir: testInfo.outputPath("electron-video"),
-      size: { width: 1280, height: 800 },
-    },
+    ...electronVideoOptions(testInfo),
   });
   let failed = false;
   let video: { path(): Promise<string> } | null = null;

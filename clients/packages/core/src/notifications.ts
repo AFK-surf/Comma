@@ -346,6 +346,9 @@ export class Notifications {
         run: (p) => {
           const group = params.string(p, "group");
           const message = params.string(p, "messageId");
+          const scope = params.optional(p, "scope");
+          if (scope !== undefined && scope !== "main" && scope !== "all")
+            throw CoreError.invalid("scope is main or all");
           return ctx.session.account().pipe(
             Effect.flatMap((account) =>
               api.request(
@@ -353,7 +356,7 @@ export class Notifications {
                 "POST",
                 route`/v1/comma/groups/${group}/router-notifications/read`,
                 routerUnreadSchema,
-                { message_id: message }
+                { message_id: message, ...(scope ? { scope } : {}) }
               )
             ),
             Effect.map(unread)

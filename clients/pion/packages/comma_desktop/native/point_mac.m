@@ -560,6 +560,22 @@ void comma_point_end_session(void) {
   pt_clear_fill_target();
   if (pt_manual_queue) dispatch_async(pt_manual_queue, ^{ pt_restore_manual(); });
 }
+int comma_point_request_permissions(void) {
+  if (!AXIsProcessTrusted()) {
+    const void *keys[] = { kAXTrustedCheckOptionPrompt };
+    const void *vals[] = { kCFBooleanTrue };
+    CFDictionaryRef opts = CFDictionaryCreate(
+      kCFAllocatorDefault, keys, vals, 1,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    AXIsProcessTrustedWithOptions(opts);
+    if (opts) CFRelease(opts);
+    return 1;
+  }
+  if (!CGPreflightScreenCaptureAccess()) {
+    if (!CGRequestScreenCaptureAccess()) return 2;
+  }
+  return 0;
+}
 void comma_point_begin_session(void) {
   [CommaPointLock watch];
   comma_point_end_session();

@@ -7,6 +7,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_core"
 import "comma_i18n"
+import "comma_tokens"
 import "comma_ui"
 import "signals"
 import "ui"
@@ -199,8 +200,8 @@ test "P1-233, P1-234: every profile is listed, an off one as Off; a lapsed sign-
   // (the plan's page: each window, what is left and when it resets)
   r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", "Lin plan")]))
   r.settle()
-  debug_assert(r.says(comma_app::msg("settings_providers_window_5h") + " · 0% · " + comma_app::msg("settings_providers_window_resets", args=[("time", "12-07 18:00")])), "the 5-hour window")
-  debug_assert(r.says(comma_app::msg("settings_providers_quota_week") + " · 62% · " + comma_app::msg("settings_providers_window_resets", args=[("time", "12-12 09:00")])), "the week")
+  debug_assert(r.says(comma_app::msg("settings_providers_window_5h")) && r.says(comma_app::msg("settings_providers_window_resets", args=[("time", "12-07 18:00")])) && r.says(comma_app::msg("settings_providers_quota_left", args=[("percent", "0")])), "the 5-hour window")
+  debug_assert(r.says(comma_app::msg("settings_providers_quota_week")) && r.says(comma_app::msg("settings_providers_window_resets", args=[("time", "12-12 09:00")])) && r.says(comma_app::msg("settings_providers_quota_left", args=[("percent", "62")])), "the week")
   r.t.dispose()
 }
 
@@ -215,31 +216,117 @@ test "P1-233, P1-117: a profile's page turns it on, renames it, replaces its key
   debug_assert(r.body("PATCH", path) == "{\"version\":\"v3\",\"disabled\":false}", "enable: " + r.body("PATCH", path))
   r.answer("PATCH", path, 200, "{\"id\":\"pf_off\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Old key\",\"disabled\":false,\"status\":\"active\",\"version\":\"v5\"}")
   debug_assert(!r.says(comma_app::msg("settings_providers_off")), "on again in the list")
-  // (a refused rename is said in the page, which stays open)
+  // (Rename: its own dialog, the name in it; a refusal said in it, which stays open)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_rename"))
+  r.settle()
+  debug_assert(r.t.query(view::Role::Dialog, label=comma_app::msg("settings_providers_rename_title")) is Some(_), "the rename dialog")
   r.t.click(view::Role::TextField, label=comma_app::msg("settings_providers_profile_name"))
   r.t.key(ui::key_code_text_end)
   r.t.type_text(" 2")
-  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_rename"))
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_save"))
   r.settle()
   debug_assert(r.body("PATCH", path) == "{\"version\":\"v5\",\"name\":\"Old key 2\"}", "rename: " + r.body("PATCH", path))
   r.answer("PATCH", path, 409, "{\"error\":\"conflict\"}")
-  debug_assert(r.says(comma_app::msg("settings_providers_conflict")) && r.t.query(view::Role::Dialog, label="Old key") is Some(_), "the refusal said, the page kept")
+  debug_assert(r.says(comma_app::msg("settings_providers_conflict")) && r.t.query(view::Role::Dialog, label=comma_app::msg("settings_providers_rename_title")) is Some(_), "the refusal said, the dialog kept")
+  r.t.key(ui::key_escape)
+  r.settle()
+  debug_assert(r.t.query(view::Role::Dialog, label=comma_app::msg("settings_providers_rename_title")) is None && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_off"), "Escape: the dialog put away, the page kept")
   r.answer("GET", MS_WS + "/subscription-accounts", 200, ms_profiles("v6"))
-  // (a new key)
+  // (a new key: its own page, back to the profile's once saved)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_replace_key"))
+  r.settle()
+  debug_assert(r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsReplaceKey("pf_off"), "the key's page")
   r.t.click(view::Role::TextField, label=comma_app::msg("settings_providers_key"))
   r.t.type_text("sk-new")
-  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_replace_key"))
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_save"))
   r.settle()
   debug_assert(r.body("PATCH", path) == "{\"version\":\"v6\",\"api_key\":\"sk-new\"}", "key: " + r.body("PATCH", path))
   r.answer("PATCH", path, 200, "{\"id\":\"pf_off\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Old key\",\"disabled\":true,\"status\":\"active\",\"version\":\"v7\"}")
-  // (removed, asked again first)
+  debug_assert(r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_off"), "saved: the profile's page again")
+  // (removed, asked again first in its own dialog: Cancel back to the page, asked again then Enter removes it)
   r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove"))
   r.settle()
+  let question = comma_app::msg("settings_providers_remove_title", args=[("name", "Old key")])
   debug_assert(r.asked("DELETE", path) == 0, "asked again first")
-  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove_title", args=[("name", "Old key")]))
+  debug_assert(r.t.query(view::Role::Dialog, label=question) is Some(_) && r.says(comma_app::msg("settings_providers_remove_hint")), "the question and what it does, in its dialog")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_profile_cancel"))
+  r.settle()
+  debug_assert(r.asked("DELETE", path) == 0 && r.t.query(view::Role::Dialog, label=question) is None && r.t.query(view::Role::Button, label=comma_app::msg("settings_providers_check_now")) is Some(_), "Cancel: back to the page, nothing removed")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove"))
+  r.settle()
+  debug_assert(r.asked("DELETE", path) == 0, "asked again")
+  r.t.key(ui::key_enter)
   r.settle()
   debug_assert(r.body("DELETE", path) == "{\"version\":\"v7\"}", "remove: " + r.body("DELETE", path))
   r.answer("DELETE", path, 200, "{\"deleted\":true}")
-  debug_assert(!r.says("Old key") && r.t.query(view::Role::Dialog, label="Old key") is None, "gone from the list, the page closed")
+  debug_assert(!r.says("Old key") && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "gone from the list, the rows again")
+  r.t.dispose()
+}
+
+// (the keycaps drawn in `rect`: Escape's and the return keycap's (a dialog-shortcut key: `h-xl w-3xl` on its ground))
+fn ms_keycaps(r : MsRun, rect : (Double, Double, Double, Double)) -> (Int, Int) {
+  let (dx, dy, dw, dh) = rect
+  let mut esc = 0
+  let mut caps = 0
+  for d in r.t.drawn() {
+    if d.alpha <= 0.0 || d.x < dx || d.y < dy || d.x + d.w > dx + dw || d.y + d.h > dy + dh {
+      continue
+    }
+    if d.words == "ESC" {
+      esc = esc + 1
+    } else if (d.w - comma_tokens::space_3xl).abs() < 0.01 && (d.h - comma_tokens::space_xl).abs() < 0.01 && d.ground != 0L {
+      caps = caps + 1
+    }
+  }
+  (esc, caps - esc)
+}
+
+// (every one of `labels` inside the dialog's panel, across)
+fn ms_inside(r : MsRun, rect : (Double, Double, Double, Double), labels : Array[String]) -> Unit {
+  let (dx, _, dw, _) = rect
+  for l in labels {
+    let (x, _, w, _) = r.t.get(view::Role::Button, label=l).rect
+    debug_assert(x >= dx - 0.01 && x + w <= dx + dw + 0.01, l + " inside the panel: \{x}..\{x + w} in \{dx}..\{dx + dw}")
+  }
+}
+
+test "a profile's page: no keycaps on its head (Check now without Escape); Remove asked again in a two-button dialog, its footer inside the panel" {
+  let name = "alex.rivera.workspace-admin@example.com"
+  let path = MS_WS + "/subscription-accounts/pf_long"
+  let r = ms_open()
+  r.answer("GET", MS_WS + "/agent-models", 200, MS_AGENTS)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, "{\"accounts\":[{\"id\":\"pf_long\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"name\":\"" + name + "\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"}],\"next\":\"\"}")
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_CATALOG)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", name)]))
+  r.settle()
+  debug_assert(r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_long") && r.t.query(view::Role::Dialog, label=name) is None, "the profile's page in the category's place, not a dialog")
+  let rect = r.t.get(view::Role::Dialog, label=comma_app::msg("nav_settings")).rect
+  let (esc, enter) = ms_keycaps(r, rect)
+  debug_assert(esc == 0 && enter == 0, "no Escape on Check now, no return keycap on the page: \{esc} ESC, \{enter} return")
+  ms_inside(r, rect, [comma_app::msg("settings_providers_check_now")])
+  // (Remove asks again in its own dialog: Cancel wears Escape, Remove the return keycap)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove"))
+  r.settle()
+  let question = comma_app::msg("settings_providers_remove_title", args=[("name", name)])
+  debug_assert(r.asked("DELETE", path) == 0, "asked again first")
+  debug_assert(r.t.query(view::Role::Button, label=question) is None, "the question never a button")
+  let rect2 = r.t.get(view::Role::Dialog, label=question).rect
+  let (esc2, enter2) = ms_keycaps(r, rect2)
+  debug_assert(esc2 == 1 && enter2 == 1, "Cancel's Escape, Remove's return keycap: \{esc2} ESC, \{enter2} return")
+  ms_inside(r, rect2, [comma_app::msg("settings_profile_cancel")])
+  // (Escape is Cancel's: back to the page)
+  r.t.key(ui::key_escape)
+  r.settle()
+  debug_assert(r.t.query(view::Role::Dialog, label=question) is None && r.t.query(view::Role::Button, label=comma_app::msg("settings_providers_check_now")) is Some(_) && r.asked("DELETE", path) == 0, "Escape back to the page")
+  // (Enter on the page removes nothing)
+  r.t.key(ui::key_enter)
+  r.settle()
+  debug_assert(r.asked("DELETE", path) == 0 && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_long"), "Enter on the page never removes")
+  // (asked again: Enter removes it)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove"))
+  r.settle()
+  r.t.key(ui::key_enter)
+  r.settle()
+  debug_assert(r.body("DELETE", path) == "{\"version\":\"v1\"}", "Enter asked again removes it: " + r.body("DELETE", path))
   r.t.dispose()
 }

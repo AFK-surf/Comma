@@ -1,5 +1,5 @@
 // An inheriting Windows build's data folder (src/host_data.pion): a folder made and written to (a file of its
-// own made new and let go of, nothing there before touched), and the program's MBUI_DATA_DIR with its %NAMES%
+// own made new and let go of, nothing there before touched), and the program's INVAR_DATA_DIR with its %NAMES%
 // expanded as the system expands them. Paths are UTF-8. Elsewhere none of it: no folder, nothing ready.
 // On every system: the bytes free to this account on the disk that holds a path (the Drive sync picker's free space).
 

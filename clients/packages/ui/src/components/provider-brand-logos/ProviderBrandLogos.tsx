@@ -406,4 +406,5 @@ export function OutlookProviderLogo(props: ProviderBrandLogoProps) {
   );
 }
 
+export { AppStoreConnectProviderLogo } from "./AppStoreConnectProviderLogo";
 export { GoogleColabProviderLogo } from "./GoogleColabProviderLogo";

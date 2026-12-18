@@ -45,7 +45,7 @@ test "New task places: the machines are read once per opening; with nothing kept
   t.run_shown(300.0)
   debug_assert(nt_drawn(t, comma_app::msg("compute_workload_problem_host_unreachable")), "it says it cannot be reached from here: \{nt_drawn_list(t)}")
   nt_type(t, "Run the tests")
-  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.click(view::Role::Button, label=comma_app::msg("common_create"))
   t.run_shown(300.0)
   debug_assert(np_count(r, "POST", ws_demo_path + "/tasks") == 0 && m.new_task.get() is Some(_), "Create held back")
   // (opened again: read again, once)

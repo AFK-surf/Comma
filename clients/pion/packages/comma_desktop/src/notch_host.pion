@@ -14,21 +14,12 @@ import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
 import "comma_protocol"
-import "crypto"
 import "hostapi"
 import "json"
 import "proc"
 import "signals"
 import "ui"
 import "view"
-
-///|
-/// macOS `sockaddr_un.sun_path` maximum length in bytes (including NUL terminator).
-pub let NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES : Int = 104
-
-///|
-/// Reserve bytes for atomic staging filename beside the socket (`notch.ts:38`).
-pub let NOTCH_BRIDGE_STAGING_RESERVE_BYTES : Int = 12
 
 ///|
 /// Maximum number of tasks sent to `NotchHost` (`notch.ts:121`).
@@ -81,67 +72,6 @@ pub fn parse_notch_side_width(raw : String) -> Int {
   }
 }
 
-// --- Socket path computation (1:1 `notchBridgeSocketPathForRuntime` in `notch.ts:45-69`) -----------------------
-
-fn notch_norm_posix(path : String) -> String {
-  let trimmed = path.trim()
-  if trimmed == "" {
-    return "."
-  }
-  let sb = StringBuilder::new()
-  let mut prev_slash = false
-  for i in 0..<trimmed.length() {
-    let c = trimmed.code_unit_at(i)
-    if c == 0x2F {
-      if !prev_slash {
-        sb.write_string("/")
-        prev_slash = true
-      }
-    } else {
-      sb.write_string(trimmed.slice(i, i + 1))
-      prev_slash = false
-    }
-  }
-  let s = sb.to_string()
-  if s.length() > 1 && s.ends_with("/") {
-    s.slice(0, s.length() - 1)
-  } else {
-    s
-  }
-}
-
-fn notch_join_posix(a : String, b : String) -> String {
-  if a == "" || a == "." {
-    b
-  } else if a == "/" {
-    "/" + b
-  } else if a.ends_with("/") {
-    a + b
-  } else {
-    a + "/" + b
-  }
-}
-
-///|
-/// Computes a short, per-runtime Unix-domain socket path for `NotchHost` <-> ComputerUse pairing that
-/// always satisfies macOS's 104-byte `sun_path` limit including the 12-byte atomic staging reserve
-/// (`notch.ts:45-69`).
-pub fn notch_bridge_socket_path_for_runtime(runtime_root : String, temp_root~ : String = "/tmp") -> String {
-  let canonical = notch_norm_posix(runtime_root)
-  let norm_temp = notch_norm_posix(temp_root)
-  let digest = crypto::sha256_hex(canonical.to_bytes()).slice(0, 16)
-  let file_name = digest + ".sock"
-  let dir = notch_join_posix(norm_temp, "comma-notch")
-  let candidate = notch_join_posix(dir, file_name)
-  let staging_budget = dir.length() + 1 + NOTCH_BRIDGE_STAGING_RESERVE_BYTES + 1
-  if candidate.length() + 1 <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES &&
-     staging_budget <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES {
-    return candidate
-  }
-  let temp_digest = crypto::sha256_hex(norm_temp.to_bytes()).slice(0, 12)
-  "/tmp/comma-n-" + temp_digest + "/" + file_name
-}
-
 // --- Wire contract types (1:1 `CommaNotchContracts.generated.swift` & `main.swift`) ----------------------------
 
 ///|
@@ -155,14 +85,6 @@ pub struct NotchPresentation {
 ///|
 pub fn default_notch_presentation() -> NotchPresentation {
   NotchPresentation::{ visible: false, side_width: NOTCH_SIDE_WIDTH_DEFAULT }
-}
-
-///|
-/// Authenticated local bridge socket config handed to `NotchHost` (`notch.ts:32-35`).
-#derive(Eq)
-pub struct NotchBridgeConfig {
-  pub socket_path : String
-  pub token : String
 }
 
 ///|
@@ -468,12 +390,11 @@ pub fn encode_notch_scene_payload(p : NotchScenePayload) -> json::Json {
 
 ///|
 /// Encodes a single `HostCommand` NDJSON line (terminated with `\n`) matching `main.swift:11-16`.
-/// Optional fields (`id`, `payload`, `bridge`) are omitted when `None`.
+/// Optional fields (`id`, `payload`) are omitted when `None`.
 pub fn encode_notch_command_line(
   id : Option[String],
   method : String,
   payload~ : Option[NotchScenePayload] = None,
-  bridge~ : Option[NotchBridgeConfig] = None,
 ) -> String {
   let fields : Array[(String, json::Json)] = []
   match id {
@@ -483,13 +404,6 @@ pub fn encode_notch_command_line(
   fields.push(("method", comma_protocol::jstr(method)))
   match payload {
     Some(p) => fields.push(("payload", encode_notch_scene_payload(p)))
-    None => ()
-  }
-  match bridge {
-    Some(b) => fields.push(("bridge", comma_protocol::jobj([
-      ("socketPath", comma_protocol::jstr(b.socket_path)),
-      ("token", comma_protocol::jstr(b.token)),
-    ])))
     None => ()
   }
   comma_protocol::encode(comma_protocol::jobj(fields)) + "\n"
@@ -594,7 +508,6 @@ pub struct NotchService {
   pub supported : Bool
   mut binary_path : String
   mut presentation : NotchPresentation
-  mut bridge_config : Option[NotchBridgeConfig]
   mut labels : NotchLabels
   mut retained_scene : NotchScenePayload
   mut renderer_tasks : Option[Array[comma_core::NotchTaskItem]]
@@ -620,7 +533,6 @@ pub fn NotchService::new(
       visible: presentation.visible,
       side_width: clamp_notch_side_width(presentation.side_width),
     },
-    bridge_config: None,
     labels,
     retained_scene: NotchScenePayload::empty(),
     renderer_tasks: None,
@@ -660,8 +572,6 @@ pub fn NotchService::set_binary_path(self : NotchService, path : String) -> Arra
   let scene = self.kept_scene()
   if !scene.is_empty() {
     self.command("update", payload=Some(scene))
-  } else if self.bridge_config.is_some() {
-    self.command("start")
   } else {
     []
   }
@@ -893,16 +803,15 @@ fn NotchService::command(
   self : NotchService,
   method : String,
   payload~ : Option[NotchScenePayload] = None,
-  bridge~ : Option[NotchBridgeConfig] = None,
 ) -> Array[NotchOut] {
   if !self.supported || !self.presentation.visible || self.binary_path == "" {
     return []
   }
   if self.host_alive {
-    let line = encode_notch_command_line(Some(self.next_id()), method, payload~, bridge~)
+    let line = encode_notch_command_line(Some(self.next_id()), method, payload~)
     return [NotchOut::SendLine(self.generation, line)]
   }
-  // Spawn a new host generation: send `configure` (compactSideWidth) and optional `bridge` ahead of the command (`notch.ts:726-740`).
+  // Spawn a new host generation: send `configure` (compactSideWidth) ahead of the command.
   self.generation = self.generation + 1
   self.host_alive = true
   let gen = self.generation
@@ -912,11 +821,7 @@ fn NotchService::command(
     compact_side_width: Some(self.presentation.side_width),
   }
   lines.push(encode_notch_command_line(Some(self.next_id()), "configure", payload=Some(cfg_payload)))
-  match self.bridge_config {
-    Some(b) => lines.push(encode_notch_command_line(Some(self.next_id()), "bridge", bridge=Some(b)))
-    None => ()
-  }
-  lines.push(encode_notch_command_line(Some(self.next_id()), method, payload~, bridge~))
+  lines.push(encode_notch_command_line(Some(self.next_id()), method, payload~))
   [NotchOut::SpawnAndSend(gen, self.binary_path, lines)]
 }
 
@@ -951,8 +856,6 @@ pub fn NotchService::set_presentation(self : NotchService, next : NotchPresentat
     let scene = self.kept_scene()
     if !scene.is_empty() {
       return self.command("update", payload=Some(scene))
-    } else if self.bridge_config.is_some() {
-      return self.command("start")
     }
     return []
   }
@@ -962,25 +865,6 @@ pub fn NotchService::set_presentation(self : NotchService, next : NotchPresentat
       compact_side_width: Some(clamped.side_width),
     }
     return [NotchOut::SendLine(self.generation, encode_notch_command_line(Some(self.next_id()), "configure", payload=Some(cfg)))]
-  }
-  []
-}
-
-///|
-/// Configures or clears the authenticated Computer Use bridge (`notch.ts:354-379`).
-pub fn NotchService::set_bridge_config(self : NotchService, config : Option[NotchBridgeConfig]) -> Array[NotchOut] {
-  if self.bridge_config == config {
-    return []
-  }
-  self.bridge_config = config
-  if !self.supported || !self.presentation.visible {
-    return []
-  }
-  if self.host_alive {
-    return [NotchOut::SendLine(self.generation, encode_notch_command_line(Some(self.next_id()), "bridge", bridge=self.bridge_config))]
-  }
-  if self.bridge_config.is_some() {
-    return self.command("start")
   }
   []
 }
@@ -1111,7 +995,6 @@ pub fn NotchService::reset(self : NotchService) -> Array[NotchOut] {
   self.dismissed_tasks = []
   self.last_host_restore_ms = None
   self.presentation = default_notch_presentation()
-  self.bridge_config = None
   out
 }
 
@@ -1237,8 +1120,7 @@ pub fn NotchService::on_worker_exit(
     return out
   }
   let scene = self.kept_scene()
-  let has_scene = !scene.is_empty()
-  if !has_scene && self.bridge_config.is_none() {
+  if scene.is_empty() {
     return out
   }
   match self.last_host_restore_ms {
@@ -1246,11 +1128,7 @@ pub fn NotchService::on_worker_exit(
     _ => ()
   }
   self.last_host_restore_ms = Some(now_ms)
-  if has_scene {
-    out.extend(self.command("update", payload=Some(scene)))
-  } else {
-    out.extend(self.command("start"))
-  }
+  out.extend(self.command("update", payload=Some(scene)))
   out
 }
 
@@ -1596,11 +1474,6 @@ pub fn NotchHost::set_binary_path(self : NotchHost, path : String) -> Unit {
 ///|
 pub fn NotchHost::set_presentation(self : NotchHost, next : NotchPresentation) -> Unit {
   self.apply(self.service.set_presentation(next))
-}
-
-///|
-pub fn NotchHost::set_bridge_config(self : NotchHost, config : Option[NotchBridgeConfig]) -> Unit {
-  self.apply(self.service.set_bridge_config(config))
 }
 
 ///|
@@ -2004,20 +1877,14 @@ pub fn notch_follow(
     // (no `window_minimize` or `window_toggle_maximize` primitive yet), so those remain no-ops.
   })
   // Single NotchHost process owner: delegate `DeskHost::notch_to` here so `DeskHost` never spawns a second process,
-  // while keeping `DeskHost`'s 0600 `notch-bridge.json` write and fail-closed `notch_said` toggle revert intact.
+  // while keeping fail-closed `notch_said` toggle revert intact.
   match desk {
     Some(d) => {
       nh.on_host_ready(fn(prog : String, ok : Bool) { d.notch_said(prog, ok) })
       d.notch_to(fn(cmd : DeskCmd) {
         match cmd {
-          DeskCmd::NotchBridge(prog, _) => {
+          DeskCmd::NotchStart(prog) => {
             nh.set_binary_path(prog)
-            if d.dir != "" && d.notch_bridge_token != "" {
-              nh.set_bridge_config(Some(NotchBridgeConfig::{
-                socket_path: notch_bridge_socket_path_for_runtime(d.dir),
-                token: d.notch_bridge_token,
-              }))
-            }
             let width = parse_notch_side_width(signals::untracked(fn() { m.pref("notchSideWidth", NOTCH_SIDE_WIDTH_DEFAULT.to_string()) }))
             nh.set_presentation(NotchPresentation::{ visible: true, side_width: width })
             nh.start_if_idle()

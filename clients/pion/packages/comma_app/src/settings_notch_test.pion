@@ -10,7 +10,7 @@ import "view"
 fn notch_page(show : Bool) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
   set_locale(comma_i18n::Locale::En)
   let m = comma_app_state::AppModel::new(tasks=[])
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["airdrop", "notch", "computer_use_notch"]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["airdrop", "notch"]))))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", if show { "true" } else { "false" }))))
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })

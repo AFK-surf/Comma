@@ -2804,6 +2804,12 @@ defmodule SalixIM.ProviderHTTP do
              source_message_id,
              attachments: feishu_event_attachments(connect, envelope, message_id),
              command_text: command_text,
+             channel_mention_query:
+               command_text &&
+                 SalixIM.Provider.LarkSuite.Message.mention_query(
+                   connect,
+                   get_in(envelope, ["event", "message"]) || %{}
+                 ),
              trusted_source_text:
                feishu_message_text(connect, get_in(envelope, ["event", "message"]) || %{}),
              assigned:

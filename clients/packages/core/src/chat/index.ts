@@ -32,8 +32,10 @@ import {
   type ChatLocalPathMode,
   type ChatPickAttachmentsResult,
   type ChatReadGroupImageInput,
+  type ChatRetainInput,
   type ChatRuntimeSnapshot,
   type ChatTarget,
+  type ChatThreadSummary,
 } from "@comma/chat-contract";
 import { baseLocale, supportedLocales, type CommaLocale } from "@comma/i18n";
 import * as i18n from "@comma/i18n/messages";
@@ -101,7 +103,12 @@ import {
   type HostedConversations,
 } from "./views.ts";
 import { WorkspaceChats } from "./workspace-chat.ts";
-import type { AttachmentUploadInput, ChatMessage } from "./runtime.ts";
+import type {
+  AttachmentUploadInput,
+  ChatAssistantDraft,
+  ChatMessage,
+  ConversationThreadEvent,
+} from "./runtime.ts";
 
 /** At most this many appended messages and committed files are kept for Main to read. */
 const RING = 50;
@@ -276,6 +283,10 @@ export class Chat {
   onTaskRead: ((task: TaskSummary) => void) | undefined;
   /** Published conversation state for live suggestion cache invalidation and deferred retries. */
   onConversationStateChanged: ((snapshot: ChatRuntimeSnapshot) => void) | undefined;
+  /** Real-time thread message, summary, snapshot, and draft events from active channels. */
+  onThreadEvent:
+    | ((input: { target: ChatTarget; event: ConversationThreadEvent }) => void)
+    | undefined;
   /** This device's position for the next message sent to `groupId`, while the workspace shares it (`locationSharing`). */
   clientLocation: ((groupId: string) => ClientLocation | undefined) | undefined;
   /** Active voice call id for O(1) Home file-delivery projection (`null` when no call is active). */
@@ -479,6 +490,74 @@ export class Chat {
   /** The Home chat of `workspaceId` that a window's resolution found this session, if one did. */
   knownHome(workspaceId: string): ChatTarget | undefined {
     return this.#workspaceChats.known(workspaceId);
+  }
+
+  /** O(1) patches a root message's thread summary and optional unread count on an active channel. */
+  applyThreadSummaryPatch(
+    target: ChatTarget,
+    rootMessageId: string,
+    patch: Partial<ChatThreadSummary>,
+    unreadThreadCount?: number
+  ): void {
+    this.#coordinator.applyThreadSummaryPatch(
+      target,
+      rootMessageId,
+      patch,
+      unreadThreadCount
+    );
+  }
+
+  /** O(N_visible) marks all loaded root summaries read up to `threadsReadAllSeq` on an active channel. */
+  markAllThreadsReadLocal(
+    target: ChatTarget,
+    threadsReadAllSeq: number,
+    unreadThreadCount: number
+  ): void {
+    this.#coordinator.markAllThreadsReadLocal(
+      target,
+      threadsReadAllSeq,
+      unreadThreadCount
+    );
+  }
+
+  /** The active streaming assistant draft on `target`, if any. */
+  activeDraft(target: ChatTarget): ChatAssistantDraft | undefined {
+    return this.#coordinator.activeDraft(target);
+  }
+
+  /** The known conversation kind for `target`, if loaded. */
+  conversationKind(target: ChatTarget) {
+    return this.#coordinator.conversationKind(target);
+  }
+
+  /** Whether `target`'s active channel currently has a live SSE stream. */
+  isLive(target: ChatTarget): boolean {
+    return this.#coordinator.isLive(target);
+  }
+
+  /** Background SSE keepalive for `RouterThreads` when no `chatView` is mounted (e.g. Inbox Threads tab). */
+  retainThreadFeed(lease: ChatRetainInput): boolean {
+    if (
+      this.#ctx.session.current() === null ||
+      this.hosted?.owns(lease.conversationId)
+    ) {
+      return false;
+    }
+    try {
+      this.#coordinator.retain(lease);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Releases a background SSE keepalive acquired via `retainThreadFeed`. */
+  releaseThreadFeed(lease: ChatRetainInput): void {
+    try {
+      this.#coordinator.release(lease);
+    } catch {
+      // Signed out or already released with the previous account.
+    }
   }
 
   /**
@@ -827,6 +906,7 @@ export class Chat {
         };
       },
       getClientDeviceId: (workspaceId) => this.#deviceIds.get(workspaceId),
+      onThreadEvent: (input) => this.onThreadEvent?.(input),
       onCanonicalMessagesAppended: ({ conversation, messages, target }) => {
         const notices = noticesFor(
           conversation,

@@ -1,7 +1,7 @@
 # Hop 2 under faults (twohop.ps1 -Hop2Fault, scenarios twohoph1 / twohoph2): dot-sourced by twohop.ps1 and run in
 # its T7 once the transition build has the fix downloaded and its ledger says ready. Uses twohop.ps1's names
-# ($InstallRoot, $PionData, $Logs, $Work, $ExeName, $Trans, $FixPkg, $Summary, Verdict, Say, Section, Read-Shared,
-# Sq-Version, Check-Station, Check-Drive, Vault-Holds, Run-Bounded).
+# ($InstallRoot, $PionData, $Logs, $Work, $ExeName, $FeedFile, $InheritPath, $Trans, $FixPkg, $Summary, Verdict, Say,
+# Section, Read-Shared, Sq-Version, Check-Station, Check-Drive, Vault-Holds, Run-Bounded).
 #
 # H1, the old process does not end: a stand-in in current\ that ignores being asked to end and leaves by itself after
 #   90 s is the process Update.exe is told to wait for, with the arguments the transition build's Velopack library
@@ -138,7 +138,9 @@ public static class Hold {
     foreach ($p in $before) { if (-not $gone.Contains("$($p.pid)") -and -not (Get-Process -Id $p.pid -ErrorAction SilentlyContinue)) { $gone["$($p.pid)"] = "$($p.name) gone at $el s" } }
     if ($null -eq $sqAt -and (Sq-Version) -ceq $FixPkg.version) { $sqAt = $el }
     if ($null -eq $updEnd -and $u.HasExited) { $updEnd = $el }
-    if ($null -eq $newApp) { $n = @(Hop2-AppProcs | Where-Object { $_.created -gt $t0 }); if ($n.Count) { $newApp = [ordered]@{ s = $el; pid = $n[0].pid } } }
+    # (only once Update.exe has ended, and only a live one: Velopack's short `--veloapp-updated` hook runs the same exe
+    # before Update.exe starts the fix)
+    if ($null -eq $newApp -and $null -ne $updEnd) { $n = @(Hop2-AppProcs | Where-Object { $_.created -gt $t0 -and (Get-Process -Id $_.pid -ErrorAction SilentlyContinue) }); if ($n.Count) { $newApp = [ordered]@{ s = $el; pid = $n[0].pid } } }
     if ($null -ne $holdGone -and $null -ne $sqAt -and $null -ne $updEnd -and $null -ne $newApp) { break }
     Start-Sleep -Milliseconds 100
   }
@@ -159,8 +161,10 @@ public static class Hold {
   $others = @($before | Where-Object { $_.pid -ne $h.Id })
   Verdict "H1" "every other program under the install root (the transition build, its station, its Drive node) was ended too" (@($others | Where-Object { -not $gone.Contains("$($_.pid)") }).Count -eq 0) (($gone.Values) -join "; ")
   if ($newApp) {
-    $since = (Get-Process -Id $newApp.pid -ErrorAction SilentlyContinue).StartTime
-    if (-not $since) { $since = $t0.AddSeconds($newApp.s) }
+    # (the fix seen may have ended since: then the newest live one; `$null.StartTime` throws under StrictMode)
+    $proc = Get-Process -Id $newApp.pid -ErrorAction SilentlyContinue
+    if (-not $proc) { $alive = @(Hop2-AppProcs | Where-Object { $_.created -gt $t0 -and (Get-Process -Id $_.pid -ErrorAction SilentlyContinue) } | Sort-Object created | Select-Object -Last 1); if ($alive.Count) { $proc = Get-Process -Id $alive[0].pid -ErrorAction SilentlyContinue } }
+    $since = if ($proc) { $proc.StartTime } else { $t0.AddSeconds($newApp.s) }
     $rec = Hop2-Recovery $since 180
     $Summary["h1_recovery"] = $rec
     Verdict "H1" "the fix's local service is back (station process, station.json written)" ($null -ne $rec.station_s) "$($rec.station_s) s after the fix started"
@@ -364,10 +368,10 @@ function Invoke-Hop2H2() {
 # beside it. A normal start must download it and make it the ready candidate, and a start hand it to Update.exe.
 function Invoke-Hop2Third() {
   Section "H2+. a newer package ($($ThirdPkg.version)) appears while the fix is failed"
-  $fixFeed = Get-Content -Raw -LiteralPath (Join-Path $FixPkg.dir "releases.staging.json") | ConvertFrom-Json
-  $thirdFeed = Get-Content -Raw -LiteralPath (Join-Path $ThirdPkg.dir "releases.staging.json") | ConvertFrom-Json
+  $fixFeed = Get-Content -Raw -LiteralPath (Join-Path $FixPkg.dir $FeedFile) | ConvertFrom-Json
+  $thirdFeed = Get-Content -Raw -LiteralPath (Join-Path $ThirdPkg.dir $FeedFile) | ConvertFrom-Json
   Copy-Item -LiteralPath (Join-Path $ThirdPkg.dir $ThirdPkg.file) -Destination (Join-Path $Hop2 $ThirdPkg.file) -Force
-  [System.IO.File]::WriteAllText((Join-Path $Hop2 "releases.staging.json"), (@{ Assets = @(@($fixFeed.Assets)[0], @($thirdFeed.Assets)[0]) } | ConvertTo-Json -Depth 4))
+  [System.IO.File]::WriteAllText((Join-Path $Hop2 $FeedFile), (@{ Assets = @(@($fixFeed.Assets)[0], @($thirdFeed.Assets)[0]) } | ConvertTo-Json -Depth 4))
   $before = Hop2-Json "velopack-candidate.json"
   Verdict "H2+" "before: the fix's ledger is failed, current\ is the transition build" ($before -and "$($before.state)" -ceq "failed" -and "$($before.version)" -ceq $FixPkg.version -and (Sq-Version) -ceq $Trans.version) "ledger $(if ($before) { "$($before.version) $($before.state)" }); sq.version '$(Sq-Version)'"
   # (start 1: a person's next launch)
@@ -385,7 +389,7 @@ function Invoke-Hop2Third() {
     Start-Sleep -Milliseconds 500
   }
   $readyAt = [math]::Round(((Get-Date) - $t1).TotalSeconds, 1)
-  $got = Wait-Log ([regex]::Escape("https GET $Prefix/comma/pion/staging-inherit/win-x64/$($ThirdPkg.file) 200")) 5
+  $got = Wait-Log ([regex]::Escape("https GET $Prefix$InheritPath/$($ThirdPkg.file) 200")) 5
   Verdict "H2+" "start 1: it downloads $($ThirdPkg.version) and its ledger becomes that version, ready" ($got -and $l -and "$($l.version)" -ceq $ThirdPkg.version -and "$($l.state)" -cin @("ready", "starting")) "at $readyAt s: $(if ($l) { $l | ConvertTo-Json -Compress } else { 'no ledger' })"
   # (the same launch: does it hand over by itself, or only at the next start? watched 30 s more)
   $d = (Get-Date).AddSeconds(30)

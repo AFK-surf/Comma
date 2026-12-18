@@ -314,7 +314,11 @@ defmodule CommaWeb.ProactiveRoutine do
 
   @doc """
   The matter reference of one source item. Mail is its thread, observed at a
-  message. Other items are their URL, observed at the pool's complete evidence
+  message. Slack items with a canonical archive permalink are their thread
+  (`slack:<channel>/<thread_ts_or_ts>`), observed at the pool's evidence
+  version (falling back to the message timestamp when no pool version exists,
+  so edits to the same Slack message still re-screen while neighbor noise does
+  not). Other items are their URL, observed at the pool's complete evidence
   version. A rewritten suggestion never starts new attention. Older snapshots
   without a pool version use their quoted source excerpt.
   Routine and the proactive check share these keys.
@@ -353,6 +357,27 @@ defmodule CommaWeb.ProactiveRoutine do
         "read" => routine_read(source_id, url)
       }
 
+  def reference(source_id, url, context, _thread, _message, version, toolkit)
+      when toolkit in ["slack", nil] and is_binary(url) do
+    case Comma.ProviderDisplay.parse_slack_permalink(url, require_slack_host: toolkit != "slack") do
+      {:ok, %{channel: channel, thread_ts: thread_ts, message_ts: msg_ts}} ->
+        %{
+          "source_ref" => "slack:#{channel}/#{thread_ts}",
+          "observation_id" => version || msg_ts || fingerprint([source_id, url, context]),
+          "live_read" => nil,
+          "read" => routine_read(source_id, url)
+        }
+
+      :error ->
+        %{
+          "source_ref" => "routine:" <> fingerprint([source_id, url]),
+          "observation_id" => version || fingerprint([source_id, url, context]),
+          "live_read" => nil,
+          "read" => routine_read(source_id, url)
+        }
+    end
+  end
+
   def reference(source_id, url, context, _thread, _message, version, _toolkit),
     do: %{
       "source_ref" => "routine:" <> fingerprint([source_id, url]),
@@ -360,6 +385,10 @@ defmodule CommaWeb.ProactiveRoutine do
       "live_read" => nil,
       "read" => routine_read(source_id, url)
     }
+
+  @doc false
+  def legacy_slack_source_ref(source_id, url),
+    do: "routine:" <> fingerprint([source_id, url])
 
   defp routine_read(source_id, url),
     do: %{

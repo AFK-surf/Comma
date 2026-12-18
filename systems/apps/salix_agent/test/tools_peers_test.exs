@@ -1573,6 +1573,38 @@ defmodule SalixAgent.ToolsPeersTest do
     end
 
     refute_received {:get_device, _}
+
+    # Targeting Comma itself via env.computer_use is rejected before touching the device.
+    for target_args <- [
+          %{"app" => "Comma"},
+          %{"app" => "Comma Staging"},
+          %{"app" => "Comma Beta.app"},
+          %{"app" => "surf.comma.desktop"},
+          %{"app" => "surf.comma.desktop.staging"},
+          %{"app" => "surf.cue.desktop"},
+          %{"apps" => ["Notes", "Comma"]}
+        ] do
+      assert_raise RuntimeError, ~r/^computer_use_self_target:.*in-app-browser/, fn ->
+        Peers.computer_use(
+          %{"device_id" => "dev_cua_one", "action" => "get_app_state", "args" => target_args},
+          ctx
+        )
+      end
+    end
+
+    refute_received {:get_device, _}
+
+    # Unrelated apps sharing the surf.cue.* / surf.comma.* namespace are not misclassified as Comma.
+    assert_raise RuntimeError, ~r/dev_missing is not in this workspace/, fn ->
+      Peers.computer_use(
+        %{
+          "device_id" => "dev_missing",
+          "action" => "get_app_state",
+          "args" => %{"app" => "surf.cue.other"}
+        },
+        ctx
+      )
+    end
   end
 
   describe "voice call device access gate" do

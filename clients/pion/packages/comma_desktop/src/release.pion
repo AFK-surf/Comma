@@ -1,5 +1,5 @@
 // This build as it was packed: its version, its version code (the build number the host updates by: the bundle's
-// CFBundleVersion on macOS, the VERSION file's last number on Linux, MBUI_BUILD on Windows), the channel it was packed
+// CFBundleVersion on macOS, the VERSION file's last number on Linux, INVAR_BUILD on Windows), the channel it was packed
 // for and the base URL of its release feeds. scripts/package.sh and scripts/package-win.ps1 write it as `build.json`
 // beside the fonts (`Comma.app/Contents/Resources`, `resources` beside the program). A program run where it was built
 // has none: a dev build, on the staging API, with no feed.
@@ -113,22 +113,29 @@ extern "C" fn comma_packed_identity(out_len : Ptr) -> Ptr
 /// `identity` into build.json): `app_id=<id>` (Windows: the AppUserModelID, by which a second launch finds the running
 /// one, Invar's win_life.h; macOS: the bundle identifier; "" where the program has none) and, where it has one,
 /// `shaders=<folder>`, `data_dir=<folder>` and `data_dir_only=<flag>` (Invar's strict mode), one per line. `settings`
-/// is the program's NAME=VALUE lines (`MBUI_ENV`).
+/// is the program's NAME=VALUE lines (`INVAR_ENV`; a program packed before the rename: `MBUI_ENV`).
 pub fn packed_identity_report(settings : String) -> String {
-  let id = packed_setting_of(settings, "MBUI_APP_ID")
-  let shaders = packed_setting_of(settings, "MBUI_SHADERS")
-  let data = packed_setting_of(settings, "MBUI_DATA_DIR")
-  // (Invar's strict mode, by its name or its old one)
-  let only = match packed_setting_of(settings, "INVAR_DATA_DIR_ONLY") {
-    "" => packed_setting_of(settings, "MBUI_DATA_DIR_ONLY")
-    v => v
-  }
+  let id = packed_invar_setting(settings, "APP_ID")
+  let shaders = packed_invar_setting(settings, "SHADERS")
+  let data = packed_invar_setting(settings, "DATA_DIR")
+  // (Invar's strict mode)
+  let only = packed_invar_setting(settings, "DATA_DIR_ONLY")
   "app_id=" + id + "\n" + (if shaders == "" { "" } else { "shaders=" + shaders + "\n" }) +
   (if data == "" { "" } else { "data_dir=" + data + "\n" }) + (if only == "" { "" } else { "data_dir_only=" + only + "\n" })
 }
 
 ///|
-/// The value of `name` in a program's settings (NAME=VALUE lines, as its MBUI_ENV), "" where it has none.
+/// Invar's setting `INVAR_<suffix>` in a program's settings, else by its old name `MBUI_<suffix>` (a program packed
+/// before the rename); "" where it has neither.
+pub fn packed_invar_setting(settings : String, suffix : String) -> String {
+  match packed_setting_of(settings, "INVAR_" + suffix) {
+    "" => packed_setting_of(settings, "MBUI_" + suffix)
+    v => v
+  }
+}
+
+///|
+/// The value of `name` in a program's settings (NAME=VALUE lines, as its INVAR_ENV), "" where it has none.
 pub fn packed_setting_of(settings : String, name : String) -> String {
   for line in settings.split("\n") {
     let l = line.trim("\r").to_string()
@@ -146,7 +153,8 @@ pub fn packed_identity() -> String {
 }
 
 ///|
-/// This program's own settings as it was packed (its MBUI_ENV on Windows), NAME=VALUE lines; "" where it has none.
+/// This program's own settings as it was packed (its INVAR_ENV on Windows, MBUI_ENV where packed before the rename),
+/// NAME=VALUE lines; "" where it has none.
 pub fn packed_settings() -> String {
   let out_len = ptr_alloc(8L)
   ptr_write_i64(out_len, 0L, 0L)
@@ -270,7 +278,7 @@ pub fn check_feed(text : String, from : Int) -> Result[String, String] {
 
 ///|
 /// The channel's product name, as the Electron app's `productName` (clients/apps/electron/src/release-config.ts:42,56,69)
-/// and the packaging scripts' app name (`MBUI_APP_NAME`, the window's title: package-win.ps1, package.sh): what the
+/// and the packaging scripts' app name (`INVAR_APP_NAME`, the window's title: package-win.ps1, package.sh): what the
 /// tray's tip says (status-tray.ts:354,877 `setToolTip(productName)`).
 pub fn product_name(channel : comma_protocol::CommaChannel) -> String {
   match channel {

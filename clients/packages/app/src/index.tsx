@@ -80,11 +80,6 @@ export {
 } from "@comma/config";
 export { CommaSidebarPanel } from "./components/sidebar/SidebarPanel";
 export {
-  CommaSidebarProvider,
-  useCommaSidebar,
-  type CommaSidebarContextValue,
-} from "./components/sidebar/SidebarContext";
-export {
   CommaAuthGate,
   useCommaAuth,
   type CommaAuthContextValue,

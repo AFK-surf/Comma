@@ -6,6 +6,7 @@ test "comma_web: Effect::LiveControlOpen responds unsupported cleanly" {
   let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_) { () }, channel=Some(comma_protocol::CommaChannel::Staging), google=Some(false))
   app.run(comma_core::Effect::LiveControlOpen(77, 1, "wss://salix-staging.comma.surf/v1/agent-groups/g/live-control/sessions", "k", "{}"))
   app.run(comma_core::Effect::LiveControlSend(77, "{}"))
+  app.run(comma_core::Effect::LiveControlSendBinary(77, Bytes::new(1280).to_imm()))
   app.run(comma_core::Effect::LiveControlClose(77))
   debug_assert(app.inputs.length() == 1, "queues single LiveControlClosed input")
   match app.inputs[0] {

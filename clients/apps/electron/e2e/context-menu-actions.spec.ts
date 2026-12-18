@@ -511,19 +511,21 @@ test(
       await installedMenu.dispose();
       await click("go-tasks");
       await expect(page).toHaveURL(/#\/tasks/);
-      const before = Boolean((await item("toggle-left-sidebar"))?.checked);
-      await click("toggle-left-sidebar");
+      const before = Boolean((await item("toggle-right-sidebar"))?.checked);
+      await click("toggle-right-sidebar");
       expect(
         (
-          await waitForApplicationMenuItem(app, "toggle-left-sidebar", {
+          await waitForApplicationMenuItem(app, "toggle-right-sidebar", {
             checked: !before,
           })
         ).checked
       ).toBe(!before);
-      await page.keyboard.press(process.platform === "darwin" ? "Meta+b" : "Control+b");
+      await page.keyboard.press(
+        process.platform === "darwin" ? "Meta+Alt+b" : "Control+Alt+b"
+      );
       expect(
         (
-          await waitForApplicationMenuItem(app, "toggle-left-sidebar", {
+          await waitForApplicationMenuItem(app, "toggle-right-sidebar", {
             checked: before,
           })
         ).checked

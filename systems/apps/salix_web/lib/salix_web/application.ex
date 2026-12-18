@@ -31,6 +31,7 @@ defmodule SalixWeb.Application do
       {Phoenix.PubSub, name: SalixWeb.PubSub},
       SalixWeb.EventStream.registry_child(SalixWeb.EventStreams),
       {SystemsRuntime.Registry, keys: :unique, name: SalixWeb.VoiceHTTP.Registry},
+      {SystemsRuntime.Registry, keys: :duplicate, name: SalixWeb.LiveControl.AudioRegistry},
       Salix.RemoteShell.Registrations,
       {SystemsRuntime.TaskSupervisor,
        name: SalixWeb.ConnectorControlTaskSupervisor,

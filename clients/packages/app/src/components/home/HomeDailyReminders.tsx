@@ -14,9 +14,10 @@ import { uiClock } from "@comma/ui/clock";
 import { Dialog } from "@comma/ui/components/dialog";
 import {
   CalendarIcon,
+  CircleCheckIcon,
   CircleMinusOutlineIcon,
   CircleXIcon,
-  InviteIcon,
+  NoteTextIcon,
   LoaderIcon,
   MoreHorizontalIcon,
   PlusSmallIcon,
@@ -807,7 +808,6 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
   onOpenTask,
   onOpenUrl,
   people,
-  peopleEnabled = false,
   tasks,
   upcomingMeetings,
   upcomingMeetingsError = false,
@@ -955,9 +955,17 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
     );
   }
 
-  const showMeetingsGroup =
-    model.meetings.length > 0 || model.hasCalendarSource || Boolean(onConnectApps);
-  const showCollabsGroup = peopleEnabled || model.collaborations.length > 0;
+  const showMeetingsConnect =
+    model.meetings.length === 0 && !model.hasCalendarSource && Boolean(onConnectApps);
+  const showMeetingsGroup = model.meetings.length > 0 || showMeetingsConnect;
+  const showTodosGroup = model.todos.length > 0;
+  const showLoopsGroup = model.loops.length > 0;
+  const showCollabsGroup = model.collaborations.length > 0;
+  const hasVisibleGroup =
+    showMeetingsGroup || showTodosGroup || showLoopsGroup || showCollabsGroup;
+  const showAllClear =
+    !hasVisibleGroup &&
+    (!model.hasCalendarSource || (!upcomingMeetingsLoading && !upcomingMeetingsError));
 
   return (
     <section
@@ -966,7 +974,7 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
       data-testid="fp-daily-reminders"
     >
       <div className="comma-fp-daily-scroll" data-testid="fp-daily-scroll">
-        {/* Today's Meetings (personal workspaces with briefing / calendar support) */}
+        {/* Today's Meetings (personal workspaces with meetings or calendar connect CTA) */}
         {showMeetingsGroup ? (
           <div className="comma-fp-daily-group" data-testid="fp-daily-meetings">
             <div className="comma-fp-daily-group-head">
@@ -1048,12 +1056,6 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
                   );
                 })}
               </ul>
-            ) : model.hasCalendarSource ? (
-              !upcomingMeetingsLoading && !upcomingMeetingsError ? (
-                <p className="comma-fp-daily-empty">
-                  {messages.home_daily_meetings_empty()}
-                </p>
-              ) : null
             ) : onConnectApps && workspaceId ? (
               <HomeCalendarConnectMenu workspaceId={workspaceId} />
             ) : onConnectApps ? (
@@ -1071,17 +1073,15 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
         ) : null}
 
         {/* In-progress workspace Tasks (disjoint from right-hand Decision Desk) */}
-        <div className="comma-fp-daily-group" data-testid="fp-daily-todos">
-          <div className="comma-fp-daily-group-head">
-            <span className="comma-fp-daily-group-label">
-              {messages.home_daily_todos()}
-            </span>
-            {model.todos.length > 0 ? (
+        {showTodosGroup ? (
+          <div className="comma-fp-daily-group" data-testid="fp-daily-todos">
+            <div className="comma-fp-daily-group-head">
+              <span className="comma-fp-daily-group-label">
+                {messages.home_daily_todos()}
+              </span>
               <span className="comma-fp-daily-group-count">{model.todos.length}</span>
-            ) : null}
-          </div>
+            </div>
 
-          {model.todos.length > 0 ? (
             <ul className="comma-fp-daily-list">
               {model.todos.map((todo) => {
                 const interactive = Boolean(onOpenTask);
@@ -1113,23 +1113,19 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
                 );
               })}
             </ul>
-          ) : (
-            <p className="comma-fp-daily-empty">{messages.home_daily_todos_empty()}</p>
-          )}
-        </div>
+          </div>
+        ) : null}
 
         {/* Scheduled & Loop workspace Tasks (disjoint from one-shot in-progress and Decision Desk) */}
-        <div className="comma-fp-daily-group" data-testid="fp-daily-loops">
-          <div className="comma-fp-daily-group-head">
-            <span className="comma-fp-daily-group-label">
-              {messages.home_daily_loops()}
-            </span>
-            {model.loops.length > 0 ? (
+        {showLoopsGroup ? (
+          <div className="comma-fp-daily-group" data-testid="fp-daily-loops">
+            <div className="comma-fp-daily-group-head">
+              <span className="comma-fp-daily-group-label">
+                {messages.home_daily_loops()}
+              </span>
               <span className="comma-fp-daily-group-count">{model.loops.length}</span>
-            ) : null}
-          </div>
+            </div>
 
-          {model.loops.length > 0 ? (
             <ul className="comma-fp-daily-list">
               {model.loops.map((loop) => {
                 const interactive = Boolean(onOpenTask);
@@ -1170,10 +1166,8 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
                 );
               })}
             </ul>
-          ) : (
-            <p className="comma-fp-daily-empty">{messages.home_daily_loops_empty()}</p>
-          )}
-        </div>
+          </div>
+        ) : null}
 
         {/* People Collaborations (active hosted Tasks together + joined/invited collaborations) */}
         {showCollabsGroup ? (
@@ -1182,35 +1176,47 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
               <span className="comma-fp-daily-group-label">
                 {messages.home_daily_collabs()}
               </span>
-              {model.collaborations.length > 0 ? (
-                <span className="comma-fp-daily-group-count">
-                  {model.collaborations.length}
-                </span>
-              ) : null}
+              <span className="comma-fp-daily-group-count">
+                {model.collaborations.length}
+              </span>
             </div>
 
-            {model.collaborations.length > 0 ? (
-              <ul className="comma-fp-daily-list">
-                {model.collaborations.map((collab) => (
-                  <HomeDailyCollabRow
-                    collab={collab}
-                    key={collab.id}
-                    onCloseCollaboration={
-                      onCloseCollaboration ? handleCloseCollaboration : undefined
-                    }
-                    onLeaveCollaboration={
-                      onLeaveCollaboration ? handleLeaveCollaboration : undefined
-                    }
-                    onOpenCollaboration={onOpenCollaboration}
-                    onOpenTask={onOpenTask}
-                  />
-                ))}
-              </ul>
-            ) : (
-              <p className="comma-fp-daily-empty">
-                {messages.home_daily_collabs_empty()}
-              </p>
-            )}
+            <ul className="comma-fp-daily-list">
+              {model.collaborations.map((collab) => (
+                <HomeDailyCollabRow
+                  collab={collab}
+                  key={collab.id}
+                  onCloseCollaboration={
+                    onCloseCollaboration ? handleCloseCollaboration : undefined
+                  }
+                  onLeaveCollaboration={
+                    onLeaveCollaboration ? handleLeaveCollaboration : undefined
+                  }
+                  onOpenCollaboration={onOpenCollaboration}
+                  onOpenTask={onOpenTask}
+                />
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {/* Single quiet all-clear state when every group is empty and settled */}
+        {showAllClear ? (
+          <div className="comma-fp-daily-all-clear" data-testid="fp-daily-all-clear">
+            <span
+              aria-hidden="true"
+              className="comma-fp-daily-glyph comma-fp-daily-all-clear-glyph"
+            >
+              <CircleCheckIcon className="size-3.5" />
+            </span>
+            <span className="comma-fp-daily-all-clear-copy">
+              <span className="comma-fp-daily-all-clear-title">
+                {messages.home_daily_all_clear_title()}
+              </span>
+              <span className="comma-fp-daily-all-clear-body">
+                {messages.home_daily_all_clear_body()}
+              </span>
+            </span>
           </div>
         ) : null}
       </div>
@@ -1326,7 +1332,7 @@ function HomeDailyCollabRow({
         data-status={collab.status}
       >
         {collab.status === "invited" ? (
-          <InviteIcon className="size-3.5" />
+          <NoteTextIcon className="size-3.5" />
         ) : collab.status === "in_progress" ? (
           <LoaderIcon className="comma-task-status-spin size-3.5" />
         ) : collab.status === "needs_review" ? (

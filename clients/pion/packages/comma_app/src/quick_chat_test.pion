@@ -4,7 +4,7 @@
 // - `NameDropEffect` finite values, present settle, send shockwave, and cancel durations
 // - UI interaction -> real `Effect::QuickChat(SendMessage(ws, crid, text))` with the workspace in use & `client_request_id`
 // - Byte cap (`QUICK_CHAT_TEXT_MAX_BYTES`) rejection without losing text
-// - 120Hz `MBUI_TEST_MOTION=judge` entrance/exit motion & reduced motion
+// - 120Hz `INVAR_TEST_MOTION=judge` entrance/exit motion & reduced motion
 
 import "comma_app_state"
 import "comma_i18n"

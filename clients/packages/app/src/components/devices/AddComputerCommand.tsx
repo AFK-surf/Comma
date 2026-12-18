@@ -1,9 +1,8 @@
 import { useCall } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
-import { CopyIcon } from "@comma/ui/components/icons";
+import { CheckIcon, CopyIcon, MacbookIcon } from "@comma/ui/components/icons";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
-import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import { copyWithFeedback } from "@comma/ui/components/toast";
 import { useEffect, useState } from "react";
 import { copyTextToClipboard } from "../chat/thread/inline/linkActions";
@@ -53,20 +52,22 @@ export function DeviceInstallCommand({
   description?: string;
 }) {
   const m = useCommaMessages();
-  const copy = () =>
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    setCopied(true);
     void copyWithFeedback(() => copyTextToClipboard(enrollment.command), m);
+  };
   const expires = new Date(enrollment.expiresAt * 1000).toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
   });
   return (
-    <div className="flex flex-col gap-sm">
+    <div className="flex flex-col gap-md">
       {description ? (
         <p className="m-0 text-pretty text-xs text-tertiary">{description}</p>
       ) : null}
-      {/* One line that scrolls sideways, never a URL or a token broken across lines; Copy takes it
-          whole. The well's radius is its button's plus the 2px between them. */}
-      <div className="flex min-w-0 items-center gap-xs rounded-lg border-[0.5px] border-primary bg-tertiary py-xxs pr-xxs pl-lg">
+      {/* One line that scrolls sideways, never a URL or a token broken across lines; Copy takes it whole. */}
+      <div className="flex h-10 min-w-0 items-center gap-sm rounded-lg border-[0.5px] border-primary bg-tertiary py-0 pr-sm pl-lg">
         <ScrollArea
           className="min-w-0 flex-1"
           edgeEffect="mask"
@@ -85,19 +86,24 @@ export function DeviceInstallCommand({
           </code>
         </ScrollArea>
         <Button
-          aria-label={m.common_copy()}
-          className={settingsCompactButtonClassName}
-          hierarchy="secondary-gray"
-          iconLeading={<CopyIcon className="size-3.5" />}
+          aria-label={copied ? m.common_copied() : m.common_copy()}
+          className="size-[calc(var(--spacing-3xl)+var(--spacing-xs))] shrink-0 rounded-md border-0 bg-transparent p-0 text-tertiary shadow-none hover:bg-secondary-hover hover:text-primary"
+          hierarchy="tertiary-gray"
+          iconLeading={
+            copied ? (
+              <CheckIcon className="size-4 text-fg-success-primary" />
+            ) : (
+              <CopyIcon className="size-4" />
+            )
+          }
           onPress={copy}
-          size="sm"
-        >
-          {m.common_copy()}
-        </Button>
+          size="xs"
+        />
       </div>
-      <p className="m-0 text-xs text-tertiary">
-        {m.settings_devices_install_expires({ time: expires })}
-      </p>
+      <div className="flex items-center gap-sm px-xxs text-xs text-tertiary">
+        <MacbookIcon aria-hidden className="size-3.5 shrink-0" />
+        <p className="m-0">{m.settings_devices_install_expires({ time: expires })}</p>
+      </div>
     </div>
   );
 }

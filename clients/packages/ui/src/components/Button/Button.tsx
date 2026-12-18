@@ -9,8 +9,10 @@ import {
   hierarchyClasses,
   iconOnlySizeClasses,
   iconSlotClasses,
+  leadingIconPaddingClasses,
   linkSizeClasses,
   sizeClasses,
+  trailingIconPaddingClasses,
 } from "./styles";
 import type { ButtonHierarchy, ButtonSize } from "./types";
 
@@ -83,6 +85,18 @@ export const Button = ({
         baseClasses,
         hierarchyClasses[hierarchy],
         sizeClass,
+        !iconOnly &&
+          !link &&
+          Boolean(children) &&
+          !dotLeading &&
+          Boolean(iconLeading) &&
+          leadingIconPaddingClasses[size],
+        !iconOnly &&
+          !link &&
+          Boolean(children) &&
+          Boolean(iconTrailing) &&
+          !adornmentTrailing &&
+          trailingIconPaddingClasses[size],
         iconOnly && "gap-0",
         className
       )}

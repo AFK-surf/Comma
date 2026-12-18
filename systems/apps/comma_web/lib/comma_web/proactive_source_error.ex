@@ -111,7 +111,16 @@ defmodule CommaWeb.ProactiveSourceError do
 
   @doc "Whether a source error requires member reconnection in Plugins."
   @spec reconnect_error?(term()) :: boolean()
-  def reconnect_error?(:reauthorization_required), do: true
+  def reconnect_error?(reason)
+      when reason in [
+             :reauthorization_required,
+             :invalid_credentials,
+             :permission_denied,
+             :unauthorized,
+             :forbidden
+           ],
+      do: true
+
   def reconnect_error?({:member_provider_error, code}) when code in @reconnect_codes, do: true
 
   def reconnect_error?({kind, status})

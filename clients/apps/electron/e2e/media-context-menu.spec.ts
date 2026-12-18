@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
+import { electronVideoOptions } from "../../../e2e/helpers/electron-video";
 import {
   chatSmokeTaskConversation,
   chatSmokeWorkspace,
@@ -246,10 +247,7 @@ test(
         COMMA_ELECTRON_STARTUP_SESSION_TOKEN: "comma_sess_media",
         COMMA_ELECTRON_STARTUP_SESSION_EMAIL: "media@comma.local",
       },
-      recordVideo: {
-        dir: testInfo.outputPath("video"),
-        size: { width: 1280, height: 800 },
-      },
+      ...electronVideoOptions(testInfo),
       // The app's Downloads folder is the test's from its start.
       main: {
         arg: downloads,

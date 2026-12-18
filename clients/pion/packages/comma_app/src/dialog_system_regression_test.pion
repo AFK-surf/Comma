@@ -1,0 +1,333 @@
+// Dialog system regressions (Wave P-UI-SYS):
+// - A local model server's page: Remove asked again in its own dialog, localized models label, no Codex flash on close
+// - Close-fade latching (40ms mid-exit) on Devices, Compute Workloads, Compute Confirm, VoiceNewKey, EditLabel
+// - Shortcut hygiene: VoiceSetPin has Cancel + no ESC on Clear PIN; login local compute has a single ESC
+// - CreateTeamWorkspace submits on Enter
+// - LeaveTeam resets blocked/error state when reopened via Escape
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn dsr_count_word(t : ui::Tester, target : String) -> Int {
+  let mut n = 0
+  for w in drawn_words(t) {
+    if w == target {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "local model page: Remove asked again in its own dialog, Enter removes, Escape backs out, no Codex flash on close" {
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  let lm_feed = comma_app_state::LocalModelsFeed::{
+    ..comma_app_state::local_models_feed_empty,
+    available: true,
+    runtimes: [
+      comma_app_state::LocalModelRuntimeView::{
+        runtime: "claude",
+        source: "endpoint",
+        local: Some(comma_app_state::LocalModelEndpointView::{
+          base_url: "http://127.0.0.1:11434",
+          has_api_key: false,
+          models: ["qwen2.5"],
+          status: "ok",
+          error: "",
+          checked_at: "",
+        }),
+      },
+    ],
+  }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Models)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(lm_feed)))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsLocalDetail("claude"))))
+  t.run_for(250.0)
+  let claude_title = msg("settings_providers_local_model_named", args=[("agent", "Claude Code")])
+  let codex_title = msg("settings_providers_local_model_named", args=[("agent", "Codex")])
+  debug_assert(shows(t, claude_title) && t.query(view::Role::Dialog, label=claude_title) is None, "the server's page for Claude Code, in the category's place, no dialog")
+  debug_assert(shows(t, msg("settings_providers_available_models")) && shows(t, "qwen2.5") && !shows(t, "Models: qwen2.5"), "discovered models under the localized section, each a chip")
+  // (Enter on the page removes nothing)
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(!sent(fx, comma_app_state::SettingsCmd::DisableLocalModel("claude")), "Enter on the page never removes")
+  // (Remove asks again in a two-button dialog)
+  let confirm_title = msg("settings_providers_remove_title", args=[("name", claude_title)])
+  t.click(view::Role::Button, label=msg("settings_providers_remove"))
+  t.run_for(250.0)
+  debug_assert(!sent(fx, comma_app_state::SettingsCmd::DisableLocalModel("claude")), "first Remove asks for confirmation")
+  debug_assert(t.query(view::Role::Dialog, label=confirm_title) is Some(_) && t.query(view::Role::Button, label=msg("settings_profile_cancel")) is Some(_), "confirm dialog with Cancel")
+  // (Escape backs out to the page, which stays)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=confirm_title) is None && shows(t, claude_title), "Escape closes the dialog, the page stays")
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsLocalDetail("claude"), "still the server's page")
+  // (asked again, Enter removes; its way out keeps Claude Code's words)
+  t.click(view::Role::Button, label=msg("settings_providers_remove"))
+  t.run_for(250.0)
+  t.key(ui::key_enter)
+  t.run_for(40.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::DisableLocalModel("claude")), "Enter in the dialog dispatches DisableLocalModel")
+  debug_assert(shows(t, confirm_title) && !shows(t, msg("settings_providers_remove_title", args=[("name", codex_title)])), "mid-exit fade keeps Claude Code's title, never flashes Codex")
+  t.dispose()
+  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
+}
+
+test "Devices rename dialog: closing fades as Rename, never flashes Remove" {
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RenameDevice("mbp-2"))))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_devices_rename")) is Some(_), "Rename device dialog open")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(40.0)
+  debug_assert(shows(t, msg("settings_devices_rename")) && !shows(t, msg("settings_devices_remove")), "mid-exit fade stays Rename, never flashes Remove")
+  t.run_for(400.0)
+  t.dispose()
+  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
+}
+
+test "Compute workloads rename dialog: closing fades as Rename, never flashes Delete" {
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  let t = page(m)
+  let wl = Workload::{
+    id: "wl-1",
+    environment_id: "env-1",
+    name: "Build box",
+    kind: "shell",
+    revision: 1L,
+    generation: 1L,
+    desired_state: "running",
+    observed_state: "running",
+    phase: "running",
+    deletion: None,
+    provider: "local",
+    device_id: "dev-1",
+    can_rename: true,
+    can_delete: true,
+    can_retry: false,
+    uses: [],
+    uses_truncated: false,
+    owned: true,
+    problem: "",
+    has_actions: true,
+    has_uses: false,
+    has_owner: false,
+    has_problem: false,
+  }
+  comma_ui::cause(fn() {
+    cw_target.set(Some(wl))
+    cw_dialog.set("rename")
+  })
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("compute_rename")) is Some(_), "Workload rename dialog open")
+  let del_title = msg("compute_delete_workload_title", args=[("name", "Build box")])
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(40.0)
+  debug_assert(shows(t, msg("compute_rename")) && !shows(t, del_title), "mid-exit fade stays Rename, never flashes Delete")
+  t.run_for(400.0)
+  comma_ui::cause(fn() { cw_target.set(None); cw_dialog.set("") })
+  t.dispose()
+  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
+}
+
+test "Compute confirm dialog: closing fades with its title and action intact" {
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  let t = page(m)
+  let conf = ComputeConfirm::{
+    title: "Reset compute environment?",
+    detail: "This clears local workloads.",
+    action: "Reset now",
+    destructive: true,
+  }
+  let ask = ComputeAction::{
+    id: "reset",
+    workspace_id: "",
+    expected: None,
+    maintenance_request: "",
+    maintenance_outcome: "",
+  }
+  comma_ui::cause(fn() { compute_asked.set(Some((conf, ask))) })
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Dialog, label="Reset compute environment?") is Some(_), "Compute confirm dialog open")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(40.0)
+  debug_assert(shows(t, "Reset compute environment?") && shows(t, "Reset now"), "mid-exit fade keeps confirm title and action")
+  t.run_for(400.0)
+  compute_dismissed()
+  t.dispose()
+  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
+}
+
+test "VoiceSetPin has Cancel and single ESC; VoiceNewKey Done fades without flashing input" {
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  let vf = comma_app_state::VoiceView::{
+    ..comma_app_state::voice_view_empty,
+    lines: ["+14155550100"],
+    numbers: [("+14155550199", true, false)],
+    keys: [("vk-1", "Desk phone", "cvk_1", true)],
+    voice_kind: "preset",
+    voice_name: "nova",
+    voices: ["alloy", "nova"],
+  }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, voice: Some(vf) }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Voice, feed~)
+  // 1) VoiceSetPin (opened from `⋯` overflow menu): 2-button footer (Cancel + Save), no Clear PIN, exactly 1 ESC
+  t.click(view::Role::Button, label=msg("settings_voice_number_actions"))
+  t.run_for(200.0)
+  t.click(view::Role::MenuItem, label=msg("settings_voice_set_pin"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_), "Set PIN dialog open")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_profile_cancel")) is Some(_), "Set PIN dialog has Cancel")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_save_pin")) is Some(_), "Set PIN dialog has Save")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_clear_pin")) is None, "Set PIN dialog omits Clear PIN (moved to row menu)")
+  debug_assert(dsr_count_word(t, "ESC") == 1, "Set PIN dialog has exactly 1 ESC keycap (on Cancel)")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(300.0)
+  // 2) VoiceNewKey: clicking Done clears secret in state but mid-exit fade keeps created-key view
+  t.click(view::Role::Button, label=msg("settings_voice_new_key"))
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    voice: Some(comma_app_state::VoiceView::{
+      ..vf,
+      created_key_secret: "cvk_live_secret_99",
+      created_key_readiness_url: "https://api.comma.surf/v1/agent-groups/g_9/voice",
+    }),
+  })))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("settings_voice_key_created_title")) && shows(t, "cvk_live_secret_99"), "created key shown")
+  t.click(view::Role::Button, label=msg("settings_inbound_api_done"))
+  // Simulate immediate state clearing of created_key_secret right after Done
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  t.run_for(40.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceCreatedKey), "Done emits ClearVoiceCreatedKey")
+  debug_assert(shows(t, msg("settings_voice_key_created_title")) && shows(t, "cvk_live_secret_99"), "mid-exit fade keeps created key title and secret")
+  t.run_for(400.0)
+  // Reopening VoiceNewKey starts fresh on the input step
+  t.click(view::Role::Button, label=msg("settings_voice_new_key"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_new_key")) is Some(_) && !shows(t, "cvk_live_secret_99"), "reopening VoiceNewKey clears old snapshot")
+  t.dispose()
+  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
+}
+
+test "EditLabel dialog: closing fades as Rename label, never flashes New label" {
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  let lbl = comma_app_state::LabelRow::{
+    id: "lbl-1",
+    name: "Urgent",
+    color: "#EF4444",
+    description: "Needs attention",
+    created_ms: 0L,
+    task_count: Some(1),
+  }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([lbl]) }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::EditLabel("lbl-1"))))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_labels_rename")) is Some(_), "Rename label dialog open")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(40.0)
+  debug_assert(shows(t, msg("settings_labels_rename")), "mid-exit fade keeps Rename label title")
+  // The page itself has 1 New label button; dialog title must not add a second New label
+  let mut new_lbl_count = 0
+  for w in drawn_words(t) {
+    if w == msg("settings_labels_new") {
+      new_lbl_count = new_lbl_count + 1
+    }
+  }
+  debug_assert(new_lbl_count <= 1, "mid-exit fade does not flash New label title: \{new_lbl_count}")
+  t.run_for(400.0)
+  t.dispose()
+  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
+}
+
+test "Login local compute modal reuses full ComputeSettingsView without hardcoded OS labels and closes via Escape/button" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, route=comma_app_state::Route::Login, platform=comma_app_state::Platform::Linux, tasks=[])
+  m.act(comma_app_state::AppAction::LocalComputeLoaded(comma_app_state::LocalComputeState::{
+    ..comma_app_state::local_compute_default,
+    available: true,
+    status: "running",
+    detail: "Ready",
+  }))
+  let t = page(m)
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("compute_local_manage"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("compute_local_manage")) is Some(_), "Local compute modal open")
+  debug_assert(shows(t, msg("settings_compute_node")) && shows(t, msg("compute_sandbox_ready")), "full ComputeSettingsView rendered")
+  debug_assert(!shows(t, "Linux") && !shows(t, "Windows"), "no hardcoded Windows/Linux fallback copy")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("compute_local_manage")) is None, "Escape closes Local compute modal")
+  t.click(view::Role::Button, label=msg("compute_local_manage"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("compute_local_manage")) is Some(_), "Local compute modal reopens")
+  t.click(view::Role::Button, label=msg("settings_close"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("compute_local_manage")) is None, "Close button closes Local compute modal")
+  t.dispose()
+}
+
+test "CreateTeamWorkspace submits on Enter" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(false, true)))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=m.account.get().workspace)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
+  t.click(view::Role::MenuItem, label=msg("workspace_create_team"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("workspace_create_title")) is Some(_), "Create team dialog open")
+  t.click(view::Role::TextField, label=msg("workspace_create_name_label"))
+  t.type_text("Acme Design")
+  t.click(view::Role::TextField, label=msg("workspace_create_slug_label"))
+  t.type_text("acme-design")
+  t.run_for(200.0)
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CreateTeam("Acme Design", "acme-design"))), "Enter submits CreateTeam")
+  t.dispose()
+}
+
+test "LeaveTeam resets blocked state when dismissed by Escape and reopened" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  let base_team = comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme Studio",
+    slug: "acme",
+    role: "member",
+    can_manage: false,
+    member_count: 2,
+    seat_limit: 10,
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(base_team))))
+  let t = page(m)
+  t.run_for(250.0)
+  t.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  t.run_for(250.0)
+  t.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  t.run_for(200.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..base_team, leave_failed: "sole_owner_must_transfer" }))))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("team_settings_sole_owner_title")), "sole owner blocked state shown")
+  // Dismiss via Escape (not Cancel button) and reopen
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("team_settings_leave_title")) && !shows(t, msg("team_settings_sole_owner_title")), "reopening after Escape resets blocked state")
+  t.dispose()
+}

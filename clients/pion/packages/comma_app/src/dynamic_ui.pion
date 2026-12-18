@@ -31,12 +31,14 @@ pub enum DynamicUiTold {
 
 ///|
 /// A generated UI as the host mounts it: the widget, what it saved as the core keeps it (state, cards; "" none, read
-/// tracked), the scheme (`"dark"` or `"light"`, tracked), the locale, and where the page's words go.
+/// tracked), the scheme (`"dark"` or `"light"`, tracked), the locale, optional IANA `time_zone` (`""` for system), and
+/// where the page's words go.
 pub struct DynamicUiMount {
   pub widget : comma_app_state::UiWidget
   pub saved : () -> (String, String)
   pub scheme : () -> String
   pub locale : String
+  pub time_zone : String
   pub told : (DynamicUiTold) -> Unit
 }
 
@@ -164,11 +166,16 @@ pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : co
       let slot = slot_box.box(fn(s : view::View) -> Unit {
         let _ = s.height(view::Live::By(fn() { Some(height.get()) })).min_width(view::Live::Is(Some(0.0)))
       })
+      let tz = match signals::untracked(fn() { m.settings_feed.get().briefing }) {
+        Some(b) => b.timezone
+        None => ""
+      }
       let mount = DynamicUiMount::{
         widget: w,
         saved: fn() { m.ui_saved_for(w.state_key) },
         scheme: fn() { if comma_ui::is_dark() { "dark" } else { "light" } },
         locale: if locale() == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" },
+        time_zone: tz,
         told,
       }
       if try_web_slot(slot, WebSlot::DynamicUiSlot(mount)) {

@@ -29,6 +29,7 @@ import type { ChatParticipantStatus } from "@comma/core/chat";
 import type { SessionBrowserBinding } from "@comma/core/contract";
 import { filePreviewKind } from "../file-preview/FilePreviewContent";
 import { focusScreenWindow } from "../remote-screen/screenWindows";
+import type { AscViewName } from "@comma/core/contract";
 
 export type ChatSidebarHost = {
   conversationId: string;
@@ -193,9 +194,21 @@ export type ChatSidebarAgentBrowserPage = {
   participantId?: string | undefined;
 };
 
+/** An App Store Connect view of a workspace as a tab: one tab per view. */
+export type ChatSidebarAscPage = {
+  id: string;
+  workspaceId: string;
+  view: AscViewName;
+};
+
+/** An App Store Connect view's tab id: one tab per workspace and view. */
+export const ascPageId = (workspaceId: string, view: AscViewName) =>
+  JSON.stringify([workspaceId, view]);
+
 export type ChatSidebarSurface =
   | "agentBrowser"
   | "app"
+  | "asc"
   | "browser"
   | "chat"
   | "drive"
@@ -230,6 +243,8 @@ export type ChatSidebarSession = {
   activeMailPreviewId?: string | undefined;
   agentBrowsers?: ChatSidebarAgentBrowserPage[];
   activeAgentBrowserId?: string | undefined;
+  ascPages?: ChatSidebarAscPage[];
+  activeAscPageId?: string | undefined;
   /** Tabs the reader pinned, by tab id, in the order they were pinned: they lead the strip. */
   pinnedTabIds?: string[] | undefined;
 };
@@ -256,6 +271,7 @@ export type ChatSidebarContextValue = {
   closeMailPreview: (host: ChatSidebarHost, previewId: string) => void;
   /** Closes an agent browser's tab; the browser itself keeps running. */
   closeAgentBrowser: (host: ChatSidebarHost, id: string) => void;
+  closeAscPage: (host: ChatSidebarHost, pageId: string) => void;
   /** Opens a web page's address again in a new tab right after it, and selects it. */
   duplicateBrowserPage: (host: ChatSidebarHost, pageId: string) => void;
   getNativeBrowserCapacityBlockedEpoch: (sessionId: string) => number | undefined;
@@ -301,6 +317,15 @@ export type ChatSidebarContextValue = {
   openMailPreview: (host: ChatSidebarHost, preview: ChatSidebarMailPreview) => void;
   /** Docks an agent's browser as a tab (or shows its tab), and opens the sidebar. */
   openAgentBrowser: (host: ChatSidebarHost, page: ChatSidebarAgentBrowserPage) => void;
+  /**
+   * Opens (or returns to) an App Store Connect view's tab. From a New Tab page (`replacing`, its browser page id), the
+   * view takes that tab's place, as a page opened from it would.
+   */
+  openAscPage: (
+    host: ChatSidebarHost,
+    target: Omit<ChatSidebarAscPage, "id">,
+    replacing?: string
+  ) => void;
   registerHost: (
     host: ChatSidebarHost,
     options?: { commaCenter?: boolean | undefined; owner?: object | undefined }
@@ -330,6 +355,7 @@ export type ChatSidebarContextValue = {
   ) => void;
   selectMailPreview: (host: ChatSidebarHost, previewId: string) => void;
   selectAgentBrowser: (host: ChatSidebarHost, id: string) => void;
+  selectAscPage: (host: ChatSidebarHost, pageId: string) => void;
   updateMailPreviewTitle: (
     host: ChatSidebarHost,
     previewId: string,
@@ -405,6 +431,7 @@ const emptySession = (): ChatSidebarSession => ({
   stillfailPreviews: [],
   mailPreviews: [],
   agentBrowsers: [],
+  ascPages: [],
 });
 
 export function activeSidebarChat(session: ChatSidebarSession | undefined) {
@@ -1295,7 +1322,8 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
           !session.appPages?.length &&
           !session.stillfailPreviews?.length &&
           !session.mailPreviews?.length &&
-          !session.agentBrowsers?.length
+          !session.agentBrowsers?.length &&
+          !session.ascPages?.length
         ) {
           touchSidebarSession(sessions, key, emptySession());
           return finishSidebarTabClose(current, sessions, host);
@@ -1903,6 +1931,81 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const openAscPage = useCallback<ChatSidebarContextValue["openAscPage"]>(
+    (host, target, replacing) => {
+      setRegistry((current) => {
+        const id = ascPageId(target.workspaceId, target.view);
+        const sessions = updateSidebarSession(current.sessions, host, (session) => {
+          const existing = session.ascPages ?? [];
+          const shown = existing.some((page) => page.id === id);
+          // The New Tab page it was opened from had no address: nothing of it is lost.
+          const browserPages = replacing
+            ? session.browserPages.filter(
+                (page) => page.id !== replacing || Boolean(page.url)
+              )
+            : session.browserPages;
+          return {
+            ...session,
+            activeSurface: "asc",
+            activeAscPageId: id,
+            activeBrowserPageId:
+              session.activeBrowserPageId === replacing
+                ? browserPages.at(-1)?.id
+                : session.activeBrowserPageId,
+            browserPages,
+            ascPages: shown ? existing : [...existing, { ...target, id }],
+          };
+        });
+        return {
+          ...current,
+          activeHost: current.activeHost ?? host,
+          sessions,
+          openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
+        };
+      });
+    },
+    []
+  );
+
+  const selectAscPage = useCallback<ChatSidebarContextValue["selectAscPage"]>(
+    (host, pageId) => {
+      setRegistry((current) => {
+        const key = chatSidebarHostKey(host);
+        const session = current.sessions.get(key);
+        if (!session?.ascPages?.some((page) => page.id === pageId)) return current;
+        const sessions = new Map(current.sessions);
+        touchSidebarSession(sessions, key, {
+          ...session,
+          activeSurface: "asc",
+          activeAscPageId: pageId,
+        });
+        return { ...current, sessions };
+      });
+    },
+    []
+  );
+
+  const closeAscPage = useCallback<ChatSidebarContextValue["closeAscPage"]>(
+    (host, pageId) => {
+      setRegistry((current) => {
+        const key = chatSidebarHostKey(host);
+        const session = current.sessions.get(key);
+        const index = session?.ascPages?.findIndex((page) => page.id === pageId) ?? -1;
+        if (!session || index < 0) return current;
+        const ascPages = session.ascPages!.filter((page) => page.id !== pageId);
+        const activeAscPageId =
+          session.activeAscPageId === pageId
+            ? ascPages[Math.min(index, ascPages.length - 1)]?.id
+            : session.activeAscPageId;
+        const sessions = new Map(current.sessions);
+        // With no view left, the sidebar shows what else it holds (`ChatSidebar` picks the surface).
+        touchSidebarSession(sessions, key, { ...session, ascPages, activeAscPageId });
+        return finishSidebarTabClose(current, sessions, host);
+      });
+    },
+    []
+  );
+
   const selectHistoryPage = useCallback<ChatSidebarContextValue["selectHistoryPage"]>(
     (host, pageId) => {
       setRegistry((current) => {
@@ -2024,6 +2127,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       closeStillfailPreview,
       closeMailPreview,
       closeAgentBrowser,
+      closeAscPage,
       duplicateBrowserPage,
       getActiveHost,
       getSessionForHost,
@@ -2041,6 +2145,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openStillfailPreview,
       openMailPreview,
       openAgentBrowser,
+      openAscPage,
       registerHost,
       registerPendingHost,
       recordNativeBrowserState,
@@ -2054,6 +2159,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       selectStillfailPreview,
       selectMailPreview,
       selectAgentBrowser,
+      selectAscPage,
       setTabPinned,
       toggle,
       toggleActive,
@@ -2075,6 +2181,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       closeStillfailPreview,
       closeMailPreview,
       closeAgentBrowser,
+      closeAscPage,
       duplicateBrowserPage,
       getActiveHost,
       getSessionForHost,
@@ -2092,6 +2199,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openStillfailPreview,
       openMailPreview,
       openAgentBrowser,
+      openAscPage,
       registerHost,
       registerPendingHost,
       recordNativeBrowserState,
@@ -2105,6 +2213,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       selectStillfailPreview,
       selectMailPreview,
       selectAgentBrowser,
+      selectAscPage,
       setTabPinned,
       toggle,
       toggleActive,
@@ -2353,7 +2462,8 @@ function closeBrowserPageInRegistry(
     !session.appPages?.length &&
     !session.stillfailPreviews?.length &&
     !session.mailPreviews?.length &&
-    !session.agentBrowsers?.length
+    !session.agentBrowsers?.length &&
+    !session.ascPages?.length
   ) {
     touchSidebarSession(sessions, key, emptySession());
     return finishSidebarTabCloseForKey(current, sessions, key);
@@ -2553,7 +2663,8 @@ function finishSidebarTabCloseForKey(
       (session.appPages?.length ?? 0) > 0 ||
       (session.stillfailPreviews?.length ?? 0) > 0 ||
       (session.mailPreviews?.length ?? 0) > 0 ||
-      (session.agentBrowsers?.length ?? 0) > 0);
+      (session.agentBrowsers?.length ?? 0) > 0 ||
+      (session.ascPages?.length ?? 0) > 0);
   if (hasTabs || !current.openSessionKeys.has(key)) return { ...current, sessions };
   const openSessionKeys = new Set(current.openSessionKeys);
   openSessionKeys.delete(key);
@@ -2738,7 +2849,8 @@ function limitBrowserPageSessions(
       !session.appPages?.length &&
       !session.stillfailPreviews?.length &&
       !session.mailPreviews?.length &&
-      !session.agentBrowsers?.length
+      !session.agentBrowsers?.length &&
+      !session.ascPages?.length
     ) {
       sessions.delete(hostKey);
       continue;

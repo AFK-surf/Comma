@@ -25,6 +25,7 @@ defmodule SalixAgent.DecideFixture do
   end
 
   defp provider_endpoint do
+    # The "slow" handler sleeps on the manual clock; do not wait the 15 s default at stop.
     server =
       start_supervised!(
         {Bandit,
@@ -32,7 +33,7 @@ defmodule SalixAgent.DecideFixture do
          ip: {127, 0, 0, 1},
          port: 0,
          startup_log: false,
-         thousand_island_options: [num_acceptors: 2]}
+         thousand_island_options: [num_acceptors: 2, shutdown_timeout: 0]}
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)

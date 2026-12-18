@@ -618,6 +618,71 @@ function MoreOptions({ label, children }: { label: string; children: ReactNode }
   );
 }
 
+export interface DeviceAddDialogProps {
+  title: string;
+  description?: string | undefined;
+  closeLabel: string;
+  /** Asking the Router to help add one instead; offered only with `onGuided`. */
+  guidedLabel?: string | undefined;
+  guidedDisabled?: boolean | undefined;
+  onGuided?: (() => void) | undefined;
+  /** The install command; a function gets the dialog's close. */
+  content?: ReactNode | ((close: () => void) => ReactNode);
+  /** The other ways in, folded under `moreOptionsLabel`; a function gets the dialog's close. */
+  options?: ReactNode | ((close: () => void) => ReactNode);
+  moreOptionsLabel: string;
+  onClose(): void;
+}
+
+/**
+ * Add device's dialog: the install command first, the other ways in folded under More options, Close (and help from
+ * the Router where one can be asked). Settings › Devices and the New task window's machine menu both open it.
+ */
+export function DeviceAddDialog(props: DeviceAddDialogProps) {
+  const close = props.onClose;
+  return (
+    <Dialog
+      isOpen
+      title={props.title}
+      {...(props.description ? { description: props.description } : {})}
+      onOpenChange={(open) => {
+        if (!open) close();
+      }}
+      actions={[
+        // Help from the Router where one can be asked, opposite Close.
+        ...(props.onGuided && props.guidedLabel
+          ? [
+              {
+                label: props.guidedLabel,
+                hierarchy: "tertiary-gray" as const,
+                leading: true,
+                disabled: props.guidedDisabled === true,
+                onPress: () => {
+                  close();
+                  props.onGuided?.();
+                },
+              },
+            ]
+          : []),
+        {
+          label: props.closeLabel,
+          hierarchy: "secondary-gray",
+          onPress: close,
+        },
+      ]}
+    >
+      <div className="flex flex-col gap-xl">
+        {typeof props.content === "function" ? props.content(close) : props.content}
+        {props.options ? (
+          <MoreOptions label={props.moreOptionsLabel}>
+            {typeof props.options === "function" ? props.options(close) : props.options}
+          </MoreOptions>
+        ) : null}
+      </div>
+    </Dialog>
+  );
+}
+
 export function DeviceSettings(props: DeviceSettingsProps) {
   const [adding, setAdding] = useState(false);
   const all = [...props.devices, ...(props.cloud ? [props.cloud] : [])];
@@ -702,47 +767,18 @@ export function DeviceSettings(props: DeviceSettingsProps) {
         </ScrollArea>
       )}
       {adding && (
-        <Dialog
-          isOpen
+        <DeviceAddDialog
           title={props.addLabel}
-          {...(props.addDescription ? { description: props.addDescription } : {})}
-          onOpenChange={setAdding}
-          actions={[
-            // Help from the Router where one can be asked, opposite Close.
-            ...(props.onGuided
-              ? [
-                  {
-                    label: props.guidedLabel,
-                    hierarchy: "tertiary-gray" as const,
-                    leading: true,
-                    disabled: props.guidedDisabled === true,
-                    onPress: () => {
-                      setAdding(false);
-                      props.onGuided?.();
-                    },
-                  },
-                ]
-              : []),
-            {
-              label: props.closeLabel,
-              hierarchy: "secondary-gray",
-              onPress: () => setAdding(false),
-            },
-          ]}
-        >
-          <div className="flex flex-col gap-xl">
-            {typeof props.addContent === "function"
-              ? props.addContent(() => setAdding(false))
-              : props.addContent}
-            {props.addOptions ? (
-              <MoreOptions label={props.moreOptionsLabel}>
-                {typeof props.addOptions === "function"
-                  ? props.addOptions(() => setAdding(false))
-                  : props.addOptions}
-              </MoreOptions>
-            ) : null}
-          </div>
-        </Dialog>
+          description={props.addDescription}
+          closeLabel={props.closeLabel}
+          guidedLabel={props.guidedLabel}
+          guidedDisabled={props.guidedDisabled}
+          onGuided={props.onGuided}
+          content={props.addContent}
+          options={props.addOptions}
+          moreOptionsLabel={props.moreOptionsLabel}
+          onClose={() => setAdding(false)}
+        />
       )}
     </div>
   );

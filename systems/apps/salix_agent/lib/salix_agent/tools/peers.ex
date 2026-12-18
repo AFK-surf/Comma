@@ -85,6 +85,7 @@ defmodule SalixAgent.Tools.Peers do
     [
       {"env.exec",
        "Execute a shell command on a remote environment. Always provide a short description under 20 characters explaining what the command is for. Requires device_id and environment (the stable environment_id from device.get). Commands without an already-available completion continue as background tool calls and report completion through session notifications. " <>
+         "On a connected Comma desktop device, drive the Comma in-app browser via `comma run` / `comma call in-app-browser` through this tool rather than `env.computer_use`. " <>
          "Use credential_env to inject group-scoped OAuth credentials (e.g. GitHub, Linear, Notion) into specific environment variables for this single subprocess. " <>
          "The command runs in a POSIX shell (sh) on every OS, Git Bash on Windows; on a Windows device set shell to powershell for a PowerShell command. " <>
          "On macOS, an authorized action can request native OS authorization with osascript's `do shell script ... with administrator privileges`. " <>
@@ -112,7 +113,7 @@ defmodule SalixAgent.Tools.Peers do
        &__MODULE__.get_device/2, @normal_auto_wait_seconds,
        [workspace_capability: :local_computers]},
       {"env.computer_use",
-       "Desktop automation for a connected personal computer (unavailable on workspace stations). Use a known environment with computer_use_tool capability directly; with a known device_id, omit environment to use its one computer_use_tool environment; use device.list when the device is unknown. action=help is optional guidance for the available modes, not a prerequisite.",
+       "Desktop automation for native desktop apps on a connected personal computer (unavailable on workspace stations). Never use it to open URLs, interact with websites, drive a web browser, or drive Comma itself: for websites and web tasks use direct APIs, the cloud browser (`browser.*`), or Comma's in-app browser via `env.exec` (`comma run` / `comma call in-app-browser`), and if a website requires sign-in or confirmation, ask the user in that browser instead of falling back to `env.computer_use`. Use a known environment with computer_use_tool capability directly; with a known device_id, omit environment to use its one computer_use_tool environment; use device.list when the device is unknown. action=help is optional guidance for the available modes, not a prerequisite.",
        &__MODULE__.computer_use/2, @normal_auto_wait_seconds},
       {"device.screens",
        "List the screens of the user's computer that can be opened live in this conversation: its display, its booted iOS Simulators and its Android emulators and phones, each with its comma:screen link. When a person asks to see an app, a simulator or a screen, that link is the answer, not a screenshot. A message line that is only that link, with a blank line before and after it, shows the screen as a live card in Comma, which the computer's user opens and drives. Also lists simulators and Android Virtual Devices that could start. Requires device_id and environment from device.get.",
@@ -869,6 +870,7 @@ defmodule SalixAgent.Tools.Peers do
     if action == "help" do
       Jason.encode!(%{"result" => computer_use_mode_overview()})
     else
+      reject_comma_self_target!(raw(args, "args"))
       target = single_device_env_target!(ctx, "env.computer_use", args)
 
       payload =
@@ -919,6 +921,48 @@ defmodule SalixAgent.Tools.Peers do
           end
       end
     end
+  end
+
+  defp reject_comma_self_target!(inner) when is_map(inner) do
+    apps =
+      [inner["app"] | List.wrap(inner["apps"])]
+      |> Enum.filter(&is_binary/1)
+
+    if Enum.any?(apps, &comma_self_target?/1) do
+      raise "computer_use_self_target: env.computer_use cannot automate Comma itself. " <>
+              "Use env.exec with `comma run` / `comma call in-app-browser` for web tasks in Comma's in-app browser, " <>
+              "or `comma call <module>` for Comma settings."
+    end
+
+    :ok
+  end
+
+  defp reject_comma_self_target!(_inner), do: :ok
+
+  @comma_self_targets MapSet.new([
+                        "comma",
+                        "comma desktop",
+                        "comma staging",
+                        "comma beta",
+                        "comma dev",
+                        "comma canary",
+                        "surf.comma.desktop",
+                        "surf.comma.desktop.staging",
+                        "surf.comma.desktop.dev",
+                        "surf.cue.desktop",
+                        "surf.cue.desktop.staging",
+                        "surf.cue.desktop.dev",
+                        "surf.cue.comma"
+                      ])
+
+  defp comma_self_target?(name) when is_binary(name) do
+    normalized =
+      name
+      |> String.trim()
+      |> String.downcase()
+      |> String.trim_trailing(".app")
+
+    MapSet.member?(@comma_self_targets, normalized)
   end
 
   # A device hint grants no access. Check ownership before reading its environments.
@@ -1822,10 +1866,12 @@ defmodule SalixAgent.Tools.Peers do
     String.trim("""
     env.computer_use (background mode)
 
-    Background mode drives one app window through its accessibility tree.
-    On macOS, a chat's session may run target windows on an isolated virtual
-    desktop (the Notch preference); phone and Quick CUA calls act on the
-    physical screen.
+    Background mode drives one native desktop app window through its accessibility tree.
+    Never use env.computer_use for websites, web browsers, or Comma itself — use direct
+    APIs, the cloud browser (`browser.*`), or Comma's in-app browser via `env.exec`
+    (`comma run` / `comma call in-app-browser`).
+    On macOS, default chat sessions run silently in the background without stealing focus
+    or hijacking the user's cursor; phone and Quick CUA calls act on the physical screen.
     - get_app_state names one app, automatically starts a background session if
       none is active, and returns the authoritative help (on auto-start), a
       snapshot_id, the window's accessibility tree, and its initial screenshot.
@@ -1847,7 +1893,7 @@ defmodule SalixAgent.Tools.Peers do
        window just because it was active. For physical-screen phone or Quick CUA
        sessions (virtual_desktop: false), follow the connector's help for window focus.
        Call action="start" explicitly only if you need to pre-launch multiple apps
-       (args.apps) or set a custom args.title (args.virtual_desktop only in a chat).
+       (args.apps) or set a custom args.title.
        Do NOT activate or bring target apps to the foreground via env.exec (never run
        `open -a` or AppleScript `activate`, which pulls windows onto the user's screen).
        Only if a manual shell launch is unavoidable on macOS, use `open -g -a <App>`
@@ -1860,7 +1906,7 @@ defmodule SalixAgent.Tools.Peers do
        action="permissions-status" or action="open-permission-flow" and wait for
        the user to grant access.
     5. env.computer_use(device_id=..., environment=..., action="end") when done to tear
-       the session down (and restore windows from the virtual desktop if it used one).
+       the session down cleanly.
 
     The tool schema on this surface is intentionally free-form: don't try to
     infer arg shapes from this overview. Use the help returned from get_app_state

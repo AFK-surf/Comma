@@ -8,7 +8,7 @@ import "dmath"
 
 ///|
 /// LeftRail.tsx LEFT_RAIL_WIDTH.
-pub let left_rail_width : Double = 68.0
+pub let left_rail_width : Double = 44.0
 
 ///|
 /// The window bar's height (WindowBar.tsx: a `h-8` row in `pt-sm pb-xs`: 32 + 6 + 4).
@@ -151,20 +151,10 @@ pub fn chat_sidebar_max_for_frame(frame_width : Double, rail_floor : Double, con
 }
 
 ///|
-/// railFitsFrame: whether the frame holds the rail beside the route's minimum (and the Chat Sidebar's with the gap before
-/// it while it is open); an unmeasured frame keeps it.
-pub fn rail_fits_frame(frame_width : Double, content_min_width : Double, chat_sidebar_open~ : Bool = false) -> Bool {
-  if frame_width <= 0.0 {
-    return true
-  }
-  frame_width >= left_rail_width + content_min_width + (if chat_sidebar_open { chat_sidebar_min_width + split_panel_gap } else { 0.0 })
-}
-
-///|
-/// The route's width in a window `window_width` wide: the frame less the rail's column (when the rail keeps it) and
+/// The route's width in a window `window_width` wide: the frame less the fixed rail's column and
 /// the content panel's trailing inset (`--comma-window-gutter: var(--spacing-xs)` = 4px).
-pub fn route_width_for(window_width : Double, rail : Bool, trailing_inset : Double) -> Double {
-  window_width - (if rail { left_rail_width } else { 0.0 }) - trailing_inset
+pub fn route_width_for(window_width : Double, trailing_inset : Double) -> Double {
+  window_width - left_rail_width - trailing_inset
 }
 
 // ---- the rail fold's spring

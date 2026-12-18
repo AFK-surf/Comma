@@ -11,7 +11,8 @@
 //            {"type":"transcript","clipId","text"?}       the server's words for a transcribe
 //            {"type":"dictationTicket","requestId","url"?,"ticket"?}  live dictation's socket, if any
 //            {"type":"listen"}                            the menu-bar row or the global shortcut: as a double tap
-//            {"type":"listenCua","epoch"}                 Quick CUA's menu-bar row or shortcut: listen for work on this Mac
+//            {"type":"listenCua","epoch","liveAudio"?}    Quick CUA's menu-bar row or shortcut: listen for work on this Mac
+//            {"type":"cuaTranscript","epoch","commandId","text","final"} / {"type":"cuaTranscriptError",…,"code"}
 //            {"type":"cuaStatus","steps","running","epoch"}  the Router's steps for Quick CUA's listening, and requests still running
 //            {"type":"cuaClose"}                          Quick CUA was turned off: its overlay goes
 //   stdout → {"type":"ready"}
@@ -21,6 +22,7 @@
 //            {"type":"cuaSubmit","requestId","text","epoch"}  Quick CUA's words up to a pause; answered by result
 //            {"type":"cuaStop","epoch"} / {"type":"cuaDismiss","epoch"}  Quick CUA's stop button or Esc / its listening closed
 //            {"type":"cuaOpenTask","taskId"}              a step's bubble was clicked: its Task opens
+//            {"type":"cuaAudioBegin|cuaAudioEnd|cuaAudioCancel","epoch","commandId"} / {"type":"cuaAudioChunk","epoch","pcm"}
 // stdin EOF quits.
 //
 // `--preview [text]` plays one Quick Chat with `text` typed in place of speech,
@@ -53,14 +55,15 @@ let controller = QuickChatController(
 }
 // Quick Control Computer (QuickCuaController): its own overlay, with the same live dictation. The person's pointer
 // stays theirs and shows throughout.
-let cua = QuickCuaController(emit: write, makeSource: { draft in
+let cua = QuickCuaController(emit: write, makeSource: { draft, liveAudio in
     // Quick CUA ends short commands sooner and explicitly cuts each utterance on the server (`utterances=1`).
     // It stays open in silence: silence never goes to the clip transcriber, which may write words for it.
+    // For Live Control's own socket, the microphone is voice processed (AGC, noise suppression, echo cancellation).
     LiveDictation(
         draft: draft, ticket: tickets.ticket, transcribe: transcripts.transcribe,
         pauseLength: QuickCuaController.pauseLength, prewarmLength: QuickCuaController.prewarmLength,
         shortPauseLength: QuickCuaController.shortPauseLength, shortSpeechLimit: QuickCuaController.shortSpeechLimit,
-        fast: true, requireSpeechForClips: true
+        fast: true, requireSpeechForClips: true, microphone: MicrophoneQueue(voiceProcessing: liveAudio)
     )
 })
 // The computer-use daemon's own pointer on the person's screens, by daemon process: Comma's steps aside meanwhile. The
@@ -94,9 +97,13 @@ func handle(_ command: HostCommand) {
     case .listen:
         cua.close()
         controller.handle(command)
-    case let .listenCua(epoch):
+    case let .listenCua(epoch, liveAudio):
         controller.cancel()
-        cua.summon(epoch: epoch)
+        cua.summon(epoch: epoch, liveAudio: liveAudio)
+    case let .cuaTranscript(epoch, commandId, _, isFinal):
+        cua.transcript(epoch: epoch, commandId: commandId, isFinal: isFinal)
+    case let .cuaTranscriptError(epoch, commandId, code):
+        cua.transcriptError(epoch: epoch, commandId: commandId, code: code)
     case let .cuaStatus(status, epoch):
         cua.receive(status, epoch: epoch)
     case .cuaClose:

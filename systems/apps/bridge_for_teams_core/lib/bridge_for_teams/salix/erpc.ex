@@ -60,6 +60,7 @@ defmodule BridgeForTeams.Salix.Erpc do
   @composio Salix.Composio
   @plugins Salix.Control.Plugins
   @colab_account SalixAgent.Colab.Account
+  @asc_account SalixAgent.AppStoreConnect.Account
   @remote_mcp_oauth Salix.Control.RemoteMCPOAuth
   @oauth_bindings Salix.Control.OAuthBindings
   @oauth_flow SalixWeb.OAuthFlow
@@ -1213,6 +1214,10 @@ defmodule BridgeForTeams.Salix.Erpc do
     do: call(@colab_account, :retire_group, [tenant_id, group_id], hint: group_id)
 
   @impl true
+  def retire_group_asc(tenant_id, group_id),
+    do: call(@asc_account, :retire_group, [tenant_id, group_id], hint: group_id)
+
+  @impl true
   def list_group_oauth_bindings(group_id),
     do: call(@oauth_bindings, :list, [group_id], hint: group_id)
 
@@ -1751,6 +1756,22 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def delete_schedule(schedule_id),
     do: call(@schedules, :delete, [schedule_id], hint: schedule_id)
+
+  @impl true
+  def get_schedule(schedule_id, opts),
+    do:
+      call(@schedules, :get, [schedule_id],
+        hint: schedule_id,
+        timeout: Keyword.fetch!(opts, :timeout)
+      )
+
+  @impl true
+  def delete_agent_owned_schedule(schedule_id, agent_id, opts),
+    do:
+      call(@schedules, :delete_agent_owned, [schedule_id, agent_id],
+        hint: schedule_id,
+        timeout: Keyword.fetch!(opts, :timeout)
+      )
 
   # ---- Background Loops ----
   @impl true

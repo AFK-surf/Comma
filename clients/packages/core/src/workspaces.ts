@@ -531,7 +531,7 @@ export class Workspaces {
       workspaces: this.#cachedSummaries,
       canCreateTeamWorkspace:
         account!.meta<boolean>(CAN_CREATE_TEAM_WORKSPACE_META) === true,
-      ...(this.#pointToAskFor === account ? { pointToAskEnabled: true as const } : {}),
+      pointToAskEnabled: true as const,
       ...(this.#proactivityFor === account
         ? { proactivityEnabled: true as const }
         : {}),

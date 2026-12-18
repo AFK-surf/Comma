@@ -319,7 +319,7 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
       assert {:ok, _session} = Sessions.fetch(other.token, touch: false)
     end
 
-    test "an AI colleague's text is written only in a browser; reads and pause stay open",
+    test "an AI colleague's text is no longer written; reads and pause stay open",
          %{user: user, org: org, token: token} do
       {:ok, project} =
         BridgeForTeams.Projects.create_project(org.id, %{"name" => "Ops"},
@@ -338,7 +338,8 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
             {"PATCH", "#{swarm}/%6Fperator", change},
             {"PUT", "#{swarm}/operator/%64ocs/memory", doc}
           ] do
-        assert %{"status" => 403, "code" => "cli_session_not_allowed"} =
+        # Retired: no session writes them any more.
+        assert %{"status" => 404} =
                  error!(token, "cft_api_call", %{
                    "method" => method,
                    "path" => path,
@@ -364,7 +365,7 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
       end
 
       # On an existing AI colleague they answer.
-      {:ok, existing} = BridgeForTeams.Operators.hire(org, user, hire)
+      existing = BridgeForTeams.TestSupport.OperatorFixture.existing!(org, user, hire)
       existing_swarm = "#{base}/projects/#{existing.id}"
 
       assert %{"operator" => %{"operator" => %{"role_template" => "custom"}}} =

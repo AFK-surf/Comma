@@ -6,7 +6,7 @@ import "hostapi"
 import "ui"
 
 test "P1-223 reveal: the file saved through the host's keep is shown by its absolute path, no failure said" {
-  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")])
   let b = signed_in_bridge()
   install_surfaces(b, [])
   let shown : Array[String] = []

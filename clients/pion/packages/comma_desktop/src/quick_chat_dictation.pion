@@ -18,7 +18,10 @@ import "comma_tls"
 import "hostapi"
 import "ui"
 
-let QC_WS_FRAME_BYTES : Int = 4096
+// PCM goes up in frames of 40 ms (16 kHz mono s16le), the server segmenter's frame.
+let QC_WS_FRAME_BYTES : Int = 1280
+// 320 ms circular preroll at 16 kHz mono s16le (8 * 1280 B) for LiveControl direct single-WS audio.
+pub let QC_DIRECT_PREROLL_BYTES : Int = 10240
 // Bound unsent PCM queued toward a slow/stalled WebSocket (~8 s at 16 kHz mono s16le = 256 KiB).
 let QC_WS_MAX_QUEUE_BYTES : Int = 262144
 // Minimum PCM bytes before emitting a speech-pause clip (~0.35 s at 16 kHz s16le = 11200 bytes).
@@ -269,6 +272,7 @@ pub enum QcDictCmd {
     AtomicInt,
     AtomicInt,
     comma_tls::Interrupt,
+    Bool,
   )
 }
 
@@ -298,8 +302,12 @@ pub enum QcDictEv {
   Stopped(Int, Int)
   // Speech began (true) or paused (false): Quick Control Computer's own `comma_bridge::SpeechPause` (`qc_hear_pauses`).
   Speech(Int, Int, Bool, Int)
-  // Revocable 200ms short-silence prewarm edge for Quick Control Computer (session_id, capture_gen, slot_id).
+  // Revocable 150ms short-silence prewarm edge for Quick Control Computer (session_id, capture_gen, slot_id).
   Prewarm(Int, Int, Int)
+  // LiveControl direct single-WS audio (no DictationSocket/clips): began+320ms preroll, 40ms PCM chunk, paused.
+  DirectAudioBegin(Int, Int, Int, ImmBytes)
+  DirectAudioPcm(Int, Int, Int, ImmBytes)
+  DirectAudioEnd(Int, Int, Int)
 }
 
 ///|
@@ -580,8 +588,8 @@ pub fn qc_ws_step(w : World, cmd : QcWsCmd, publish : (QcDictEv) -> Unit) -> Uni
 /// Releases the OS microphone immediately when `ctl >= 2` without ever waiting on the detached WS worker.
 pub fn qc_dict_step(w : World, cmd : QcDictCmd, emit : (QcDictEv) -> Unit) -> Unit {
   match cmd {
-    QcDictCmd::Start(sid, gen, device, scripted, ctl, has_audio, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr) =>
-      qc_run_dictation(qc_mic_io(w), sid, gen, device, scripted, ctl, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr, emit, has_audio=Some(has_audio))
+    QcDictCmd::Start(sid, gen, device, scripted, ctl, has_audio, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr, direct_audio) =>
+      qc_run_dictation(qc_mic_io(w), sid, gen, device, scripted, ctl, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr, emit, has_audio=Some(has_audio), direct_audio~)
   }
 }
 
@@ -644,6 +652,7 @@ fn qc_run_dictation(
   ws_intr : comma_tls::Interrupt,
   emit : (QcDictEv) -> Unit,
   has_audio~ : Option[AtomicInt] = None,
+  direct_audio~ : Bool = false,
 ) -> Unit {
   // (let go of before this worker took it: the interface's stop came first, so the device is never touched. A send's
   // finish (2) ends as a finish with nothing heard, as the loop's end does with no samples; a cancel (3) only stops)
@@ -804,7 +813,7 @@ fn qc_run_dictation(
   }
 
   while ctl.load() < 2 {
-    if mode == 0 || cua {
+    if !direct_audio && (mode == 0 || cua) {
       let _ = ticket_q.drain_raw(fn(sig : QcTicketSignal) {
         match sig {
           QcTicketSignal::UseClips => switch_to_clips()
@@ -834,7 +843,7 @@ fn qc_run_dictation(
       }
     }
     // CUA sees a drop in socket order through ticket_q, after all preceding utterance_done frames.
-    if mode != 2 && ((!cua && ws_dead.load() != 0) || ws_queued_bytes.load() > QC_WS_MAX_QUEUE_BYTES) {
+    if !direct_audio && mode != 2 && ((!cua && ws_dead.load() != 0) || ws_queued_bytes.load() > QC_WS_MAX_QUEUE_BYTES) {
       switch_to_clips()
     }
 
@@ -870,7 +879,7 @@ fn qc_run_dictation(
     }
 
     let now_us = clock_monotonic_us()
-    let dt_s = if cua { frames.length().to_double() / (cur_rate * cur_channels).to_double() } else if now_us > last_us { (now_us - last_us).to_double() / 1000000.0 } else { 0.02 }
+    let dt_s = if cua || direct_audio { frames.length().to_double() / (cur_rate * cur_channels).to_double() } else if now_us > last_us { (now_us - last_us).to_double() / 1000000.0 } else { 0.02 }
     last_us = now_us
 
     if frames.length() > 0 {
@@ -886,6 +895,24 @@ fn qc_run_dictation(
       let frame_pcm : Array[Byte] = []
       qc_downsample_pcm16(frames, cur_rate, cur_channels, frame_pcm)
       let added = frame_pcm.length()
+      if direct_audio {
+        let edge = cua_pause.hear_edge(raw_lvl, dt_s)
+        if edge == 1 { emit(QcDictEv::DirectAudioBegin(sid, gen, utterance_id, pcm_q.take_prefix(pcm_q.len()).to_imm())) }
+        if edge == 1 || cua_pause.speaking() || edge < 0 {
+          for b in frame_pcm { pcm_ws_acc.push(b) }
+          while pcm_ws_acc.length() >= QC_WS_FRAME_BYTES {
+            let chunk = Bytes::new(QC_WS_FRAME_BYTES)
+            for i in 0..<QC_WS_FRAME_BYTES { chunk[i] = pcm_ws_acc[i] }
+            qc_trim_front_small(pcm_ws_acc, QC_WS_FRAME_BYTES)
+            emit(QcDictEv::DirectAudioPcm(sid, gen, utterance_id, chunk.to_imm()))
+          }
+          if edge < 0 {
+            if pcm_ws_acc.length() > 0 { emit(QcDictEv::DirectAudioPcm(sid, gen, utterance_id, qc_arr_to_bytes(pcm_ws_acc).to_imm())); pcm_ws_acc.clear() }
+            emit(QcDictEv::DirectAudioEnd(sid, gen, utterance_id)); utterance_id += 1; pcm_q.clear()
+          }
+        } else if added > 0 { pcm_q.push_arr(frame_pcm); let _ = pcm_q.roll_to_cap(max_bytes=QC_DIRECT_PREROLL_BYTES) }
+        continue
+      }
       if added > 0 {
         pcm_q.push_arr(frame_pcm)
         match has_audio {
@@ -944,7 +971,7 @@ fn qc_run_dictation(
   // Step 2: Handle finish (ctl == 2) vs cancel (ctl == 3); either, asked by then, wins over a lost device.
   let end_ctl = ctl.load()
   let failed = if end_ctl >= 2 { 0 } else { lost }
-  if failed == 0 && end_ctl == 2 && !cua {
+  if failed == 0 && end_ctl == 2 && !cua && !direct_audio {
     let mut need_clip_handoff = true
     if mode == 1 && ws_dead.load() == 0 {
       if pcm_ws_acc.length() > 0 {
@@ -1083,6 +1110,10 @@ pub struct QuickChatDictation {
   mut on_prewarm : (Int, Int) -> Unit
   mut on_heard : (Int) -> Unit
   mut on_done : (Int, Int) -> Unit
+  mut on_audio_begin : (Int, Int, Bytes) -> Unit
+  mut on_audio_pcm : (Int, Int, Bytes) -> Unit
+  mut on_audio_end : (Int, Int) -> Unit
+  pub mut in_direct_audio : Bool
   slots : Map[Int, QcUtterance]
   retired_slots : Map[Int, Bool]
   clip_slot : Map[Int, Int]
@@ -1159,6 +1190,10 @@ pub fn QuickChatDictation::new(
     on_prewarm: fn(_sid : Int, _u : Int) { () },
     on_heard: fn(_sid : Int) { () },
     on_done: fn(_, _) { () },
+    on_audio_begin: fn(_, _, _) { () },
+    on_audio_pcm: fn(_, _, _) { () },
+    on_audio_end: fn(_, _) { () },
+    in_direct_audio: false,
     slots: Map::new(),
     retired_slots: Map::new(),
     clip_slot: Map::new(),
@@ -1559,7 +1594,7 @@ fn QuickChatDictation::drain_clip_queue(self : QuickChatDictation) -> Unit {
 ///|
 /// Starts live voice capture for Quick Chat session `sid` with a fresh `capture_gen`, requesting a live dictation
 /// ticket and seamlessly falling back to clip transcription if ticket or WebSocket is unavailable.
-pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_text~ : String = "") -> Unit {
+pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_text~ : String = "", direct_audio~ : Bool = false) -> Unit {
   self.stop(finish=false)
   self.next_gen = self.next_gen + 1
   let gen = self.next_gen
@@ -1585,6 +1620,7 @@ pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_
   self.clear_clip_queue()
   self.in_live_mode = false
   self.in_clip_mode = false
+  self.in_direct_audio = direct_audio
   self.active_ctl = Some(ctl)
   self.active_has_audio = Some(has_audio)
   self.active_intr = Some(intr)
@@ -1605,7 +1641,8 @@ pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_
 
   let dev = signals::untracked(fn() { self.bridge.model.pref("microphoneDevice", "") })
   let safe_dev = if dev == "off" { "" } else { dev }
-  let _ = self.worker.send(QcDictCmd::Start(sid, gen, safe_dev, self.scripted, ctl, has_audio, tq, ws_out_q, ws_queued, ws_connected, ws_done, ws_dead, intr))
+  let _ = self.worker.send(QcDictCmd::Start(sid, gen, safe_dev, self.scripted, ctl, has_audio, tq, ws_out_q, ws_queued, ws_connected, ws_done, ws_dead, intr, direct_audio))
+  if direct_audio { return }
 
   // Priority 1: request live dictation WebSocket admission ticket (`quickChat.dictationTicket`).
   self.ticket_seq = self.ticket_seq + 1
@@ -1767,6 +1804,7 @@ pub fn QuickChatDictation::stop(self : QuickChatDictation, finish~ : Bool = fals
   self.pre_fallback_visible_text = ""
   self.in_live_mode = false
   self.in_clip_mode = false
+  self.in_direct_audio = false
   match self.active_ctl {
     Some(c) => c.store(3)
     None => ()
@@ -1953,6 +1991,9 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
         (self.on_heard)(sid)
         (self.on_prewarm)(sid, u)
       }
+    QcDictEv::DirectAudioBegin(sid, gen, u, pre) => if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 { (self.on_audio_begin)(sid, u, pre.to_bytes()) }
+    QcDictEv::DirectAudioPcm(sid, gen, u, pcm) => if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 { (self.on_audio_pcm)(sid, u, pcm.to_bytes()) }
+    QcDictEv::DirectAudioEnd(sid, gen, u) => if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 { (self.on_audio_end)(sid, u) }
     QcDictEv::Stopped(sid, gen) =>
       // If mic worker exited while finishing after an unrecovered live transport drop (no `ModeClips` handoff),
       // fail closed to editor draft immediately rather than sending a partial or hanging until deadline.

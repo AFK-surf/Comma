@@ -16,6 +16,7 @@ defmodule CommaWeb.PluginConnections do
   @legacy_connection_kinds ~w(managed_oauth native_mcp_oauth)
   @member_toolkits ~w(slack gmail googlecalendar googledrive outlook)
   @colab_plugin_id "google-colab"
+  @asc_plugin_id "app-store-connect"
 
   # Installation and personal use are separate facts. This owner-only status
   # projects current connection metadata and the exact Comma member receipt.
@@ -2584,6 +2585,28 @@ defmodule CommaWeb.PluginConnections do
     end
   end
 
+  def uninstall(user, session, workspace_id, @asc_plugin_id) do
+    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id) do
+      PluginInstallAttempts.with_lock(workspace_id, @asc_plugin_id, fn attempt ->
+        with :ok <- require_installed(user, session, workspace_id, @asc_plugin_id),
+             {:ok, _invalidated} <- PluginInstallAttempts.invalidate_locked(attempt),
+             {:ok, definition} <-
+               SalixPlugins.get_definition(
+                 workspace["salix_tenant_id"],
+                 workspace["default_group_id"],
+                 @asc_plugin_id
+               ),
+             # Disable plugin FIRST so any in-flight Account.connect racing inside
+             # lock_group_exclusive sees PluginStore.enabled? == false and fails closed.
+             {:ok, plugin} <- Plugins.uninstall(user, session, workspace_id, @asc_plugin_id),
+             :ok <- disconnect_plugin_connections(workspace, definition),
+             :ok <- enqueue_recommendation_discovery(user, workspace_id) do
+          {:ok, plugin}
+        end
+      end)
+    end
+  end
+
   def uninstall(user, session, workspace_id, plugin_id) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id) do
       PluginInstallAttempts.with_lock(workspace_id, plugin_id, fn attempt ->
@@ -2958,6 +2981,7 @@ defmodule CommaWeb.PluginConnections do
     connections = get_in(definition, ["setup", "connections"]) |> List.wrap()
 
     with :ok <- disconnect_lark_connects(workspace, definition),
+         :ok <- disconnect_asc_account(workspace, definition),
          :ok <- disconnect_composio_connections(workspace, connections),
          :ok <- disconnect_managed_oauth_connections(workspace, connections),
          :ok <- disconnect_api_key_connections(workspace, definition, connections),
@@ -3006,6 +3030,23 @@ defmodule CommaWeb.PluginConnections do
   end
 
   defp disconnect_lark_connects(_workspace, _definition), do: :ok
+
+  defp disconnect_asc_account(workspace, %{"plugin_id" => @asc_plugin_id}) do
+    case asc_account_mod().disconnect(
+           workspace["salix_tenant_id"],
+           workspace["default_group_id"],
+           []
+         ) do
+      :ok -> :ok
+      {:ok, _result} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp disconnect_asc_account(_workspace, _definition), do: :ok
+
+  defp asc_account_mod,
+    do: SystemsRuntime.get_env(:salix_agent, :asc_account_mod, SalixAgent.AppStoreConnect.Account)
 
   # The member's sign-in made with the bot's app ends with the app's connect.
   defp delete_member_sign_ins(workspace, provider) do

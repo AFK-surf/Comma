@@ -595,7 +595,6 @@ async function buildComputerUseHelper() {
           ...[
             "ComputerUseHost_CommaComputerUseDaemon.bundle",
             "ComputerUseHost_CUShared.bundle",
-            "PermissionFlow_PermissionFlow.bundle",
           ].map((name) => resolve(binDir, name)),
           resolve(
             packageDir,

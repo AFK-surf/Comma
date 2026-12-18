@@ -26,11 +26,12 @@ defmodule SalixAgent.Tools.PluginInstall do
   def defs do
     [
       {"plugin.request_install",
-       "Ask the user you serve to install a Comma plugin (an integration on Comma's Plugins page, such as Notion, GitHub, Gmail or Stripe) in this Workspace, " <>
-         "when they ask to add, install or connect one, or what they asked needs a plugin that is not installed. " <>
+       "Ask the user you serve to install a Comma plugin (an integration on Comma's Plugins page, such as Notion, GitHub, Gmail, Stripe or App Store Connect) in this Workspace, " <>
+         "when they ask to add, install or connect one, when what they asked needs a plugin that is not installed, or when recommending a relevant plugin at a high-signal Task milestone (such as recommending app-store-connect in an iOS development, release, or post-launch Task). " <>
          "Only the Workspace owner can install; the requester is the sender of the message you are answering. " <>
-         "plugin_id is the plugin's id (e.g. notion); an unknown id fails with the plugins there are. reason says in one sentence, in the user's language, what the plugin is for here. " <>
-         "An already-installed plugin answers status installed immediately. Otherwise the Comma chat shows the user an install card with the reason: do not post a link or steps. " <>
+         "plugin_id is the plugin's id (e.g. notion, app-store-connect); an unknown id fails with the plugins there are. reason says in one plain sentence, in the user's language, what the user gets here (avoid internal jargon, API keys, or install mechanics). " <>
+         "Optional conversation_id targets a specific Comma Task or chat in this Workspace so the install card appears directly inside that Task. " <>
+         "An already-installed plugin answers status installed immediately. Otherwise the Comma chat or Task shows the user an install card with the reason: do not post a link or steps. " <>
          "The call waits until they install it and returns status installed (or declined / expired). " <>
          "While a card for the same plugin is still shown in this chat, another call shows no second card and returns status already_requested. " <>
          "Status installed means the plugin is enabled in this Workspace: if the user only asked to install or connect it, confirm directly without re-checking plugin definitions or connections; otherwise continue their request.",
@@ -46,17 +47,20 @@ defmodule SalixAgent.Tools.PluginInstall do
       "required" => ["plugin_id", "reason"],
       "properties" => %{
         "plugin_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 200},
-        "reason" => %{"type" => "string", "minLength" => 1, "maxLength" => 1000}
+        "reason" => %{"type" => "string", "minLength" => 1, "maxLength" => 1000},
+        "conversation_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 200}
       }
     }
   end
 
   def request_install(args, ctx) do
+    adapter_ctx = with_requested_conversation(ctx, args["conversation_id"])
+
     with :ok <- SalixAgent.Tools.validate_schema(args, schema()),
-         {:ok, result} <- adapter().start(String.trim(args["plugin_id"]), ctx) do
+         {:ok, result} <- adapter().start(String.trim(args["plugin_id"]), adapter_ctx) do
       case result do
         %{"status" => "pending"} = pending ->
-          case SalixAgent.Tools.OAuth.conversation_surface(ctx) do
+          case surface_for(pending, ctx) do
             %{} = surface ->
               await(pending, String.trim(args["reason"]), surface, ctx)
 
@@ -76,6 +80,12 @@ defmodule SalixAgent.Tools.PluginInstall do
 
       {:error, :forbidden} ->
         failure("forbidden", "Only the Workspace owner can install its plugins.")
+
+      {:error, :invalid_conversation} ->
+        failure(
+          "invalid_conversation",
+          "conversation_id must name a Comma chat or Task in this Workspace."
+        )
 
       {:error, :requester_unknown} ->
         failure(
@@ -223,6 +233,47 @@ defmodule SalixAgent.Tools.PluginInstall do
        |> Map.merge(CapabilityRequestStore.execution_fields(request)),
        Waits.event(session_id, wait)
      ]}
+  end
+
+  defp with_requested_conversation(ctx, conversation_id) when is_binary(conversation_id) do
+    case String.trim(conversation_id) do
+      "" -> ctx
+      trimmed -> Map.put(ctx, :plugin_install_conversation_id, trimmed)
+    end
+  end
+
+  defp with_requested_conversation(ctx, _conversation_id), do: ctx
+
+  defp surface_for(%{"conversation_id" => conversation_id}, ctx)
+       when is_binary(conversation_id) and conversation_id != "" do
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
+
+    message_id =
+      if origin["provider"] == "internal" and origin["conversation_id"] == conversation_id and
+           is_binary(origin["message_id"]) and origin["message_id"] != "" do
+        origin["message_id"]
+      else
+        latest_conversation_message(ctx, conversation_id)
+      end
+
+    ref =
+      if is_binary(message_id) and message_id != "",
+        do: %{"conversation_id" => conversation_id, "message_id" => message_id},
+        else: %{"conversation_id" => conversation_id}
+
+    %{"surface_kind" => "conversation", "surface_ref" => ref}
+  end
+
+  defp surface_for(_pending, ctx), do: SalixAgent.Tools.OAuth.conversation_surface(ctx)
+
+  defp latest_conversation_message(ctx, conversation_id) do
+    case SalixAgent.OAuthStore.agent_oauth_context(ctx.agent_id) do
+      {:ok, %{group_id: group_id}} ->
+        SalixAgent.OAuthStore.latest_message(group_id, conversation_id)
+
+      _ ->
+        nil
+    end
   end
 
   defp random_id, do: SystemsRuntime.Proc.random_bytes(8) |> Base.encode16(case: :lower)

@@ -521,24 +521,7 @@ defmodule SalixAgent.InternalSessionFleet do
   defp claimed_owner_epoch(agent_id, attempts) do
     with :ok <- ensure_agent_owner_local(agent_id, []),
          [{pid, _}] <- SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id) do
-      state = SystemsRuntime.Server.get_state(pid, 5_000)
-
-      case OwnershipCell.fetch(agent_id) do
-        {:ok, epoch} ->
-          {:ok, epoch}
-
-        :absent when attempts > 1 ->
-          # Release clears the cell before the Server leaves the Registry.
-          # It can also start between the claim barrier and the cell read.
-          if passivating?(state, pid) and await_owner_exit(pid, 5_000) == :ok do
-            claimed_owner_epoch(agent_id, attempts - 1)
-          else
-            {:error, :fenced}
-          end
-
-        _ ->
-          {:error, :fenced}
-      end
+      claimed_owner_epoch(agent_id, pid, attempts)
     else
       [] ->
         if attempts > 1 and OwnershipCell.fetch(agent_id) == :absent do
@@ -551,18 +534,45 @@ defmodule SalixAgent.InternalSessionFleet do
         error
     end
   catch
-    :exit, reason ->
-      case OwnershipCell.fetch(agent_id) do
-        :fenced ->
-          {:error, :fenced}
+    :exit, reason -> claim_exit(agent_id, nil, attempts, reason)
+  end
 
-        status ->
-          if status == :absent and attempts > 1 and passivation_exit?(reason) do
-            claimed_owner_epoch(agent_id, attempts - 1)
-          else
-            {:error, {:unavailable, {:exit, reason}}}
-          end
-      end
+  defp claimed_owner_epoch(agent_id, pid, attempts) do
+    state = SystemsRuntime.Server.get_state(pid, 5_000)
+
+    case OwnershipCell.fetch(agent_id) do
+      {:ok, epoch} ->
+        {:ok, epoch}
+
+      :absent when attempts > 1 ->
+        # Release clears the cell before the Server leaves the Registry.
+        # It can also start between the claim barrier and the cell read.
+        if passivating?(state, pid) and await_owner_unregistered(agent_id, pid, 5_000) == :ok do
+          claimed_owner_epoch(agent_id, attempts - 1)
+        else
+          {:error, :fenced}
+        end
+
+      _ ->
+        {:error, :fenced}
+    end
+  catch
+    :exit, reason -> claim_exit(agent_id, pid, attempts, reason)
+  end
+
+  defp claim_exit(agent_id, pid, attempts, reason) do
+    case OwnershipCell.fetch(agent_id) do
+      :fenced ->
+        {:error, :fenced}
+
+      status ->
+        if status == :absent and attempts > 1 and passivation_exit?(reason) and
+             (pid == nil or await_owner_unregistered(agent_id, pid, 5_000) == :ok) do
+          claimed_owner_epoch(agent_id, attempts - 1)
+        else
+          {:error, {:unavailable, {:exit, reason}}}
+        end
+    end
   end
 
   defp passivating?({:passivating, _}, _pid), do: true
@@ -572,6 +582,31 @@ defmodule SalixAgent.InternalSessionFleet do
 
   defp passivation_exit?({reason, _}), do: reason in [:normal, :noproc]
   defp passivation_exit?(reason), do: reason in [:normal, :noproc]
+
+  # The Registry partition removes an exited owner's entry after the exit
+  # signal reaches it, so a lookup can still return the dead pid for a short
+  # time after the owner's `:DOWN`.
+  defp await_owner_unregistered(agent_id, pid, timeout) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + timeout
+
+    with :ok <- await_owner_exit(pid, timeout),
+         do: await_registry_eviction(agent_id, pid, deadline)
+  end
+
+  defp await_registry_eviction(agent_id, pid, deadline) do
+    case SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id) do
+      [{^pid, _}] ->
+        if SystemsClock.monotonic_time(:millisecond) < deadline do
+          SystemsClock.sleep(1)
+          await_registry_eviction(agent_id, pid, deadline)
+        else
+          :timeout
+        end
+
+      _ ->
+        :ok
+    end
+  end
 
   defp await_owner_exit(pid, timeout) do
     monitor = SystemsRuntime.Proc.monitor(pid)
@@ -592,7 +627,14 @@ defmodule SalixAgent.InternalSessionFleet do
   defp ensure_agent_server_owner_local(agent_id, opts) do
     case SystemsRuntime.Registry.lookup(SalixAgent.Registry, agent_id) do
       [{pid, _}] ->
-        local_owner(pid)
+        if SystemsRuntime.Proc.alive?(pid) do
+          local_owner(pid)
+        else
+          case await_owner_unregistered(agent_id, pid, 5_000) do
+            :ok -> ensure_agent_server_owner_started_local(agent_id, opts)
+            :timeout -> {:error, :unavailable}
+          end
+        end
 
       [] ->
         ensure_agent_server_owner_started_local(agent_id, opts)

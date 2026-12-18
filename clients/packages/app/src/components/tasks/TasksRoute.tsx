@@ -14,7 +14,7 @@ import { useCall, useWarmTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   InfinityIcon,
-  InviteIcon,
+  NoteTextIcon,
   MacbookIcon,
   SquareGridCircleIcon,
   TagLabelIcon,
@@ -506,7 +506,7 @@ export function TasksRoute() {
     }
     if (requestOptions.length > 0) {
       sections.push({
-        icon: <InviteIcon />,
+        icon: <NoteTextIcon />,
         id: "request",
         label: messages.tasks_filter_request(),
         narrowed: requestSelection !== undefined,

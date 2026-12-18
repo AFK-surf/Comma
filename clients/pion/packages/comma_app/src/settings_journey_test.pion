@@ -171,7 +171,7 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
   }
   debug_assert(!created_blank, "New Label dialog blocks blank label creation")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
-  // Models: profile rendered & AddProvider dialog opens
+  // Models: profile rendered
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
   t.run_for(200.0)
   debug_assert(shows(t, "Primary API"), "Models lists provider profile")

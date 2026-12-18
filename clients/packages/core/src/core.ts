@@ -30,6 +30,7 @@ import { registerPersonalIm } from "./personalIm.ts";
 import { LocationSharing } from "./location-sharing.ts";
 import { Labels } from "./labels.ts";
 import { LinkPreviews } from "./link-previews.ts";
+import { AppStoreConnect } from "./app-store-connect.ts";
 import { TaskConversations } from "./task-conversations.ts";
 import { TaskPreviews } from "./task-previews.ts";
 import { GroupTasks } from "./group-tasks.ts";
@@ -81,6 +82,7 @@ import { registerFiles } from "./files.ts";
 import { LoopbackSignIns } from "./sign-in-loopback.ts";
 import { Models } from "./models.ts";
 import { RouterKeys } from "./router-keys.ts";
+import { RouterThreads } from "./router-threads.ts";
 import { TeamAdmin } from "./team-admin.ts";
 import { Tailnet } from "./tailnet.ts";
 import { Search } from "./search.ts";
@@ -192,6 +194,7 @@ export class Core {
   readonly skills: Skills;
   readonly recommendations: Recommendations;
   readonly linkPreviews: LinkPreviews;
+  readonly appStoreConnect: AppStoreConnect;
   readonly taskPreviews: TaskPreviews;
   readonly groupTasks: GroupTasks;
   readonly mentionTasks: MentionTasks;
@@ -215,6 +218,7 @@ export class Core {
   readonly models: Models;
   readonly history: History;
   readonly chat: Chat;
+  readonly routerThreads: RouterThreads;
   readonly localFiles: LocalFiles;
   readonly recordings: Recordings;
   readonly loopbackSignIns: LoopbackSignIns;
@@ -414,6 +418,7 @@ export class Core {
     this.skills = new Skills(ctx);
     this.recommendations = new Recommendations(ctx, this.workspaces);
     this.linkPreviews = new LinkPreviews(ctx);
+    this.appStoreConnect = new AppStoreConnect(ctx);
     this.taskPreviews = new TaskPreviews(ctx);
     this.groupTasks = new GroupTasks(ctx);
     this.mentionTasks = new MentionTasks(ctx);
@@ -479,6 +484,8 @@ export class Core {
     this.models = new Models(ctx, this.workspaces);
     this.history = new History(ctx);
     this.chat = new Chat(ctx, this.workspaces);
+    this.routerThreads = new RouterThreads(ctx, this.chat);
+    this.chat.onThreadEvent = (input) => this.routerThreads.observeThreadEvent(input);
     this.chat.hosted = this.stationConversations;
     // Each message the person sends carries this device's position only while the target workspace shares it.
     this.chat.clientLocation = (groupId) => this.locationSharing.current(groupId);

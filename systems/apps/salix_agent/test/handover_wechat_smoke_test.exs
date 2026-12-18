@@ -111,6 +111,7 @@ defmodule SalixAgent.HandoverWechatSmokeTest do
     agent_id = SalixAgent.TestSupport.new_agent_id()
     agent = SalixAgent.TestSupport.create_control_agent!(agent_id, %{"role" => "router"})
     {:ok, _} = SalixAgent.Placement.ensure_started(agent_id, process_on_init: false)
+    :ok = SalixAgent.Fleet.await_ownership_installed(agent_id)
     {:ok, session_id} = SalixStore.RuntimeIds.persisted_router_session_id(agent)
 
     on_exit(fn ->

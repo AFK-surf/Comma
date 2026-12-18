@@ -1,41 +1,4 @@
-/* The hairline stops short of the window's rounded corners so it never
-   overlaps the curve of the adjacent content panel, and fades out toward
-   both ends. */
-.comma-sidebar-edge-toggle::after {
-  position: absolute;
-  top: var(--comma-window-inner-corner-radius);
-  bottom: var(--comma-window-inner-corner-radius);
-  right: 0;
-  width: 1px;
-  border-radius: var(--radius-full);
-  background: linear-gradient(
-    to bottom,
-    transparent 10%,
-    var(--color-fg-quinary-hover) 50%,
-    transparent 90%
-  );
-  content: "";
-  opacity: 0;
-  transform: translateX(50%);
-  transition: opacity 140ms ease;
-}
-
-.comma-sidebar-edge-toggle:hover::after,
-.comma-sidebar-edge-toggle:focus-visible::after {
-  opacity: 1;
-}
-
-.comma-sidebar-edge-toggle:focus-visible {
-  outline: 2px solid var(--color-border-brand);
-  outline-offset: -2px;
-}
-
-.comma-sidebar-edge-toggle {
-  pointer-events: auto;
-  -webkit-app-region: no-drag;
-}
-
-/* The collapse hint rides the pointer down the rail's border, so it is
+/* The rail handle's tooltip rides the pointer down the border, so it is
    positioned from script and only animates its own entrance. */
 .comma-sidebar-edge-tooltip {
   position: fixed;
@@ -74,40 +37,13 @@
   transition: opacity 125ms ease;
 }
 
-/* SidebarPanel's fold spring writes the slot's width while it moves. */
 .comma-sidebar-slot {
-  flex: 0 0 var(--comma-sidebar-layout-width);
-  width: var(--comma-sidebar-layout-width);
-}
-
-/* The rail keeps its own width so a collapse slides it under the content
-   panel (which paints above it) rather than squeezing its items. */
-.comma-sidebar {
+  flex: 0 0 var(--comma-sidebar-rail-width);
   width: var(--comma-sidebar-rail-width);
 }
 
-@property --comma-sidebar-fold-progress {
-  syntax: "<number>";
-  inherits: false;
-  initial-value: 0;
-}
-
-.comma-sidebar-body {
-  opacity: calc(1 - min(1, var(--comma-sidebar-fold-progress) / 0.4));
-  transform: translateX(
-    calc(var(--spacing-lg) * -1 * var(--comma-sidebar-fold-progress))
-  );
-}
-
-.comma-sidebar-slot[data-collapsed="true"] .comma-sidebar-body {
-  --comma-sidebar-fold-progress: 1;
-  pointer-events: none;
-}
-
-/* Hidden only once the slide has come to rest, so the rail's controls leave
-   the tab order without a visible pop; the reveal restores them at once. */
-.comma-sidebar-slot[data-collapsed="true"]:not([data-fold-moving]) .comma-sidebar-body {
-  visibility: hidden;
+.comma-sidebar {
+  width: var(--comma-sidebar-rail-width);
 }
 
 /* Rail items reorder by pointer drag. The pressed row lifts and rides the
@@ -130,7 +66,7 @@
 }
 
 /* Picked up: the row paints the rail's own ground so crossing other rows
-   hides their labels instead of colliding with them, with no card surface of
+   hides their icons instead of colliding with them, with no card surface of
    its own; only its icon slot stays painted, marking the item under the
    pointer. */
 .comma-sidebar-nav-row[data-pointer-dragging="true"] .comma-sidebar-link {

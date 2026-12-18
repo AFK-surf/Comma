@@ -1,12 +1,18 @@
 """Exercise CI file ownership and empty-shard handling through the planner CLI."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+# Each planner call is a cold single-scheduler BEAM. Tests and independent
+# calls run concurrently so the gate takes the longest test, not their sum.
+WORKERS = os.cpu_count() or 4
 
 
 class BeamTestShardTest(unittest.TestCase):
@@ -67,8 +73,10 @@ class BeamTestShardTest(unittest.TestCase):
             return lists
 
     def check_batch(self, shards):
-        for shard, files in zip(shards.split(";"), self.batch_files(shards), strict=True):
-            single = self.run_planner(*shard.split())
+        shards = shards.split(";")
+        with ThreadPoolExecutor(WORKERS) as pool:
+            singles = list(pool.map(lambda shard: self.run_planner(*shard.split()), shards))
+        for files, single in zip(self.batch_files(";".join(shards)), singles, strict=True):
             self.assertEqual(single.returncode, 0, single.stderr)
             self.assertEqual(files, single.stdout.encode())
 
@@ -110,16 +118,16 @@ class BeamTestShardTest(unittest.TestCase):
         (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
         result = self.run_planner("--plan", "--full")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # 700 recorded seconds fit one job: each group gets a shard per 115
-        # seconds, four for the longer group and three for the other, on the
+        # 700 recorded seconds fit one job: each group gets a shard per 95
+        # seconds, five for the longer group and three for the other, on the
         # 8-CPU runner.
         [job] = json.loads(result.stdout)["include"]
-        self.assertEqual(job["partitions"], 7)
+        self.assertEqual(job["partitions"], 8)
         self.check_batch(job["shards"])
         self.assertEqual(job["runner"], "blacksmith-8vcpu-ubuntu-2404")
         self.assertEqual(
             [shard.split(" ")[:2] for shard in job["shards"].split(";")],
-            [["1", "4"], ["2", "4"], ["3", "4"], ["4", "4"], ["1", "3"], ["2", "3"], ["3", "3"]],
+            [["1", "5"], ["2", "5"], ["3", "5"], ["4", "5"], ["5", "5"], ["1", "3"], ["2", "3"], ["3", "3"]],
         )
         self.assertIn("apps/billing_core/test", job["shards"].split(";")[0])
 
@@ -203,8 +211,8 @@ class BeamTestShardTest(unittest.TestCase):
 
     def test_jobs_share_long_and_short_shards(self):
         # Four 200-second files give four 200-second shards; ninety 10-second
-        # files give eight 112.5-second shards. Consecutive chunks of six
-        # would give the first job 1025 seconds and the second 450.
+        # files give ten 90-second shards. Consecutive chunks of seven
+        # would give the first job 1070 seconds and the second 630.
         timings = {}
         self.write_app_tests("billing_core", "long", 4, 200.0, timings)
         self.write_app_tests("bridge_for_teams_core", "short", 90, 10.0, timings)
@@ -214,9 +222,9 @@ class BeamTestShardTest(unittest.TestCase):
         self.assert_groups_spread(planned)
 
     def test_jobs_share_each_groups_shards(self):
-        # One 500-second shard, eight 112.5-second shards and four 100-second
-        # shards. Placing by recorded time alone would give the second job six
-        # of the eight middle shards to match the first job's long one.
+        # One 500-second shard, nine 100-second shards and four 100-second
+        # shards. Placing by recorded time alone would give the second job most
+        # of the nine middle shards to match the first job's long one.
         timings = {}
         self.write_app_tests("billing_core", "long", 1, 500.0, timings)
         self.write_app_tests("bridge_for_teams_core", "middle", 9, 100.0, timings)
@@ -252,6 +260,24 @@ class BeamTestShardTest(unittest.TestCase):
         self.assertEqual(sum(firsts), 3)
         self.assertLessEqual(max(firsts) - min(firsts), 1, firsts)
 
+    def test_suite_sized_load_fills_two_8_cpu_jobs(self):
+        # About 1345 recorded seconds in five groups, like the whole suite,
+        # fill two 8-CPU runners with eight processes each: not seven each,
+        # and not a third job.
+        timings = {}
+        self.write_app_tests("salix_store", "a", 47, 6.0, timings)
+        self.write_app_tests("salix_im", "b", 52, 6.0, timings)
+        self.write_app_tests("salix_web", "c", 28, 6.0, timings)
+        self.write_app_tests("comma_web", "d", 75, 6.0, timings)
+        self.write_app_tests("bridge_for_teams_core", "e", 22, 6.0, timings)
+        planned = self.planned_jobs(timings)
+        self.assertEqual([sum(groups.values()) for _, groups, _ in planned], [8, 8])
+        self.assert_groups_spread(planned)
+        result = self.run_planner("--plan", "--full")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        jobs = json.loads(result.stdout)["include"]
+        self.assertEqual([job["runner"] for job in jobs], ["blacksmith-8vcpu-ubuntu-2404"] * 2)
+
     def test_auth_chain_client_inputs_select_only_the_existing_web_owner(self):
         web = self.systems / "apps/comma_web/test"
         web.mkdir(parents=True)
@@ -276,5 +302,29 @@ class BeamTestShardTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {"include": []})
 
 
+def main():
+    names = unittest.TestLoader().getTestCaseNames(BeamTestShardTest)
+
+    def run(name):
+        result = unittest.TestResult()
+        BeamTestShardTest(name).run(result)
+        return result
+
+    with ThreadPoolExecutor(min(WORKERS, len(names))) as pool:
+        results = list(pool.map(run, names))
+    ran = sum(result.testsRun for result in results)
+    problems = [(kind, test, trace) for result in results
+                for kind, items in (("ERROR", result.errors), ("FAIL", result.failures))
+                for test, trace in items]
+    for kind, test, trace in problems:
+        print(f"{'=' * 70}\n{kind}: {test}\n{'-' * 70}\n{trace}", file=sys.stderr)
+    print(f"Ran {ran} tests", file=sys.stderr)
+    ok = ran == len(names) and all(result.wasSuccessful() for result in results)
+    failures = sum(kind == "FAIL" for kind, _, _ in problems)
+    errors = len(problems) - failures
+    print("OK" if ok else f"FAILED (failures={failures}, errors={errors})", file=sys.stderr)
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(main())

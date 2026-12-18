@@ -67,10 +67,10 @@ test "sidebar tabs: Ctrl+W closes off macOS and Cmd+W there, neither the other's
 }
 
 test "sidebar width: what is drawn leaves the route its minimum and never changes the width chosen" {
-  // (960 wide, the Inbox: 960 - 68 - 4 - 560 - 8, the gap between the route's card and the sidebar's)
-  debug_assert(sidebar_drawn_width(440.0, 960.0, true, 560.0) == 320.0, "yields to the route")
-  debug_assert(sidebar_drawn_width(440.0, 1440.0, true, 560.0) == 440.0, "as chosen where it fits")
-  debug_assert(sidebar_drawn_width(440.0, 500.0, false, 560.0) == 0.0 && sidebar_drawn_width(440.0, 0.0, true, 560.0) == 440.0, "no room, and a window not measured")
+  // (960 wide, the Inbox: 960 - 44 - 4 - 560 - 8, the gap between the route's card and the sidebar's)
+  debug_assert(sidebar_drawn_width(440.0, 960.0, 560.0) == 344.0, "yields to the route")
+  debug_assert(sidebar_drawn_width(440.0, 1440.0, 560.0) == 440.0, "as chosen where it fits")
+  debug_assert(sidebar_drawn_width(440.0, 500.0, 560.0) == 0.0 && sidebar_drawn_width(440.0, 0.0, 560.0) == 440.0, "no room, and a window not measured")
 }
 
 test "sidebar_follow and more_thread_left skip redundant writes on empty route switches while restoring saved sessions" {

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the real Gradle guard with disposable app/src fixtures; never touches devices."""
 from pathlib import Path
+import os
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,21 +15,38 @@ FORBIDDEN = (
 )
 
 
-def gradle(*tasks):
-    return subprocess.run([str(ROOT / 'gradlew'), *tasks, '--max-workers=2', '--console=plain'],
-                          cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def gradle_command(root, tasks, extra_args=(), daemon=None):
+    """The guard checks app sources only, so it builds without the client core (as CI lint does).
+
+    CI_GRADLE_DAEMON=1 reuses the lint step's warm daemon and 0 runs without one;
+    unset keeps Gradle's local default.
+    """
+    command = [str(root / 'gradlew'), *tasks, '--max-workers=2', '--console=plain', '-Pcomma.clientCore=false']
+    if daemon == '1':
+        command.append('--daemon')
+    elif daemon == '0':
+        command.append('--no-daemon')
+    return [*command, *extra_args]
 
 
-def main():
+def main(argv=None, root=None):
+    root = ROOT if root is None else root
+    extra_args = tuple(sys.argv[1:] if argv is None else argv)
+    daemon = os.environ.get('CI_GRADLE_DAEMON')
+
+    def gradle(*tasks):
+        return subprocess.run(gradle_command(root, tasks, extra_args, daemon), cwd=root, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
     expected = []
-    with tempfile.TemporaryDirectory(prefix='scroll_usage_probe_', dir=ROOT / 'app/src') as directory:
+    with tempfile.TemporaryDirectory(prefix='scroll_usage_probe_', dir=root / 'app/src') as directory:
         probe = Path(directory)
 
         def fixture(name, body, line):
             path = probe / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(body)
-            expected.append(f'{path.relative_to(ROOT / "app").as_posix()}:{line}:')
+            expected.append(f'{path.relative_to(root / "app").as_posix()}:{line}:')
 
         for i, name in enumerate(FORBIDDEN):
             package, simple = name.rsplit('.', 1)
@@ -57,7 +76,7 @@ def main():
             assert diagnostic in result.stdout, f'Missing {diagnostic}\n{result.stdout}'
         assert 'use :scroll' in result.stdout, result.stdout
         print(f'PASS: lint rejected all {len(expected)} forbidden fixtures with file and line diagnostics')
-    with tempfile.TemporaryDirectory(prefix='scroll_usage_probe_', dir=ROOT / 'app/src') as directory:
+    with tempfile.TemporaryDirectory(prefix='scroll_usage_probe_', dir=root / 'app/src') as directory:
         path = Path(directory) / 'Allowed.kt'
         path.write_text('''import surf.comma.android.scroll.widget.RecyclerView
 import android.widget.*

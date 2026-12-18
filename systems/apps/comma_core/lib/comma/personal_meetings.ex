@@ -74,7 +74,7 @@ defmodule Comma.PersonalMeetings do
             %Settings{
               workspace_id: workspace_id,
               user_id: user_id,
-              enabled: false,
+              enabled: true,
               caption_language: "auto",
               calendar_autojoin_mode: "off",
               prefer_local_when_desktop_active: true,
@@ -111,7 +111,6 @@ defmodule Comma.PersonalMeetings do
   def join(user, session, group_id, params) when is_map(params) do
     with {:ok, workspace} <- authorize_personal_group(user, session, group_id),
          settings = fetch_settings(workspace["id"]),
-         true <- enabled?(settings) || {:error, :personal_meeting_bot_disabled},
          {:ok, resolved_workspace} <- Comma.Salix.Client.impl().resolve_workspace_scope(workspace),
          {:ok, bot_name_override} <- Settings.sanitize_bot_name(params["bot_name"]) do
       locale = user_locale(user)
@@ -271,8 +270,7 @@ defmodule Comma.PersonalMeetings do
 
   defp fetch_settings(_), do: nil
 
-  defp enabled?(%Settings{enabled: true}), do: true
-  defp enabled?(_), do: false
+  defp enabled?(_), do: true
 
   defp retain_audio?(%Settings{retain_audio: value}) when is_boolean(value), do: value
   defp retain_audio?(_), do: true

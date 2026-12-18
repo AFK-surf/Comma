@@ -2,7 +2,7 @@
 //
 // A test that awaits forever is cut by --test-timeout (2 minutes), and the runner names it. One that blocks the event
 // loop (a synchronous call that never returns) is not: the file's timers never fire, so its results never reach the
-// runner; and the runner reports files in name order, so every later file is held back too. The job's log then ends
+// runner; and the runner reports files in start order, so every later file is held back too. The job's log then ends
 // at the last test of the file before it, until the job is cancelled. A worker thread, with an event loop of its own,
 // counts the file's time. Past STATION_TEST_FILE_BUDGET_MS (default 3 minutes: after --test-timeout, so an await that
 // hangs is the runner's to name; the slowest file takes under a minute; 0 turns it off) it writes to stderr the file,

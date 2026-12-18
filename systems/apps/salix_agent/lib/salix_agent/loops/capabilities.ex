@@ -113,7 +113,8 @@ defmodule SalixAgent.Loops.Capabilities do
           # The person the Loop acts for, encoded (`SalixAgent.Principal`).
           optional(:creator) => String.t() | nil,
           optional(:name) => String.t() | nil,
-          optional(:task_conversation_id) => String.t() | nil
+          optional(:task_conversation_id) => String.t() | nil,
+          optional(:read_only) => boolean()
         }
 
   @doc "The built-in capability names."
@@ -178,16 +179,34 @@ defmodule SalixAgent.Loops.Capabilities do
           @internal_operations ++ ImRouter.loop_read_tool_names()
       )
 
+  @doc "The closed allowlist for a read-only Loop."
+  @spec read_only_allowed_names() :: [String.t()]
+  def read_only_allowed_names do
+    (@builtin ++ read_tool_names() ++ [@read_conversation] ++ ImRouter.loop_read_tool_names())
+    |> Enum.uniq()
+    |> Enum.reject(&excluded_from_read_only?/1)
+  end
+
+  defp excluded_from_read_only?(name) do
+    Enum.any?(@environment_prefixes, &String.starts_with?(name, &1)) or
+      String.starts_with?(name, "ssh.") or
+      name in @external_request_tools or
+      name in @live_activity_tools or
+      name == "im_api.internal.task.create"
+  end
+
   @doc """
   The whole Loop allowlist plus the tools the Loop's product binding pins,
   constrained by the Agent's authorization at dispatch.
   """
   @spec load_capabilities(map() | nil) :: [map()]
   def load_capabilities(row \\ nil) do
-    Enum.map(
-      Enum.uniq(allowed_names() ++ pinned_tools(row)),
-      &%{"name" => &1, "arguments" => @unconstrained}
-    )
+    names =
+      if Loops.read_only?(row),
+        do: read_only_allowed_names(),
+        else: Enum.uniq(allowed_names() ++ pinned_tools(row))
+
+    Enum.map(names, &%{"name" => &1, "arguments" => @unconstrained})
   end
 
   # A product that owns a Loop may pin dynamic tools (a plugin MCP read) that
@@ -308,9 +327,25 @@ defmodule SalixAgent.Loops.Capabilities do
   # in the guest. A tool on the list still passes the Agent's disclosure in
   # `SessionToolDispatch`.
   defp check_allowed(loop, capability) do
-    if capability in allowed_names() or capability in pinned_row_tools(loop.loop_id),
-      do: :ok,
-      else: {:error, "capability not available to loops: " <> capability}
+    with {:ok, read_only?} <- read_only_loop(loop) do
+      allowed? =
+        if read_only?,
+          do: capability in read_only_allowed_names(),
+          else: capability in allowed_names() or capability in pinned_row_tools(loop.loop_id)
+
+      if allowed?,
+        do: :ok,
+        else: {:error, "capability not available to loops: " <> capability}
+    end
+  end
+
+  defp read_only_loop(%{read_only: value}) when is_boolean(value), do: {:ok, value}
+
+  defp read_only_loop(%{loop_id: loop_id}) do
+    case SystemsRuntime.get_env(:salix_agent, :loops_store_mod, SalixStore.Loops).get(loop_id) do
+      {:ok, row} -> {:ok, Loops.read_only?(row)}
+      {:error, reason} -> {:error, "loop capability check unavailable: #{inspect(reason)}"}
+    end
   end
 
   defp execute(loop, @notify, arguments, _max) do

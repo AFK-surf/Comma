@@ -754,6 +754,9 @@ defmodule SalixAgent.ToolDisclosure do
 
     candidates
     |> maybe_reject_family("group.", fn -> group_search_configured?(ctx) end)
+    |> maybe_reject_family("knowledge.", fn ->
+      SalixAgent.Tools.WorkspaceKnowledge.available?(ctx)
+    end)
     |> maybe_reject_family("swarm.", fn -> Map.get(ctx, :cross_swarm_ask) == true end)
     |> maybe_reject_family(SalixAgent.Tools.OperatorLeadBriefing.tool_name(), fn ->
       Map.get(ctx, :operator_swarm) == true
@@ -770,6 +773,7 @@ defmodule SalixAgent.ToolDisclosure do
     end)
     |> maybe_reject_family("video.generate", fn -> video_configured?(ctx) end)
     |> reject_unconfigured_colab(ctx)
+    |> reject_unconfigured_asc(ctx)
   end
 
   defp reject_unconfigured_colab(candidates, ctx) do
@@ -808,6 +812,51 @@ defmodule SalixAgent.ToolDisclosure do
             :error ->
               candidates
           end
+      end
+    end
+  rescue
+    _ -> candidates
+  end
+
+  defp reject_unconfigured_asc(candidates, ctx) do
+    has_asc? = Enum.any?(candidates, &String.starts_with?(&1["name"], "asc."))
+
+    if not has_asc? do
+      candidates
+    else
+      tenant = tenant_id(ctx)
+      group = group_id(ctx)
+      always_available = SalixAgent.Tools.AppStoreConnect.always_available_tools()
+      plugin_only = SalixAgent.Tools.AppStoreConnect.plugin_only_tools()
+
+      cond do
+        not SalixAgent.GuestPolicy.allowed_tool?(ctx, "asc.status") or
+            not SalixAgent.CollaborationPolicy.allowed_tool?(ctx, "asc.status") ->
+          Enum.reject(candidates, &String.starts_with?(&1["name"], "asc."))
+
+        tenant == "" or group == "" ->
+          candidates
+
+        SalixStore.TenantProfiles.router_only?(tenant) ->
+          Enum.reject(candidates, &String.starts_with?(&1["name"], "asc."))
+
+        SalixAgent.PluginStore.enabled?(tenant, group, "app-store-connect") ->
+          if SalixAgent.AppStoreConnect.Account.has_active_account?(tenant, group) do
+            candidates
+          else
+            allowed = always_available ++ plugin_only
+
+            Enum.reject(candidates, fn candidate ->
+              name = candidate["name"]
+              String.starts_with?(name, "asc.") and name not in allowed
+            end)
+          end
+
+        true ->
+          Enum.reject(candidates, fn candidate ->
+            name = candidate["name"]
+            String.starts_with?(name, "asc.") and name not in always_available
+          end)
       end
     end
   rescue
@@ -1011,6 +1060,8 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp default_visibility(%{"name" => "personal_im.send_message"}), do: @manual
 
+  defp default_visibility(%{"name" => "knowledge." <> _operation}), do: @manual
+
   defp default_visibility(%{"name" => name}) do
     if Enum.any?(discovery_namespaces(), &String.starts_with?(name, &1 <> ".")),
       do: @hidden,
@@ -1020,7 +1071,7 @@ defmodule SalixAgent.ToolDisclosure do
   @doc false
   def discovery_namespaces,
     do:
-      ~w(mcp_manager plugin calendar inbound_api ssh tailnet browser colab im_api.internal.label)
+      ~w(mcp_manager plugin calendar inbound_api ssh tailnet browser colab asc im_api.internal.label)
 
   defp wait_for_spec do
     entry = SalixAgent.Tools.AsyncOps.wait_for_def()

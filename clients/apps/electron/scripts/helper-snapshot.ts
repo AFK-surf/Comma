@@ -246,7 +246,6 @@ function verifyHelpers(native: string) {
   for (const name of [
     "ComputerUseHost_CommaComputerUseDaemon.bundle",
     "ComputerUseHost_CUShared.bundle",
-    "PermissionFlow_PermissionFlow.bundle",
   ]) {
     assert(readdirSync(join(resources, name)).length, name);
   }

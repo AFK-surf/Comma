@@ -127,6 +127,75 @@ defmodule SalixAgent.ServerRuntimeOwnershipTest do
     assert OwnershipCell.fetch(a) == {:ok, epoch}
   end
 
+  # Holds the Registry partitions so an exited owner's entry stays until
+  # `resume_registry/1`, as when a partition is late to handle the exit.
+  defp suspend_registry do
+    partitions =
+      for {_, pid, _, _} <- SystemsRuntime.Supervisor.which_children(SalixAgent.Registry),
+          is_pid(pid),
+          do: pid
+
+    Enum.each(partitions, &SystemsRuntime.Server.suspend/1)
+    on_exit(fn -> resume_registry(partitions) end)
+    partitions
+  end
+
+  defp resume_registry(partitions) do
+    for pid <- partitions, SystemsRuntime.Proc.alive?(pid) do
+      try do
+        SystemsRuntime.Server.resume(pid)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+  end
+
+  test "a stopped Server leaves the registry before its exit", %{agent: a} do
+    SalixAgent.TestSupport.create_control_agent!(a)
+    {:ok, owner} = Fleet.ensure_started(a, create: false)
+    _ = Server.info(a)
+    ref = SystemsRuntime.Proc.monitor(owner)
+    partitions = suspend_registry()
+
+    :ok = SystemsRuntime.Server.stop(owner, :normal)
+    settle_receive({:DOWN, ^ref, :process, ^owner, :normal})
+
+    assert SystemsRuntime.Registry.lookup(SalixAgent.Registry, a) == []
+    resume_registry(partitions)
+  end
+
+  test "a claim waits for the registry to drop an exited owner", %{agent: a} do
+    SalixAgent.TestSupport.create_control_agent!(a)
+    parent = SystemsRuntime.Proc.self()
+
+    # A registered owner that exits without leaving the Registry itself.
+    owner =
+      SystemsRuntime.Proc.spawn(fn ->
+        {:ok, _} = SystemsRuntime.Registry.register(SalixAgent.Registry, a, nil)
+        SystemsRuntime.Proc.send(parent, :owner_ready)
+
+        receive do
+          :exit -> :ok
+        end
+      end)
+
+    settle_receive(:owner_ready)
+    ref = SystemsRuntime.Proc.monitor(owner)
+    partitions = suspend_registry()
+    SystemsRuntime.Proc.send(owner, :exit)
+    settle_receive({:DOWN, ^ref, :process, ^owner, :normal})
+    assert [{^owner, _}] = SystemsRuntime.Registry.lookup(SalixAgent.Registry, a)
+
+    claim = SystemsRuntime.Task.async(fn -> InternalSessionFleet.claimed_owner_epoch(a) end)
+    settle()
+    resume_registry(partitions)
+
+    assert {:ok, epoch} = settled_await(claim)
+    assert OwnershipCell.fetch(a) == {:ok, epoch}
+    assert [{replacement, _}] = SystemsRuntime.Registry.lookup(SalixAgent.Registry, a)
+    assert replacement != owner
+  end
+
   test "a claim preserves a fence from a newer owner", %{agent: a} do
     SalixAgent.TestSupport.create_control_agent!(a)
     {:ok, owner} = Fleet.ensure_started(a, create: false)

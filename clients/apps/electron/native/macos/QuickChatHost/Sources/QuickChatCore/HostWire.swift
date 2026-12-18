@@ -15,8 +15,13 @@ public enum HostCommand: Decodable, Equatable, Sendable {
     /// The menu-bar item or Quick Chat's global shortcut: listen, as a double tap does.
     case listen
     /// The menu-bar item or global shortcut of Quick CUA: listen for something to do on this Mac. `epoch` names this
-    /// listening: Main takes only requests of its latest one, and only in the workspace it began in.
-    case listenCua(epoch: Int)
+    /// listening: Main takes only requests of its latest one, and only in the workspace it began in. `liveAudio`: the
+    /// microphone goes to Main for Live Control's own socket (`cuaAudio…`), which says the words back.
+    case listenCua(epoch: Int, liveAudio: Bool = false)
+    /// Live Control's words for utterance `commandId` of listening `epoch`; final ones run there as its request.
+    case cuaTranscript(epoch: Int, commandId: String, text: String, isFinal: Bool)
+    /// Live Control heard no request in utterance `commandId`: nothing of it runs.
+    case cuaTranscriptError(epoch: Int, commandId: String, code: String)
     /// Quick CUA was turned off: its overlay goes.
     case cuaClose
     /// What the Router does for this Mac's requests, each time it changes, for the listening `epoch`.
@@ -24,6 +29,7 @@ public enum HostCommand: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, strings, tap, requestId, ok, message, clipId, text, url, ticket, steps, running, taskTitle, epoch
+        case liveAudio, commandId, final, code
     }
 
     public init(from decoder: Decoder) throws {
@@ -44,7 +50,21 @@ public enum HostCommand: Decodable, Equatable, Sendable {
         case "listen":
             self = .listen
         case "listenCua":
-            self = .listenCua(epoch: try container.decode(Int.self, forKey: .epoch))
+            self = .listenCua(epoch: try container.decode(Int.self, forKey: .epoch),
+                              liveAudio: try container.decodeIfPresent(Bool.self, forKey: .liveAudio) ?? false)
+        case "cuaTranscript":
+            self = .cuaTranscript(
+                epoch: try container.decode(Int.self, forKey: .epoch),
+                commandId: try container.decode(String.self, forKey: .commandId),
+                text: try container.decode(String.self, forKey: .text),
+                isFinal: try container.decodeIfPresent(Bool.self, forKey: .final) ?? false
+            )
+        case "cuaTranscriptError":
+            self = .cuaTranscriptError(
+                epoch: try container.decode(Int.self, forKey: .epoch),
+                commandId: try container.decode(String.self, forKey: .commandId),
+                code: try container.decode(String.self, forKey: .code)
+            )
         case "cuaClose":
             self = .cuaClose
         case "cuaStatus":
@@ -240,9 +260,16 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     case cuaOpenTask(taskId: String)
     /// Quick CUA's listening `epoch` closed: Main may hang up the call it made for it.
     case cuaDismiss(epoch: Int)
+    /// With `liveAudio`: an utterance begins, with what was heard just before it; its 16 kHz mono s16le PCM (base64)
+    /// follows in 40 ms chunks, until it ends at its pause or is cancelled (nil: every one not yet run).
+    case cuaAudioBegin(epoch: Int, commandId: String)
+    case cuaAudioChunk(epoch: Int, pcm: String)
+    case cuaAudioEnd(epoch: Int, commandId: String)
+    case cuaAudioCancel(epoch: Int, commandId: String?)
 
     private enum CodingKeys: String, CodingKey {
         case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, taskId, epoch, activeApp, keepListening
+        case commandId, pcm
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -290,6 +317,19 @@ public enum HostEvent: Encodable, Equatable, Sendable {
         case let .cuaDismiss(epoch):
             try container.encode("cuaDismiss", forKey: .type)
             try container.encode(epoch, forKey: .epoch)
+        case let .cuaAudioBegin(epoch, commandId), let .cuaAudioEnd(epoch, commandId):
+            let begins = if case .cuaAudioBegin = self { true } else { false }
+            try container.encode(begins ? "cuaAudioBegin" : "cuaAudioEnd", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
+            try container.encode(commandId, forKey: .commandId)
+        case let .cuaAudioChunk(epoch, pcm):
+            try container.encode("cuaAudioChunk", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
+            try container.encode(pcm, forKey: .pcm)
+        case let .cuaAudioCancel(epoch, commandId):
+            try container.encode("cuaAudioCancel", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
+            try container.encodeIfPresent(commandId, forKey: .commandId)
         }
     }
 }

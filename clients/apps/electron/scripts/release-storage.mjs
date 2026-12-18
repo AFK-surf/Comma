@@ -32,6 +32,22 @@ const channelMetadata = {
     dmgPointer: "dmg.staging.txt",
     setupPointer: "setup.staging.txt",
   },
+  // A release straight to the active production feed, as staging is published: the Windows inherit switch
+  // (inherit-switch/switch.mjs), never the Electron release flow, which goes through prod-pending and sign-off.
+  prod: {
+    active: [
+      "assets.prod.json",
+      "RELEASES-prod",
+      "dmg.prod.txt",
+      "setup.prod.txt",
+      "releases.prod.json",
+    ],
+    feed: "releases.prod.json",
+    remoteFeed: "releases.prod.json",
+    manifest: "assets.prod.json",
+    dmgPointer: "dmg.prod.txt",
+    setupPointer: "setup.prod.txt",
+  },
   "prod-pending": {
     active: [
       "assets.prod.pending.json",
@@ -642,6 +658,54 @@ function promoteOptionalMetadataFile(storage, pendingName, activeName) {
   ]);
 }
 
+/** The first Full entry's Version that `predicate` accepts, or undefined (also when it is no Velopack feed, without `Assets`). */
+function fullVersionOf(path, predicate = () => true) {
+  let feed;
+  try {
+    feed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(feed) || !Array.isArray(feed.Assets)) {
+    return undefined;
+  }
+  return feed.Assets.find(
+    (asset) =>
+      isRecord(asset) &&
+      asset.Type === "Full" &&
+      typeof asset.Version === "string" &&
+      predicate(asset.Version)
+  )?.Version;
+}
+
+const isPionVersion = (version) => version.includes("-pion.");
+
+/**
+ * Pion serves Windows production once the inherit switch has run: its active feed holds a `-pion.` Full. An Electron
+ * pending feed promoted over it would move every Windows client back to Electron, so refuse before anything is written.
+ */
+async function refuseElectronOverPion(storage, verificationDir, pendingFeedPath) {
+  const activePath = await downloadRemoteMetadata(
+    storage,
+    verificationDir,
+    "releases.prod.json",
+    { required: false }
+  );
+  if (!activePath) {
+    return;
+  }
+  const activePion = fullVersionOf(activePath, isPionVersion);
+  const pendingElectron = fullVersionOf(
+    pendingFeedPath,
+    (version) => !isPionVersion(version)
+  );
+  if (activePion && pendingElectron) {
+    throw new Error(
+      `Refusing to overwrite active Pion production feed (${activePion}) with Electron pending feed (${pendingElectron}). Withdraw the Pion switch first.`
+    );
+  }
+}
+
 async function promoteProduction(storage, { requireDmg }) {
   const verificationDir = await mkdtemp(join(tmpdir(), "comma-prod-signoff-"));
 
@@ -655,6 +719,7 @@ async function promoteProduction(storage, { requireDmg }) {
       pendingFeedName,
       { required: true }
     );
+    await refuseElectronOverPion(storage, verificationDir, feedPath);
     const manifestPath = await downloadRemoteMetadata(
       storage,
       verificationDir,
@@ -731,6 +796,16 @@ export async function runReleaseStorageCommand(argv, { aws } = {}) {
     return;
   }
 
+  if (command === "publish-prod") {
+    await publishRelease(
+      storage,
+      resolve(requireOption(options, "--release-dir")),
+      channelMetadata.prod,
+      { requireDmg }
+    );
+    return;
+  }
+
   if (command === "publish-production-pending") {
     await publishRelease(
       storage,
@@ -747,7 +822,7 @@ export async function runReleaseStorageCommand(argv, { aws } = {}) {
   }
 
   throw new Error(
-    "Usage: release-storage.mjs <publish-staging|publish-production-pending|promote-production> --endpoint <url> --bucket <name> --prefix <path> [--release-dir <path>] [--dmg required|none]"
+    "Usage: release-storage.mjs <publish-staging|publish-prod|publish-production-pending|promote-production> --endpoint <url> --bucket <name> --prefix <path> [--release-dir <path>] [--dmg required|none]"
   );
 }
 

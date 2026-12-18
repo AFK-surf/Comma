@@ -3881,6 +3881,11 @@ defmodule CommaWeb.RouterTest do
            }
 
     assert "quartz" in status["voices"]
+    assert "bailin" in status["voices"]
+    assert "tanyang" in status["voices"]
+    assert "compas" in status["voices"]
+    assert "luciernaga" in status["voices"]
+    assert length(status["voices"]) == 38
 
     # A preset voice and Router calls are kept separately; turning Router
     # calls off is kept.
@@ -6850,7 +6855,7 @@ defmodule CommaWeb.RouterTest do
     assert initial["revision"] == 0
     assert is_nil(initial["updated_at"])
     assert Proactivity.enabled_for?("configured")
-    refute Ask.enabled_for?("configured")
+    assert Ask.enabled_for?("configured")
     refute Proactivity.enabled_for?("other")
 
     attrs = %{
@@ -6883,7 +6888,7 @@ defmodule CommaWeb.RouterTest do
     assert Proactivity.demo_enabled_for?("other")
     assert Proactivity.image_tenant_pool_allowed?()
     assert Ask.enabled_for?("allowed")
-    refute Ask.enabled_for?("other")
+    assert Ask.enabled_for?("other")
 
     event = Repo.get_by!(Comma.Admin.AuditEvent, idempotency_key: "desktop-initial")
     assert event.outcome == "succeeded" and event.reason == attrs["reason"]
@@ -6941,7 +6946,7 @@ defmodule CommaWeb.RouterTest do
       )
 
     assert cleared["effective"] == cleared["config_defaults"]
-    refute Ask.enabled_for?("allowed")
+    assert Ask.enabled_for?("allowed")
     assert Proactivity.lane_tr_enabled_for?("other")
   end
 

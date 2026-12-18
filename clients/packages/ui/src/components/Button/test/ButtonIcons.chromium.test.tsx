@@ -76,4 +76,65 @@ describe("Button icon slot sizing", () => {
       }
     }
   });
+
+  it("trims optical padding on the icon side for leading and trailing icon buttons", async () => {
+    await page.viewport(960, 480);
+    const { container } = render(
+      <div className="flex flex-col gap-3">
+        {sizes.map((size) => (
+          <div key={size} className="flex items-center gap-3">
+            <Button data-opt={`text-${size}`} size={size}>
+              Create
+            </Button>
+            <Button
+              data-opt={`lead-${size}`}
+              size={size}
+              iconLeading={<PlaceholderIcon />}
+            >
+              Create
+            </Button>
+            <Button
+              data-opt={`trail-${size}`}
+              size={size}
+              iconTrailing={<PlaceholderIcon />}
+            >
+              Create
+            </Button>
+            <Button
+              data-opt={`both-${size}`}
+              size={size}
+              iconLeading={<PlaceholderIcon />}
+              iconTrailing={<PlaceholderIcon />}
+            >
+              Create
+            </Button>
+          </div>
+        ))}
+      </div>
+    );
+
+    const pad = (key: string) => {
+      const el = container.querySelector<HTMLElement>(`[data-opt="${key}"]`)!;
+      const style = getComputedStyle(el);
+      return {
+        left: Number.parseFloat(style.paddingLeft),
+        right: Number.parseFloat(style.paddingRight),
+      };
+    };
+
+    for (const size of sizes) {
+      const text = pad(`text-${size}`);
+      const lead = pad(`lead-${size}`);
+      const trail = pad(`trail-${size}`);
+      const both = pad(`both-${size}`);
+
+      expect(text.left).toBe(text.right);
+      expect(lead.left).toBe(text.left - 2);
+      expect(lead.right).toBe(text.right);
+      expect(trail.left).toBe(text.left);
+      expect(trail.right).toBe(text.right - 2);
+      expect(both.left).toBe(text.left - 2);
+      expect(both.right).toBe(text.right - 2);
+    }
+  });
 });

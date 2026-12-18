@@ -18,9 +18,25 @@ static BOOL visible, flightBeforeOrder;
 - (BOOL)isVisible { return visible; }
 @end
 
+// Intercept distributed posts so the test cannot stop a real session on this Mac.
+static int stops;
+@interface NSDistributedNotificationCenter (CommaCursorTest)
+- (void)recordPost:(NSString *)name object:(NSString *)object userInfo:(NSDictionary *)info deliverImmediately:(BOOL)immediate;
+@end
+@implementation NSDistributedNotificationCenter (CommaCursorTest)
+- (void)recordPost:(NSString *)name object:(NSString *)object userInfo:(NSDictionary *)info deliverImmediately:(BOOL)immediate {
+    if ([name isEqualToString:@"com.comma.cua.daemonStopRequested"]) {
+        assert(!object && !info && immediate);
+        stops++;
+    }
+}
+@end
+
+#define postNotificationName recordPost
 #define NSPanel CommaOffscreenPanel
 #import "../native/cua_cursor_mac.m"
 #undef NSPanel
+#undef postNotificationName
 
 static void notify(NSString *name, NSNumber *pid) {
     [observer changed:[NSNotification notificationWithName:name object:nil userInfo:@{@"pid":pid}]];
@@ -93,10 +109,17 @@ int main(void) {
         assert(!visible && watches.count == 2);
         notify(idle,parent);
         assert(!visible && watches.count == 1);
+        comma_cua_cursor_close(0);
+        assert(stops == 0);
+        comma_cua_cursor_show();
+        assert(!visible && watches.count == 1);
+        comma_cua_cursor_close(1);
+        assert(stops == 1);
+        comma_cua_cursor_show();
         notify(idle,own);
         assert(visible && ![tip animationForKey:@"fly"]);
         comma_cua_cursor_close(1);
-        assert(leaving);
+        assert(leaving && stops == 2);
         notify(active,own);
         assert(!leaving && !visible);
         notify(idle,own);
@@ -108,6 +131,7 @@ int main(void) {
         assert(visible);
         comma_cua_cursor_shutdown();
         comma_cua_cursor_shutdown();
+        assert(stops == 2);
         assert(!panel && !tip && !ring && !observer && !watches);
         [CATransaction flush];
     }

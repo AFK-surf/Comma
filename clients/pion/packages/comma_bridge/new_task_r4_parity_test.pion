@@ -36,8 +36,7 @@ test "R4 E2E: still.fail cold-start task_models projects from /stillfail-station
   )
   debug_assert(r.b.model.new_task_devices.get().length() == 1 && r.b.model.new_task_devices.get()[0].task_models == [("codex", ["gpt-a", "claude-b"])], "cold-start task_models projected into NewTaskDevice")
   // Switch machine to connected still.fail workspace -> immediately shows gpt-a (not Monoid default)
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_cloud"))
-  pdt_click(r, t, view::Role::MenuItem, "Example workspace")
+  pdt_click(r, t, view::Role::Button, "Example workspace")
   debug_assert(t.query(view::Role::Button, label="gpt-a") is Some(_), "cold-start still.fail chip shows gpt-a immediately")
   // Open model chip -> Runtime > Codex -> OpenAI (gpt-a) & Claude (claude-b) -> pick claude-b
   pdt_click(r, t, view::Role::Button, "gpt-a")
@@ -52,7 +51,7 @@ test "R4 E2E: still.fail cold-start task_models projects from /stillfail-station
   t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
   t.type_text("Ship R4 parity")
   pdt_frame(r, t)
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  pdt_click(r, t, view::Role::Button, comma_app::msg("common_create"))
   let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
   debug_assert(r.asks("POST", tasks_path) == 1, "exactly one POST /tasks sent")
   let body = pdt_body(r, "POST", tasks_path)
@@ -112,8 +111,7 @@ test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 
   pdt_frame(r, t)
   // (nothing kept: the Mac, the first station reached, is chosen once the machines are known; the cloud chosen here)
   debug_assert(t.query(view::Role::Button, label="MacBook Pro") is Some(_), "the first station reached chosen")
-  pdt_click(r, t, view::Role::Button, "MacBook Pro")
-  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  pdt_click(r, t, view::Role::Button, "Task")
   t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
   t.type_text("Non-empty prompt")
   pdt_frame(r, t)
@@ -125,10 +123,9 @@ test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 
   let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
   debug_assert(r.asks("POST", tasks_path) == 0, "empty cloud models emits 0 POST /tasks")
   // 2. Online Mac (TargetComputer): Model and Create wait for its station's runs (asked over the device mesh), 0 POSTs
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_cloud"))
-  pdt_click(r, t, view::Role::MenuItem, "MacBook Pro")
+  pdt_click(r, t, view::Role::Button, "MacBook Pro")
   debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_model")).disabled, "TargetComputer: Model waits")
-  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "TargetComputer: Create waits")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("common_create")).disabled, "TargetComputer: Create waits")
   debug_assert(r.asks("GET", "/v1/comma/stations/me") == 1, "TargetComputer asks its station's runs over the mesh")
   r.b.act(comma_app_state::AppAction::NewTaskSubmit)
   pdt_frame(r, t)
@@ -234,14 +231,13 @@ test "R5 E2E (P1 #2): Settings Devices stale codex/gpt-a is ignored when /stillf
     200,
     "{\"stations\":[{\"id\":\"sf-1\",\"name\":\"Example workspace\",\"connected\":true,\"task_models\":{},\"workspace\":{\"name\":\"Example workspace\",\"station\":\"s1\",\"stations\":[{\"id\":\"s1\",\"name\":\"gt1\"}]}}]}",
   )
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_cloud"))
-  pdt_click(r, t, view::Role::MenuItem, "Example workspace")
+  pdt_click(r, t, view::Role::Button, "Example workspace")
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_monoid_default_model")) is Some(_), "fresh empty task_models:{} shows Monoid default")
   debug_assert(t.query(view::Role::Button, label="gpt-a") is None, "stale Settings gpt-a must not leak into New Task")
   t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
   t.type_text("Use fresh default")
   pdt_frame(r, t)
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  pdt_click(r, t, view::Role::Button, comma_app::msg("common_create"))
   let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
   debug_assert(r.asks("POST", tasks_path) == 1, "one POST /tasks sent")
   let body = pdt_body(r, "POST", tasks_path)
@@ -412,8 +408,7 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   r4_machines(r2.h, "ws_1")
   pdt_frame(r2, t2)
   pdt_answer(r2, t2, "GET", sf_path, 200, sf_json)
-  pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_cloud"))
-  pdt_click(r2, t2, view::Role::MenuItem, "Example workspace")
+  pdt_click(r2, t2, view::Role::Button, "Example workspace")
   pdt_click(r2, t2, view::Role::Button, "gpt-a")
   let codex_r = t2.get(view::Role::MenuItem, label=comma_app::msg("coding_runtime_codex")).rect
   t2.tap(codex_r.0 + codex_r.2 / 2.0, codex_r.1 + codex_r.3 / 2.0)
@@ -432,7 +427,7 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   t2.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
   t2.type_text("Reopened stillfail pick")
   pdt_frame(r2, t2)
-  pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_create"))
+  pdt_click(r2, t2, view::Role::Button, comma_app::msg("common_create"))
   debug_assert(r2.asks("POST", tasks_path) == 1, "reopened stillfail POST sent")
   let sf_body = pdt_body(r2, "POST", tasks_path)
   debug_assert(sf_body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "reopened stillfail runs_on: \{sf_body}")
@@ -493,8 +488,7 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   r4_machines(host1, "ws_1")
   r7_frame(host1, b1, settle1, t1)
   r7_answer(host1, b1, settle1, t1, "GET", sf_ws1_path, 200, sf_both_json)
-  r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_cloud"))
-  r7_click(host1, b1, settle1, t1, view::Role::MenuItem, "Example workspace")
+  r7_click(host1, b1, settle1, t1, view::Role::Button, "Example workspace")
   r7_click(host1, b1, settle1, t1, view::Role::Button, "gpt-a")
   let codex_r = t1.get(view::Role::MenuItem, label=comma_app::msg("coding_runtime_codex")).rect
   t1.tap(codex_r.0 + codex_r.2 / 2.0, codex_r.1 + codex_r.3 / 2.0)
@@ -514,8 +508,7 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   r4_machines(host1, "ws_2")
   r7_frame(host1, b1, settle1, t1)
   r7_answer(host1, b1, settle1, t1, "GET", sf_ws2_path, 200, sf_both_json)
-  r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_cloud"))
-  r7_click(host1, b1, settle1, t1, view::Role::MenuItem, "Example workspace")
+  r7_click(host1, b1, settle1, t1, view::Role::Button, "Example workspace")
   debug_assert(t1.query(view::Role::Button, label="gpt-a") is Some(_), "ws_2 starts on first model gpt-a, never leaking ws_1 claude-b")
 
   b1.act(comma_app_state::AppAction::CloseNewTask)
@@ -531,7 +524,7 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   t1.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
   t1.type_text("After workspace A->B->A")
   r7_frame(host1, b1, settle1, t1)
-  r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_create"))
+  r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("common_create"))
   let ws1_post = match host1.find("POST", ws1_tasks_path) {
     Some(req) => req.req.body.unwrap_or("")
     None => ""
@@ -553,7 +546,7 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   t2.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
   t2.type_text("After cold restart")
   r7_frame(host2, b2, settle2, t2)
-  r7_click(host2, b2, settle2, t2, view::Role::Button, comma_app::msg("station_task_create"))
+  r7_click(host2, b2, settle2, t2, view::Role::Button, comma_app::msg("common_create"))
   let cold_post = match host2.find("POST", ws1_tasks_path) {
     Some(req) => req.req.body.unwrap_or("")
     None => ""

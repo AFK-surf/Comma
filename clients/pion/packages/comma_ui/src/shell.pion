@@ -20,7 +20,7 @@ import "view"
 
 ///|
 /// LeftRail.tsx LEFT_RAIL_WIDTH.
-pub let left_rail_width : Double = 68.0
+pub let left_rail_width : Double = 44.0
 
 ///|
 /// An item of the rail: its name and unread pip read as they change, so a new unread or another language redraws only
@@ -57,18 +57,17 @@ pub fn rail_item_by(
   RailItem::{ label, icon, badge, filled, on_hover, on_node, on_icon }
 }
 
-// (one item: `rounded-lg py-sm pl-xs pr-md` column, its icon slot `rounded-sm px-sm py-xs text-sidebar-icon-primary`
-// 20 glyph, `bg-sidebar-bg-item` while selected or hovered (50ms), its label `text-xs font-medium` quaternary, the
-// highlight's while selected; the unread pip `size-[7.2px] bg-utility-brand-400` ringed 1.5 in bg-window)
+// (one item: `rounded-lg py-xs px-0` icon-only column, its icon slot `rounded-sm p-sm text-sidebar-icon-primary`
+// 20 glyph (32x32), `bg-sidebar-bg-item` while selected or hovered (50ms); the unread pip `size-[7.2px]
+// bg-utility-brand-400` ringed 1.5 in bg-window; accessible button label kept)
 fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, press : () -> Unit) -> view::View {
   headless::button(parent, item.label, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
     let hand = eased_by(v, fn() { lit(v, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
     let _ = v
     .width(view::Live::Is(Some(left_rail_width - comma_tokens::space_md)))
-    .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+    .padding(view::Live::Is((comma_tokens::space_none, comma_tokens::space_xs, comma_tokens::space_none, comma_tokens::space_xs)))
     .radius(view::Live::Is(comma_tokens::radius_lg))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .gap(view::Live::Is(comma_tokens::space_xxs))
     .cursor(view::Live::By(fn() { interactive_cursor() }))
     match item.on_node {
       Some(tell) => tell(v)
@@ -95,7 +94,7 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
         }
         let _ = clip_box.box(fn(slot : view::View) -> Unit {
           let _ = slot
-          .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+          .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
           .radius(view::Live::Is(comma_tokens::radius_sm))
           .ground(view::Live::By(fn() { let c = colors(); if selected() { c.sidebar_bg_item } else { alpha(c.sidebar_bg_item, hand.shown(v)) } }))
           let icon_ink = fn() {
@@ -125,15 +124,6 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
       Some(tell) => tell(v, icon_slot)
       None => ()
     }
-    let _ = v.box(fn(w : view::View) -> Unit {
-      let _ = w
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .words(view::Live::By(item.label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1))
-      .ink(view::Live::By(fn() {
-        let c = colors()
-        if selected() { c.sidebar_text_highlight } else if window_acrylic_active() { c.text_tertiary } else { c.text_quaternary }
-      }))
-    })
     ring_node(v, ink=focus_ink_gray())
   })
 }

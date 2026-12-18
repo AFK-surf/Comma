@@ -833,7 +833,7 @@ defmodule SalixIM.OperatorAudience do
         params = if is_map(params), do: params, else: %{}
 
         with :ok <-
-               authorize_digest_schedule_outbound(scope, connect, provider, api, params, opts) do
+               authorize_digest_schedule_outbound(scope, provider, api, params, opts) do
           authorize_operator_outbound(connect, provider, api, params, opts)
         end
 
@@ -862,47 +862,20 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  # Hard outbound fence during a pure `operator_digest_schedule` turn:
-  # - Read operations and non-IM workspace writes remain allowed.
-  # - On all working days, generic public channel/thread/card writes and DMs to
-  #   non-lead colleagues are forbidden.
-  # - Monday–Thursday (in the schedule's timezone): all generic Slack outbound
-  #   writes/DMs are forbidden (the only legal DM path is `swarm.slack_lead_briefing`).
-  # - Friday (in the schedule's timezone): `slack.send_dm` is admitted ONLY when
-  #   server-side verification proves the target `user_id` is the current direct lead.
-  # Ordinary human turns and non-digest schedules are untouched.
-  defp authorize_digest_schedule_outbound(scope, connect, provider, api, params, opts) do
+  # Hard outbound fence during a pure `operator_digest_schedule` turn: read
+  # operations and non-IM workspace writes stay allowed, and every external IM
+  # write is forbidden on any day and provider. Ordinary human turns and
+  # non-digest schedules are untouched.
+  defp authorize_digest_schedule_outbound(scope, provider, api, params, opts) do
     tool_context = Keyword.get(opts, :tool_context) || SalixIM.Provider.current_tool_context()
 
-    case pure_digest_schedule_origin(tool_context, scope.group_id) do
-      :none ->
-        :ok
-
-      {:ok, origin} ->
-        if read_only_or_non_im_outbound?(provider, api, params) do
-          :ok
-        else
-          authorize_digest_write(scope, connect, provider, api, params, origin, opts)
-        end
-    end
-  end
-
-  defp authorize_digest_write(scope, connect, "slack", "slack.send_dm", params, origin, opts) do
-    with {:ok, 5} <- digest_day_of_week(origin),
-         user_id when user_id != "" <- trim(params["user_id"]),
-         connect_id when connect_id != "" <- trim(connect["connect_id"] || connect["id"]),
-         true <- digest_lead_user?(scope.tenant_id, scope.group_id, connect_id, user_id, opts) do
-      :ok
+    with {:ok, _origin} <- pure_digest_schedule_origin(tool_context, scope.group_id),
+         false <- read_only_or_non_im_outbound?(provider, api, params) do
+      {:error, :digest_outbound_forbidden}
     else
-      _ -> {:error, :digest_outbound_forbidden}
+      _allowed -> :ok
     end
   end
-
-  defp authorize_digest_write(_scope, _connect, "slack", _api, _params, _origin, _opts),
-    do: {:error, :digest_outbound_forbidden}
-
-  defp authorize_digest_write(_scope, _connect, _provider, _api, _params, _origin, _opts),
-    do: :ok
 
   defp pure_digest_schedule_origin(context, group_id) when is_map(context) do
     origins =
@@ -933,44 +906,6 @@ defmodule SalixIM.OperatorAudience do
   end
 
   defp pure_digest_schedule_origin(_context, _group_id), do: :none
-
-  defp digest_day_of_week(%{"scheduled_for_ms" => ms} = origin) when is_integer(ms) do
-    tz =
-      case trim(origin["timezone"]) do
-        "" -> "UTC"
-        value -> value
-      end
-
-    with {:ok, utc} <- DateTime.from_unix(ms, :millisecond) do
-      local =
-        case tz do
-          "UTC" -> utc
-          zone -> match_or_utc(DateTime.shift_zone(utc, zone), utc)
-        end
-
-      {:ok, Date.day_of_week(DateTime.to_date(local))}
-    end
-  end
-
-  defp digest_day_of_week(_origin), do: :error
-
-  defp match_or_utc({:ok, dt}, _utc), do: dt
-  defp match_or_utc(_, utc), do: utc
-
-  defp digest_lead_user?(tenant_id, group_id, connect_id, user_id, opts) do
-    case Keyword.get(opts, :lead_checker) do
-      fun when is_function(fun, 4) ->
-        fun.(tenant_id, group_id, connect_id, user_id) == true
-
-      _default ->
-        module = SystemsRuntime.get_env(:salix_agent, :operator_digest_mod)
-
-        is_atom(module) and not is_nil(module) and
-          SystemsRuntime.Proc.ensure_loaded?(module) and
-          function_exported?(module, :lead_slack_user?, 4) and
-          module.lead_slack_user?(tenant_id, group_id, connect_id, user_id) == true
-    end
-  end
 
   @doc false
   @spec outbound_operation_classified?(String.t(), String.t()) :: boolean()

@@ -233,19 +233,14 @@ defmodule CommaWeb.ProactiveEvidence do
     channel_names = if is_map(facts["channelNames"]), do: facts["channelNames"], else: %{}
 
     threads =
-      case Regex.run(
-             ~r<archives/([CDG][A-Z0-9]+)/p(\d+)(\?thread_ts=([\d.]+))?>,
-             item["url"] || ""
-           ) do
-        [_, channel, digits, _query, thread] ->
+      case Comma.ProviderDisplay.parse_slack_permalink(item["url"]) do
+        {:ok, %{reply?: true, channel: channel, thread_ts: thread, message_ts: since}} ->
           url =
             CommaWeb.SlackWebAPI.url("conversations.replies", %{
               "channel" => channel,
               "ts" => thread,
               "limit" => 50
             })
-
-          since = with {ts, _seconds} <- permalink_ts(digits), do: ts
 
           ctx = %{
             channel_id: channel,
@@ -256,32 +251,27 @@ defmodule CommaWeb.ProactiveEvidence do
 
           [{:slack, url, {:thread, owner, since, ctx}}]
 
-        [_, channel, digits] ->
-          case permalink_ts(digits) do
-            {ts, seconds} ->
-              url =
-                CommaWeb.SlackWebAPI.url("conversations.history", %{
-                  "channel" => channel,
-                  "oldest" => ts,
-                  "latest" => Integer.to_string(seconds + @channel_window),
-                  "limit" => @channel_limit
-                })
+        {:ok, %{reply?: false, channel: channel, message_ts: ts, message_seconds: seconds}}
+        when is_binary(ts) and is_integer(seconds) ->
+          url =
+            CommaWeb.SlackWebAPI.url("conversations.history", %{
+              "channel" => channel,
+              "oldest" => ts,
+              "latest" => Integer.to_string(seconds + @channel_window),
+              "limit" => @channel_limit
+            })
 
-              ctx = %{
-                channel_id: channel,
-                channel_name: channel_name,
-                ts: ts,
-                seconds: seconds,
-                need_before: missing_search_previous?(item),
-                user_names: user_names,
-                channel_names: channel_names
-              }
+          ctx = %{
+            channel_id: channel,
+            channel_name: channel_name,
+            ts: ts,
+            seconds: seconds,
+            need_before: missing_search_previous?(item),
+            user_names: user_names,
+            channel_names: channel_names
+          }
 
-              [{:slack, url, {:channel_after, owner, ctx}}]
-
-            nil ->
-              []
-          end
+          [{:slack, url, {:channel_after, owner, ctx}}]
 
         _ ->
           []
@@ -349,14 +339,6 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp blocks_matter_web_read?(_item), do: false
 
-  # A permalink's `p` digits are the message ts without its dot.
-  defp permalink_ts(digits) when byte_size(digits) > 6 do
-    {seconds, micros} = String.split_at(digits, -6)
-    {seconds <> "." <> micros, String.to_integer(seconds)}
-  end
-
-  defp permalink_ts(_digits), do: nil
-
   defp endpoint("pull"), do: "pulls"
   defp endpoint("issues"), do: "issues"
 
@@ -383,13 +365,22 @@ defmodule CommaWeb.ProactiveEvidence do
   defp read_target(:slack, url, {:channel_after, owner, %{} = ctx} = kind, get) do
     case get.(:slack, url) do
       {:ok, %{"ok" => true, "messages" => messages} = body} when is_list(messages) ->
-        case resolve_channel_after(ctx, body, get) do
-          :incomplete ->
-            nil
+        with {immediate_msgs, all_msgs, truncated?} <- resolve_channel_after(ctx, body, get),
+             {:ok, thread_replies, thread_truncated?} <- fetch_root_thread_replies(ctx, get) do
+          before_msgs = fetch_channel_before(ctx, get)
 
-          {immediate_msgs, all_msgs, truncated?} ->
-            before_msgs = fetch_channel_before(ctx, get)
-            summarize_channel_after(owner, ctx, immediate_msgs, all_msgs, truncated?, before_msgs)
+          summarize_channel_after(
+            owner,
+            ctx,
+            immediate_msgs,
+            all_msgs,
+            truncated?,
+            before_msgs,
+            thread_replies,
+            thread_truncated?
+          )
+        else
+          :incomplete -> nil
         end
 
       {:ok, body} ->
@@ -517,6 +508,30 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   defp fetch_channel_before(_ctx, _get), do: []
+
+  defp fetch_root_thread_replies(%{channel_id: channel, ts: ts} = ctx, get)
+       when is_binary(channel) and is_binary(ts) do
+    url =
+      CommaWeb.SlackWebAPI.url("conversations.replies", %{
+        "channel" => channel,
+        "ts" => ts,
+        "limit" => 50
+      })
+
+    case get.(:slack, url) do
+      {:ok, %{"ok" => true, "messages" => [_root | rest]} = body} ->
+        replies = Enum.filter(rest, &later?(&1["ts"], ts))
+        {:ok, replies, body["has_more"] == true}
+
+      {:ok, %{"ok" => true, "messages" => messages}} when is_list(messages) ->
+        {:ok, [], false}
+
+      _ ->
+        if Map.get(ctx, :strict_channel_after) == true, do: :incomplete, else: {:ok, [], false}
+    end
+  end
+
+  defp fetch_root_thread_replies(_ctx, _get), do: {:ok, [], false}
 
   defp gap_after?(window_end_seconds, tail_messages) when is_list(tail_messages) do
     valid_ts =
@@ -722,9 +737,10 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp entry_signature(%{"kind" => "slack_channel_after"} = entry) do
     entry
-    |> Map.take(~w(kind messages owner_replied truncated))
+    |> Map.take(~w(kind messages owner_replied truncated thread_replies thread_truncated))
     |> Map.put("first", brief_signatures(entry["first"]))
     |> Map.put("owner_reply", brief_signature(entry["owner_reply"]))
+    |> Map.put("thread_latest", brief_signatures(entry["thread_latest"]))
   end
 
   defp entry_signature(entry), do: entry
@@ -819,14 +835,24 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   # The channel's messages after a message posted straight in it, newest
-  # first as Slack returns them. Its thread replies stay in the thread.
+  # first as Slack returns them, optionally paired with replies inside its thread.
   defp summarize(
          {:channel_after, owner, %{} = ctx},
          %{"ok" => true, "messages" => messages} = body
        )
        when is_list(messages) do
     after_it = Enum.reverse(messages)
-    summarize_channel_after(owner, ctx, after_it, after_it, body["has_more"] == true, [])
+
+    summarize_channel_after(
+      owner,
+      ctx,
+      after_it,
+      after_it,
+      body["has_more"] == true,
+      [],
+      [],
+      false
+    )
   end
 
   defp summarize(:web_page, %{"url" => url} = page) when is_binary(url) do
@@ -848,14 +874,42 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp summarize(_kind, _body), do: nil
 
-  defp summarize_channel_after(owner, ctx, immediate_msgs, all_msgs, truncated?, before_msgs) do
+  defp summarize_channel_after(
+         owner,
+         ctx,
+         immediate_msgs,
+         all_msgs,
+         truncated?,
+         before_msgs,
+         thread_replies,
+         thread_truncated?
+       ) do
     owner = owner || Map.get(ctx, :user_id)
     first_raw = Enum.take(immediate_msgs, @channel_after_tail)
-    owner_replied? = owner_spoke?(all_msgs, owner)
+    thread_tail = Enum.take(thread_replies, -@thread_tail)
+    channel_owner_replied? = owner_spoke?(all_msgs, owner)
+    thread_owner_replied? = if thread_replies != [], do: owner_spoke?(thread_replies, owner)
+
+    owner_replied? =
+      cond do
+        channel_owner_replied? == true or thread_owner_replied? == true ->
+          true
+
+        thread_truncated? ->
+          nil
+
+        channel_owner_replied? == false or thread_owner_replied? == false ->
+          false
+
+        true ->
+          nil
+      end
+
+    visible_msgs = first_raw ++ thread_tail
 
     owner_reply =
-      if owner_replied? and not owner_has_text_in?(first_raw, owner) do
-        case find_owner_reply(all_msgs, first_raw, owner) do
+      if owner_replied? == true and not owner_has_text_in?(visible_msgs, owner) do
+        case find_owner_reply(all_msgs ++ thread_replies, visible_msgs, owner) do
           nil -> nil
           msg -> brief(msg, ctx)
         end
@@ -863,6 +917,12 @@ defmodule CommaWeb.ProactiveEvidence do
 
     before =
       case before_msgs do
+        [_ | _] = msgs -> Enum.map(msgs, &brief(&1, ctx))
+        _ -> nil
+      end
+
+    thread_latest =
+      case thread_tail do
         [_ | _] = msgs -> Enum.map(msgs, &brief(&1, ctx))
         _ -> nil
       end
@@ -877,6 +937,9 @@ defmodule CommaWeb.ProactiveEvidence do
     |> maybe_put("before", before)
     |> maybe_put("owner_reply", owner_reply)
     |> maybe_put("truncated", if(truncated?, do: true))
+    |> maybe_put("thread_replies", if(thread_replies != [], do: length(thread_replies)))
+    |> maybe_put("thread_latest", thread_latest)
+    |> maybe_put("thread_truncated", if(thread_truncated?, do: true))
     |> maybe_put_channel(resolve_channel_name(ctx))
   end
 
@@ -1051,7 +1114,7 @@ defmodule CommaWeb.ProactiveEvidence do
       |> Comma.ProviderDisplay.humanize_text(resolved_users, resolved_channels)
       |> String.trim()
       |> case do
-        "" -> attachment_placeholder(message)
+        "" -> Comma.ProviderDisplay.slack_attachment_placeholder(message)
         non_empty -> String.slice(non_empty, 0, @text_bytes)
       end
 
@@ -1061,32 +1124,6 @@ defmodule CommaWeb.ProactiveEvidence do
       "text" => text
     }
   end
-
-  defp attachment_placeholder(message) when is_map(message) do
-    files = List.wrap(message["files"])
-    attachments = List.wrap(message["attachments"])
-
-    cond do
-      Enum.any?(files, &image_file?/1) or Enum.any?(attachments, &image_attachment?/1) ->
-        "[shared image]"
-
-      files != [] or attachments != [] ->
-        "[shared attachment]"
-
-      true ->
-        ""
-    end
-  end
-
-  defp attachment_placeholder(_message), do: ""
-
-  defp image_file?(%{"mimetype" => mime}) when is_binary(mime),
-    do: String.starts_with?(String.downcase(mime), "image/")
-
-  defp image_file?(_), do: false
-
-  defp image_attachment?(%{"image_url" => url}) when is_binary(url) and url != "", do: true
-  defp image_attachment?(_), do: false
 
   defp resolve_user_name(user_id, team_id, user_names)
        when is_binary(user_id) and user_id != "" do

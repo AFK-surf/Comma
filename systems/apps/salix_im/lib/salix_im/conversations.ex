@@ -616,11 +616,248 @@ defmodule SalixIM.Conversations do
           {:ok, map()} | {:error, term()}
   def list_group_conversation_message_page(group_id, conversation_id, opts \\ []) do
     with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
+         {:ok, scope} <- message_page_scope(opts[:scope]),
          {:ok, position} <- message_page_position(opts),
          {:ok, limit} <- message_page_limit(opts[:limit]) do
-      read_message_page(conversation, position, limit, opts)
+      user_chat? = conversation["kind"] == "user_chat"
+      scope_requested? = opts[:scope] in ["main", "all"]
+
+      main_used? =
+        scope == "main" and user_chat? and
+          conversation["threads_indexed"] == true
+
+      result =
+        if main_used? do
+          read_main_timeline_page(conversation, position, limit, opts)
+        else
+          read_message_page(conversation, position, limit, opts)
+        end
+
+      case result do
+        {:ok, page} when user_chat? and scope_requested? ->
+          {:ok,
+           page
+           |> Map.put("threads_indexed", conversation["threads_indexed"] == true)
+           |> Map.put("applied_scope", if(main_used?, do: "main", else: "all"))}
+
+        other ->
+          other
+      end
     end
   end
+
+  defp message_page_scope(value) when value in [nil, "", "all"], do: {:ok, "all"}
+  defp message_page_scope("main"), do: {:ok, "main"}
+  defp message_page_scope(_), do: {:error, {:bad_request, "scope must be main or all"}}
+
+  defp read_main_timeline_page(conversation, position, limit, opts) do
+    head_seq = conversation_head_seq(conversation)
+    tail_seq = conversation_tail_seq(conversation)
+    bounds = if tail_seq > 0, do: %{"head_seq" => head_seq, "tail_seq" => tail_seq}
+
+    with :ok <- validate_indexed_position(head_seq, tail_seq, position) do
+      if tail_seq == 0 do
+        {:ok,
+         %{
+           "messages" => [],
+           "covered" => nil,
+           "has_older" => false,
+           "has_newer" => false,
+           "bounds" => nil
+         }}
+      else
+        pg_scope =
+          ConversationPGStore.new(conversation["agent_group_id"], conversation["conversation_id"])
+
+        with {:ok, %{messages: messages, has_older: has_older, has_newer: has_newer}} <-
+               ConversationPGStore.main_timeline_page(pg_scope, position, limit) do
+          presented = present_for_transcript(conversation, messages, opts)
+
+          {:ok,
+           %{
+             "messages" => presented,
+             "covered" => covered_span(presented),
+             "has_older" => has_older,
+             "has_newer" => has_newer,
+             "bounds" => bounds
+           }}
+        end
+      end
+    end
+  end
+
+  defp validate_indexed_position(_head_seq, _tail_seq, :tail), do: :ok
+
+  defp validate_indexed_position(head_seq, tail_seq, {:after_seq, seq})
+       when seq == 0 or (seq >= head_seq - 1 and seq <= tail_seq),
+       do: :ok
+
+  defp validate_indexed_position(_head_seq, _tail_seq, {:after_seq, _seq}),
+    do: {:error, :range_gap}
+
+  defp validate_indexed_position(head_seq, tail_seq, {_kind, seq})
+       when tail_seq == 0 or seq < head_seq or seq > tail_seq,
+       do: {:error, :not_found}
+
+  defp validate_indexed_position(_head_seq, _tail_seq, {_kind, _seq}), do: :ok
+
+  @doc """
+  Keyset-paginated active threads for a `user_chat` conversation.
+  """
+  def list_group_conversation_threads(group_id, conversation_id, opts \\ []) do
+    with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
+         :ok <- require_user_chat_for_threads(conversation),
+         {:ok, limit} <- message_page_limit(opts[:limit]),
+         {:ok, cursor} <- SalixIM.ConversationThreads.decode_cursor(opts[:cursor]),
+         {:ok, platform} <- validate_thread_platform(opts[:platform]) do
+      pg_scope = ConversationPGStore.new(group_id, conversation_id)
+
+      with {:ok, page} <-
+             ConversationPGStore.list_threads(
+               pg_scope,
+               limit: limit,
+               cursor: cursor,
+               platform: platform,
+               exclude_root_ids: opts[:exclude_root_ids] || [],
+               unread_filter: opts[:unread_filter]
+             ) do
+        {:ok, Map.put(page, "threads_indexed", conversation["threads_indexed"] == true)}
+      end
+    end
+  end
+
+  defp validate_thread_platform(value) when value in [nil, ""], do: {:ok, nil}
+
+  defp validate_thread_platform(value) when is_binary(value) do
+    normalized = value |> String.trim() |> String.downcase()
+
+    if normalized == "comma" or
+         normalized in SalixIM.Provider.OperationRegistry.home_providers() do
+      {:ok, normalized}
+    else
+      {:error, {:bad_request, "unsupported platform filter"}}
+    end
+  end
+
+  defp validate_thread_platform(_), do: {:error, {:bad_request, "unsupported platform filter"}}
+
+  @doc """
+  Returns the root message, thread summary, and paginated messages of a single
+  thread in a `user_chat` conversation (hydrating both hot PG and S3 archives).
+  """
+  def get_group_conversation_thread_messages(
+        group_id,
+        conversation_id,
+        root_message_id,
+        opts \\ []
+      ) do
+    with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
+         :ok <- require_user_chat_for_threads(conversation),
+         :ok <- require_id(root_message_id, "root_message_id", &Ids.valid_message_id?/1),
+         {:ok, position} <- message_page_position(opts),
+         {:ok, limit} <- message_page_limit(opts[:limit]) do
+      head_seq = conversation_head_seq(conversation)
+      tail_seq = conversation_tail_seq(conversation)
+      bounds = if tail_seq > 0, do: %{"head_seq" => head_seq, "tail_seq" => tail_seq}
+      pg_scope = ConversationPGStore.new(group_id, conversation_id)
+
+      with :ok <- validate_indexed_position(head_seq, tail_seq, position),
+           {:ok, root, col_thread_root_id} <-
+             ConversationPGStore.message_with_thread_col_by_id(pg_scope, root_message_id),
+           :ok <- require_visible_thread_root(root),
+           {:ok, summary} <- ConversationPGStore.thread_summary(pg_scope, root_message_id),
+           {:ok, %{messages: messages, has_older: has_older, has_newer: has_newer}} <-
+             ConversationPGStore.thread_message_page(pg_scope, root_message_id, position, limit) do
+        # Legacy fallback: pre-migration root with NULL DB column
+        # `thread_root_message_id` won't be in the partial thread index yet.
+        messages =
+          if messages == [] and is_nil(col_thread_root_id) and
+               legacy_root_matches_position?(root["seq"], position) do
+            [root]
+          else
+            messages
+          end
+
+        case present_for_transcript(conversation, [root], opts) do
+          [presented_root] ->
+            presented_messages = present_for_transcript(conversation, messages, opts)
+
+            {:ok,
+             %{
+               "root" => presented_root,
+               "thread_summary" => summary && Map.delete(summary, "_last_reply_at_us"),
+               "messages" => presented_messages,
+               "covered" => covered_span(presented_messages),
+               "has_older" => has_older,
+               "has_newer" => has_newer,
+               "bounds" => bounds
+             }}
+
+          _ ->
+            {:error, :not_found}
+        end
+      end
+    end
+  end
+
+  defp require_visible_thread_root(root) do
+    cond do
+      not SalixIM.ConversationThreads.visible_thread_message?(root) ->
+        {:error, :not_found}
+
+      is_binary(root["thread_root_message_id"]) and
+          root["thread_root_message_id"] != root["message_id"] ->
+        {:error, {:bad_request, "root_message_id must be a thread root"}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp legacy_root_matches_position?(_seq, :tail), do: true
+  defp legacy_root_matches_position?(seq, {:before, cursor}), do: is_integer(seq) and seq < cursor
+  defp legacy_root_matches_position?(seq, {:after, cursor}), do: is_integer(seq) and seq > cursor
+
+  defp legacy_root_matches_position?(seq, {:after_seq, cursor}),
+    do: is_integer(seq) and seq > cursor
+
+  defp legacy_root_matches_position?(_seq, {:around, _cursor}), do: true
+
+  def get_group_conversation_thread_summaries(group_id, conversation_id, root_message_ids) do
+    pg_scope = ConversationPGStore.new(group_id, conversation_id)
+
+    with {:ok, summaries} <-
+           ConversationPGStore.thread_summaries_by_roots(pg_scope, root_message_ids) do
+      {:ok,
+       Map.new(summaries, fn {root_id, summary} ->
+         {root_id, Map.delete(summary, "_last_reply_at_us")}
+       end)}
+    end
+  end
+
+  def count_group_conversation_unread_threads(
+        group_id,
+        conversation_id,
+        baseline_seq,
+        muted_ids \\ [],
+        marked_unread_ids \\ [],
+        read_overrides \\ []
+      ) do
+    pg_scope = ConversationPGStore.new(group_id, conversation_id)
+
+    ConversationPGStore.count_unread_threads(
+      pg_scope,
+      baseline_seq,
+      muted_ids,
+      marked_unread_ids,
+      read_overrides
+    )
+  end
+
+  defp require_user_chat_for_threads(%{"kind" => "user_chat"}), do: :ok
+
+  defp require_user_chat_for_threads(_),
+    do: {:error, {:bad_request, "threads are only supported on user_chat conversations"}}
 
   defp read_message_page(conversation, position, limit, opts) do
     head_seq = conversation_head_seq(conversation)
@@ -785,13 +1022,21 @@ defmodule SalixIM.Conversations do
     match?({:ok, _message}, get_group_conversation_message(group_id, conversation_id, message_id))
   end
 
-  def get_group_conversation_message(group_id, conversation_id, message_id) do
+  def get_group_conversation_message(group_id, conversation_id, message_id, opts \\ []) do
     with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
          :ok <- require_id(message_id, "message_id", &Ids.valid_message_id?/1),
          {:ok, pointer} <- message_pointer_by_id(group_id, conversation_id, message_id),
          {:ok, message} <-
            message_from_pointer(group_id, conversation_id, pointer, message_id: message_id) do
-      {:ok, hd(present(conversation, [message]))}
+      presented =
+        if Keyword.get(opts, :reply_previews, false),
+          do: present_for_transcript(conversation, [message], opts),
+          else: present(conversation, [message])
+
+      case presented do
+        [item] -> {:ok, item}
+        _ -> {:error, :not_found}
+      end
     end
   end
 
@@ -1361,6 +1606,43 @@ defmodule SalixIM.Conversations do
                  message_from_pointer(group_id, conversation_id, pointer, message_id: message_id) do
             start_seq = max(pointer["seq"] - limit + 1, conversation_head_seq(conversation))
             collect_messages(conversation, start_seq, pointer["seq"] - start_seq + 1)
+          end
+
+        opts[:scope] == "main" and conversation["kind"] == "user_chat" and
+            conversation["threads_indexed"] == true ->
+          pg_scope = ConversationPGStore.new(group_id, conversation_id)
+
+          cond do
+            is_integer(tail) ->
+              with {:ok, %{messages: messages}} <-
+                     ConversationPGStore.main_timeline_page(pg_scope, :tail, tail) do
+                messages =
+                  if is_integer(opts[:after_seq]),
+                    do:
+                      Enum.filter(
+                        messages,
+                        &(is_integer(&1["seq"]) and &1["seq"] > opts[:after_seq])
+                      ),
+                    else: messages
+
+                {:ok, messages}
+              end
+
+            is_integer(opts[:after_seq]) ->
+              with {:ok, %{messages: messages}} <-
+                     ConversationPGStore.main_timeline_page(
+                       pg_scope,
+                       {:after_seq, opts[:after_seq]},
+                       limit
+                     ) do
+                {:ok, messages}
+              end
+
+            true ->
+              with {:ok, %{messages: messages}} <-
+                     ConversationPGStore.main_timeline_page(pg_scope, :tail, limit) do
+                {:ok, messages}
+              end
           end
 
         is_integer(tail) ->

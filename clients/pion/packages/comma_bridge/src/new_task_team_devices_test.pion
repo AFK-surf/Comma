@@ -1,0 +1,138 @@
+// A Team Workspace's computer in the New task window, through the core and the bridge (#8121): the computers a Task
+// can be bound to are the ones online now, a computer with a station and one without alike; one gone offline makes no
+// Task while it stays chosen, and makes one again once it is back.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn ntd_rig(sent : Array[comma_core::CoreCmd]) -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let h = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.0.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 11L,
+    google: false,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(h.core)
+  let b = Bridge::new(BridgePorts::{
+    core: h.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      sent.push(c)
+      h.cmd(c)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  })
+  (h, sigs, b)
+}
+
+fn ntd_sync(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge) -> Unit {
+  let _ = sigs.apply(h.core)
+  b.sync()
+}
+
+// (a computer of the Team's Devices list: `dev_lab` runs station `st_lab`; `dev_air` has no station yet)
+fn ntd_lab(status : String) -> String {
+  "{\"device_id\":\"dev_lab\",\"name\":\"Lab\",\"status\":\"" + status + "\",\"station_id\":\"st_lab\",\"device_kind\":\"computer\",\"tasks_readiness\":\"ready\",\"access\":\"full\"}"
+}
+
+fn ntd_air(status : String) -> String {
+  "{\"device_id\":\"dev_air\",\"name\":\"Air\",\"status\":\"" + status + "\",\"station_id\":null,\"device_kind\":\"computer\",\"tasks_readiness\":\"device_needs_station\",\"access\":\"full\"}"
+}
+
+// The Team's computers read again, as the window reads them each time it opens.
+fn ntd_devices(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge, status : String) -> Unit {
+  let _ = h.respond("GET", "/v1/comma/workspaces/team_a/stations", 200, "{\"stations\":[]}")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/team_a/devices", 200, "{\"devices\":[" + ntd_lab(status) + "," + ntd_air(status) + "]}"), "the Team's devices read")
+  ntd_sync(h, sigs, b)
+}
+
+// (read again while the window stays open: the computer's presence as the server says it next)
+fn ntd_reread(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge, status : String) -> Unit {
+  h.cmd(comma_core::CoreCmd::ReadTaskMachines)
+  ntd_devices(h, sigs, b, status)
+}
+
+// (the window closed and opened again: what the bridge last told the model and what the model holds stay one)
+fn ntd_reopen(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge, status : String) -> Unit {
+  b.act(comma_app_state::AppAction::CloseNewTask)
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  ntd_devices(h, sigs, b, status)
+}
+
+fn ntd_case(place : String, device : String, mesh~ : Bool = true) -> Unit {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = ntd_rig(sent)
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.core.set_station_mesh(mesh)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"team_a\",\"name\":\"Lab Team\",\"group_id\":\"g_team_a\",\"kind\":\"team\"}]}"), "workspaces")
+  ntd_sync(h, sigs, b)
+  debug_assert(b.model.workspace_team.get(), "a Team Workspace")
+  let m = b.model
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  ntd_devices(h, sigs, b, "connected")
+  b.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
+  b.act(comma_app_state::AppAction::NewTaskModelsLoaded([comma_app_state::NewTaskModel::{ id: "", name: "Comma", vendor: "", family: "", efforts: [], explicit: false, default: true }]))
+  let chosen = comma_app_state::NewTaskTarget::TargetComputer(place)
+  b.act(comma_app_state::AppAction::NewTaskSetTarget(chosen))
+  debug_assert(m.new_task_work_device(place) == Some(device), place + ": online, its device")
+  // (offline: still chosen, nothing made)
+  ntd_reread(h, sigs, b, "disconnected")
+  debug_assert(m.new_task_work_device(place) is None, place + ": offline, no device")
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.target == chosen, place + ": the choice stays, no other computer taken")
+    None => debug_assert(false, place + ": the window is open")
+  }
+  debug_assert(m.new_task_place_now() == comma_app_state::NewTaskPlaceNow::PlaceReady(chosen), place + ": the place as chosen")
+  let before = sent.length()
+  b.act(comma_app_state::AppAction::NewTaskSubmit)
+  for i, c in sent {
+    if i >= before {
+      match c {
+        comma_core::CoreCmd::StartTaskAt(_, _, _, _) => debug_assert(false, place + ": offline, a Task was made")
+        _ => ()
+      }
+    }
+  }
+  // (back online: the Task goes to it)
+  ntd_reread(h, sigs, b, "connected")
+  debug_assert(m.new_task_work_device(place) == Some(device), place + ": back online, its device again")
+  let start = sent.length()
+  b.act(comma_app_state::AppAction::NewTaskSubmit)
+  let mut made = 0
+  for i, c in sent {
+    if i >= start {
+      match c {
+        comma_core::CoreCmd::StartTaskAt(_, _, words, comma_protocol::TaskPlace::WorkDevicePlace(_, _, d)) => {
+          debug_assert(d == device && words == "Run the tests", place + ": bound to its device")
+          made += 1
+        }
+        comma_core::CoreCmd::StartTaskAt(_, _, _, _) => debug_assert(false, place + ": not a Task bound to the computer")
+        _ => ()
+      }
+    }
+  }
+  debug_assert(made == 1, place + ": one Task once back online")
+  ntd_reopen(h, sigs, b, "disconnected")
+  debug_assert(m.new_task_work_device(place) is None, place + ": reopened while offline, no device")
+  ntd_reopen(h, sigs, b, "connected")
+  debug_assert(m.new_task_work_device(place) == Some(device), place + ": reopened once back, its device")
+}
+
+test "new task (Team, #8121): a computer with a station, offline, makes no Task; back online, it does" {
+  ntd_case("st_lab", "dev_lab")
+}
+
+test "new task (Team, #8121): a computer without a station, offline, makes no Task; back online, it does" {
+  ntd_case(comma_app_state::work_device_prefix + "dev_air", "dev_air")
+}
+
+test "new task (Team, #8121): on a host with no mesh, a computer without a station is offered from the live Devices read alone; offline, no Task; back, it does" {
+  ntd_case(comma_app_state::work_device_prefix + "dev_air", "dev_air", mesh=false)
+}

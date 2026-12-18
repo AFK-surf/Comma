@@ -99,6 +99,120 @@ defmodule BridgeForTeams.GroupTriageScopeTest do
     assert :none == Triage.resolve_scope(tenant_id, group_id, router_salix_id)
   end
 
+  test "resolve_workspace_knowledge_scope allows active standard router and rejects operator or paused projects" do
+    suffix = SystemsRuntime.Proc.unique_integer([:positive])
+    group_id = "grp_wk_#{suffix}"
+    router_salix_id = "agt_wk_router_#{suffix}"
+
+    {:ok, org} =
+      Orgs.create_org(%{name: "WK Org #{suffix}", slug: "wk-org-#{suffix}"})
+
+    {:ok, project} =
+      %Project{}
+      |> Project.changeset(%{
+        org_id: org.id,
+        name: "Standard Swarm",
+        slug: "std-swarm-#{suffix}",
+        salix_group_id: group_id
+      })
+      |> Repo.insert()
+
+    {:ok, router} =
+      %Agent{}
+      |> Agent.changeset(%{
+        project_id: project.id,
+        salix_agent_id: router_salix_id,
+        role: "router"
+      })
+      |> Repo.insert()
+
+    seed_salix_agent!(router_salix_id, org.salix_tenant_id, group_id, nil)
+
+    assert {:ok, %{project_id: pid, agent_id: aid}} =
+             Triage.resolve_workspace_knowledge_scope(
+               org.salix_tenant_id,
+               group_id,
+               router_salix_id
+             )
+
+    assert pid == project.id
+    assert aid == router.id
+
+    # Active operator swarm -> :none (resolve_scope/3 remains unaffected).
+    role_template = hd(BridgeForTeams.Operators.role_templates())
+
+    {:ok, op_project} =
+      project
+      |> Ecto.Changeset.change(operator_role_template: role_template, operator_paused_at: nil)
+      |> Repo.update()
+
+    assert {:ok, _} = Triage.resolve_scope(org.salix_tenant_id, group_id, router_salix_id)
+
+    assert :none ==
+             Triage.resolve_workspace_knowledge_scope(
+               org.salix_tenant_id,
+               group_id,
+               router_salix_id
+             )
+
+    # Paused operator swarm -> :none.
+    {:ok, paused_op} =
+      op_project
+      |> Ecto.Changeset.change(operator_paused_at: SystemsClock.utc_now())
+      |> Repo.update()
+
+    assert :none ==
+             Triage.resolve_workspace_knowledge_scope(
+               org.salix_tenant_id,
+               group_id,
+               router_salix_id
+             )
+
+    # Paused non-operator -> :none.
+    {:ok, _paused_std} =
+      paused_op
+      |> Ecto.Changeset.change(operator_role_template: nil)
+      |> Repo.update()
+
+    assert :none ==
+             Triage.resolve_workspace_knowledge_scope(
+               org.salix_tenant_id,
+               group_id,
+               router_salix_id
+             )
+
+    # Privacy and CXO projects -> :none.
+    for restricted_kind <- ~w(privacy cxo) do
+      r_group = "grp_wk_#{restricted_kind}_#{suffix}"
+      r_router = "agt_wk_#{restricted_kind}_#{suffix}"
+
+      {:ok, r_proj} =
+        %Project{}
+        |> Project.changeset(%{
+          org_id: org.id,
+          name: "Restricted #{restricted_kind}",
+          slug: "restricted-#{restricted_kind}-#{suffix}",
+          kind: restricted_kind,
+          salix_group_id: r_group
+        })
+        |> Repo.insert()
+
+      {:ok, _} =
+        %Agent{}
+        |> Agent.changeset(%{
+          project_id: r_proj.id,
+          salix_agent_id: r_router,
+          role: "router"
+        })
+        |> Repo.insert()
+
+      seed_salix_agent!(r_router, org.salix_tenant_id, r_group, nil)
+
+      assert :none ==
+               Triage.resolve_workspace_knowledge_scope(org.salix_tenant_id, r_group, r_router)
+    end
+  end
+
   defp seed_salix_agent!(agent_id, tenant_id, group_id, archived_at) do
     record =
       %{

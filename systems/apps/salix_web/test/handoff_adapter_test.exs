@@ -158,7 +158,7 @@ defmodule SalixWeb.LiveControl.HandoffAdapterTest do
        %{
          "type" => "handoff",
          "summary" => "Entered SECRET-PIN-9912",
-         "reason" => "secret-pin-9912"
+         "reason" => "complex"
        }, %{}}
     end
 

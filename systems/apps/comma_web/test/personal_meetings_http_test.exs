@@ -90,18 +90,9 @@ defmodule CommaWeb.PersonalMeetingsHttpTest do
     conn = request(:get, "/v1/comma/groups/#{group_id}/personal-meetings/settings", token)
     assert conn.status == 200
     body = Jason.decode!(conn.resp_body)
-    assert body["enabled"] == false
+    assert body["enabled"] == true
     assert body["effective_bot_name"] == "Lin's Comma"
     assert body["revision"] == 0
-
-    conn =
-      request(:post, "/v1/comma/groups/#{group_id}/personal-meetings/join", token, %{
-        "meet_url" => "https://meet.google.com/abc-defg-hij",
-        "title" => "Design Sync"
-      })
-
-    assert conn.status == 403
-    assert Jason.decode!(conn.resp_body)["error"] == "personal_meeting_bot_disabled"
 
     conn =
       request(:put, "/v1/comma/groups/#{group_id}/personal-meetings/settings", token, %{

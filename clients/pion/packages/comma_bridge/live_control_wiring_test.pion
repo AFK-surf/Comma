@@ -72,6 +72,11 @@ fn lc_answer_open(r : CuaRig, key_id~ : String = "vk-1") -> Int {
   let body = "{\"key_id\":\"" + key_id + "\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
   let ok = r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body)
   debug_assert(ok, "minted live control key")
+  lc_start_last(r)
+}
+
+// The newest socket (one a kept key opened without a mint, too) opens and its session starts.
+fn lc_start_last(r : CuaRig) -> Int {
   let cid = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
   r.host.lc_open(cid)
   r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s1\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
@@ -155,9 +160,9 @@ test "quick cua updates only the first unsettled draft after two pauses" {
   r.speech(false)
   r.speech(true)
   r.heard([(0, "Open Cal", false), (1, "and add", false)])
-  r.speech(false)
   let at_pause = r.host.live_control_sends.copy()
-  debug_assert(at_pause.length() == 4, "only speech and pause edges so far")
+  r.speech(false)
+  debug_assert(r.host.live_control_sends == at_pause, "the second pause leaves the first draft alone")
   r.heard([(0, "Open Cal", false), (1, "and add lunch", false)])
   debug_assert(r.host.live_control_sends == at_pause, "the second draft waits")
   r.heard([(0, "Open Calend", false), (1, "and add lunch", false)])
@@ -294,13 +299,12 @@ test "quick_cua live_control R2: interrupts local app match, fences workspace sw
   debug_assert(r.finds.length() == 1 && r.host.live_control_closes.contains(cid1), "lookup interrupted")
   r.q.app_found(r.finds[0].0, "Calculator", "/Applications/Calculator.app")
   debug_assert(r.opens.is_empty(), "late match discarded")
-  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r1", 204, "")
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r1", 204, ""), "Esc keeps a fresh key")
 
   // #2a: Queued command in ws-1 + switch to ws-2 before session.started -> never sends user.command & closes ws-1 LC.
   r.q.close()
-  debug_assert(r.q.summon(), "summoned ws-1")
-  let body2 = "{\"key_id\":\"vk-r2\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
-  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body2), "minted ws-1")
+  let mints_r2 = lc_key_mints(r.host)
+  debug_assert(r.q.summon() && lc_key_mints(r.host) == mints_r2, "the kept key opens the next session without a mint")
   let cid2 = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
   r.host.lc_open(cid2)
   r.say("click ok")
@@ -310,7 +314,7 @@ test "quick_cua live_control R2: interrupts local app match, fences workspace sw
   r.q.tick()
   debug_assert(r.host.live_control_sends.length() == sends_before, "stale ws-1 user.command never sent after switch to ws-2")
   debug_assert(r.host.live_control_closes.contains(cid2), "ws-1 LC closed on workspace switch")
-  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r2", 204, "")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r1", 204, ""), "workspace switch revokes the kept key")
 
   // #2b + #5: Hidden overlay (CuaIdle) workspace switch closes LC; dismiss during prewarm -> started -> 15s close; dismiss while running -> done -> 15s close; re-summon clears old steps.
   r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-1"))
@@ -461,7 +465,75 @@ test "quick_cua live_control PR-2B: pause prefetch carries draft and >4096B draf
   debug_assert(s1.contains("\"frame.prefetch\"") && !s1.contains("\"draft\""), ">4096B draft omitted from frame.prefetch")
 }
 
-test "quick_cua live_control PR-2B: stop button cancels keeping socket, Esc stops and closes, cancel after done is no-op" {
+test "quick_cua live_control Esc closes a warm session before the first command" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r)
+  (r.q.ui().escape)()
+  debug_assert(lc_frame_count(r, "session.stop") == 1 && r.host.live_control_closes.contains(cid), "Esc stops immediately")
+  debug_assert(r.q.lc.next_due() == -1L, "no idle deadline")
+}
+
+test "quick cua Stop closes Live Control and rejects late speech and warm callbacks" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  r.say("click archive")
+  let cid = lc_answer_open(r)
+  let n = r.q.heard_n
+  let mints = lc_key_mints(r.host)
+  (r.q.ui().stop)()
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle && !r.q.listening, "closed and microphone off")
+  debug_assert(lc_frame_count(r, "session.stop") == 1 && r.host.live_control_closes.contains(cid), "stopped and disconnected")
+  r.q.dictated(n, [(1, "late", false)])
+  r.q.prewarm(n)
+  r.q.speech(n, false)
+  r.q.lc.warm("ws-1", "dev-1", r.clock[0], draft=Some("late"))
+  r.q.tick()
+  debug_assert(lc_key_mints(r.host) == mints && r.host.live_control_opens.length() == 1, "no reconnect")
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-1", 204, ""), "Stop keeps a fresh key")
+  debug_assert(
+    r.q.summon() && lc_key_mints(r.host) == mints && r.host.live_control_opens.length() == 2,
+    "an explicit summon starts a new session with the kept key",
+  )
+}
+
+test "quick cua can prefetch when the device resolves after reopening" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  r.say("click archive")
+  let first = lc_answer_open(r)
+  (r.q.ui().stop)()
+  r.b.set_local_device_resolving(true)
+  let mints = lc_key_mints(r.host)
+  debug_assert(r.q.summon() && lc_key_mints(r.host) == mints, "no connection while the device is unavailable")
+  r.b.set_local_device_in("ws-1", "dev-1", true)
+  r.speech(true)
+  r.heard([(0, "Open Notes", false)])
+  r.speech(false)
+  debug_assert(
+    lc_key_mints(r.host) == mints && r.host.live_control_opens.length() == 2,
+    "speech opens Live Control with the kept key once the device resolves",
+  )
+  let next = lc_start_last(r)
+  let draft = comma_protocol::encode_live_control_prefetch(draft=Some("Open Notes"))
+  debug_assert(next != first && r.host.live_control_sends.contains((next, draft)), "the new session prefetches the paused draft")
+}
+
+test "quick cua reports an unavailable model and takes another command on the same connection" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  r.say("click archive")
+  let cid = lc_answer_open(r)
+  r.host.lc_frame(cid, "{\"type\":\"error\",\"command_id\":\"" + r.q.lc.cmd_id + "\",\"code\":\"model_unavailable\",\"message\":\"unavailable\"}")
+  r.q.tick()
+  debug_assert(r.q.lc.running_count() == 0 && r.over().steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed, "command failed")
+  debug_assert(r.over().steps[0].text == "Live Control model is unavailable.", "model error")
+  r.say("click inbox")
+  debug_assert(lc_frame_count(r, "user.command") == 2 && !r.host.live_control_closes.contains(cid), "same session")
+}
+
+test "quick_cua live_control PR-2B: cancel keeps the socket, Esc stops and closes, cancel after done is a no-op" {
   let r = cua_rig()
   r.q.set_live_control(true)
   debug_assert(r.q.summon(), "summoned")
@@ -469,18 +541,18 @@ test "quick_cua live_control PR-2B: stop button cancels keeping socket, Esc stop
   let opens_before = r.host.live_control_opens.length()
 
   r.say("click archive")
-  (r.q.ui().stop)()
+  r.q.stop_requests(keep_listening=true)
   let last_cancel = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
-  debug_assert(last_cancel.contains("\"user.cancel\""), "stop button sends user.cancel")
-  debug_assert(!r.host.live_control_closes.contains(cid), "stop button keeps socket open")
-  let steps_after_cancel = r.over().steps
+  debug_assert(last_cancel.contains("\"user.cancel\""), "cancel sends user.cancel")
+  debug_assert(!r.host.live_control_closes.contains(cid), "cancel keeps socket open")
+  let steps_after_cancel = r.q.lc.steps()
   debug_assert(
     steps_after_cancel[steps_after_cancel.length() - 1].text == "Stopped" &&
       steps_after_cancel[steps_after_cancel.length() - 1].state == comma_app_state::QuickCuaStepState::CuaStopped,
-    "stop button appends CuaStopped",
+    "cancel appends CuaStopped",
   )
 
-  // Next command reuses the live socket with zero new opens; done -> cancel (direct & UI stop) adds no Stopped bubble or sends.
+  // A direct cancel after done keeps the connection. The Stop button ends the session.
   r.say("click inbox")
   debug_assert(r.host.live_control_opens.length() == opens_before, "reuses live socket after cancel")
   let cmd2 = r.q.lc.cmd_id
@@ -491,16 +563,31 @@ test "quick_cua live_control PR-2B: stop button cancels keeping socket, Esc stop
   r.q.lc.cancel(r.clock[0])
   debug_assert(r.q.lc.steps() == steps_after_done && r.host.live_control_sends.length() == sends_after_done, "direct cancel after done is a no-op")
   (r.q.ui().stop)()
-  debug_assert(r.q.lc.steps() == steps_after_done && r.host.live_control_sends.length() == sends_after_done, "UI stop after done sends nothing and adds no Stopped bubble")
-  debug_assert(r.q.summon(), "resummon for Esc check")
+  debug_assert(lc_frame_count(r, "session.stop") == 1 && r.host.live_control_closes.contains(cid), "Stop after done closes immediately")
+  debug_assert(r.q.lc.steps() == steps_after_done && r.q.lc.next_due() == -1L, "no Stopped bubble or idle deadline")
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b2", 204, ""), "Stop keeps a fresh key")
+  let mints = lc_key_mints(r.host)
+  debug_assert(r.q.summon() && lc_key_mints(r.host) == mints, "resummon for Esc check reuses the key")
 
-  // Esc while running sends session.stop and closes the socket.
+  // Esc while running sends session.stop and closes the new socket.
+  let next = lc_start_last(r)
   r.say("scroll down")
   (r.q.ui().escape)()
   let last_stop = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
   debug_assert(last_stop.contains("\"session.stop\""), "Esc sends session.stop")
-  debug_assert(r.host.live_control_closes.contains(cid), "Esc closes socket")
-  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b2", 204, ""), "Esc revokes key")
+  debug_assert(r.host.live_control_closes.contains(next), "Esc closes socket")
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b2", 204, ""), "Esc keeps a fresh key")
+  // A minute or less left: Stop revokes it.
+  r.clock[0] = r.clock[0] + 840000L
+  r.host.advance(840000L)
+  debug_assert(r.q.summon(), "summoned near expiry")
+  let last = lc_answer_open(r, key_id="vk-late")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b2", 204, ""), "the expiring key is revoked before a new mint")
+  r.clock[0] = r.clock[0] + 841000L
+  r.host.advance(841000L)
+  (r.q.ui().stop)()
+  debug_assert(r.host.live_control_closes.contains(last), "Stop closes the socket")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-late", 204, ""), "Stop revokes a key within a minute of expiry")
 }
 
 test "quick_cua live_control PR-2B: barge-in submit reuses socket and ignores stale command_id frames" {
@@ -551,7 +638,7 @@ test "quick_cua live_control PR-2B: late outcome unknown after cancel disconnect
 
   r.say("click send")
   let cmd1 = r.q.lc.cmd_id
-  (r.q.ui().stop)()
+  r.q.stop_requests(keep_listening=true)
   debug_assert(r.q.lc.cmd_id == "" && !r.host.live_control_closes.contains(cid), "cancel clears cmd_id and keeps socket")
 
   // Late step with receipt.outcome == "unknown" for the canceled command must still disconnect and warn.
@@ -583,7 +670,7 @@ test "quick_cua live_control PR-2B R2: rejected preemption keeps active command 
 
   (r.q.ui().stop)()
   let last_send = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
-  debug_assert(last_send.contains("\"user.cancel\""), "Stop button still sends user.cancel for active cmd A")
+  debug_assert(last_send.contains("\"session.stop\""), "Stop ends the session for active cmd A")
 }
 
 fn lc_key_mints(h : comma_core::FakeHost) -> Int {
@@ -598,11 +685,11 @@ test "quick_cua live_control PR-2B R2: disconnect after cancel surfaces interrup
   debug_assert(r.q.summon(), "summoned")
   let cid = lc_answer_open(r, key_id="vk-2br2")
 
-  // A -> preempt B -> UI Stop (user.cancel) -> late A done + un-scoped idle -> 1006 close must still warn, revoke key, and invalidate old heard_n.
+  // A -> preempt B -> user.cancel -> late A done + un-scoped idle -> 1006 close must still warn, revoke key, and invalidate old heard_n.
   r.say("draft email")
   let cmd_a = r.q.lc.cmd_id
   r.say("send email")
-  (r.q.ui().stop)()
+  r.q.stop_requests(keep_listening=true)
   let old_n = r.listens[r.listens.length() - 1]
   r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + cmd_a + "\",\"say\":\"Old A done\",\"steps\":1}")
   r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0}")
@@ -683,7 +770,7 @@ test "quick_cua live_control PR-2B R2: pre-tick workspace switch blocks prefetch
 
   // Cancel before session.started keeps socket open; late session.started does not flush canceled cmd.
   r.say("queued before start")
-  (r.q.ui().stop)()
+  r.q.stop_requests(keep_listening=true)
   debug_assert(!r.host.live_control_closes.contains(cid), "pre-start cancel keeps socket open")
   let sends_pre = r.host.live_control_sends.length()
   r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s4\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
@@ -764,7 +851,7 @@ test "quick_cua live_control PR-4B: buffers draft before session.started and cle
   debug_assert(r3.host.live_control_sends.length() == 0, "dismiss + re-summon clears pre-start draft")
 }
 
-test "speech pause hear_edge: 200ms prewarm, mid-sentence reset without re-began, and 550ms pause" {
+test "speech pause hear_edge: 150ms prewarm, mid-sentence reset without re-began, and 450ms pause" {
   let p = SpeechPause::new()
   let edges : Array[Int] = []
   for _i in 0..<50 {
@@ -777,29 +864,29 @@ test "speech pause hear_edge: 200ms prewarm, mid-sentence reset without re-began
     if e != 0 { edges.push(e) }
   }
   debug_assert(edges == [1] && p.speaking(), "began once on speech onset")
-  for _i in 0..<9 {
+  for _i in 0..<7 {
     let e = p.hear_edge(0.01, 0.02)
     if e != 0 { edges.push(e) }
   }
-  debug_assert(edges == [1] && p.speaking(), "180ms quiet has not prewarmed yet")
-  for _i in 0..<9 {
+  debug_assert(edges == [1] && p.speaking(), "140ms quiet has not prewarmed yet")
+  for _i in 0..<7 {
     let e = p.hear_edge(0.01, 0.02)
     if e != 0 { edges.push(e) }
   }
-  debug_assert(edges == [1, 2] && p.speaking(), "360ms mid-sentence gap emits prewarm at 200ms without pausing")
+  debug_assert(edges == [1, 2] && p.speaking(), "280ms mid-sentence gap emits prewarm at 150ms without pausing")
   for _i in 0..<35 {
     let e = p.hear_edge(0.2, 0.02)
     if e != 0 { edges.push(e) }
   }
   debug_assert(edges == [1, 2] && p.speaking(), "resumed speech resets prewarm without re-emitting began")
-  for _i in 0..<27 {
+  for _i in 0..<22 {
     let e = p.hear_edge(0.01, 0.02)
     if e != 0 { edges.push(e) }
   }
-  debug_assert(edges == [1, 2, 2] && p.speaking(), "540ms quiet prewarmed at 200ms and not paused yet")
+  debug_assert(edges == [1, 2, 2] && p.speaking(), "440ms quiet prewarmed at 150ms and not paused yet")
   let e_pause = p.hear_edge(0.01, 0.02)
   if e_pause != 0 { edges.push(e_pause) }
-  debug_assert(edges == [1, 2, 2, -1] && !p.speaking(), "sentence end prewarms at 200ms then pauses at 550ms")
+  debug_assert(edges == [1, 2, 2, -1] && !p.speaking(), "sentence end prewarms at 150ms then pauses at 450ms")
 }
 
 test "quick_cua prewarm: emits lc.warm without segment or slot side effects and enforces guards" {
@@ -853,6 +940,55 @@ test "quick_cua prewarm: emits lc.warm without segment or slot side effects and 
   off.heard([(0, "open mail", false)])
   off.q.prewarm(1, slot_id=0)
   debug_assert(off.host.live_control_sends.is_empty() && off.q.segments.is_empty(), "non-live_control ignores prewarm")
+}
+
+test "quick_cua streams newer open drafts between prewarm and pause, and the pause sends no repeat" {
+  let r = cua_rig()
+  r.q.use_slots(fn(_) { () })
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r)
+  let empty = (cid, comma_protocol::encode_live_control_prefetch())
+  let warm = fn(d : String) { (cid, comma_protocol::encode_live_control_prefetch(draft=Some(d))) }
+  r.speech(true)
+  r.heard([(0, "open", false)])
+  r.heard([(0, "open cal", false)])
+  debug_assert(r.host.live_control_sends == [empty], "before a prewarm, newer words wait")
+  r.q.prewarm(r.q.heard_n, slot_id=0)
+  r.heard([(0, "open calendar", false)])
+  r.heard([(0, " open calendar ", false)])
+  let streamed = [empty, warm("open cal"), warm("open calendar")]
+  debug_assert(r.host.live_control_sends == streamed, "after a prewarm, each newer draft warms at once, once")
+  r.q.prewarm(r.q.heard_n, slot_id=0)
+  r.speech(false)
+  debug_assert(r.host.live_control_sends == streamed, "a prewarm or a pause with the draft already sent sends nothing")
+  debug_assert(r.q.segments.length() == 1 && r.q.current_slot() == 1, "the pause seals slot 0")
+  // The next utterance's words wait for its own prewarm again.
+  r.speech(true)
+  r.heard([(0, "open calendar", false), (1, "mute", false)])
+  let began_again = streamed.copy()
+  began_again.push(empty)
+  debug_assert(r.host.live_control_sends == began_again, "no open draft streams before its prewarm")
+}
+
+test "quick_cua prewarm after an earlier sentence warms only the open utterance's words" {
+  let r = cua_rig()
+  r.q.use_slots(fn(_) { () })
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r)
+  r.speech(true)
+  r.heard([(0, "open mail", false)])
+  r.speech(false)
+  r.speech(true)
+  r.heard([(0, "open mail", false), (1, "mute", false)])
+  let before = r.host.live_control_sends.length()
+  r.q.prewarm(r.q.heard_n, slot_id=1)
+  debug_assert(
+    r.host.live_control_sends.length() == before + 1 &&
+      r.host.live_control_sends[before] == (cid, comma_protocol::encode_live_control_prefetch(draft=Some("mute"))),
+    "the open slot's words only, never the sealed sentence before it",
+  )
 }
 
 test "quick_cua live_control PR-V2-8A: idle dismiss reuses key, remints on expiry/4401, and revokes on disable" {
@@ -1006,4 +1142,212 @@ test "live_control replaces an unsent remote command before the local lookup com
   debug_assert(r.steps() == ["Opening Safari", "Opened Safari"], "finished local action")
   debug_assert(lc_frame_count(r, "user.command") == 0, "no remote command after completion")
   debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-1", 204, ""), "cached key retained")
+}
+
+test "live_control 17D: single-WS audio opens with pcm16_16k, buffers pre-start, never leaks transcript, and never runs partial on error" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let body = "{\"key_id\":\"vk-17d\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body), "minted")
+  debug_assert(r.host.live_control_opens[0].4.contains("\"audio\":{\"format\":\"pcm16_16k\"}"), "opens with pcm16_16k audio")
+  let cid = r.host.live_control_opens[0].0
+  r.host.lc_open(cid)
+
+  // Speak BEFORE session.started: 320ms preroll (10240B = 8*1280B) + 4*1280B PCM + audio_end -> flushed in exact order on session.started!
+  let n = r.q.heard_n
+  r.q.audio_begin(n, 0, Bytes::new(10240))
+  for _i in 0..<4 { r.q.audio_pcm(n, 0, Bytes::new(1280)) }
+  r.q.audio_end(n, 0)
+  debug_assert(r.host.live_control_sends.is_empty() && r.host.live_control_binaries.is_empty(), "buffered before session.started")
+
+  r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s17d\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
+  debug_assert(r.host.live_control_sends.length() == 2, "flushed audio.begin + audio.end")
+  debug_assert(r.host.live_control_sends[0].1.contains("\"audio.begin\"") && r.host.live_control_sends[1].1.contains("\"audio.end\""), "exact begin/end order")
+  let mut total_bytes = 0
+  for b in r.host.live_control_binaries { total_bytes += b.1.length() }
+  debug_assert(r.host.live_control_binaries.length() == 12 && total_bytes == 12 * 1280, "exact 12*1280B pre-start audio flushed (got " + total_bytes.to_string() + ")")
+
+  let cmd1 = lc_json(r.host.live_control_sends[0].1).get_str("command_id").unwrap_or("")
+  // R2-B1: Partial never creates an overlay bubble and never sets cmd_id or sends user.command.
+  r.host.lc_frame(cid, "{\"type\":\"transcript.partial\",\"command_id\":\"" + cmd1 + "\",\"text\":\"open set\"}")
+  r.q.tick()
+  debug_assert(r.q.lc.running_count() == 0 && r.steps().is_empty() && lc_frame_count(r, "user.command") == 0, "partial produces no bubble and does not execute")
+
+  // R2-B1: TranscriptFinal binds cmd_id (for redaction & cancel) without leaking spoken words into steps() or resending user.command.
+  r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + cmd1 + "\",\"text\":\"open settings\"}")
+  r.q.tick()
+  debug_assert(r.q.lc.running_count() == 1 && r.q.lc.cmd_id == cmd1 && r.q.lc.steps().is_empty() && r.steps() == ["quick_control_computer_working"] && lc_frame_count(r, "user.command") == 0, "final binds command without leaking spoken text or resending")
+
+  // Step & Done show cleanly and redact cmd_text echoes.
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"" + cmd1 + "\",\"step\":1,\"action\":{\"type\":\"click\"},\"action_id\":\"a1\",\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+  r.q.tick()
+  debug_assert(r.steps() == ["Clicking"], "step shown")
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + cmd1 + "\",\"say\":\"Opened\",\"steps\":1}")
+  r.q.tick()
+  // "Opened" echoes the 4-char prefix "open" of TranscriptFinal("open settings"), so redaction falls back to "Done".
+  debug_assert(r.q.lc.running_count() == 0 && r.steps()[r.steps().length() - 1] == "Done", "done completes with cmd_text redaction")
+
+  // NB5: empty_transcript clears id silently without pushing a red error bubble, never executes partial, and keeps socket alive.
+  r.q.audio_begin(n, 1, Bytes::new(2560))
+  r.q.audio_end(n, 1)
+  let cmd2 = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  r.host.lc_frame(cid, "{\"type\":\"transcript.partial\",\"command_id\":\"" + cmd2 + "\",\"text\":\"delete everything\"}")
+  r.q.tick()
+  debug_assert(r.steps() == ["Clicking", "Done"], "partial never leaks into overlay steps")
+  r.host.lc_frame(cid, "{\"type\":\"transcript.error\",\"command_id\":\"" + cmd2 + "\",\"code\":\"empty_transcript\"}")
+  r.q.tick()
+  debug_assert(r.q.lc.running_count() == 0 && r.q.lc.cmd_id == "" && lc_frame_count(r, "user.command") == 0, "never executes partial on empty_transcript")
+  debug_assert(r.steps() == ["Clicking", "Done"] && !r.host.live_control_closes.contains(cid), "empty_transcript is silent and keeps socket alive")
+
+  // Non-silent transcript.error (e.g. asr_error) shows concise notice without executing partial and keeps socket alive.
+  r.q.audio_begin(n, 2, Bytes::new(1280))
+  r.q.audio_end(n, 2)
+  let cmd3 = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  r.host.lc_frame(cid, "{\"type\":\"transcript.error\",\"command_id\":\"" + cmd3 + "\",\"code\":\"asr_error\"}")
+  r.q.tick()
+  debug_assert(r.steps()[r.steps().length() - 1] == "Speech recognition failed" && !r.host.live_control_closes.contains(cid), "asr_error shows concise error and keeps socket alive")
+
+  // Stop mid-utterance immediately stops mic and keeps fresh key (>60s left); workspace switch revokes cached key.
+  r.q.audio_begin(n, 3, Bytes::new(1280))
+  let stops_before = r.stops.length()
+  (r.q.ui().stop)()
+  debug_assert(r.stops.length() == stops_before + 1 && !r.q.listening && r.host.live_control_closes.contains(cid), "Stop turns off mic and closes WS")
+  debug_assert(!r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-17d", 204, ""), "16B: Stop keeps fresh key")
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.q.tick()
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-17d", 204, ""), "16B: workspace switch revokes key")
+}
+
+test "live_control 17D: workspace switch before session.started discards buffered audio and revokes key" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let body = "{\"key_id\":\"vk-17d-ws\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body), "minted")
+  let cid = r.host.live_control_opens[0].0
+  r.host.lc_open(cid)
+  let n = r.q.heard_n
+  r.q.audio_begin(n, 0, Bytes::new(2560))
+  r.q.audio_pcm(n, 0, Bytes::new(1280))
+  r.q.audio_end(n, 0)
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s17d2\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
+  debug_assert(r.host.live_control_sends.is_empty() && r.host.live_control_binaries.is_empty(), "buffered audio never leaked after workspace switch")
+  debug_assert(r.host.live_control_closes.contains(cid) && !r.q.listening, "mic stopped and WS closed")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-17d-ws", 204, ""), "key revoked")
+}
+
+test "live_control 17D B2: overlapping sealed audio utterances keep cmdA tracked and cancellable" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r)
+  let n = r.q.heard_n
+  r.q.audio_begin(n, 0, Bytes::new(1280))
+  r.q.audio_end(n, 0)
+  let cmdA = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  r.q.audio_begin(n, 1, Bytes::new(1280))
+  r.q.audio_end(n, 1)
+  let cmdB = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  debug_assert(cmdA != "" && cmdB != "" && cmdA != cmdB, "two distinct sealed audio commands")
+  r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + cmdA + "\",\"text\":\"open settings\"}")
+  r.q.tick()
+  debug_assert(r.q.lc.running_count() == 1 && r.q.lc.cmd_id == cmdA, "cmdA stays tracked despite newer sealed cmdB")
+  r.q.lc.cancel(r.clock[0])
+  debug_assert(lc_frame_count(r, "user.cancel") == 1, "cancel emits user.cancel for tracked cmdA")
+}
+
+test "live_control 17D B3: pre-start audio_unavailable/audio_limit falls back to text-only session.start on same WS without reconnect loop" {
+  for code in ["audio_unavailable", "audio_limit"] {
+    let r = cua_rig()
+    r.q.set_live_control(true)
+    debug_assert(r.q.use_direct_audio(), "starts in direct audio mode")
+    debug_assert(r.q.summon(), "summoned")
+    let body = "{\"key_id\":\"vk-b3\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+    debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body), "minted")
+    debug_assert(r.host.live_control_opens.length() == 1 && r.host.live_control_opens[0].4.contains("\"audio\":{\"format\":\"pcm16_16k\"}"), "initial open requests audio")
+    let cid = r.host.live_control_opens[0].0
+    r.host.lc_open(cid)
+
+    // Buffer an utterance before session.started, then server rejects audio with code while keeping WS open.
+    let n0 = r.q.heard_n
+    r.q.audio_begin(n0, 0, Bytes::new(2560))
+    let listens_before = r.listens.length()
+    let stops_before = r.stops.length()
+    r.host.lc_frame(cid, "{\"type\":\"error\",\"code\":\"" + code + "\",\"message\":\"" + code + "\"}")
+    r.q.tick()
+
+    debug_assert(!r.host.live_control_closes.contains(cid) && r.host.live_control_opens.length() == 1, "WS stays open without reconnect loop")
+    debug_assert(!r.q.lc.audio_ok && !r.q.use_direct_audio(), "audio_ok flipped false; next listen uses direct_audio=false")
+    debug_assert(r.stops.length() == stops_before + 1 && r.listens.length() == listens_before + 1, "listening restarted into text dictation fallback")
+    debug_assert(r.host.live_control_sends.length() == 1, "single text-only session.start resent on same WS")
+    debug_assert(r.host.live_control_sends[0].0 == cid && r.host.live_control_sends[0].1.contains("\"session.start\"") && !r.host.live_control_sends[0].1.contains("\"audio\""), "resent session.start omits audio")
+
+    // Server accepts text-only session.start -> discarded pre-fallback audio is never flushed; text command works!
+    r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s-b3\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+    r.q.tick()
+    debug_assert(r.host.live_control_sends.length() == 1 && r.host.live_control_binaries.is_empty(), "pre-fallback buffered audio cleared")
+    r.say("click Settings")
+    debug_assert(lc_frame_count(r, "user.command") == 1, "text fallback sends user.command")
+
+    // Reconnecting in same workspace stays text-only (Open without audio), no reconnect loop.
+    r.q.lc.stop()
+    debug_assert(r.q.summon(), "resummoned in same ws")
+    debug_assert(r.host.live_control_opens.length() == 2 && !r.host.live_control_opens[1].4.contains("\"audio\""), "subsequent open in same ws omits audio")
+
+    // Closing / switching workspace resets audio_ok back to true.
+    r.q.lc.close()
+    debug_assert(r.q.lc.audio_ok && r.q.use_direct_audio(), "close resets audio_ok to true")
+  }
+}
+
+test "live_control 17D NB1: pre-start buffer overflow drops truncated utterance and never sends audio.end" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let body = "{\"key_id\":\"vk-nb1\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body), "minted")
+  let cid = r.host.live_control_opens[0].0
+  r.host.lc_open(cid)
+  let n = r.q.heard_n
+
+  // Utterance 0 fits well under 256 KiB and finishes before session.started -> preserved intact.
+  r.q.audio_begin(n, 0, Bytes::new(2560))
+  r.q.audio_pcm(n, 0, Bytes::new(1280))
+  r.q.audio_end(n, 0)
+
+  // Utterance 1 overflows 256 KiB before session.started -> dropped completely, never sends truncated audio.end!
+  r.q.audio_begin(n, 1, Bytes::new(10240))
+  for _i in 0..<210 { r.q.audio_pcm(n, 1, Bytes::new(1280)) }
+  r.q.audio_end(n, 1)
+
+  // Utterance 2 overflows before session.started, then session.started arrives BEFORE audio_end -> late pcm/end still ignored!
+  r.q.audio_begin(n, 2, Bytes::new(10240))
+  for _i in 0..<210 { r.q.audio_pcm(n, 2, Bytes::new(1280)) }
+  r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s-nb1\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
+  r.q.audio_pcm(n, 2, Bytes::new(1280))
+  r.q.audio_end(n, 2)
+
+  // Only utterance 0 (begin + 3*1280B PCM + end) was sent; zero frames for overflowed utterances 1 and 2.
+  debug_assert(r.host.live_control_sends.length() == 2, "only utterance 0 begin+end sent (got " + r.host.live_control_sends.length().to_string() + ")")
+  debug_assert(r.host.live_control_sends[0].1.contains("\"audio.begin\"") && r.host.live_control_sends[1].1.contains("\"audio.end\""), "utterance 0 begin/end")
+  let mut total_bytes = 0
+  for b in r.host.live_control_binaries { total_bytes += b.1.length() }
+  debug_assert(r.host.live_control_binaries.length() == 3 && total_bytes == 3 * 1280, "exact 3*1280B from utterance 0 only (got " + total_bytes.to_string() + ")")
+}
+
+test "live_control 17D R2-B2: cancel after sealed audio sends user.cancel to eliminate in-flight race" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let _ = lc_answer_open(r)
+  let n = r.q.heard_n
+  r.q.audio_begin(n, 0, Bytes::new(1280))
+  r.q.audio_end(n, 0)
+  r.q.lc.cancel(r.clock[0])
+  debug_assert(lc_frame_count(r, "user.cancel") == 1, "cancel emits user.cancel when audio is in-flight/sealed")
 }

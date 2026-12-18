@@ -16,8 +16,16 @@ import { sitePermissionMenuChangedEvent } from "@comma/native-bridge";
 import { SitePermissionMenuWindow } from "./site-permission-menu-window";
 import { createSitePermissionPlatform } from "./modules/browser-sidebar/site-permissions-platform";
 import { existsSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { once } from "node:events";
 import { join, resolve } from "node:path";
+import {
+  clampMainWindowSize,
+  loadMainWindowSize,
+  MAIN_WINDOW_SIZE_FILE_NAME,
+  trackMainWindowSize,
+  type MainWindowSizeTracker,
+} from "./main-window-size";
 
 import {
   app,
@@ -178,6 +186,7 @@ import {
   createMainWindowOptions,
   createOnboardingWindowOptions,
   createProactivePreviewWindowOptions,
+  DEFAULT_MAIN_WINDOW_SIZE,
   mainWindowMaterial,
 } from "./window-options";
 import {
@@ -336,6 +345,34 @@ if (process.env.NODE_ENV === "test") {
   log.errorHandler.startCatching({ showDialog: false });
 }
 let primaryWindow: BrowserWindow | undefined;
+let primaryWindowSizeTracker: MainWindowSizeTracker | undefined;
+
+function mainWindowSizeFilePath() {
+  return join(app.getPath("userData"), MAIN_WINDOW_SIZE_FILE_NAME);
+}
+
+function primaryWorkAreaSize() {
+  return screen.getPrimaryDisplay().workAreaSize;
+}
+
+function attachPrimaryWindowSizeTracker(
+  window: BrowserWindow,
+  initialState?: ReturnType<typeof loadMainWindowSize>
+) {
+  primaryWindowSizeTracker?.dispose();
+  const tracker = trackMainWindowSize(window, {
+    clock: mainClock,
+    filePath: mainWindowSizeFilePath(),
+    initialState,
+    log,
+  });
+  primaryWindowSizeTracker = tracker;
+  window.once("closed", () => {
+    if (primaryWindowSizeTracker === tracker) {
+      primaryWindowSizeTracker = undefined;
+    }
+  });
+}
 // Screens in windows of their own, of every main window's page.
 const screenWindows = new ScreenWindows({
   displays: {
@@ -932,6 +969,10 @@ async function createWindow({
   webContentsRegistry: WebContentsRegistry;
 }) {
   const rendererURL = e2eHooks.rendererUrl ?? appRendererUrl();
+  const isPrimaryMainWindow = id === mainWindowIdentity.id && !bounds;
+  const savedMainWindowSize = isPrimaryMainWindow
+    ? loadMainWindowSize(mainWindowSizeFilePath(), primaryWorkAreaSize())
+    : undefined;
   const mainWindow = new BrowserWindow(
     createMainWindowOptions({
       bounds,
@@ -939,6 +980,12 @@ async function createWindow({
       iconPath: resolveWindowIconPath(),
       preloadPath: join(__dirname, "preload.js"),
       productName: releaseConfig.productName,
+      // The default size fits the display, as a restored one does: the system
+      // has no smaller window to make of it as the window shows.
+      size: isPrimaryMainWindow
+        ? (savedMainWindowSize ??
+          clampMainWindowSize(DEFAULT_MAIN_WINDOW_SIZE, primaryWorkAreaSize()))
+        : undefined,
       windowId: id,
       windowRole: mainWindowIdentity.role,
     })
@@ -991,6 +1038,18 @@ async function createWindow({
   mainWindow.on("unmaximize", publishMaximized);
   if (id === mainWindowIdentity.id) {
     primaryWindow = mainWindow;
+    if (isPrimaryMainWindow) {
+      // Tracking starts from the size the window shows at, after the system laid it out.
+      mainWindow.once("show", () => {
+        if (!mainWindow.isDestroyed() && primaryWindow === mainWindow)
+          attachPrimaryWindowSizeTracker(mainWindow, savedMainWindowSize);
+      });
+      if (savedMainWindowSize?.maximized) {
+        mainWindow.once("show", () => {
+          if (!mainWindow.isDestroyed()) mainWindow.maximize();
+        });
+      }
+    }
     bindRecorderClientVisibility(
       mainWindow,
       (visible) => appContext?.meetingRecorder.setClientVisible(visible),
@@ -1609,6 +1668,21 @@ async function createElectronMainContext() {
                 )
               ),
             openWindow: openPointToAskWindow,
+            ensurePermissions: (pointer) => {
+              if (!systemPreferences.isTrustedAccessibilityClient(true)) return false;
+              if (systemPreferences.getMediaAccessStatus("screen") !== "granted") {
+                const granted = pointer.requestScreenCaptureAccess?.() === true;
+                if (!granted) {
+                  void shell
+                    .openExternal(
+                      "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                    )
+                    .catch(() => undefined);
+                }
+                return granted;
+              }
+              return true;
+            },
             openMain: (workspace) =>
               workspace
                 ? requestOpenMainAppRoute(
@@ -2445,6 +2519,7 @@ async function startMainServices(kept?: NonNullable<typeof primaryWindowLaunch>)
       mainWindowOnboardingHold.begin();
     }
     if (kept && appContext) {
+      attachPrimaryWindowSizeTracker(kept.window);
       await kept.binding.rebind(appContext);
       // The page a reset loads has no history before it, as a new window's.
       kept.window.webContents.once("did-finish-load", () => {
@@ -2569,6 +2644,7 @@ app.on("before-quit", (event) => {
   if (closeThenQuitInProgress) return;
 
   closeThenQuitInProgress = true;
+  primaryWindowSizeTracker?.flush();
   void closeMainServices().then(
     () => {
       quitAuthorizedAfterClose = true;
@@ -2686,7 +2762,12 @@ function resetMain(): Promise<void> {
     const preferences = await appContext?.appPreferences.state();
     const kept = keptMainWindow();
     await stopMainServices({ closeWindows: true, keep: kept?.window });
+    primaryWindowSizeTracker?.dispose();
+    primaryWindowSizeTracker = undefined;
     await appContext?.erase();
+    await rm(mainWindowSizeFilePath(), { force: true, maxRetries: 2 }).catch(
+      () => undefined
+    );
     appContext = undefined;
     onboardingWindow = createOnboardingWindowPresenter();
     await resetProcessServices(preferences?.keepAwakeWhenLidClosed === true);

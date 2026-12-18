@@ -10,6 +10,7 @@ defmodule SalixIM.MailInteraction do
   @stale_evict_ms 14 * 24 * 60 * 60 * 1000
   @recent_detail_ms 7 * 24 * 60 * 60 * 1000
   @automatic_stale_evict_ms 3 * 24 * 60 * 60 * 1000
+  @automatic_overflow_evict_ms 60 * 60 * 1000
   @max_reason_chars 200
 
   # Proactive reminders have no daily pool caps or spacing budgets. Delivery
@@ -75,6 +76,25 @@ defmodule SalixIM.MailInteraction do
   end
 
   def proactive_card_owner(_message), do: nil
+
+  @doc false
+  # Returns the owner ID for a proactive 2nd-dismiss scope-mute prompt card, or `nil`.
+  def proactive_scope_prompt_owner(%{"actor_type" => "agent", "metadata" => metadata} = message)
+      when is_map(metadata) do
+    owner = metadata["proactive_owner"]
+
+    with true <- metadata["proactive_scope_prompt"] == true,
+         true <- is_binary(owner) and owner not in ["", "current"],
+         true <- is_nil(metadata["station_task_question"]),
+         true <- SalixIM.ProactiveScope.valid_scope?(metadata["proactive_scope"]),
+         %{} <- SalixIM.ConversationQuestion.question_block(message["content"]) do
+      owner
+    else
+      _ -> nil
+    end
+  end
+
+  def proactive_scope_prompt_owner(_message), do: nil
 
   # The owner's switch for automatic messages lives under `metadata.proactive`.
   # An absent preference is on; an explicit off stays until the owner turns it on.
@@ -166,6 +186,406 @@ defmodule SalixIM.MailInteraction do
 
   def configure_stillfail_notifications(_, _, _, _, _),
     do: {:error, :invalid_proactive_settings}
+
+  @max_scope_rules 64
+  @scope_dismiss_window_ms 14 * 86_400_000
+  @scope_prompt_cooldown_ms 30 * 86_400_000
+  @scope_rule_modes ~w(muted brief_only keep clear)
+
+  @doc "All raw proactive scope rules stored for `owner` on the Home Conversation."
+  def scope_rules(conversation, owner) when is_binary(owner) and owner != "" do
+    case get_in(conversation, ["metadata", "proactive", owner, "scope_rules"]) do
+      %{} = rules -> rules
+      _ -> %{}
+    end
+  end
+
+  def scope_rules(_conversation, _owner), do: %{}
+
+  @doc "Active enforcement scope rules (`muted` or `brief_only`) for `owner`."
+  def active_scope_rules(conversation, owner, _now_ms \\ nil) do
+    for {scope_key, %{"mode" => mode} = rule} <- scope_rules(conversation, owner),
+        mode in ~w(muted brief_only),
+        SalixIM.ProactiveScope.valid_key?(scope_key),
+        into: %{} do
+      {scope_key,
+       %{
+         "mode" => mode,
+         "label" => SalixIM.ProactiveScope.clean_label(rule["label"]) || scope_key,
+         "updated_at" => rule["updated_at"]
+       }
+       |> Map.reject(fn {_k, v} -> is_nil(v) end)}
+    end
+  end
+
+  @doc """
+  Whether a just-dismissed automatic reminder in `scope` should emit a gentle
+  one-tap mute/brief-only follow-up prompt (strictly on the 2nd+ distinct
+  dismissal within 14 days, when automatic messages are enabled, the scope has
+  no active mute/brief_only rule, and no 30-day prompt/keep cooldown holds).
+  """
+  def should_prompt_scope_mute?(conversation, owner, scope, now_ms)
+      when is_binary(owner) and owner != "" and is_integer(now_ms) do
+    with true <- enabled?(conversation, owner),
+         %{"key" => scope_key} <- SalixIM.ProactiveScope.compact(scope) do
+      rules = scope_rules(conversation, owner)
+      rule = Map.get(rules, scope_key) || %{}
+
+      cond do
+        rule["mode"] in ~w(muted brief_only) ->
+          false
+
+        rule["prompt_pending_append"] == true and is_binary(rule["pending_prompt_id"]) ->
+          true
+
+        is_integer(rule["until_ms"]) and rule["until_ms"] > now_ms ->
+          false
+
+        is_integer(rule["prompted_until_ms"]) and rule["prompted_until_ms"] > now_ms ->
+          false
+
+        not has_prompt_capacity?(rules, scope_key, now_ms) ->
+          false
+
+        true ->
+          window_floor_ms = now_ms - @scope_dismiss_window_ms
+          cleared_at = rule["cleared_at"] || 0
+
+          dismiss_count =
+            entries(conversation)
+            |> Map.values()
+            |> Enum.count(fn entry ->
+              entry["owner_id"] == owner and
+                entry["automatic"] == true and
+                entry["state"] == "handled" and
+                dismissed_resolution?(entry["resolution"]) and
+                is_integer(entry["changed_at"]) and
+                entry["changed_at"] >= window_floor_ms and
+                entry["changed_at"] > cleared_at and
+                SalixIM.ProactiveScope.key_from_entry(entry) == scope_key
+            end)
+
+          dismiss_count >= 2
+      end
+    else
+      _ -> false
+    end
+  end
+
+  def should_prompt_scope_mute?(_conversation, _owner, _scope, _now_ms), do: false
+
+  @doc """
+  Phase 1 of 2-phase prompt emission: atomically reserves a recoverable
+  `pending_prompt_id` (reusing any in-flight `prompt_pending_append` reservation
+  so interrupted appends or finalizations deduplicate on the exact same card ID)
+  without stamping the 30-day cooldown until the card append commits.
+  Never evicts active enforcement rules (`muted`/`brief_only`) or active 30-day
+  cooldowns (`keep` / `prompted_until_ms > now_ms`).
+  """
+  def reserve_scope_prompt(conversation, owner, scope, prompt_id, now_ms, timestamp)
+      when is_binary(owner) and owner != "" and is_binary(prompt_id) and
+             byte_size(prompt_id) in 1..96 and is_integer(now_ms) do
+    with true <- enabled?(conversation, owner),
+         %{"key" => scope_key, "label" => label} <- SalixIM.ProactiveScope.compact(scope) do
+      owners = get_in(conversation, ["metadata", "proactive"]) || %{}
+      current = owners[owner] || %{}
+      rules = if is_map(current["scope_rules"]), do: current["scope_rules"], else: %{}
+      existing = Map.get(rules, scope_key) || %{}
+
+      cond do
+        existing["mode"] in ~w(muted brief_only) ->
+          {:error, :scope_already_prompted}
+
+        existing["prompt_pending_append"] == true and is_binary(existing["pending_prompt_id"]) ->
+          # Resume the exact same in-flight prompt ID so append deduplicates cleanly.
+          {:ok, conversation}
+
+        is_integer(existing["until_ms"]) and existing["until_ms"] > now_ms ->
+          {:error, :scope_already_prompted}
+
+        is_integer(existing["prompted_until_ms"]) and existing["prompted_until_ms"] > now_ms ->
+          {:error, :scope_already_prompted}
+
+        map_size(owners) >= 16 and not Map.has_key?(owners, owner) ->
+          {:error, :mail_tracking_capacity}
+
+        not has_prompt_capacity?(rules, scope_key, now_ms) ->
+          {:error, :scope_rules_capacity}
+
+        true ->
+          next_rule =
+            existing
+            |> Map.merge(%{
+              "label" => label,
+              "pending_prompt_id" => prompt_id,
+              "prompt_pending_append" => true,
+              "updated_at" => now_ms
+            })
+
+          case put_bounded_scope_rule(rules, scope_key, next_rule, now_ms, prompt_only: true) do
+            {:ok, next_rules} ->
+              preference =
+                Map.merge(current, %{
+                  "scope_rules" => next_rules,
+                  "revision" => (current["revision"] || 0) + 1
+                })
+
+              {:ok,
+               conversation
+               |> put_owner(owners, owner, preference)
+               |> Map.put("updated_at", timestamp)}
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+      end
+    else
+      false -> {:error, :proactive_disabled}
+      _ -> {:error, :invalid_proactive_scope}
+    end
+  end
+
+  def reserve_scope_prompt(_, _, _, _, _, _), do: {:error, :invalid_proactive_scope}
+
+  @doc """
+  Phase 2 of 2-phase prompt emission: called after the prompt card message
+  commits. Clears `prompt_pending_append` and stamps the 30-day prompt cooldown
+  while keeping `pending_prompt_id` bound for the owner's answer.
+  """
+  def finalize_scope_prompt(conversation, owner, scope_key, prompt_id, now_ms, timestamp)
+      when is_binary(owner) and owner != "" and is_binary(scope_key) and
+             is_binary(prompt_id) and is_integer(now_ms) do
+    owners = get_in(conversation, ["metadata", "proactive"]) || %{}
+    current = owners[owner] || %{}
+    rules = if is_map(current["scope_rules"]), do: current["scope_rules"], else: %{}
+
+    case Map.get(rules, scope_key) do
+      %{"pending_prompt_id" => ^prompt_id} = existing ->
+        next_rule =
+          existing
+          |> Map.delete("prompt_pending_append")
+          |> Map.merge(%{
+            "prompted_at" => now_ms,
+            "prompted_until_ms" => now_ms + @scope_prompt_cooldown_ms,
+            "updated_at" => now_ms
+          })
+
+        preference =
+          Map.merge(current, %{
+            "scope_rules" => Map.put(rules, scope_key, next_rule),
+            "revision" => (current["revision"] || 0) + 1
+          })
+
+        {:ok,
+         conversation
+         |> put_owner(owners, owner, preference)
+         |> Map.put("updated_at", timestamp)}
+
+      _ ->
+        {:ok, conversation}
+    end
+  end
+
+  def finalize_scope_prompt(conversation, _, _, _, _, _), do: {:ok, conversation}
+
+  @doc """
+  Rolls back an uncommitted `prompt_pending_append` reservation if appending the
+  prompt card message returned an error, so no cooldown or slot is burned.
+  """
+  def abort_scope_prompt(conversation, owner, scope_key, prompt_id, timestamp)
+      when is_binary(owner) and owner != "" and is_binary(scope_key) and is_binary(prompt_id) do
+    owners = get_in(conversation, ["metadata", "proactive"]) || %{}
+    current = owners[owner] || %{}
+    rules = if is_map(current["scope_rules"]), do: current["scope_rules"], else: %{}
+
+    case Map.get(rules, scope_key) do
+      %{"prompt_pending_append" => true, "pending_prompt_id" => ^prompt_id} = existing ->
+        cleaned =
+          existing
+          |> Map.delete("prompt_pending_append")
+          |> Map.delete("pending_prompt_id")
+
+        next_rules =
+          if is_nil(cleaned["mode"]) and is_nil(cleaned["cleared_at"]) and
+               is_nil(cleaned["until_ms"]) and is_nil(cleaned["prompted_until_ms"]) do
+            Map.delete(rules, scope_key)
+          else
+            Map.put(rules, scope_key, cleaned)
+          end
+
+        preference =
+          Map.merge(current, %{
+            "scope_rules" => next_rules,
+            "revision" => (current["revision"] || 0) + 1
+          })
+
+        {:ok,
+         conversation
+         |> put_owner(owners, owner, preference)
+         |> Map.put("updated_at", timestamp)}
+
+      _ ->
+        {:ok, conversation}
+    end
+  end
+
+  def abort_scope_prompt(conversation, _, _, _, _), do: {:ok, conversation}
+
+  @doc """
+  Configures one bounded proactive scope rule (`muted`, `brief_only`, `keep`, or `clear`)
+  for `owner` on the Home Conversation. When called from a prompt card click,
+  `expected_prompt_id` binds the write strictly to the currently persisted
+  `pending_prompt_id`; missing, evicted, already-consumed, or superseded prompt
+  IDs return `conversation` unchanged (no-op).
+  """
+  def configure_scope_rule(
+        conversation,
+        owner,
+        scope_key,
+        mode,
+        label,
+        request_id,
+        now_ms,
+        timestamp,
+        opts \\ []
+      )
+
+  def configure_scope_rule(
+        conversation,
+        owner,
+        scope_key,
+        mode,
+        label,
+        request_id,
+        now_ms,
+        timestamp,
+        opts
+      )
+      when is_binary(owner) and owner != "" and mode in @scope_rule_modes and
+             is_binary(request_id) and byte_size(request_id) in 1..128 and is_integer(now_ms) and
+             is_list(opts) do
+    if SalixIM.ProactiveScope.valid_key?(scope_key) do
+      owners = get_in(conversation, ["metadata", "proactive"]) || %{}
+      current = owners[owner] || %{}
+      rules = if is_map(current["scope_rules"]), do: current["scope_rules"], else: %{}
+      existing = Map.get(rules, scope_key) || %{}
+      clean_label = SalixIM.ProactiveScope.clean_label(label) || existing["label"] || scope_key
+      expected_prompt_id = Keyword.get(opts, :expected_prompt_id)
+
+      cond do
+        existing["request_id"] == request_id and existing["mode"] != mode and
+            not (mode == "clear" and existing["mode"] == "active") ->
+          {:error, :mail_request_conflict}
+
+        existing["request_id"] == request_id ->
+          conversation
+
+        is_binary(expected_prompt_id) and existing["pending_prompt_id"] != expected_prompt_id ->
+          # Prompt card was already consumed, cleared, superseded, or evicted;
+          # ignore stale replay without mutating or evicting any rule.
+          conversation
+
+        map_size(owners) >= 16 and not Map.has_key?(owners, owner) ->
+          {:error, :mail_tracking_capacity}
+
+        true ->
+          next_rule =
+            case mode do
+              "clear" ->
+                %{
+                  "mode" => "active",
+                  "label" => clean_label,
+                  "cleared_at" => now_ms,
+                  "updated_at" => now_ms,
+                  "request_id" => request_id
+                }
+
+              "keep" ->
+                %{
+                  "mode" => "keep",
+                  "label" => clean_label,
+                  "until_ms" => now_ms + @scope_prompt_cooldown_ms,
+                  "updated_at" => now_ms,
+                  "request_id" => request_id
+                }
+
+              active_mode when active_mode in ~w(muted brief_only) ->
+                %{
+                  "mode" => active_mode,
+                  "label" => clean_label,
+                  "updated_at" => now_ms,
+                  "request_id" => request_id
+                }
+            end
+
+          {:ok, next_rules} = put_bounded_scope_rule(rules, scope_key, next_rule, now_ms)
+
+          preference =
+            Map.merge(current, %{
+              "scope_rules" => next_rules,
+              "revision" => (current["revision"] || 0) + 1
+            })
+
+          conversation
+          |> put_owner(owners, owner, preference)
+          |> Map.put("updated_at", timestamp)
+      end
+    else
+      {:error, :invalid_proactive_scope}
+    end
+  end
+
+  def configure_scope_rule(_, _, _, _, _, _, _, _, _), do: {:error, :invalid_proactive_scope}
+
+  defp has_prompt_capacity?(rules, scope_key, now_ms) do
+    Map.has_key?(rules, scope_key) or
+      map_size(rules) < @max_scope_rules or
+      Enum.any?(rules, fn {_k, r} -> reclaimable_for_prompt?(r, now_ms) end)
+  end
+
+  defp reclaimable_for_prompt?(rule, now_ms) when is_map(rule) do
+    rule["mode"] not in ~w(muted brief_only) and
+      not active_scope_cooldown?(rule, now_ms) and
+      rule["prompt_pending_append"] != true
+  end
+
+  defp reclaimable_for_prompt?(_rule, _now_ms), do: true
+
+  defp active_scope_cooldown?(rule, now_ms) do
+    (is_integer(rule["until_ms"]) and rule["until_ms"] > now_ms) or
+      (is_integer(rule["prompted_until_ms"]) and rule["prompted_until_ms"] > now_ms)
+  end
+
+  defp put_bounded_scope_rule(rules, scope_key, next_rule, now_ms, opts \\ []) do
+    updated = Map.put(rules, scope_key, next_rule)
+
+    if map_size(updated) <= @max_scope_rules do
+      {:ok, updated}
+    else
+      candidates = Map.delete(updated, scope_key)
+
+      if Keyword.get(opts, :prompt_only, false) do
+        case Enum.filter(candidates, fn {_k, r} -> reclaimable_for_prompt?(r, now_ms) end) do
+          [] ->
+            {:error, :scope_rules_capacity}
+
+          reclaimable ->
+            {evict_key, _} = Enum.min_by(reclaimable, fn {_k, r} -> r["updated_at"] || 0 end)
+            {:ok, Map.delete(updated, evict_key)}
+        end
+      else
+        {evict_key, _} =
+          Enum.min_by(candidates, fn {_k, r} ->
+            enforcement_tier = if r["mode"] in ~w(muted brief_only), do: 1, else: 0
+            active_cooldown = if active_scope_cooldown?(r, now_ms), do: 1, else: 0
+            pending_prompt = if is_binary(r["pending_prompt_id"]), do: 1, else: 0
+            {enforcement_tier, active_cooldown, pending_prompt, r["updated_at"] || 0}
+          end)
+
+        {:ok, Map.delete(updated, evict_key)}
+      end
+    end
+  end
 
   defp put_owner(conversation, owners, owner, value),
     do:
@@ -579,6 +999,14 @@ defmodule SalixIM.MailInteraction do
           "pending" => %{"command" => command, "old_schedule_id" => old_schedule}
         })
         |> maybe_put_entry_field("channel", command["channel"] || base["channel"])
+        |> maybe_put_entry_field(
+          "scope",
+          SalixIM.ProactiveScope.compact(
+            get_in(command, ["direct_home", "metadata", "proactive_scope"]) ||
+              command["scope"] ||
+              base["scope"]
+          )
+        )
         |> then(fn map ->
           if action in ~w(link_task notify), do: map, else: Map.delete(map, "presented_seq")
         end)
@@ -662,12 +1090,18 @@ defmodule SalixIM.MailInteraction do
   # matters (handled, quiet or failed, with nothing pending, no Schedule, no
   # Task, and not actively watched) oldest first; then Tier-2 stale matters
   # untouched for at least 14 days (unlinked active matters or settled matters
-  # retaining an old task_id, excluding active watches and owned `task` matters
-  # still awaiting a `left:` leave observation); and finally Tier-3 unlinked
-  # automatic active reminders untouched for at least 3 days (never manual
-  # matters, never pending, scheduled, task-linked, watched, or awaiting-leave
-  # `task` matters). When active watch lookup is `:unavailable`, eviction fails
-  # closed across every tier rather than dropping a potentially watched matter.
+  # retaining an old task_id, plus abandoned >=14d unlinked automatic active
+  # matters whose `pending.command` is explicitly an automatic `present`
+  # command, excluding manual or non-`present` pending entries such as an
+  # interrupted dismiss, scheduled, active watches, and owned `task` matters
+  # still awaiting a `left:` leave observation); then Tier-3
+  # unlinked automatic active reminders untouched for at least 3 days; and
+  # finally Tier-4 oldest unlinked automatic active reminders untouched for at
+  # least 1 hour when all earlier tiers are exhausted (never manual matters,
+  # never <1h automatic reminders, never pending, scheduled, task-linked,
+  # watched, or awaiting-leave `task` matters). When
+  # active watch lookup is `:unavailable`, eviction fails closed across every
+  # tier rather than dropping a potentially watched matter.
   defp fit(values, key, now, protected_keys) do
     if fits?(values) do
       values
@@ -728,10 +1162,20 @@ defmodule SalixIM.MailInteraction do
       if tier2 != [] do
         tier2
       else
-        values
-        |> Enum.filter(fn {key, value} -> tier3_evictable?(key, value, now, protected_keys) end)
-        |> Enum.sort_by(fn {_key, value} -> value["changed_at"] || 0 end)
-        |> Enum.map(&elem(&1, 0))
+        tier3 =
+          values
+          |> Enum.filter(fn {key, value} -> tier3_evictable?(key, value, now, protected_keys) end)
+          |> Enum.sort_by(fn {_key, value} -> value["changed_at"] || 0 end)
+          |> Enum.map(&elem(&1, 0))
+
+        if tier3 != [] do
+          tier3
+        else
+          values
+          |> Enum.filter(fn {key, value} -> tier4_evictable?(key, value, now, protected_keys) end)
+          |> Enum.sort_by(fn {_key, value} -> value["changed_at"] || 0 end)
+          |> Enum.map(&elem(&1, 0))
+        end
       end
     end
   end
@@ -747,12 +1191,21 @@ defmodule SalixIM.MailInteraction do
   defp tier2_evictable?(key, value, now, protected_keys) when is_map(value) and is_integer(now) do
     changed_at = value["changed_at"]
 
-    is_nil(value["pending"]) and is_nil(value["schedule_id"]) and
+    is_nil(value["schedule_id"]) and
       not watched_entry?(key, value, protected_keys) and
       not pending_task_leave?(value) and
       is_integer(changed_at) and now - changed_at >= @stale_evict_ms and
-      ((value["state"] == "active" and is_nil(value["task_id"])) or
-         value["state"] in ~w(handled quiet failed))
+      case value["pending"] do
+        nil ->
+          (value["state"] == "active" and is_nil(value["task_id"])) or
+            value["state"] in ~w(handled quiet failed)
+
+        %{"command" => %{"action" => "present", "automatic" => true}} ->
+          value["state"] == "active" and value["automatic"] == true and is_nil(value["task_id"])
+
+        _ ->
+          false
+      end
   end
 
   defp tier2_evictable?(_key, _value, _now, _protected_keys), do: false
@@ -768,6 +1221,18 @@ defmodule SalixIM.MailInteraction do
   end
 
   defp tier3_evictable?(_key, _value, _now, _protected_keys), do: false
+
+  defp tier4_evictable?(key, value, now, protected_keys) when is_map(value) and is_integer(now) do
+    changed_at = value["changed_at"]
+
+    value["state"] == "active" and value["automatic"] == true and
+      is_nil(value["pending"]) and is_nil(value["schedule_id"]) and is_nil(value["task_id"]) and
+      not watched_entry?(key, value, protected_keys) and
+      not pending_task_leave?(value) and
+      is_integer(changed_at) and now - changed_at >= @automatic_overflow_evict_ms
+  end
+
+  defp tier4_evictable?(_key, _value, _now, _protected_keys), do: false
 
   defp watched_entry?(key, _value, %MapSet{} = protected), do: MapSet.member?(protected, key)
   defp watched_entry?(_key, _value, :unavailable), do: true

@@ -86,7 +86,7 @@ test(
         .getByRole("textbox", { name: "What should it do?" })
         .fill("Run the checkout tests twice.");
       await page.screenshot({ path: testInfo.outputPath("new-task.png") });
-      await page.getByRole("button", { name: "Create task" }).click();
+      await dialog.getByRole("button", { name: "Create", exact: true }).click();
       await station.heard("made", 1);
       expect(station.made).toMatchObject([
         {

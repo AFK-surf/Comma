@@ -819,3 +819,47 @@ test "HomeReel (P-38, #7576): on Windows the corner controls sit under the windo
     t.dispose()
   }
 }
+
+test "HomeReel: To decide pill aligns 12pt x 12pt from content panel top-left and opens centered with peer fan-out" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_greet_collapsed_pref, "true"))))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("r-1", "Ship Q4 release", "Alice asked if Q4 is ready.", "Can we cut Q4 tonight?", "https://example.com/q4"),
+    reel_test_row("r-2", "Approve staging budget", "Finance needs sign-off.", "Please approve GPUs.", "https://example.com/gpu"),
+  ])))
+  let t = reel_page(m, w=960.0, h=760.0)
+  let pill = t.get(view::Role::Button, label=msg("home_deck_title")).rect
+  // Content panel starts right of the 44pt left rail and below the 40pt window bar.
+  let panel_left = comma_app_state::left_rail_width
+  let panel_top = comma_app_state::window_bar_height
+  debug_assert((pill.0 - panel_left - comma_tokens::space_lg).abs() < 1.0, "wide collapsed pill left 12pt from panel: pill.x=\{pill.0} panel_left=\{panel_left}")
+  debug_assert((pill.1 - panel_top - comma_tokens::space_lg).abs() < 1.0, "wide collapsed pill top 12pt from panel: pill.y=\{pill.1} panel_top=\{panel_top}")
+
+  // Clicking the top-left pill opens HomeReel centered (zero horizontal drift) lifting gently from below center.
+  t.tap(pill.0 + pill.2 * 0.5, pill.1 + pill.3 * 0.5)
+  t.run_for(16.0)
+  let mut early_title_x = -1.0
+  let mut early_title_y = -1.0
+  for d in t.drawn() {
+    if d.words == "Ship Q4 release" {
+      early_title_x = d.x
+      early_title_y = d.y
+      break
+    }
+  }
+  t.run_for(300.0)
+  let mut rest_title_x = -1.0
+  let mut rest_title_y = -1.0
+  for d in t.drawn() {
+    if d.words == "Ship Q4 release" {
+      rest_title_x = d.x
+      rest_title_y = d.y
+      break
+    }
+  }
+  debug_assert(early_title_x > 0.0 && rest_title_x > 0.0, "found center card title during open and at rest")
+  // Slight scale-around-center moves the title x by at most ~10pt (scale 0.96 on 560pt), never the old ~80pt diagonal swoop.
+  debug_assert((early_title_x - rest_title_x).abs() < 14.0, "opening stays horizontally centered: early_x=\{early_title_x} rest_x=\{rest_title_x}")
+  debug_assert(early_title_y > rest_title_y, "opening lifts from below resting y: early_y=\{early_title_y} rest_y=\{rest_title_y}")
+  t.dispose()
+}

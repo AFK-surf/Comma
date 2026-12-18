@@ -38,11 +38,11 @@ export const DialogShortcutIcon = ({
         className={cx(dialogShortcutComboGroup, className)}
         data-slot="dialog-shortcut"
       >
-        <kbd className={cx(keycapClass, modifier.length > 1 ? "px-xs" : "px-xxs")}>
+        <kbd className={cx(keycapClass, modifier.length > 1 ? "px-xs" : "w-xl px-0")}>
           {modifier}
         </kbd>
-        <kbd className={cx(keycapClass, "px-xxs")}>
-          <DialogEnterIcon className="size-3.5 translate-y-px" />
+        <kbd className={cx(keycapClass, "w-xl px-0")}>
+          <DialogEnterIcon className="size-3" />
         </kbd>
       </span>
     );

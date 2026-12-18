@@ -90,7 +90,7 @@ defmodule SalixVoice.Model.GptLiveTest do
     assert start == %{
              "type" => "session.start",
              "session" => %{
-               "model" => "gpt-live-1",
+               "model" => "gpt-live-1.2",
                "instructions" => "Be brief.",
                "delegation" => %{"type" => "client"},
                "audio" => %{
@@ -103,7 +103,10 @@ defmodule SalixVoice.Model.GptLiveTest do
     SystemsRuntime.Proc.send(
       server,
       {:push,
-       %{"type" => "session.started", "session" => %{"id" => "sess_123", "model" => "gpt-live-1"}}}
+       %{
+         "type" => "session.started",
+         "session" => %{"id" => "sess_123", "model" => "gpt-live-1.2"}
+       }}
     )
 
     settle_receive({:voice_model, ^ref, {:started, "sess_123"}})

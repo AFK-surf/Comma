@@ -1,0 +1,153 @@
+// Settings › Model & API's page (useModelsCategory.tsx `view`) kept with the model: which page shows, how a person's
+// step and the host's answers move it, and what a page left lets go of (its sign-in, its browser's wait).
+
+///|
+/// Shows Model & API's page `next` (`setView`), as a person's step: a connect form or a key's replacement opens on no
+/// earlier refusal of its save; a connect form or TokenDance's page stepped away from ends the wait for the browser to
+/// come back (`signIn.reset`, `tokenDance.reset`). Settings put away or another category shown only clears the form
+/// (`models_page_follow`): a browser's return still finishes the sign-in.
+pub fn AppModel::set_models_page(self : AppModel, next : ModelsPage) -> Array[Effect] {
+  let prev = signals::untracked(fn() { self.models_page.get() })
+  if next == prev {
+    return []
+  }
+  match next {
+    ModelsPage::ModelsConnect(_, _) => self.clear_failed("model:profile")
+    ModelsPage::ModelsReplaceKey(id) => self.clear_failed("account:" + id)
+    _ => ()
+  }
+  self.models_page.set(next)
+  match prev {
+    ModelsPage::ModelsConnect(_, _) => [Effect::Settings(SettingsCmd::LoopbackCancel("subscription"))]
+    ModelsPage::ModelsTokenDance => [Effect::Settings(SettingsCmd::LoopbackCancel("tokenDance"))]
+    _ => []
+  }
+}
+
+///|
+/// What leaving Model & API's page `was` for the one shown now lets go of, however it was left (a step, a save, another
+/// category, Settings put away): a sign-in begun on a connect form, a profile's page or TokenDance's page is cleared,
+/// as useModelsCategory.tsx's `close` resets it.
+pub fn AppModel::models_page_follow(self : AppModel, was : ModelsPage) -> Array[Effect] {
+  let now = signals::untracked(fn() { self.models_page.get() })
+  if now == was {
+    return []
+  }
+  match was {
+    ModelsPage::ModelsConnect(_, _) | ModelsPage::ModelsProfile(_) | ModelsPage::ModelsTokenDance => [Effect::Settings(SettingsCmd::SignInClear)]
+    _ => []
+  }
+}
+
+// (the refusal of the change `key` forgotten, where it is the one said)
+fn AppModel::clear_failed(self : AppModel, key : String) -> Unit {
+  let fd = signals::untracked(fn() { self.settings_feed.get() })
+  match fd.failed {
+    Some((k, _)) if k == key => self.settings_feed.set(SettingsFeed::{ ..fd, failed: None })
+    _ => ()
+  }
+}
+
+// (a profile's change settled: `account:<id>` no longer busy, its refusal (\"\" none))
+fn account_settled(was : SettingsFeed, f : SettingsFeed, id : String) -> Option[String] {
+  let key = "account:" + id
+  if was.busy.contains(key) && !f.busy.contains(key) {
+    Some(match f.failed { Some((k, code)) if k == key => code; _ => "" })
+  } else {
+    None
+  }
+}
+
+///|
+/// Model & API's pages and dialogs as the host's read settles what they asked (`settleForm`): a key replaced, its
+/// profile's page again; a profile renamed, its dialog closed (a refusal keeps it open, said in it); a profile removed
+/// (its removal settled, or it is gone from a read list), the rows again; TokenDance's profile saved, the rows again.
+fn AppModel::models_profile_settled(self : AppModel, was : SettingsFeed, f : SettingsFeed) -> Unit {
+  let page = signals::untracked(fn() { self.models_page.get() })
+  match page {
+    ModelsPage::ModelsReplaceKey(id) =>
+      match account_settled(was, f, id) {
+        Some("") => self.models_page.set(ModelsPage::ModelsProfile(id))
+        _ => ()
+      }
+    ModelsPage::ModelsTokenDance =>
+      if was.token_dance == "pending" && f.token_dance == "" {
+        self.models_page.set(ModelsPage::ModelsRoot)
+      }
+    _ => ()
+  }
+  match signals::untracked(fn() { self.settings_dialog.get() }) {
+    SettingsDialog::RenameProfile(id) =>
+      match account_settled(was, f, id) {
+        Some("") => self.settings_dialog.set(SettingsDialog::NoDialog)
+        _ => ()
+      }
+    SettingsDialog::RemoveProfileConfirm(id) =>
+      match account_settled(was, f, id) {
+        Some(code) => {
+          self.settings_dialog.set(SettingsDialog::NoDialog)
+          if code == "" && signals::untracked(fn() { self.models_page.get() }) == ModelsPage::ModelsProfile(id) {
+            self.models_page.set(ModelsPage::ModelsRoot)
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
+  // (a profile's page or its key's replacement whose profile a read list no longer has: the rows again)
+  match signals::untracked(fn() { self.models_page.get() }) {
+    ModelsPage::ModelsProfile(id) | ModelsPage::ModelsReplaceKey(id) =>
+      match f.models {
+        Some(v) => {
+          let mut found = false
+          for p in v.profiles {
+            found = found || p.id == id
+          }
+          if !found && !f.busy.contains("account:" + id) {
+            self.models_page.set(ModelsPage::ModelsRoot)
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
+}
+
+///|
+/// Model & API's local model pages as the host's answer settles them: a server's form saved, its page where it edits
+/// one or the new one is not yet healthy, else the rows (`settleForm`); a server removed, its dialog closed and the
+/// rows again; a server's page whose runtime no longer runs on a server, the rows.
+fn AppModel::models_local_settled(self : AppModel, was : LocalModelsFeed, fed : LocalModelsFeed) -> Unit {
+  let settled = was.saving && !fed.saving
+  let runtime_of = fn(rt : String) -> Option[LocalModelRuntimeView] {
+    for r in fed.runtimes.to_array() {
+      if r.runtime == rt {
+        return Some(r)
+      }
+    }
+    None
+  }
+  match signals::untracked(fn() { self.models_page.get() }) {
+    ModelsPage::ModelsLocalConnect(rt, editing) if settled && fed.action_error == "" => {
+      let healthy = match runtime_of(rt) {
+        Some(r) => match r.local { Some(ep) => (ep.status == "ok" || ep.status == "connected") && ep.models.length() > 0; None => false }
+        None => false
+      }
+      self.models_page.set(if editing || !healthy { ModelsPage::ModelsLocalDetail(rt) } else { ModelsPage::ModelsRoot })
+    }
+    _ => ()
+  }
+  match signals::untracked(fn() { self.settings_dialog.get() }) {
+    SettingsDialog::RemoveLocalModelConfirm(_) if settled => self.settings_dialog.set(SettingsDialog::NoDialog)
+    _ => ()
+  }
+  match signals::untracked(fn() { self.models_page.get() }) {
+    ModelsPage::ModelsLocalDetail(rt) if fed.available && !fed.loading && !fed.saving => {
+      let on_server = match runtime_of(rt) { Some(r) => r.source == "endpoint"; None => false }
+      if !on_server {
+        self.models_page.set(ModelsPage::ModelsRoot)
+      }
+    }
+    _ => ()
+  }
+}

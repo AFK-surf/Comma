@@ -14,11 +14,13 @@ defmodule CommaWeb.MemberSourceIngest do
 
   require Logger
   import Ecto.Query, only: [from: 2]
+  alias Comma.Accounts.AuthSession
   alias Comma.{MemberSourceItems, RecommendationDraft, RecommendationMemberSelection}
   alias Comma.Recommendations
   alias Comma.Data.RecommendationProfile
   alias CommaWeb.{HomeMail, MemberSourceTriggers, Proactive, ProactiveCheck, ProactiveWatch}
   alias CommaWeb.{RecommendationRuntime, RecommendationSourceCollector}
+  alias SalixIM.{ConversationIds, Conversations, GroupDirectory}
 
   # Adaptive polling intervals:
   # - Active polling sources: 15 minutes (at most 96 bounded collections/day).
@@ -35,6 +37,7 @@ defmodule CommaWeb.MemberSourceIngest do
   @reconnect_backoff_medium_s 6 * 60 * 60
   @reconnect_backoff_long_s 24 * 60 * 60
   @zero_source_interval_s 24 * 60 * 60
+  @zero_source_active_window_s 7 * 24 * 60 * 60
 
   def interval_s, do: @interval_s
 
@@ -361,7 +364,8 @@ defmodule CommaWeb.MemberSourceIngest do
          enabled = MemberSourceItems.enabled_source_ids(profile),
          read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])) do
       if enabled == [] and not MemberSourceItems.has_pooled_data?(profile.id) do
-        if opts[:proactive] == true do
+        if opts[:proactive] == true and
+             zero_source_owner_recently_active?(workspace, owner, SystemsClock.utc_now()) do
           bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
           # The portrait and glossary can still learn from Home messages,
           # memory notes, and Tasks even without external sources.
@@ -376,12 +380,19 @@ defmodule CommaWeb.MemberSourceIngest do
       else
         with {:ok, collection} <- read(workspace, profile, owner, read, opts),
              {:ok, counts} <-
-               record(profile.id, pool(collection), enabled, profile.proactive_reset_generation) do
+               record(
+                 profile.id,
+                 pool(collection),
+                 enabled,
+                 profile.proactive_reset_generation,
+                 opts
+               ) do
           # Triggers and the proactive consumer serve the owner's automatic
           # messages. Arrivals that Routine records wait for the next chain run.
           if opts[:proactive] == true do
             bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
             if enabled != [], do: MemberSourceTriggers.ensure(workspace, profile.id)
+
             # The portrait tells the consumer which arrivals are the owner's.
             CommaWeb.MemberPortrait.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
             # The same day's glossary refresh reads the same Home conversation.
@@ -419,6 +430,57 @@ defmodule CommaWeb.MemberSourceIngest do
       {:error, :not_found} -> {:ok, :idle}
     end
   end
+
+  defp zero_source_owner_recently_active?(workspace, owner, now) do
+    cutoff = DateTime.add(now, -@zero_source_active_window_s, :second)
+    cutoff_ms = DateTime.to_unix(cutoff, :millisecond)
+
+    recent_auth_session?(owner, cutoff) or recent_home_activity?(workspace, cutoff_ms)
+  end
+
+  defp recent_auth_session?(owner, cutoff) when is_binary(owner) do
+    Comma.Repo.exists?(
+      from(s in AuthSession,
+        where: s.user_id == ^owner and s.last_seen_at >= ^cutoff
+      )
+    )
+  end
+
+  defp recent_auth_session?(_owner, _cutoff), do: false
+
+  defp recent_home_activity?(workspace, cutoff_ms) do
+    with group when is_binary(group) <- workspace["default_group_id"],
+         {:ok, group_record} <- GroupDirectory.get_group(group),
+         {:ok, home} <- ConversationIds.group_router(group_record),
+         {:ok, record} <- Conversations.get_group_conversation_record(group, home) do
+      home_updated_ms(record["updated_at"] || record["created_at"]) >= cutoff_ms
+    else
+      nil -> false
+      {:error, :not_found} -> false
+      {:error, :router_conversation_id_required} -> false
+      {:error, :invalid_router_conversation_id} -> false
+      _ -> true
+    end
+  end
+
+  # Legacy conversation records store `created_at` in Unix seconds while
+  # `ConversationActor` advances `updated_at` in Unix milliseconds.
+  defp home_updated_ms(ts) when is_integer(ts) and ts > 0 and ts < 10_000_000_000, do: ts * 1_000
+  defp home_updated_ms(ms) when is_integer(ms), do: ms
+  defp home_updated_ms(%DateTime{} = dt), do: DateTime.to_unix(dt, :millisecond)
+
+  defp home_updated_ms(%NaiveDateTime{} = dt) do
+    dt |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_unix(:millisecond)
+  end
+
+  defp home_updated_ms(iso) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond)
+      _ -> 0
+    end
+  end
+
+  defp home_updated_ms(_), do: 0
 
   defp billing_cooldown_gate(workspace, owner, now) do
     case Recommendations.get_runtime_profile(workspace["id"], owner) do
@@ -606,10 +668,65 @@ defmodule CommaWeb.MemberSourceIngest do
     end)
   end
 
+  # Enqueue a one-time Day-1 first-5-minute audit atomically inside the locked
+  # profile transaction whenever a core source transitions from unbaselined to
+  # baselined with non-empty current keys.
+  defp enqueue_first_audits_in_tx!(
+         profile,
+         collected_ids,
+         prior_baselined_ids,
+         bypass_billing?,
+         enqueue_fn
+       ) do
+    core = CommaWeb.ProactiveFirstAudit.core_toolkits()
+    collected_set = MapSet.new(collected_ids)
+    enabled_set = MapSet.new(MemberSourceItems.enabled_source_ids(profile))
+
+    profile.id
+    |> MemberSourceItems.states()
+    |> Enum.each(fn state ->
+      first_baseline? =
+        MapSet.member?(enabled_set, state.source_id) and
+          MapSet.member?(collected_set, state.source_id) and
+          not MapSet.member?(prior_baselined_ids, state.source_id) and
+          state.toolkit in core and
+          not is_nil(state.baseline_at) and
+          is_list(state.current_keys) and
+          state.current_keys != []
+
+      if first_baseline? do
+        case enqueue_fn.(
+               profile,
+               state.source_id,
+               bypass_billing_cooldown: bypass_billing?
+             ) do
+          {:ok, _} -> :ok
+          {:error, reason} -> Comma.Repo.rollback({:first_audit_enqueue_failed, reason})
+          other -> Comma.Repo.rollback({:first_audit_enqueue_failed, other})
+        end
+      end
+    end)
+
+    :ok
+  end
+
   # Binding and reset-generation checks share the lock used by settings and
   # source purges. A read that completed before a rebind or reset cannot restore
   # old evidence or stamp fresh lane baselines.
-  defp record(profile_id, collection, enabled, expected_reset_generation) do
+  @doc false
+  def record_in_tx(profile_id, collection, enabled, expected_reset_generation, opts \\ []),
+    do: record(profile_id, collection, enabled, expected_reset_generation, opts)
+
+  defp record(profile_id, collection, enabled, expected_reset_generation, opts) do
+    proactive? = Keyword.get(opts, :proactive, false) == true
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+
+    enqueue_fn =
+      Keyword.get(opts, :first_audit_enqueue_fn, &CommaWeb.ProactiveFirstAudit.enqueue/3)
+
+    subject_valid_fn =
+      Keyword.get(opts, :subject_valid_fn, &RecommendationRuntime.member_subjects_valid?/2)
+
     Comma.Repo.transaction(fn ->
       profile =
         Comma.Repo.one!(
@@ -620,6 +737,16 @@ defmodule CommaWeb.MemberSourceIngest do
            profile.proactive_reset_generation != expected_reset_generation do
         %{new: 0, changed: 0}
       else
+        prior_baselined_ids =
+          if proactive? do
+            profile_id
+            |> MemberSourceItems.states()
+            |> Enum.filter(&(not is_nil(&1.baseline_at)))
+            |> MapSet.new(& &1.source_id)
+          else
+            MapSet.new()
+          end
+
         watermarks = MemberSourceItems.read_watermarks(profile_id)
         batch_collected_at = collection[:collected_at_ms]
 
@@ -639,7 +766,7 @@ defmodule CommaWeb.MemberSourceIngest do
 
         collected =
           Map.filter(fresh_collected, fn {id, source} ->
-            RecommendationRuntime.member_subjects_valid?(profile, %{id => source["subject"]})
+            subject_valid_fn.(profile, %{id => source["subject"]})
           end)
 
         withdrawn = Map.keys(fresh_collected) -- Map.keys(collected)
@@ -661,6 +788,17 @@ defmodule CommaWeb.MemberSourceIngest do
             },
             enabled
           )
+
+        if proactive? do
+          :ok =
+            enqueue_first_audits_in_tx!(
+              profile,
+              Map.keys(collected),
+              prior_baselined_ids,
+              bypass_billing?,
+              enqueue_fn
+            )
+        end
 
         counts
       end

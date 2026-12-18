@@ -15,6 +15,7 @@ import "ui"
 import "view"
 
 extern "C" fn comma_point_is_screen_locked() -> Int
+extern "C" fn comma_point_request_permissions() -> Int
 extern "C" fn comma_point_cursor(out_x : Ptr, out_y : Ptr) -> Int
 extern "C" fn comma_point_revoked() -> Int
 extern "C" fn comma_point_drop_preview() -> Unit
@@ -160,6 +161,7 @@ fn map_region_notice(abort_reason : String, prot : Bool) -> String {
 pub struct PointAskHost {
   mut open_source : String
   mut close_cua : () -> Unit
+  mut request_permissions : () -> Int
   bridge : comma_bridge::Bridge; core : comma_core::Core; dispatch : (comma_core::CoreCmd) -> Unit
   worker : ui::Worker[PointCmd, PointEv]; latest : AtomicInt; mut hotkey : Bool
   mut shortcut : String; mut active : Bool
@@ -199,7 +201,7 @@ pub struct PointAskHost {
 
 pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit,
   worker : ui::Worker[PointCmd, PointEv], latest : AtomicInt, shortcut : String) -> PointAskHost {
-  let host = PointAskHost::{ open_source: "", close_cua: fn() { () }, bridge, core, dispatch, worker, latest, hotkey: false, shortcut: shortcut.trim(), active: false,
+  let host = PointAskHost::{ open_source: "", close_cua: fn() { () }, request_permissions: fn() { comma_point_request_permissions() }, bridge, core, dispatch, worker, latest, hotkey: false, shortcut: shortcut.trim(), active: false,
     revoked: fn() { comma_point_revoked() != 0 }, locked: fn() { comma_point_is_screen_locked() != 0 }, cursor: read_screen_cursor, full: fn() { ui::screen_full_bounds_at_cursor() },
     work: (0.0,0.0,0.0,0.0), now_ms: fn() { clock_monotonic_us() / 1000L },
     on_region_abort_log: fn(reason, bundle_id) {
@@ -328,7 +330,16 @@ fn PointAskHost::can_start_voice(self : PointAskHost) -> Bool {
 
 pub fn PointAskHost::enter_selection(self : PointAskHost, bridge~ : Bool = false) -> Unit {
   if !self.enabled() { return }
-  if !bridge { (self.close_cua)() }
+  if !bridge {
+    let perm = (self.request_permissions)()
+    if perm != 0 {
+      if perm == 2 {
+        let _ = hostapi::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+      }
+      return
+    }
+    (self.close_cua)()
+  }
   self.cancel()
   self.open_source = if bridge { "bridge" } else { "user" }
   self.account = self.core.account_key(); self.ws = self.core.current_workspace().unwrap_or("")

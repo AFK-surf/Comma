@@ -84,6 +84,10 @@ pub struct Bridge {
   mut tasks_seen : Array[comma_protocol::TaskConversation]
   mut tasks_moved : Bool
   mut tasks_ver : Int
+  // The core's `version_tasks` and, for the Inbox, `(version_inbox, version_tasks, version_session)` last read: the
+  // Tasks and the Inbox are read again only when one moved (-1: read them again).
+  mut tasks_core_ver : Int
+  mut inbox_core_key : (Int, Int, Int)
   mut scheme_seen : Option[comma_core::Theme]
   mut locale_seen : Option[comma_core::LocalePref]
   mut login_seen : comma_app_state::LoginStage
@@ -253,6 +257,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     tasks_seen: [],
     tasks_moved: false,
     tasks_ver: 0,
+    tasks_core_ver: -1,
+    inbox_core_key: (-1, -1, -1),
     scheme_seen: None,
     locale_seen: None,
     login_seen: signals::untracked(fn() { m.login.get() }),
@@ -705,6 +711,8 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.tasks_seen = []
   self.tasks_moved = false
   self.tasks_ver = self.tasks_ver + 1
+  self.tasks_core_ver = -1
+  self.inbox_core_key = (-1, -1, -1)
   self.open_conv = ""
   self.chat_seen = []
   self.title_seen = ("", "")
@@ -1076,6 +1084,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
         self.tasks_seen = []
         self.tasks_moved = false
         self.tasks_ver = self.tasks_ver + 1
+        self.tasks_core_ver = -1
+        self.inbox_core_key = (-1, -1, -1)
         self.close_and_forget_mini()
         self.model_do(comma_app_state::AppAction::WorkspaceSwitched)
       }
@@ -1118,14 +1128,18 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     }
     self.marks_from_core(self.open_conv)
   }
-  // The tasks (all buckets but Archived).
-  let _ = s.tasks.get()
-  let all = self.ports.core.tasks_in(None)
-  if !same_tasks(all, self.tasks_seen) {
-    self.tasks_seen = all
-    self.model_do(comma_app_state::AppAction::TasksLoaded(task_items(all)))
-    self.tasks_moved = true
-    self.tasks_ver = self.tasks_ver + 1
+  // The tasks (all buckets but Archived), read again only when the core's Task list moved (every change to it bumps
+  // `version_tasks`).
+  let tv = self.ports.core.version_tasks()
+  if tv != self.tasks_core_ver {
+    self.tasks_core_ver = tv
+    let all = self.ports.core.tasks_in(None)
+    if !same_tasks(all, self.tasks_seen) {
+      self.tasks_seen = all
+      self.model_do(comma_app_state::AppAction::TasksLoaded(task_items(all)))
+      self.tasks_moved = true
+      self.tasks_ver = self.tasks_ver + 1
+    }
   }
   self.analytics_prefs_from_core()
   self.analytics_follow()

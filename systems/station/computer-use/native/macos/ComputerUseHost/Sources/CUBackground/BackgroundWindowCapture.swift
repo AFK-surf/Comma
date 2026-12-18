@@ -2,7 +2,90 @@ import AppKit
 import CoreGraphics
 import CUShared
 import Foundation
+import ImageIO
 @preconcurrency import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+/// Short-lived cache of `SCWindow` handles keyed by `CGWindowID`, avoiding a
+/// system-wide `SCShareableContent.excludingDesktopWindows` IPC (~50–150ms) on
+/// consecutive screenshots of the same window while invalidating immediately on
+/// TTL expiry, window-size drift, or capture error.
+@available(macOS 14.0, *)
+internal final class SCWindowLookupCache: @unchecked Sendable {
+    static let shared = SCWindowLookupCache()
+    static let defaultTTL: TimeInterval = 2.0
+
+    private struct Entry {
+        let window: SCWindow
+        let cachedAtUptime: TimeInterval
+        let frame: CGRect
+    }
+
+    private let lock = NSLock()
+    private let ttl: TimeInterval
+    private let now: () -> TimeInterval
+    private var entries: [CGWindowID: Entry] = [:]
+
+    init(
+        ttl: TimeInterval = SCWindowLookupCache.defaultTTL,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.ttl = ttl
+        self.now = now
+    }
+
+    func lookup(
+        windowID: CGWindowID,
+        liveBounds: CGRect? = nil,
+        now overrideNow: TimeInterval? = nil
+    ) -> SCWindow? {
+        let current = overrideNow ?? now()
+        return lock.withLock {
+            guard let entry = entries[windowID] else { return nil }
+            let elapsed = current - entry.cachedAtUptime
+            guard elapsed >= 0, elapsed < ttl else {
+                entries.removeValue(forKey: windowID)
+                return nil
+            }
+            if let liveBounds,
+               abs(liveBounds.origin.x - entry.frame.origin.x) > 1.0
+               || abs(liveBounds.origin.y - entry.frame.origin.y) > 1.0
+               || abs(liveBounds.width - entry.frame.width) > 1.0
+               || abs(liveBounds.height - entry.frame.height) > 1.0
+            {
+                entries.removeValue(forKey: windowID)
+                return nil
+            }
+            return entry.window
+        }
+    }
+
+    func store(_ window: SCWindow, now overrideNow: TimeInterval? = nil) {
+        let current = overrideNow ?? now()
+        lock.withLock {
+            if entries.count >= 32 {
+                entries = entries.filter { current - $0.value.cachedAtUptime < ttl }
+            }
+            entries[window.windowID] = Entry(
+                window: window,
+                cachedAtUptime: current,
+                frame: window.frame
+            )
+        }
+    }
+
+    func invalidate(windowID: CGWindowID) {
+        lock.withLock {
+            entries.removeValue(forKey: windowID)
+        }
+    }
+
+    func invalidateAll() {
+        lock.withLock {
+            entries.removeAll()
+        }
+    }
+}
 
 enum BackgroundWindowCapture {
     static func captureWindowScreenshot(
@@ -58,33 +141,60 @@ enum BackgroundWindowCapture {
 
     @available(macOS 14.0, *)
     private static func captureWindowImage(windowID: CGWindowID) async -> CGImage? {
+        let liveBounds = liveCGWindowBounds(for: windowID)
+        if let cached = SCWindowLookupCache.shared.lookup(windowID: windowID, liveBounds: liveBounds) {
+            if let image = try? await captureWindowImage(for: cached, frame: liveBounds ?? cached.frame) {
+                return image
+            }
+            SCWindowLookupCache.shared.invalidate(windowID: windowID)
+        }
+
         do {
             // The desktop's own windows (wallpaper, icons) are never asked for: they are not listed.
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
                 return nil
             }
-
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let scale = scaleFactor(for: window.frame)
-            // Capture straight at the size the model accepts; click
-            // coordinates map through the recorded screenshot size.
-            let fitted = AnthropicImageLimits.fittedSize(
-                width: Int((window.frame.width * scale).rounded()),
-                height: Int((window.frame.height * scale).rounded())
-            )
-            let config = SCStreamConfiguration()
-            config.width = fitted.width
-            config.height = fitted.height
-            config.showsCursor = false
-
-            return try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: config
-            )
+            SCWindowLookupCache.shared.store(window)
+            return try await captureWindowImage(for: window, frame: liveBounds ?? window.frame)
         } catch {
+            SCWindowLookupCache.shared.invalidate(windowID: windowID)
             return nil
         }
+    }
+
+    @available(macOS 14.0, *)
+    private static func captureWindowImage(for window: SCWindow, frame: CGRect) async throws -> CGImage {
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = scaleFactor(for: frame)
+        // Capture straight at the size the model accepts; click
+        // coordinates map through the recorded screenshot size.
+        let fitted = AnthropicImageLimits.fittedSize(
+            width: Int((frame.width * scale).rounded()),
+            height: Int((frame.height * scale).rounded())
+        )
+        let config = SCStreamConfiguration()
+        config.width = fitted.width
+        config.height = fitted.height
+        config.showsCursor = false
+
+        return try await SCScreenshotManager.captureImage(
+            contentFilter: filter,
+            configuration: config
+        )
+    }
+
+    private static func liveCGWindowBounds(for windowID: CGWindowID) -> CGRect? {
+        guard windowID != 0,
+              let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let row = info.first,
+              let dict = row[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: dict),
+              !rect.isEmpty
+        else {
+            return nil
+        }
+        return rect
     }
 
     private static func fitToImageLimits(_ image: CGImage) -> CGImage {
@@ -109,15 +219,21 @@ enum BackgroundWindowCapture {
     internal static let jpegQualitySteps: [CGFloat] = [0.85, 0.72, 0.58]
 
     internal static func encodeJPEGData(_ image: CGImage, maxBytes: Int = maxJPEGBytes) -> Data? {
-        let bitmap = NSBitmapImageRep(cgImage: image)
         var lastEncoded: Data?
+        let jpegUTI = UTType.jpeg.identifier as CFString
         for quality in jpegQualitySteps {
-            guard let data = bitmap.representation(
-                using: .jpeg,
-                properties: [.compressionFactor: quality]
-            ) else {
+            let buffer = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(buffer, jpegUTI, 1, nil) else {
                 continue
             }
+            let options: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: quality,
+            ]
+            CGImageDestinationAddImage(destination, image, options as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else {
+                continue
+            }
+            let data = buffer as Data
             lastEncoded = data
             if data.count <= maxBytes {
                 return data

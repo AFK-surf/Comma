@@ -19,10 +19,12 @@ import {
   type ChatMessage,
   type ChatPickAttachmentsResult,
   type ChatRetainInput,
+  type ChatThreadScope,
   type ConversationProjection,
 } from "@comma/chat-contract";
 import {
   CoreError,
+  topicKey,
   type Call,
   type ClientId,
   type Topic,
@@ -216,6 +218,10 @@ function targetOf(topic: Topic): Target {
   };
 }
 
+function scopeOf(topic: Topic): ChatThreadScope | undefined {
+  return topic.scope === "main" || topic.scope === "all" ? topic.scope : undefined;
+}
+
 /** A view's lease as the calls that name the window take it. */
 const leased = (view: View) => ({ ...view.lease, surfaceId: view.surfaceId });
 
@@ -224,8 +230,10 @@ type Step<A> = () => A | Effect.Effect<A, Error>;
 
 export class ChatViews {
   readonly #host: ChatViewHost;
-  /** The views windows show, by subscriber. */
+  /** The views windows show, by subscriber (always the active view owning that subscriber's lease). */
   readonly #views = new Map<string, View>();
+  /** Canonical `topicKey(topic)` -> View index so `stop(topic)` matches even when the kernel hands a fresh Topic object. */
+  readonly #viewsByTopic = new Map<string, View>();
   /** Each client's last call to take its turn: the next one waits for it. */
   readonly #turns = new Map<ClientId, Deferred.Deferred<void>>();
 
@@ -238,7 +246,9 @@ export class ChatViews {
       evictAfterMs: 0,
       start: (topic) => {
         const target = targetOf(topic);
+        const scope = scopeOf(topic);
         const hosted = this.#hosted(target.conversation);
+        const key = topicKey(topic);
         const view: View = {
           lease: chatRetainInputSchema.parse({
             workspaceId: target.workspace,
@@ -246,10 +256,12 @@ export class ChatViews {
             conversationId: target.conversation,
             leaseId: host.env.uuid(),
             subscriberId: subscriberOf(target),
+            ...(scope ? { scope } : {}),
           }),
           surfaceId: target.surface,
           retained: false,
         };
+        this.#viewsByTopic.set(key, view);
         this.#views.set(view.lease.subscriberId, view);
         if (hosted) hosted.show(target, topic);
         else this.#retain(view);
@@ -257,10 +269,30 @@ export class ChatViews {
       stop: (topic) => {
         const target = targetOf(topic);
         const subscriberId = subscriberOf(target);
-        const view = this.#views.get(subscriberId);
+        const key = topicKey(topic);
+        const view = this.#viewsByTopic.get(key);
         if (!view) return;
-        this.#views.delete(subscriberId);
+        this.#viewsByTopic.delete(key);
         const hosted = this.#hosted(target.conversation);
+        if (this.#views.get(subscriberId) !== view) {
+          // A newer view already owns this subscriber; do not release its lease or hide it.
+          return;
+        }
+        let remaining: View | undefined;
+        for (const candidate of this.#viewsByTopic.values()) {
+          if (candidate.lease.subscriberId === subscriberId) {
+            remaining = candidate;
+          }
+        }
+        if (remaining) {
+          this.#views.set(subscriberId, remaining);
+          if (!hosted) {
+            remaining.retained = false;
+            this.#retain(remaining);
+          }
+          return;
+        }
+        this.#views.delete(subscriberId);
         if (hosted) {
           hosted.hide(target, topic);
           return;
@@ -271,7 +303,9 @@ export class ChatViews {
           // Never retained (signed out), or let go with the account it was of.
         }
       },
-      compute: (topic): Value => ({ ok: this.#value(targetOf(topic)) }),
+      compute: (topic): Value => ({
+        ok: this.#value(targetOf(topic), this.#viewsByTopic.get(topicKey(topic))),
+      }),
     });
   }
 
@@ -285,6 +319,7 @@ export class ChatViews {
 
   /** The account changed: no view is retained under the new one yet. */
   forgetRetained(): void {
+    for (const view of this.#viewsByTopic.values()) view.retained = false;
     for (const view of this.#views.values()) view.retained = false;
   }
 
@@ -339,11 +374,11 @@ export class ChatViews {
     }
   }
 
-  #value(target: Target): ChatViewValue {
+  #value(target: Target, viewOverride?: View): ChatViewValue {
     const host = this.#host;
     const hosted = this.#hosted(target.conversation);
     if (hosted) {
-      const view = this.#views.get(subscriberOf(target));
+      const view = viewOverride ?? this.#views.get(subscriberOf(target));
       const shown = view && !host.ctx.session.withheld();
       return {
         session: host.identity(),
@@ -358,7 +393,7 @@ export class ChatViews {
     const coordinator = host.coordinator();
     const snapshot = coordinator.state();
     const subscriberId = subscriberOf(target);
-    const view = this.#views.get(subscriberId);
+    const view = viewOverride ?? this.#views.get(subscriberId);
     const session = host.ctx.session.withheld()
       ? undefined
       : snapshot.sessions.find(
@@ -736,7 +771,7 @@ export class ChatViews {
     const hosted = this.#hosted(target.conversation);
     const quota = hosted
       ? hosted.room(target)
-      : pickQuota(this.#value(target).state?.draftAttachments ?? []);
+      : pickQuota(this.#value(target, view).state?.draftAttachments ?? []);
     if (!quota) return undefined;
     return this.#host.pick({ ...view.lease, surfaceId: view.surfaceId, ...quota });
   }

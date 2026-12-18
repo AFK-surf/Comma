@@ -58,6 +58,29 @@ defmodule BridgeForTeams.Triage do
 
   def resolve_scope(_tenant_id, _group_id, _router_agent_id), do: :none
 
+  @doc "Resolves active non-paused, non-operator `{project_id, agent_id}` for Router workspace knowledge."
+  @spec resolve_workspace_knowledge_scope(String.t(), String.t(), String.t()) ::
+          {:ok, %{project_id: String.t(), agent_id: String.t()}} | :none
+  def resolve_workspace_knowledge_scope(tenant_id, group_id, router_agent_id) do
+    with {:ok, %{project_id: pid} = scope} <- resolve_scope(tenant_id, group_id, router_agent_id),
+         %Project{
+           status: "active",
+           kind: "standard",
+           archived_at: nil,
+           operator_role_template: nil,
+           operator_paused_at: nil
+         } <-
+           Repo.get(Project, pid) do
+      {:ok, scope}
+    else
+      _ -> :none
+    end
+  rescue
+    _ -> :none
+  catch
+    _, _ -> :none
+  end
+
   @doc """
   Resolves the active product `project_id` for a Salix Group
   (`SalixIM.Ports.GroupTriageScope.resolve_project_id/2`). Returns `:none` when

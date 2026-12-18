@@ -136,4 +136,53 @@ describe("SettingsPanel", () => {
     await expect.element(description).toBeVisible();
     expect(description.element().getBoundingClientRect().width).toBeGreaterThan(120);
   });
+
+  it("does not clip a hanging trigger at the start of row content", async () => {
+    await page.viewport(1280, 600);
+    const { container } = render(
+      <SettingsPanel
+        className="h-[480px] w-[800px]"
+        title="General"
+        sections={[
+          {
+            id: "general.new-task",
+            title: "/new-task",
+            items: [
+              {
+                id: "new-task.remember",
+                title: "Remember choice",
+                description:
+                  "When you use /new-task, make the task with the remembered choices instead of asking on its card.",
+                control: { type: "toggle", checked: true },
+                content: (
+                  <button
+                    className="-ms-sm inline-flex items-center rounded-md bg-quaternary px-sm py-xs text-sm font-semibold text-primary"
+                    type="button"
+                  >
+                    New task
+                  </button>
+                ),
+              },
+            ],
+          },
+        ]}
+      />
+    );
+
+    const title = page.getByText("Remember choice");
+    const trigger = page.getByRole("button", { name: "New task" });
+    await expect.element(trigger).toBeVisible();
+
+    const clipBox = container.querySelector(".collapse-container");
+    expect(clipBox).not.toBeNull();
+
+    const clipRect = clipBox!.getBoundingClientRect();
+    const titleRect = title.element().getBoundingClientRect();
+    const triggerRect = trigger.element().getBoundingClientRect();
+
+    // The trigger hangs left of the text column by spacing-sm (6px) and must stay inside the collapse clip box.
+    expect(triggerRect.left).toBeLessThan(titleRect.left);
+    expect(triggerRect.left).toBeGreaterThanOrEqual(clipRect.left);
+    expect(triggerRect.right).toBeLessThanOrEqual(clipRect.right);
+  });
 });

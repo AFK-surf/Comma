@@ -427,10 +427,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     enabled: activeCategoryId === "meeting" && !needsDesktopApp(),
   });
   const personalMeetingSettings = usePersonalMeetingSettings({
-    enabled:
-      activeCategoryId === "meeting" &&
-      !guest &&
-      clientSettings.settings.personalMeetingBotEnabled,
+    enabled: activeCategoryId === "meeting" && !guest,
     ...(router
       ? {
           onOpenTask: (target) => {
@@ -610,7 +607,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   const proactivitySupported = electronRuntime && !quickChatOnWindows;
   const [savingFlags, setSavingFlags] = useState({
     proactivity: false,
-    "point-to-ask": false,
   });
   function desktopFlagSection(
     id: keyof typeof savingFlags,
@@ -628,20 +624,14 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
           description,
           control: {
             type: "toggle",
-            checked:
-              id === "proactivity"
-                ? proactivityOffered
-                : workspacesList?.pointToAskEnabled === true,
+            checked: proactivityOffered,
             disabled: savingFlags[id] || workspacesList?.status !== "ready",
             onChange: (event) => {
               const next = event.target.checked;
               setSavingFlags((current) => ({ ...current, [id]: true }));
-              void call(
-                "workspace.updateDesktopFlags",
-                id === "proactivity"
-                  ? { proactivity_enabled: next }
-                  : { point_to_ask_enabled: next }
-              )
+              void call("workspace.updateDesktopFlags", {
+                proactivity_enabled: next,
+              })
                 .catch(() => toast.error(m.settings_label_changes_failed()))
                 .finally(() =>
                   setSavingFlags((current) => ({ ...current, [id]: false }))
@@ -752,8 +742,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     openCommaShortcut?: { error?: "conflict" | "registration"; pending?: boolean };
     pointToAskShortcut?: { error?: "conflict" | "registration"; pending?: boolean };
   }>({});
-  const pointToAskShortcutVisible =
-    proactivitySupported && workspacesList?.pointToAskEnabled === true;
+  const pointToAskShortcutVisible = proactivitySupported;
   const activePointToAskShortcut = pointToAskShortcutVisible
     ? clientSettings.settings.pointToAskShortcut
     : null;
@@ -1772,30 +1761,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                                 value={notchSideWidth}
                               />
                             ) : null,
-                        },
-                        {
-                          id: "app.computerUseNotch",
-                          title: m.settings_computer_use_notch(),
-                          description: m.settings_computer_use_notch_description(),
-                          keywords: [
-                            "notch",
-                            "computer use",
-                            "virtual desktop",
-                            "dynamic island",
-                            "刘海",
-                            "灵动岛",
-                            "虚拟桌面",
-                          ],
-                          control: {
-                            type: "toggle" as const,
-                            checked: appPreferences?.showComputerUseInNotch ?? false,
-                            disabled: !appPreferences || appPreferencesPending,
-                            onChange: (event: { target: { checked: boolean } }) => {
-                              void updateAppPreferences({
-                                showComputerUseInNotch: event.target.checked,
-                              });
-                            },
-                          },
                         },
                       ],
                     },
@@ -3071,38 +3036,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                     },
                   ]
                 : []),
-              {
-                id: "debug.personal-meeting-bot",
-                title: m.settings_debug_personal_meeting_bot_title(),
-                items: [
-                  {
-                    id: "debug.personal-meeting-bot.enabled",
-                    title: m.settings_debug_personal_meeting_bot(),
-                    description: m.settings_debug_personal_meeting_bot_description(),
-                    control: {
-                      type: "toggle",
-                      checked: clientSettings.settings.personalMeetingBotEnabled,
-                      disabled: clientSettingsPending,
-                      onChange: (event) => {
-                        const nextEnabled = event.target.checked;
-                        void clientSettings.update({
-                          personalMeetingBotEnabled: nextEnabled,
-                        });
-                        const personalGroupId =
-                          !guest && !isTeamWorkspace
-                            ? activeWorkspace?.workspace?.groupId
-                            : null;
-                        if (personalGroupId) {
-                          void call("personalMeetings.updateSettings", {
-                            groupId: personalGroupId,
-                            enabled: nextEnabled,
-                          }).catch(() => undefined);
-                        }
-                      },
-                    },
-                  },
-                ],
-              },
               ...(auth.authenticated && !guest
                 ? [
                     desktopFlagSection(
@@ -3110,12 +3043,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                       m.settings_debug_proactivity_title(),
                       m.settings_debug_proactivity(),
                       m.settings_debug_proactivity_description()
-                    ),
-                    desktopFlagSection(
-                      "point-to-ask",
-                      m.settings_debug_point_to_ask_title(),
-                      m.settings_debug_point_to_ask(),
-                      m.settings_debug_point_to_ask_description()
                     ),
                   ]
                 : []),

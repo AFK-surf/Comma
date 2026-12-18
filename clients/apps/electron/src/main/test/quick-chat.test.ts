@@ -1138,6 +1138,7 @@ describe("QuickChatService", () => {
 
   it("hands Quick CUA's requests, stop and close to Quick CUA, and tells the helper what Quick CUA says", async () => {
     const cua = {
+      warm: vi.fn(),
       listen: vi.fn(),
       workspace: vi.fn(() => "ws_a"),
       submit: vi.fn(),
@@ -1183,6 +1184,12 @@ describe("QuickChatService", () => {
     host.emitEvent({ epoch: 0, type: "cuaStop" });
     expect(cua.stop).not.toHaveBeenCalled();
     host.emitEvent({ epoch: 1, type: "cuaStop" });
+    host.emitEvent({ epoch: 1, type: "cuaWarm", draft: "late" });
+    host.emitEvent({ epoch: 1, requestId, text: "Open Mail", type: "cuaSubmit" });
+    expect(cua.warm).not.toHaveBeenCalled();
+    expect(cua.submit).toHaveBeenCalledTimes(1);
+    expect(cua.dismiss).toHaveBeenCalledOnce();
+    expect(await host.nextCommand()).toMatchObject({ requestId, ok: false });
     host.emitEvent({ taskId: "task_1", type: "cuaOpenTask" });
     host.emitEvent({ epoch: 1, type: "cuaDismiss" });
     // Arriving after its listening closed, it stops nothing either.
@@ -1262,6 +1269,7 @@ describe("QuickChatService", () => {
     });
     expect(cua.submit).not.toHaveBeenCalled();
     host.emitEvent({ epoch: 1, type: "cuaStop" });
+    expect(cua.dismiss).toHaveBeenCalledOnce();
     expect(cua.stop).not.toHaveBeenCalled();
     fixture.service.close();
   });
@@ -1463,6 +1471,147 @@ describe("QuickChatService", () => {
       requestId: next,
       type: "dictationTicket",
     });
+    fixture.service.close();
+  });
+
+  it("asks a dictation ticket as Quick CUA opens and gives it once to the helper's ask, asking again when it failed or aged", async () => {
+    const dictation = "wss://api.comma.test/v1/comma/dictation";
+    const dictationTicket = vi
+      .fn<() => Promise<{ url: string; ticket: string }>>()
+      .mockResolvedValueOnce({ url: dictation, ticket: "ahead" })
+      .mockResolvedValueOnce({ url: dictation, ticket: "asked" })
+      .mockRejectedValueOnce(new Error("dictation_unavailable"))
+      .mockResolvedValueOnce({ url: dictation, ticket: "after failure" })
+      .mockResolvedValueOnce({ url: dictation, ticket: "aged" })
+      .mockResolvedValueOnce({ url: dictation, ticket: "fresh" });
+    const cua = {
+      listen: vi.fn(),
+      workspace: () => "ws_a",
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    let now = 1_787_563_260_000;
+    const fixture = createFixture({
+      cua,
+      cuaEnabled: true,
+      dictationTicket,
+      clock: { ...realMainClock, now: () => now },
+    } as never);
+    const host = await readyHost(fixture);
+    const asks = async (id: string) => {
+      host.emitEvent({ requestId: id, type: "dictationTicket" });
+      return (await host.nextCommand()) as { ticket?: string };
+    };
+
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(dictationTicket).toHaveBeenCalledTimes(1);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+    expect(await asks(requestId)).toEqual({
+      requestId,
+      ticket: "ahead",
+      type: "dictationTicket",
+      url: dictation,
+    });
+    // Taken once: the next ask asks anew.
+    expect((await asks("1b4e28ba-2fa1-11d2-883f-0016d3cca427")).ticket).toBe("asked");
+    // A failed ticket ahead frees its place at once, and the helper's ask asks anew.
+    expect(fixture.service.listenCua()).toBe(true);
+    await host.nextCommand();
+    await Promise.resolve();
+    expect((await asks("2c5f39cb-3fb2-42e3-994a-1127e4ddb538")).ticket).toBe(
+      "after failure"
+    );
+    // One older than 30 s is not given.
+    expect(fixture.service.listenCua()).toBe(true);
+    await host.nextCommand();
+    now += 30_000;
+    expect((await asks("3d6a4adc-40c3-43f4-aa5b-2238f5eec649")).ticket).toBe("fresh");
+    expect(dictationTicket).toHaveBeenCalledTimes(6);
+    fixture.service.close();
+  });
+
+  it("asks no dictation ticket with Live Control audio and gives it only the open listening's audio", async () => {
+    const dictationTicket = vi.fn<() => Promise<{ url: string; ticket: string }>>();
+    let focus = "ws_a";
+    const cua = {
+      liveAudio: true,
+      audio: vi.fn(),
+      listen: vi.fn(),
+      workspace: () => focus,
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true, dictationTicket } as never);
+    const host = await readyHost(fixture);
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({
+      type: "listenCua",
+      epoch: 1,
+      liveAudio: true,
+    });
+    expect(dictationTicket).not.toHaveBeenCalled();
+    const begin = { type: "cuaAudioBegin", epoch: 1, commandId: "u1" };
+    host.emitEvent(begin);
+    host.emitEvent({ type: "cuaAudioChunk", epoch: 0, pcm: "AAA=" });
+    expect(cua.audio.mock.calls).toEqual([[begin, "ws_a"]]);
+    // Live Control's text answers reach the helper as Quick CUA's own commands.
+    fixture.service.tellCua({
+      type: "cuaTranscript",
+      epoch: 1,
+      commandId: "u1",
+      text: "Open Mail",
+      final: true,
+    });
+    expect(await host.nextCommand()).toMatchObject({
+      type: "cuaTranscript",
+      final: true,
+    });
+    // The focus moved: the listening ends and its audio goes nowhere.
+    focus = "ws_b";
+    fixture.service.workspaceChanged();
+    host.emitEvent(begin);
+    expect(cua.audio).toHaveBeenCalledTimes(1);
+    fixture.service.close();
+  });
+
+  it("drops a failed ticket ahead at once and asks none for a session that ended", async () => {
+    const late = deferred<{ url: string; ticket: string }>();
+    const dictationTicket = vi
+      .fn<() => Promise<{ url: string; ticket: string }>>()
+      .mockRejectedValueOnce(new Error("dictation_unavailable"))
+      .mockReturnValueOnce(late.promise);
+    const cua = {
+      listen: vi.fn(),
+      workspace: () => "ws_a",
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true, dictationTicket } as never);
+    const host = await readyHost(fixture);
+    expect(fixture.service.listenCua()).toBe(true);
+    await host.nextCommand();
+    await Promise.resolve();
+    // Its place is free: the next opening asks again.
+    expect(fixture.service.listenCua()).toBe(true);
+    await host.nextCommand();
+    expect(dictationTicket).toHaveBeenCalledTimes(2);
+    host.emitEvent({ requestId, type: "dictationTicket" });
+    fixture.service.sessionChanged(signedOut(2));
+    late.reject(new Error("signed out"));
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(dictationTicket).toHaveBeenCalledTimes(2);
     fixture.service.close();
   });
 

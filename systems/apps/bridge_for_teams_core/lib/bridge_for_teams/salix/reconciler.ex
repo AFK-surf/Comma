@@ -37,9 +37,8 @@ defmodule BridgeForTeams.Salix.Reconciler do
       the same backoff. Each drain also expires the pending asks whose time
       ran out (`BridgeForTeams.CrossSwarmAsks.expire_due/0`).
     * `"bootstrap_operator"` — `%{"project_id" =>, "mode" =>}` →
-      `BridgeForTeams.Operators.bootstrap_from_outbox/1` (an AI colleague's
-      documents, plugins and schedules, or their removal once the Swarm is
-      archived), with the same backoff.
+      `BridgeForTeams.Operators.retire_from_outbox/1` (retires an AI
+      colleague's fixed schedules), with the same backoff.
     * `"deliver_dreaming_skill"` — `%{"proposal_id" =>}` →
       `BridgeForTeams.DreamingSkillProposals.deliver_from_outbox/1` (each
       target of an approved proposal, then its cards), with the same backoff
@@ -441,6 +440,25 @@ defmodule BridgeForTeams.Salix.Reconciler do
     end
   end
 
+  defp apply_op("retire_group_asc", payload) do
+    case Client.call_optional(:retire_group_asc, [
+           fetch(payload, "tenant_id"),
+           fetch(payload, "group_id")
+         ]) do
+      :ok ->
+        {:ok, :retired}
+
+      {:ok, _} ->
+        {:ok, :retired}
+
+      {:error, :unsupported} ->
+        {:error, {:transient, :unsupported}}
+
+      {:error, reason} ->
+        {:error, {:transient, reason}}
+    end
+  end
+
   defp apply_op("update_group", payload) do
     update_group(
       fetch(payload, "group_id"),
@@ -499,7 +517,7 @@ defmodule BridgeForTeams.Salix.Reconciler do
   end
 
   defp apply_op("bootstrap_operator", payload) do
-    BridgeForTeams.Operators.bootstrap_from_outbox(payload)
+    BridgeForTeams.Operators.retire_from_outbox(payload)
   end
 
   defp apply_op(_unknown, _payload), do: :unknown_op

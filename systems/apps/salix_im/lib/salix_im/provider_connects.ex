@@ -33,6 +33,7 @@ defmodule SalixIM.ProviderConnects do
   }
 
   @connect_scan_max_records 1_000
+  @max_pre_delivery_bytes 32_768
   @polled_index_read_concurrency 16
   @polled_index_read_timeout_ms 20_000
   @default_stale_index_delete_timeout_ms 5_000
@@ -3458,6 +3459,7 @@ defmodule SalixIM.ProviderConnects do
         |> Keyword.get(:pre_deliveries, [])
         |> List.wrap()
         |> Enum.filter(&is_map/1)
+        |> with_channel_knowledge(group, router_agent, metadata, source_message_id, opts)
 
       model_content =
         router_model_content(delivery["content"], staged_attachments, failed_attachments)
@@ -3518,6 +3520,36 @@ defmodule SalixIM.ProviderConnects do
         {:error, reason} ->
           {:error, reason}
       end
+    end
+  end
+
+  # A person's direct mention in a Slack, Feishu or Lark group chat also
+  # carries that chat's own knowledge, within the combined 32 KiB
+  # `pre_deliveries` cap: as many entries as fit. A full cap reads nothing.
+  defp with_channel_knowledge(pre_deliveries, group, router_agent, metadata, source_id, opts) do
+    bytes = fn list ->
+      case Jason.encode(list) do
+        {:ok, json} -> byte_size(json)
+        {:error, _reason} -> :unbounded
+      end
+    end
+
+    fits? = &(bytes.(pre_deliveries ++ [&1]) <= @max_pre_delivery_bytes)
+
+    with false <- context_only_router_input?(metadata),
+         true <- pre_deliveries == [] or bytes.(pre_deliveries) < @max_pre_delivery_bytes,
+         %{} = knowledge <-
+           SalixIM.GroupTriage.Knowledge.mention_pre_delivery(
+             group,
+             router_agent,
+             metadata,
+             source_id,
+             Keyword.put(opts, :channel_knowledge_fits?, fits?)
+           ),
+         true <- bytes.(pre_deliveries ++ [knowledge]) <= @max_pre_delivery_bytes do
+      pre_deliveries ++ [knowledge]
+    else
+      _none -> pre_deliveries
     end
   end
 

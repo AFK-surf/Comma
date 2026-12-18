@@ -1,5 +1,9 @@
 import AppKit
+import AudioToolbox
+import Carbon.HIToolbox
+import CoreAudio
 import CoreGraphics
+import IOKit.hidsystem
 @testable import CUShared
 import Darwin
 import Foundation
@@ -24,13 +28,24 @@ private final class MockFrameSource: LiveControlFrameSource, @unchecked Sendable
     var onWarmUp: (@Sendable () async -> Void)?
     var onCapture: (() -> Void)?
     var effectiveCrop: (CGRect) -> CGRect = { $0 }
+    var observedPatchHandler: ((CGPoint, Int) -> [UInt8]?)?
+    var comparePatchHandler: ((CGPoint, CGPoint) -> Double?)?
+    var invalidatePatchCount = 0
+
+    func sampleObservedPatch(around screenPt: CGPoint, size: Int) -> [UInt8]? {
+        lock.withLock { observedPatchHandler }?(screenPt, size)
+    }
+    func compareObservedAndLatestPatch(observedPt: CGPoint, currentPt: CGPoint) -> Double? {
+        lock.withLock { comparePatchHandler }?(observedPt, currentPt)
+    }
+    func invalidateObservedPatch() { lock.withLock { invalidatePatchCount += 1 } }
 
     func captureFrame(
         cropRect: CGRect, maxWidth: Int, quality _: Double,
         minFrameSeq: UInt64?, minCaptureTsMs: Int64?, timeoutMs: Int, idleGraceMs: Int
     ) async throws -> LiveControlFrame {
-        try lock.withLock {
-            onCapture?()
+        lock.withLock { onCapture }?()
+        return try lock.withLock {
             graceWindows.append(idleGraceMs)
             capturedTimeouts.append(timeoutMs)
             capturedMaxWidths.append(maxWidth); capturedMinSeq.append(minFrameSeq); capturedMinTs.append(minCaptureTsMs)
@@ -61,6 +76,7 @@ private final class MockWindowResolver: LiveControlWindowResolver, @unchecked Se
     var geomGen = 1
     var hitAt: ((CGPoint) -> LiveControlWindowHit)?
     var visible: [LiveControlWindowInfo]?
+    var onCurrentGeomGen: (() -> Void)?
     func visibleWindows() -> [LiveControlWindowInfo] { lock.withLock { visible ?? active.map { [$0] } ?? [] } }
     func windowAt(point: CGPoint) -> LiveControlWindowHit {
         if let hitAt { return hitAt(point) }
@@ -71,12 +87,20 @@ private final class MockWindowResolver: LiveControlWindowResolver, @unchecked Se
     func window(id: Int) -> LiveControlWindowInfo? { lock.withLock { windowsByID[id] } }
     func displayBounds(containing _: CGRect?) -> CGRect { lock.withLock { displayRect } }
     func displayID(containing _: CGRect?) -> UInt32 { lock.withLock { displayIDValue } }
-    func currentGeomGen() -> Int { lock.withLock { geomGen } }
+    func currentGeomGen() -> Int {
+        let callback = lock.withLock { onCurrentGeomGen }
+        callback?()
+        return lock.withLock { geomGen }
+    }
 }
 
 private final class MockAXSnapper: LiveControlAXSnapper, @unchecked Sendable {
-    private let lock = NSLock(); var directElement: LiveControlAXCandidate?
-    func elementAt(point _: CGPoint, timeoutMs _: Int) -> LiveControlAXCandidate? { lock.withLock { directElement } }
+    private let lock = NSLock(); var directElement: LiveControlAXCandidate?; var onElementAt: (() -> Void)?
+    func elementAt(point _: CGPoint, timeoutMs _: Int) -> LiveControlAXCandidate? {
+        let cb = lock.withLock { onElementAt }
+        cb?()
+        return lock.withLock { directElement }
+    }
 }
 
 private final class MockInputSink: LiveControlInputSink, @unchecked Sendable {
@@ -86,6 +110,7 @@ private final class MockInputSink: LiveControlInputSink, @unchecked Sendable {
     var onClickBeforePress: (() -> Void)?
     var onClickAfterFirstPress: (() -> Void)?
     var onClick: (() -> Void)?
+    var onTypeAfterClick: (() -> Void)?
     var onTypeStep: ((Int) -> Void)?
 
     func click(window: LiveControlWindowInfo, point: CGPoint, button: MouseButton, clicks: Int, shouldContinue: @escaping () -> String?) throws {
@@ -110,9 +135,19 @@ private final class MockInputSink: LiveControlInputSink, @unchecked Sendable {
         lock.withLock { log.append("scroll:\(window.windowID):\(Int(point.x)),\(Int(point.y)):\(dx),\(dy)") }
     }
     func typeText(window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool, shouldContinue: @escaping () -> String?) throws {
+        try typeText(window: window, point: point, text: text, submit: submit, shouldContinue: shouldContinue, verifyFocus: nil)
+    }
+    func typeText(
+        window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool,
+        shouldContinue: @escaping () -> String?, verifyFocus: (() -> String?)?
+    ) throws {
         var posted = false
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
-        if let point { lock.withLock { log.append("type_click:\(window.windowID):\(Int(point.x)),\(Int(point.y))") }; posted = true }
+        if let point {
+            lock.withLock { log.append("type_click:\(window.windowID):\(Int(point.x)),\(Int(point.y))") }; posted = true
+            lock.withLock { onTypeAfterClick }?()
+            if let r = verifyFocus?() { throw LiveControlPartialExecutionError(r) }
+        }
         for (idx, ch) in text.enumerated() {
             if let r = shouldContinue() { throw posted ? (LiveControlPartialExecutionError(r) as Error) : LiveControlRejectedError(r) }
             lock.withLock { log.append("type_char:\(ch)") }; posted = true
@@ -129,6 +164,11 @@ private final class MockInputSink: LiveControlInputSink, @unchecked Sendable {
     }
     func openApp(_ nameOrBundle: String) throws { lock.withLock { log.append("open_app:\(nameOrBundle)") } }
     func openURL(_ url: URL) throws { lock.withLock { log.append("open_url:\(url.absoluteString)") } }
+    func performSystemAction(action: String, value: Int?, shouldContinue: @escaping () -> String?) throws {
+        if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+        let suffix = value.map { ":\($0)" } ?? ""
+        lock.withLock { log.append("system:\(action)\(suffix)") }
+    }
 }
 
 private final class MockCursorSink: LiveControlCursorSink, @unchecked Sendable {
@@ -281,12 +321,16 @@ final class LiveControlExecutorTests: XCTestCase {
         func mouseDown() { LiveControlConnection.handleLocalInput(isEscapeKey: false, executor: exec) }
         mouseDown()
         XCTAssertFalse(exec.isUserTakenOver)
+        let action = LiveControlAction.click(x: 200, y: 200, button: .left, clicks: 1)
+        let stale = await exec.execute(act: .init(actionID: "stale-after-idle-click", action: action, expectedFrameSeq: 1, expectedGeomGen: 1))
+        XCTAssertEqual(stale.outcome, .rejected)
+        XCTAssertEqual(stale.reason, "stale_target")
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
         input.onClickBeforePress = { XCTAssertTrue(exec.isActing) }
         frames.onCapture = { XCTAssertFalse(exec.isActing) }
-        let action = LiveControlAction.click(x: 200, y: 200, button: .left, clicks: 1)
         let first = await exec.execute(act: .init(actionID: "first", action: action, expectedFrameSeq: 1, expectedGeomGen: 1, returnFrameAfterMs: 0))
         XCTAssertEqual(first.outcome, .posted)
-        XCTAssertEqual(frames.graceWindows.count, 2)
+        XCTAssertEqual(frames.graceWindows.count, 3)
         XCTAssertFalse(exec.isActing)
         let invalid = await exec.execute(act: .init(actionID: "invalid", action: .invalid("unsupported_action")))
         XCTAssertEqual(invalid.reason, "unsupported_action")
@@ -297,6 +341,144 @@ final class LiveControlExecutorTests: XCTestCase {
         XCTAssertTrue(exec.isUserTakenOver)
         XCTAssertFalse(exec.isActing)
         XCTAssertEqual(input.log.count, 1)
+    }
+
+    func testInvalidateObservationRejectsClickAndKeyUntilReobserved() async {
+        let (exec, frames, _, _, input, _, _) = await makeHarness(seedObserved: false)
+        guard case let .frame(observed) = await exec.requestFrame(.init()) else { return XCTFail() }
+        frames.captureClockMs = 5_099
+        exec.invalidateObservation()
+        let click = await exec.execute(act: .init(
+            actionID: "click-stale", action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: observed.frameSeq, expectedGeomGen: observed.geomGen
+        ))
+        XCTAssertEqual(click.outcome, .rejected)
+        XCTAssertEqual(click.reason, "stale_target")
+        let key = await exec.execute(act: .init(
+            actionID: "key-stale", action: .key("return"),
+            expectedFrameSeq: observed.frameSeq, expectedGeomGen: observed.geomGen
+        ))
+        XCTAssertEqual(key.outcome, .rejected)
+        XCTAssertEqual(key.reason, "stale_target")
+        let type = await exec.execute(act: .init(
+            actionID: "type-stale", action: .type(x: nil, y: nil, text: "hi", submit: false),
+            expectedFrameSeq: observed.frameSeq, expectedGeomGen: observed.geomGen
+        ))
+        XCTAssertEqual(type.outcome, .rejected)
+        XCTAssertEqual(type.reason, "stale_target")
+        XCTAssertTrue(input.log.isEmpty)
+        XCTAssertFalse(exec.isUserTakenOver)
+        frames.frames.append(.init(
+            jpegData: dummyFrame.jpegData, imageWidth: 1280, imageHeight: 800,
+            captureTsMs: 5_100, frameSeq: 2, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero
+        ))
+        guard case let .frame(refreshed) = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(refreshed.frameSeq, 2)
+        XCTAssertEqual(frames.capturedMinTs.last ?? nil, 5_100)
+        let after = await exec.execute(act: .init(
+            actionID: "key-fresh", action: .key("return"),
+            expectedFrameSeq: refreshed.frameSeq, expectedGeomGen: refreshed.geomGen
+        ))
+        XCTAssertEqual(after.outcome, .posted)
+        XCTAssertEqual(input.log, ["key:101:return"])
+    }
+
+    func testLocalScrollInvalidatesObservationWithoutTakeover() async {
+        let (exec, _, _, _, input, _, _) = await makeHarness()
+        LiveControlConnection.handleLocalInput(isEscapeKey: false, isScroll: true, executor: exec)
+        XCTAssertFalse(exec.isUserTakenOver)
+        let afterIdleScroll = await exec.execute(act: .init(
+            actionID: "after-idle-scroll", action: .key("return"), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(afterIdleScroll.outcome, .rejected)
+        XCTAssertEqual(afterIdleScroll.reason, "stale_target")
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        input.onClickBeforePress = {
+            XCTAssertTrue(exec.isActing)
+            LiveControlConnection.handleLocalInput(isEscapeKey: false, isScroll: true, executor: exec)
+        }
+        let duringAct = await exec.execute(act: .init(
+            actionID: "click-during-scroll", action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(duringAct.outcome, .posted)
+        XCTAssertFalse(exec.isUserTakenOver)
+        let afterActScroll = await exec.execute(act: .init(
+            actionID: "after-act-scroll", action: .key("return"), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(afterActScroll.outcome, .rejected)
+        XCTAssertEqual(afterActScroll.reason, "stale_target")
+    }
+
+    func testInvalidateDuringInFlightCaptureDoesNotCommitStaleObservation() async {
+        let (exec, frames, _, _, input, _, _) = await makeHarness(seedObserved: false)
+        frames.onCapture = { exec.invalidateObservation() }
+        guard case let .frame(frame) = await exec.requestFrame(.init()) else { return XCTFail() }
+        let rejected = await exec.execute(act: .init(
+            actionID: "mid-capture-stale", action: .key("return"),
+            expectedFrameSeq: frame.frameSeq, expectedGeomGen: frame.geomGen
+        ))
+        XCTAssertEqual(rejected.outcome, .rejected)
+        XCTAssertEqual(rejected.reason, "stale_target")
+        XCTAssertTrue(input.log.isEmpty)
+    }
+
+    func testIdleMouseDownDuringPreDispatchWindowRejectsWithoutTakeover() async {
+        let cases: [(String, LiveControlAction)] = [
+            ("key", .key("return")),
+            ("click", .click(x: 200, y: 200, button: .left, clicks: 1)),
+        ]
+        for (name, action) in cases {
+            let (exec, _, windows, _, input, _, _) = await makeHarness()
+            windows.onCurrentGeomGen = {
+                LiveControlConnection.handleLocalInput(isEscapeKey: false, isScroll: false, executor: exec)
+            }
+            let rejected = await exec.execute(act: .init(
+                actionID: "race-\(name)", action: action, expectedFrameSeq: 1, expectedGeomGen: 1
+            ))
+            XCTAssertEqual(rejected.outcome, .rejected)
+            XCTAssertEqual(rejected.reason, "stale_target")
+            XCTAssertTrue(input.log.isEmpty)
+            XCTAssertFalse(exec.isUserTakenOver)
+            XCTAssertFalse(exec.isActing)
+            windows.onCurrentGeomGen = nil
+            guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+            let retry = await exec.execute(act: .init(
+                actionID: "retry-\(name)", action: action, expectedFrameSeq: 1, expectedGeomGen: 1
+            ))
+            XCTAssertEqual(retry.outcome, .posted)
+            XCTAssertEqual(input.log.count, 1)
+        }
+    }
+
+    func testLocalStopResetsOnlyTheConnectedCursorAndUnregistersOnClose() async throws {
+        let (exec, frames, _, _, _, cursor, _) = await makeHarness()
+        let (other, _, _, _, _, _, _) = await makeHarness()
+        let token = LiveControlTakeoverHub.shared.register { other.triggerUserTakeover() }
+        defer { LiveControlTakeoverHub.shared.unregister(token) }
+        let center = NotificationCenter()
+        let name = Notification.Name("com.comma.cua.daemonStopRequested")
+        var pair: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return XCTFail("socketpair") }
+        defer { close(pair[0]); close(pair[1]) }
+        cursor.glide(to: .zero, window: nil)
+        LiveControlConnection(socket: pair[0]).run(
+            options: [:], initialPending: Data("{\"op\":\"stop\"}\n".utf8), executor: exec,
+            skipPermissionCheck: true, localStopCenter: center,
+            deviceContextProvider: {
+                // Post before the connection processes the pending network stop.
+                center.post(name: name, object: nil)
+                XCTAssertTrue(exec.isUserTakenOver)
+                XCTAssertEqual(frames.stopCount, 1)
+                XCTAssertNil(cursor.currentPoint())
+                return nil
+            }
+        )
+        XCTAssertTrue(exec.isUserTakenOver)
+        XCTAssertFalse(other.isUserTakenOver)
+        let resets = cursor.resetCount
+        center.post(name: name, object: nil)
+        XCTAssertEqual(cursor.resetCount, resets)
     }
 
     func testEscapeTakesOverIdleAndActiveSessions() async {
@@ -1339,15 +1521,13 @@ final class LiveControlExecutorTests: XCTestCase {
         XCTAssertEqual(r2.outcome, .posted); XCTAssertNil(r2.nextFrame)
     }
 
-    // B4: Isolated SessionRegistry(preferencesURL:) physical-screen mutex + late-finishing cancelled A never releases B's lease
+    // B4: Isolated SessionRegistry() physical-screen mutex + late-finishing cancelled A never releases B's lease
     @MainActor
     func testSessionRegistrySingleOwnerPhysicalMutex() async {
-        let prefURL = FileManager.default.temporaryDirectory.appendingPathComponent("lc-pref-\(UUID().uuidString).json")
-        let reg = SessionRegistry(preferencesURL: prefURL)
-        defer { try? FileManager.default.removeItem(at: prefURL); reg.deactivateIfActive() }
+        let reg = SessionRegistry(physicalOwnerLock: .shared)
+        defer { reg.deactivateIfActive() }
 
-        // (a) virtualDesktop == nil + preference showInNotch = false -> physical session blocks live.control & vice versa
-        try? ComputerUsePreferences.write(showInNotch: false, to: prefURL)
+        // (a) background session blocks live.control & vice versa
         let stub = StubRuntime(); reg.registerBackground(factory: { stub }, help: "help")
         guard let tok = SessionRegistry.acquireLiveControl() else { return XCTFail() }
         let blocked = await reg.handle(session: SessionControl(op: .start, mode: .background, background: BackgroundStartArgs(apps: [], title: nil, virtualDesktop: nil), sessionId: "pref-1"))
@@ -1365,15 +1545,18 @@ final class LiveControlExecutorTests: XCTestCase {
         if let leaked = SessionRegistry.acquireLiveControl() { SessionRegistry.releaseLiveControl(id: leaked); XCTFail("Expected mutex held after activate") }
         reg.deactivateIfActive()
 
-        // (c) Virtual desktop running (virtualDesktop: true) + live.control acquires lease -> ensurePhysicalScreenLeaseForActiveSession() returns false!
+        // (c) Even if a legacy caller passes virtualDesktop: true, background sessions now run on the physical screen and hold the physical mutex.
         stub.onActivate = nil
         let vdStarted = await reg.handle(session: SessionControl(op: .start, mode: .background, background: BackgroundStartArgs(apps: [], title: nil, virtualDesktop: true), sessionId: "vd-1"))
         XCTAssertTrue(vdStarted.ok)
-        guard let lcTok = SessionRegistry.acquireLiveControl() else { return XCTFail("live.control should coexist with virtual desktop") }
-        XCTAssertFalse(reg.ensurePhysicalScreenLeaseForActiveSession(for: stub))
-        SessionRegistry.releaseLiveControl(id: lcTok)
+        if let leaked = SessionRegistry.acquireLiveControl() {
+            SessionRegistry.releaseLiveControl(id: leaked)
+            XCTFail("background session must hold the physical screen mutex even when virtualDesktop: true is passed")
+        }
         XCTAssertTrue(reg.ensurePhysicalScreenLeaseForActiveSession(for: stub))
         reg.deactivateIfActive()
+        guard let lcTok = SessionRegistry.acquireLiveControl() else { return XCTFail("live.control should acquire mutex after background session ends") }
+        SessionRegistry.releaseLiveControl(id: lcTok)
 
         // (d) A suspended in activate(), stopped by user, B acquires new physical lease, A finishes late -> MUST NOT release B's lease!
         let stubA = StubRuntime(); let stubB = StubRuntime()
@@ -2793,5 +2976,808 @@ final class LiveControlExecutorTests: XCTestCase {
         XCTAssertEqual(dc5["running_apps"] as? [String], ["AppB"])
         XCTAssertEqual((dc5["display_count"] as? NSNumber)?.intValue, 2)
         XCTAssertEqual(fetchCount.get(), 2)
+    }
+
+    func testOpenAppNormalizedMatchingSubdirectoryScanAndUnsupportedAction() throws {
+        XCTAssertEqual(LiveControlMacAdapters.normalizeAppKey("still fail"), "stillfail")
+        XCTAssertEqual(LiveControlMacAdapters.normalizeAppKey("still.fail.app"), "stillfail")
+        XCTAssertEqual(LiveControlMacAdapters.normalizeAppKey("still-fail_app"), "stillfailapp")
+        XCTAssertEqual(LiveControlMacAdapters.normalizeAppKey("..."), "")
+
+        // Exact match takes precedence over normalized match; punctuation-only never matches.
+        let candidates = [
+            (id: "norm", names: ["still.fail", "com.still.fail", "still.fail"]),
+            (id: "exact", names: ["still fail", "com.other.app", nil]),
+        ]
+        XCTAssertEqual(LiveControlMacAdapters.matchAppCandidate("still fail", in: candidates, names: \.names)?.id, "exact")
+        XCTAssertEqual(LiveControlMacAdapters.matchAppCandidate("still-fail", in: candidates, names: \.names)?.id, "norm")
+        XCTAssertNil(LiveControlMacAdapters.matchAppCandidate("...", in: candidates, names: \.names))
+
+        // 2-level scan (top-level + 1 subdir), skipping .app interiors and deeper nesting.
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("lc-openapp-15b-\(getpid())", isDirectory: true)
+        try? fm.removeItem(at: root)
+        defer { try? fm.removeItem(at: root) }
+        let topApp = root.appendingPathComponent("still.fail.app", isDirectory: true)
+        let innerApp = topApp.appendingPathComponent("Contents/Helpers/InnerHelper.app", isDirectory: true)
+        let subApp = root.appendingPathComponent("Setapp/CleanShot X.app", isDirectory: true)
+        let deepApp = root.appendingPathComponent("Setapp/Nested/TooDeep.app", isDirectory: true)
+        for dir in [innerApp, subApp, deepApp] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        XCTAssertEqual(LiveControlMacAdapters.findAppBundleURL(matching: "still fail", in: [root])?.resolvingSymlinksInPath().path, topApp.resolvingSymlinksInPath().path)
+        XCTAssertEqual(LiveControlMacAdapters.findAppBundleURL(matching: "cleanshot-x", in: [root])?.resolvingSymlinksInPath().path, subApp.resolvingSymlinksInPath().path)
+        XCTAssertNil(LiveControlMacAdapters.findAppBundleURL(matching: "InnerHelper", in: [root]))
+        XCTAssertNil(LiveControlMacAdapters.findAppBundleURL(matching: "TooDeep", in: [root]))
+
+        // Missing app throws unsupported_action instead of stale_target (prevents 3x LLM retries).
+        XCTAssertThrowsError(try LiveControlMacAdapters().openApp("NonExistentApp15BXYZ")) {
+            XCTAssertEqual(($0 as? LiveControlRejectedError)?.reason, "unsupported_action")
+        }
+    }
+
+    func testFrontmostFocusedFallbackForSelfDrawnAppsWithoutAXFocusedWindow() {
+        var cgCalls = 0
+        let cgTop: (Int?) -> () -> Int? = { id in { cgCalls += 1; return id } }
+
+        // 1) AX reports matching focused window -> true without querying CGWindowList.
+        XCTAssertTrue(BackgroundMouseDispatcher.isFrontmostWindowFocused(
+            targetPID: 42, windowNumber: 777, frontmostPID: 42, axCheck: .focused(777), topmostCGWindowID: cgTop(999)
+        ))
+        XCTAssertEqual(cgCalls, 0)
+
+        // 2) AX reports DIFFERENT focused window of same app -> false (must still run primer).
+        XCTAssertFalse(BackgroundMouseDispatcher.isFrontmostWindowFocused(
+            targetPID: 42, windowNumber: 777, frontmostPID: 42, axCheck: .focused(888), topmostCGWindowID: cgTop(777)
+        ))
+        XCTAssertEqual(cgCalls, 0)
+
+        // 3) AX unavailable (timeout/error) -> fail closed false without fallback.
+        XCTAssertFalse(BackgroundMouseDispatcher.isFrontmostWindowFocused(
+            targetPID: 42, windowNumber: 777, frontmostPID: 42, axCheck: .unavailable, topmostCGWindowID: cgTop(777)
+        ))
+        XCTAssertEqual(cgCalls, 0)
+
+        // 4) AX absent (self-drawn app): frontmost + matching topmost layer-0 window -> true.
+        XCTAssertTrue(BackgroundMouseDispatcher.isFrontmostWindowFocused(
+            targetPID: 42, windowNumber: 777, frontmostPID: 42, axCheck: .absent, topmostCGWindowID: cgTop(777)
+        ))
+        XCTAssertEqual(cgCalls, 1)
+
+        // 5) AX absent but another window of same PID is topmost, or nil, or different frontmost PID -> false.
+        XCTAssertFalse(BackgroundMouseDispatcher.isFrontmostWindowFocused(
+            targetPID: 42, windowNumber: 777, frontmostPID: 42, axCheck: .absent, topmostCGWindowID: cgTop(888)
+        ))
+        XCTAssertFalse(BackgroundMouseDispatcher.isFrontmostWindowFocused(
+            targetPID: 42, windowNumber: 777, frontmostPID: 42, axCheck: .absent, topmostCGWindowID: cgTop(nil)
+        ))
+        XCTAssertFalse(BackgroundMouseDispatcher.isFrontmostWindowFocused(
+            targetPID: 42, windowNumber: 777, frontmostPID: 99, axCheck: .absent, topmostCGWindowID: cgTop(777)
+        ))
+
+        // 6) topmostLayerZeroWindowID filters PID, layer==0, alpha>0, bounds>=40x40 in front-to-back order.
+        func row(pid: pid_t, wid: Int, layer: Int = 0, alpha: Double = 1, w: CGFloat = 800, h: CGFloat = 600) -> [CFString: Any] {
+            [
+                kCGWindowOwnerPID: NSNumber(value: pid),
+                kCGWindowNumber: NSNumber(value: wid),
+                kCGWindowLayer: NSNumber(value: layer),
+                kCGWindowAlpha: NSNumber(value: alpha),
+                kCGWindowBounds: CGRect(x: 0, y: 0, width: w, height: h).dictionaryRepresentation,
+            ]
+        }
+        let raw: [[CFString: Any]] = [
+            row(pid: 99, wid: 100),
+            row(pid: 42, wid: 101, layer: 25),
+            row(pid: 42, wid: 102, alpha: 0),
+            row(pid: 42, wid: 103, w: 39, h: 60),
+            row(pid: 42, wid: 777, w: 800, h: 600),
+            row(pid: 42, wid: 888, w: 800, h: 600),
+        ]
+        XCTAssertEqual(BackgroundMouseDispatcher.topmostLayerZeroWindowID(for: 42, in: raw), 777)
+        XCTAssertNil(BackgroundMouseDispatcher.topmostLayerZeroWindowID(for: 77, in: raw))
+        XCTAssertNil(BackgroundMouseDispatcher.topmostLayerZeroWindowID(for: 42, in: nil))
+    }
+
+    func testSystemActionParsingPreconditionsIdempotencyAndEmptyDesktop() async throws {
+        // 1) Empty desktop (activeWindow == nil): system action posts without cursor glide and enforces 64-slot idempotency.
+        let frames = MockFrameSource()
+        let windows = MockWindowResolver(); windows.active = nil
+        let input = MockInputSink(), cursor = MockCursorSink(), clock = MockClock()
+        let locked = LockedBox(false), secure = LockedBox(false), lease = LockedBox(true)
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: cursor, clock: clock,
+            isSecureInput: { secure.get() }, isLeaseValid: { lease.get() }, isScreenLocked: { locked.get() }
+        )
+
+        let okReply = await LiveControlConnection.handleMessage(
+            ["id": "s1", "op": "act", "action_id": "sys-1", "action": ["type": "system", "action": "volume_down"]],
+            executor: exec
+        ).reply
+        XCTAssertEqual(okReply["outcome"] as? String, "posted")
+        XCTAssertEqual(input.log, ["system:volume_down"])
+        XCTAssertTrue(cursor.glides.isEmpty)
+
+        let setVolReply = await LiveControlConnection.handleMessage(
+            ["id": "s2", "op": "act", "action_id": "sys-2", "action": ["type": "system", "action": "set_volume", "value": 45]],
+            executor: exec
+        ).reply
+        XCTAssertEqual(setVolReply["outcome"] as? String, "posted")
+        XCTAssertEqual(input.log.last, "system:set_volume:45")
+
+        // Duplicate action_id rejected by 64-slot idempotency ring.
+        let dupReply = await LiveControlConnection.handleMessage(
+            ["id": "s3", "op": "act", "action_id": "sys-1", "action": ["type": "system", "action": "volume_up"]],
+            executor: exec
+        ).reply
+        XCTAssertEqual(dupReply["outcome"] as? String, "rejected")
+        XCTAssertEqual(dupReply["reason"] as? String, "duplicate_action_id")
+
+        // Invalid wire shapes rejected with unsupported_action.
+        let badPayloads: [[String: Any]] = [
+            ["type": "system", "action": "volume_up", "value": 50],
+            ["type": "system", "action": "mute", "value": NSNull()],
+            ["type": "system", "action": "set_volume"],
+            ["type": "system", "action": "set_volume", "value": -1],
+            ["type": "system", "action": "set_volume", "value": 101],
+            ["type": "system", "action": "set_volume", "value": 50.5],
+            ["type": "system", "action": "set_volume", "value": true],
+            ["type": "system", "action": "set_volume", "value": "50"],
+            ["type": "system", "action": "shutdown"],
+            ["type": "system", "action": ""],
+        ]
+        for (idx, bad) in badPayloads.enumerated() {
+            let r = await LiveControlConnection.handleMessage(
+                ["id": "b\(idx)", "op": "act", "action_id": "bad-\(idx)", "action": bad],
+                executor: exec
+            ).reply
+            XCTAssertEqual(r["outcome"] as? String, "rejected", "bad payload \(idx)")
+            XCTAssertEqual(r["reason"] as? String, "unsupported_action", "bad payload \(idx)")
+        }
+
+        // Preconditions strictly enforced on device-scoped system actions.
+        locked.set(true)
+        let rLocked = await exec.execute(act: LiveControlActionRequest(actionID: "p1", action: .system(action: "mute", value: nil)))
+        XCTAssertEqual(rLocked.outcome, .rejected); XCTAssertEqual(rLocked.reason, "screen_locked")
+        locked.set(false); secure.set(true)
+        let rSecure = await exec.execute(act: LiveControlActionRequest(actionID: "p2", action: .system(action: "mute", value: nil)))
+        XCTAssertEqual(rSecure.outcome, .rejected); XCTAssertEqual(rSecure.reason, "secure_input")
+        secure.set(false); lease.set(false)
+        let rLease = await exec.execute(act: LiveControlActionRequest(actionID: "p3", action: .system(action: "mute", value: nil)))
+        XCTAssertEqual(rLease.outcome, .rejected); XCTAssertEqual(rLease.reason, "lease_lost")
+        lease.set(true); exec.triggerUserTakeover()
+        let rTakeover = await exec.execute(act: LiveControlActionRequest(actionID: "p4", action: .system(action: "mute", value: nil)))
+        XCTAssertEqual(rTakeover.outcome, .rejected); XCTAssertEqual(rTakeover.reason, "user_takeover")
+    }
+
+    func testMacAdaptersSystemCoreAudioAndHID() async throws {
+        // 1) VirtualMainVolume + Mute: step +/-0.125, clamp [0,1], auto-unmute on volume_up and set_volume > 0 only.
+        final class FakeAudio: @unchecked Sendable {
+            let lock = NSLock()
+            var device: AudioDeviceID? = 7
+            var settable: Set<String> = []
+            var floats: [String: Float] = [:]
+            var uints: [String: UInt32] = [:]
+            var failSetFloat: Set<String> = []
+            var failSetUInt32: Set<String> = []
+            func key(_ sel: AudioObjectPropertySelector, _ el: AudioObjectPropertyElement) -> String { "\(sel):\(el)" }
+            func ops() -> LiveControlMacAdapters.CoreAudioOps {
+                LiveControlMacAdapters.CoreAudioOps(
+                    defaultOutputDevice: { self.lock.withLock { self.device } },
+                    isSettable: { _, s, e in self.lock.withLock { self.settable.contains(self.key(s, e)) } },
+                    getFloat: { _, s, e in self.lock.withLock { self.floats[self.key(s, e)] } },
+                    setFloat: { _, s, e, v in self.lock.withLock {
+                        let k = self.key(s, e)
+                        if self.failSetFloat.contains(k) { return false }
+                        self.floats[k] = v; return true
+                    } },
+                    getUInt32: { _, s, e in self.lock.withLock { self.uints[self.key(s, e)] } },
+                    setUInt32: { _, s, e, v in self.lock.withLock {
+                        let k = self.key(s, e)
+                        if self.failSetUInt32.contains(k) { return false }
+                        self.uints[k] = v; return true
+                    } }
+                )
+            }
+        }
+        let main = AudioObjectPropertyElement(kAudioObjectPropertyElementMain)
+        let vMain = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+        let vScalar = kAudioDevicePropertyVolumeScalar
+        let muteProp = kAudioDevicePropertyMute
+
+        let audio = FakeAudio()
+        audio.settable = [audio.key(vMain, main), audio.key(muteProp, main)]
+        audio.floats[audio.key(vMain, main)] = 0.95
+        audio.uints[audio.key(muteProp, main)] = 1
+        let adapter = LiveControlMacAdapters()
+        adapter.coreAudio = audio.ops()
+
+        try adapter.performSystemAction(action: "volume_up", value: nil, shouldContinue: { nil })
+        XCTAssertEqual(audio.floats[audio.key(vMain, main)] ?? -1, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(audio.uints[audio.key(muteProp, main)], 0)
+
+        try adapter.performSystemAction(action: "mute", value: nil, shouldContinue: { nil })
+        XCTAssertEqual(audio.uints[audio.key(muteProp, main)], 1)
+
+        try adapter.performSystemAction(action: "set_volume", value: 0, shouldContinue: { nil })
+        XCTAssertEqual(audio.floats[audio.key(vMain, main)] ?? -1, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(audio.uints[audio.key(muteProp, main)], 1, "set_volume 0 must stay muted")
+
+        try adapter.performSystemAction(action: "set_volume", value: 50, shouldContinue: { nil })
+        XCTAssertEqual(audio.floats[audio.key(vMain, main)] ?? -1, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(audio.uints[audio.key(muteProp, main)], 0, "set_volume > 0 unmutes")
+
+        try adapter.performSystemAction(action: "volume_down", value: nil, shouldContinue: { nil })
+        XCTAssertEqual(audio.floats[audio.key(vMain, main)] ?? -1, 0.375, accuracy: 0.0001)
+
+        try adapter.performSystemAction(action: "unmute", value: nil, shouldContinue: { nil })
+        XCTAssertEqual(audio.uints[audio.key(muteProp, main)], 0)
+
+        // Unmute failure after writing volume must report partial execution (unknown), never silently succeed.
+        audio.uints[audio.key(muteProp, main)] = 1
+        audio.failSetUInt32 = [audio.key(muteProp, main)]
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "volume_up", value: nil, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlPartialExecutionError)?.reason, "audio_partial_write")
+        }
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "set_volume", value: 40, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlPartialExecutionError)?.reason, "audio_partial_write")
+        }
+
+        // 2) Fallback to channel 0 and stereo channels 1 & 2 without mute property: mute fails closed (no lossy zeroing).
+        let ch0 = FakeAudio()
+        ch0.settable = [ch0.key(vScalar, 0)]
+        ch0.floats[ch0.key(vScalar, 0)] = 0.25
+        adapter.coreAudio = ch0.ops()
+        try adapter.performSystemAction(action: "volume_up", value: nil, shouldContinue: { nil })
+        XCTAssertEqual(ch0.floats[ch0.key(vScalar, 0)] ?? -1, 0.375, accuracy: 0.0001)
+
+        let stereo = FakeAudio()
+        stereo.settable = [stereo.key(vScalar, 1), stereo.key(vScalar, 2)]
+        stereo.floats[stereo.key(vScalar, 1)] = 0.05
+        stereo.floats[stereo.key(vScalar, 2)] = 0.05
+        adapter.coreAudio = stereo.ops()
+        try adapter.performSystemAction(action: "volume_down", value: nil, shouldContinue: { nil })
+        XCTAssertEqual(stereo.floats[stereo.key(vScalar, 1)] ?? -1, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(stereo.floats[stereo.key(vScalar, 2)] ?? -1, 0.0, accuracy: 0.0001)
+        try adapter.performSystemAction(action: "set_volume", value: 60, shouldContinue: { nil })
+        XCTAssertEqual(stereo.floats[stereo.key(vScalar, 1)] ?? -1, 0.6, accuracy: 0.0001)
+        XCTAssertEqual(stereo.floats[stereo.key(vScalar, 2)] ?? -1, 0.6, accuracy: 0.0001)
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "mute", value: nil, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlRejectedError)?.reason, "unsupported_action")
+        }
+        XCTAssertEqual(stereo.floats[stereo.key(vScalar, 1)] ?? -1, 0.6, accuracy: 0.0001, "mute without mute property must not zero volume")
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "unmute", value: nil, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlRejectedError)?.reason, "unsupported_action")
+        }
+
+        // Partial multi-channel write (ch 1 succeeds, ch 2 fails) throws LiveControlPartialExecutionError -> receipt unknown.
+        stereo.failSetFloat = [stereo.key(vScalar, 2)]
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "set_volume", value: 80, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlPartialExecutionError)?.reason, "audio_partial_write")
+        }
+        let partialExec = LiveControlExecutor(
+            frameSource: MockFrameSource(), windowResolver: MockWindowResolver(), axSnapper: MockAXSnapper(),
+            inputSink: adapter, cursorSink: MockCursorSink(), clock: MockClock(), isScreenLocked: { false }
+        )
+        let partialReceipt = await partialExec.execute(act: LiveControlActionRequest(actionID: "pa-1", action: .system(action: "set_volume", value: 70)))
+        XCTAssertEqual(partialReceipt.outcome, .unknown)
+        XCTAssertEqual(partialReceipt.reason, "audio_partial_write")
+
+        let stereoMute = FakeAudio()
+        stereoMute.settable = [stereoMute.key(muteProp, 1), stereoMute.key(muteProp, 2)]
+        stereoMute.failSetUInt32 = [stereoMute.key(muteProp, 2)]
+        adapter.coreAudio = stereoMute.ops()
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "mute", value: nil, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlPartialExecutionError)?.reason, "audio_partial_write")
+        }
+
+        // 3) Missing output device or unwritable properties throw unsupported_action.
+        let noDev = FakeAudio(); noDev.device = nil
+        adapter.coreAudio = noDev.ops()
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "volume_up", value: nil, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlRejectedError)?.reason, "unsupported_action")
+        }
+        let roDev = FakeAudio()
+        adapter.coreAudio = roDev.ops()
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "mute", value: nil, shouldContinue: { nil })) {
+            XCTAssertEqual(($0 as? LiveControlRejectedError)?.reason, "unsupported_action")
+        }
+
+        // 4) HID brightness & media actions post exact NX_KEYTYPE_* down+up data1 (both main & background threads) and obey shouldContinue.
+        let postedData = LockedBox<[(type: UInt32, subtype: Int16, data1: Int)]>([])
+        adapter.systemEventPoster = { ev in
+            let ns = NSEvent(cgEvent: ev)
+            postedData.set(postedData.get() + [(ev.type.rawValue, ns?.subtype.rawValue ?? -1, ns?.data1 ?? -1)])
+        }
+        let expectedHID: [(String, Int32)] = [
+            ("brightness_up", NX_KEYTYPE_BRIGHTNESS_UP), ("brightness_down", NX_KEYTYPE_BRIGHTNESS_DOWN),
+            ("play_pause", NX_KEYTYPE_PLAY), ("next_track", NX_KEYTYPE_NEXT), ("previous_track", NX_KEYTYPE_PREVIOUS),
+        ]
+        for (act, keyType) in expectedHID {
+            postedData.set([])
+            try await Task.detached { try adapter.performSystemAction(action: act, value: nil, shouldContinue: { nil }) }.value
+            let evs = postedData.get()
+            XCTAssertEqual(evs.count, 2, act)
+            XCTAssertEqual(evs[0].type, 14, act); XCTAssertEqual(evs[1].type, 14, act)
+            XCTAssertEqual(evs[0].subtype, Int16(NX_SUBTYPE_AUX_CONTROL_BUTTONS), act)
+            XCTAssertEqual(evs[1].subtype, Int16(NX_SUBTYPE_AUX_CONTROL_BUTTONS), act)
+            XCTAssertEqual(evs[0].data1, (Int(keyType) << 16) | (Int(NX_KEYDOWN) << 8), act)
+            XCTAssertEqual(evs[1].data1, (Int(keyType) << 16) | (Int(NX_KEYUP) << 8), act)
+        }
+        postedData.set([])
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "play_pause", value: nil, shouldContinue: { "user_takeover" })) {
+            XCTAssertEqual(($0 as? LiveControlRejectedError)?.reason, "user_takeover")
+        }
+        XCTAssertTrue(postedData.get().isEmpty)
+        let checks = LockedBox(0)
+        XCTAssertThrowsError(try adapter.performSystemAction(action: "play_pause", value: nil, shouldContinue: {
+            let n = checks.get() + 1; checks.set(n)
+            return n == 3 ? "user_takeover" : nil
+        })) {
+            XCTAssertEqual(($0 as? LiveControlPartialExecutionError)?.reason, "user_takeover")
+        }
+        XCTAssertEqual(postedData.get().map(\.data1), [
+            (Int(NX_KEYTYPE_PLAY) << 16) | (Int(NX_KEYDOWN) << 8),
+            (Int(NX_KEYTYPE_PLAY) << 16) | (Int(NX_KEYUP) << 8),
+        ], "partial HID interruption still releases key up")
+    }
+
+    func testKeyboardTargetRejectsAfterAppSwitchAndWorkspaceNotificationInvalidatesObservation() async throws {
+        // 1) Active app switches A(pid 100) -> B(pid 200) without mouse click/scroll: coordinate-less key & type reject stale_target.
+        let winA = LiveControlWindowInfo(windowID: 10, pid: 100, appName: "AppA", bundleID: "com.example.a", bounds: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let winB = LiveControlWindowInfo(windowID: 20, pid: 200, appName: "AppB", bundleID: "com.example.b", bounds: CGRect(x: 100, y: 100, width: 800, height: 600))
+        let frames = MockFrameSource()
+        frames.frames = [LiveControlFrame(jpegData: Data([1, 2]), imageWidth: 800, imageHeight: 600, captureTsMs: 100, frameSeq: 1, cropOriginPt: .zero, cropSizePt: CGSize(width: 800, height: 600))]
+        let windows = MockWindowResolver()
+        windows.active = winA; windows.windowsByID = [10: winA, 20: winB]; windows.visible = [winA, winB]
+        let input = MockInputSink()
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: MockClock(), isScreenLocked: { false }
+        )
+        guard case let .frame(f) = await exec.requestFrame(LiveControlFrameRequest()) else { return XCTFail("expected frame") }
+
+        windows.active = winB
+        let keyR = await exec.execute(act: LiveControlActionRequest(actionID: "k-stale", action: .key("return"), expectedFrameSeq: f.frameSeq, expectedGeomGen: f.geomGen, anchorWindowID: winA.windowID))
+        XCTAssertEqual(keyR.outcome, .rejected); XCTAssertEqual(keyR.reason, "stale_target")
+        let typeR = await exec.execute(act: LiveControlActionRequest(actionID: "t-stale", action: .type(x: nil, y: nil, text: "hi", submit: false), expectedFrameSeq: f.frameSeq, expectedGeomGen: f.geomGen, anchorWindowID: winA.windowID))
+        XCTAssertEqual(typeR.outcome, .rejected); XCTAssertEqual(typeR.reason, "stale_target")
+        XCTAssertTrue(input.log.isEmpty)
+
+        // 2) LiveControlConnection invalidates observation on NSWorkspace.didActivateApplicationNotification and cleans up observer on stop.
+        windows.active = winA
+        guard case let .frame(f2) = await exec.requestFrame(LiveControlFrameRequest()) else { return XCTFail("expected frame 2") }
+        let wsCenter = NotificationCenter()
+        var pair: [Int32] = [-1, -1]; XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        let sfd = pair[0], cfd = pair[1]; defer { close(cfd) }
+        let connTask = Task.detached {
+            LiveControlConnection(socket: sfd).run(options: [:], sessionId: "s-app-switch", executor: exec, skipPermissionCheck: true, workspaceCenter: wsCenter)
+            close(sfd)
+        }
+        var buf = [UInt8](repeating: 0, count: 4096), acc = Data()
+        while acc.filter({ $0 == 10 }).count < 1 {
+            let n = read(cfd, &buf, buf.count); if n <= 0 { break }; acc.append(contentsOf: buf[0..<n])
+        }
+        wsCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        let afterSwitch = await exec.execute(act: LiveControlActionRequest(actionID: "k-ws", action: .key("return"), expectedFrameSeq: f2.frameSeq, expectedGeomGen: f2.geomGen, anchorWindowID: winA.windowID))
+        XCTAssertEqual(afterSwitch.outcome, .rejected); XCTAssertEqual(afterSwitch.reason, "stale_target")
+        let stopLine = Data("{\"id\":\"st\",\"op\":\"stop\"}\n".utf8)
+        stopLine.withUnsafeBytes { _ = Darwin.write(cfd, $0.baseAddress!, stopLine.count) }
+        await connTask.value
+    }
+
+    func testBackgroundInputDispatcherFunctionKeysAndAliases() throws {
+        let expected: [(String, Int)] = [
+            ("f1", kVK_F1), ("f2", kVK_F2), ("f3", kVK_F3), ("f4", kVK_F4),
+            ("f5", kVK_F5), ("f6", kVK_F6), ("f7", kVK_F7), ("f8", kVK_F8),
+            ("f9", kVK_F9), ("f10", kVK_F10), ("f11", kVK_F11), ("f12", kVK_F12),
+            ("delete", kVK_Delete), ("backspace", kVK_Delete), ("forward-delete", kVK_ForwardDelete),
+            ("pgup", kVK_PageUp), ("pgdn", kVK_PageDown), ("spacebar", kVK_Space),
+        ]
+        for (name, code) in expected {
+            let parsed = try KeyCombination.parse(name)
+            XCTAssertEqual(parsed.keyCode, CGKeyCode(code), name)
+            XCTAssertTrue(parsed.modifiers.isEmpty, name)
+        }
+        let chord = try KeyCombination.parse("cmd+shift+f12")
+        XCTAssertEqual(chord.keyCode, CGKeyCode(kVK_F12))
+        XCTAssertEqual(chord.modifiers.count, 2)
+        XCTAssertThrowsError(try KeyCombination.parse("del"))
+        XCTAssertThrowsError(try KeyCombination.parse("f99"))
+    }
+
+    private func makeBGRAPixelBuffer(
+        width: Int, height: Int, fill: (UInt8, UInt8, UInt8, UInt8),
+        block: (rect: CGRect, bgra: (UInt8, UInt8, UInt8, UInt8))? = nil
+    ) throws -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &pb), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pb)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+        let bpr = CVPixelBufferGetBytesPerRow(buffer)
+        for y in 0 ..< height {
+            for x in 0 ..< width {
+                let off = y * bpr + x * 4
+                let px: (UInt8, UInt8, UInt8, UInt8)
+                if let block, block.rect.contains(CGPoint(x: x, y: y)) { px = block.bgra } else { px = fill }
+                base[off] = px.0; base[off + 1] = px.1; base[off + 2] = px.2; base[off + 3] = px.3
+            }
+        }
+        return buffer
+    }
+
+    func testPointActionGlidesWithoutInputOrPiggybackAndEnforcesGates() async throws {
+        let locked = LockedBox(false), secure = LockedBox(false)
+        let (exec, frames, windows, ax, input, cursor, _) = await makeHarness(secure: { secure.get() }, locked: { locked.get() })
+        let bounds = CGRect(x: 200, y: 194, width: 24, height: 12)
+        ax.directElement = .init(role: "AXButton", label: "Send", frame: bounds, interactive: true, windowID: 101)
+
+        // Valid point with return_frame_after_ms: glides cursor, ZERO OS input, ZERO piggyback, nil post_action_ts_ms, no effect_changed.
+        let reply = await LiveControlConnection.handleMessage([
+            "id": "pt-1", "op": "act", "action_id": "pt-1", "expected_frame_seq": 1, "expected_geom_gen": 1,
+            "anchor_window_id": 101, "return_frame_after_ms": 80,
+            "action": ["type": "point", "x": 200, "y": 200],
+        ], executor: exec).reply
+        XCTAssertEqual(reply["outcome"] as? String, "posted")
+        XCTAssertTrue(reply["post_action_ts_ms"] is NSNull)
+        XCTAssertTrue(reply["next_frame"] is NSNull)
+        XCTAssertNil(reply["effect_changed"])
+        let ptDict = try XCTUnwrap(reply["cursor_pt"] as? [String: Any])
+        XCTAssertEqual((ptDict["x"] as? NSNumber)?.doubleValue, 212)
+        XCTAssertEqual((ptDict["y"] as? NSNumber)?.doubleValue, 200)
+        let snapDict = try XCTUnwrap(reply["snapped_ax"] as? [String: Any])
+        XCTAssertEqual(snapDict["role"] as? String, "AXButton")
+        XCTAssertEqual(cursor.glides.count, 1)
+        XCTAssertEqual(cursor.glides[0].point, CGPoint(x: 212, y: 200))
+        XCTAssertEqual(cursor.glides[0].kind, .hover)
+        XCTAssertTrue(input.log.isEmpty)
+        XCTAssertEqual(frames.capturedMaxWidths.count, 1, "point must never capture a piggyback frame")
+
+        // Invalid point payloads rejected as unsupported_action.
+        let badPayloads: [[String: Any]] = [
+            ["type": "point"],
+            ["type": "point", "x": 200],
+            ["type": "point", "x": "200", "y": 200],
+            ["type": "point", "x": true, "y": 200],
+            ["type": "point", "x": Double.nan, "y": 200],
+            ["type": "point", "x": Double.infinity, "y": 200],
+        ]
+        for (i, bad) in badPayloads.enumerated() {
+            let r = await LiveControlConnection.handleMessage([
+                "op": "act", "action_id": "pt-bad-\(i)", "expected_frame_seq": 1, "expected_geom_gen": 1, "action": bad,
+            ], executor: exec).reply
+            XCTAssertEqual(r["outcome"] as? String, "rejected", "bad \(i)")
+            XCTAssertEqual(r["reason"] as? String, "unsupported_action", "bad \(i)")
+        }
+
+        // Window-scoped & security gates enforced identically to click.
+        let dup = await exec.execute(act: .init(actionID: "pt-1", action: .point(x: 200, y: 200), expectedFrameSeq: 1, expectedGeomGen: 1))
+        XCTAssertEqual(dup.outcome, .rejected); XCTAssertEqual(dup.reason, "duplicate_action_id")
+        let noSeq = await exec.execute(act: .init(actionID: "pt-noseq", action: .point(x: 200, y: 200), expectedGeomGen: 1))
+        XCTAssertEqual(noSeq.outcome, .rejected); XCTAssertEqual(noSeq.reason, "stale_target")
+        let noGen = await exec.execute(act: .init(actionID: "pt-nogen", action: .point(x: 200, y: 200), expectedFrameSeq: 1))
+        XCTAssertEqual(noGen.outcome, .rejected); XCTAssertEqual(noGen.reason, "geom_changed")
+        let wrongAnchor = await exec.execute(act: .init(
+            actionID: "pt-anchor", action: .point(x: 200, y: 200), expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: 999
+        ))
+        XCTAssertEqual(wrongAnchor.outcome, .rejected); XCTAssertEqual(wrongAnchor.reason, "stale_target")
+
+        windows.hitAt = { _ in .blockedVault }
+        let vault = await exec.execute(act: .init(actionID: "pt-vault", action: .point(x: 200, y: 200), expectedFrameSeq: 1, expectedGeomGen: 1))
+        XCTAssertEqual(vault.outcome, .rejected); XCTAssertEqual(vault.reason, "permission_denied")
+        windows.hitAt = nil
+
+        locked.set(true)
+        let rLocked = await exec.execute(act: .init(actionID: "pt-lock", action: .point(x: 200, y: 200), expectedFrameSeq: 1, expectedGeomGen: 1))
+        XCTAssertEqual(rLocked.outcome, .rejected); XCTAssertEqual(rLocked.reason, "screen_locked")
+        locked.set(false); secure.set(true)
+        let rSecure = await exec.execute(act: .init(actionID: "pt-sec", action: .point(x: 200, y: 200), expectedFrameSeq: 1, expectedGeomGen: 1))
+        XCTAssertEqual(rSecure.outcome, .rejected); XCTAssertEqual(rSecure.reason, "secure_input")
+        XCTAssertTrue(input.log.isEmpty)
+        XCTAssertEqual(cursor.glides.count, 1)
+    }
+
+    func testPreClickPatchGuardRejectsReflowAllowsTranslationAndAXSnap() async throws {
+        // 1) Real CVPixelBuffer grayscale sampling math, translation invariance, reflow detection, invalidation & fail-open.
+        let rect = CGRect(x: 100, y: 80, width: 200, height: 200)
+        let geom = LiveControlSCKFrameSource.CaptureGeometry(displayID: 1, displayFrame: rect, cropRect: rect, maxWidth: 200, displayBackingScale: 1)
+        XCTAssertEqual(LiveControlSCKFrameSource.makeStreamConfiguration(for: geom).queueDepth, 5)
+        let bufA = try makeBGRAPixelBuffer(width: 200, height: 200, fill: (20, 20, 20, 255), block: (CGRect(x: 40, y: 40, width: 30, height: 30), (40, 120, 200, 255)))
+        let patchA = try XCTUnwrap(LiveControlSCKFrameSource.sampleGrayscalePatch(in: bufA, around: CGPoint(x: 155, y: 135), geometry: geom))
+        XCTAssertEqual(patchA.count, 256)
+        let expectedLuma: UInt8 = UInt8(((77 as Int) * 200 + 150 * 120 + 29 * 40) >> 8)
+        XCTAssertEqual(expectedLuma, 135)
+        XCTAssertTrue(patchA.allSatisfy { $0 == expectedLuma })
+        XCTAssertNil(LiveControlSCKFrameSource.sampleGrayscalePatch(in: bufA, around: CGPoint(x: 50, y: 50), geometry: geom))
+
+        // Non-32BGRA buffer fails open (nil).
+        var argb: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32ARGB, nil, &argb), kCVReturnSuccess)
+        XCTAssertNil(LiveControlSCKFrameSource.sampleGrayscalePatch(in: try XCTUnwrap(argb), around: CGPoint(x: 150, y: 150), geometry: geom))
+
+        let sck = LiveControlSCKFrameSource()
+        sck.seedObservedForTesting(buffer: bufA, geometry: geom, seq: 1)
+        sck.recordSample(status: .complete, buffer: bufA, tsMs: 100)
+        XCTAssertEqual(sck.compareObservedAndLatestPatch(observedPt: CGPoint(x: 155, y: 135), currentPt: CGPoint(x: 155, y: 135)), 0.0)
+        XCTAssertNil(sck.compareObservedAndLatestPatch(observedPt: CGPoint(x: 155, y: 135), currentPt: CGPoint(x: 185, y: 155)))
+
+        // Pure translation (+30, +20): MAD == 0.0.
+        let bufTranslated = try makeBGRAPixelBuffer(width: 200, height: 200, fill: (20, 20, 20, 255), block: (CGRect(x: 70, y: 60, width: 30, height: 30), (40, 120, 200, 255)))
+        sck.recordSample(status: .complete, buffer: bufTranslated, tsMs: 200)
+        let madTranslated = try XCTUnwrap(sck.compareObservedAndLatestPatch(observedPt: CGPoint(x: 155, y: 135), currentPt: CGPoint(x: 185, y: 155)))
+        XCTAssertEqual(madTranslated, 0.0, accuracy: 0.001)
+
+        // Reflow / popup at original spot: MAD > 36.0.
+        let bufReflow = try makeBGRAPixelBuffer(width: 200, height: 200, fill: (20, 20, 20, 255))
+        sck.recordSample(status: .complete, buffer: bufReflow, tsMs: 300)
+        let madReflow = try XCTUnwrap(sck.compareObservedAndLatestPatch(observedPt: CGPoint(x: 155, y: 135), currentPt: CGPoint(x: 155, y: 135)))
+        XCTAssertGreaterThan(madReflow, 36.0)
+
+        // Invalidation and stopCapture immediately release observed buffer -> fail-open nil.
+        sck.invalidateObservedPatch()
+        XCTAssertNil(sck.compareObservedAndLatestPatch(observedPt: CGPoint(x: 155, y: 135), currentPt: CGPoint(x: 155, y: 135)))
+        sck.seedObservedForTesting(buffer: bufA, geometry: geom, seq: 1)
+        sck.stopCapture()
+        XCTAssertNil(sck.sampleObservedPatch(around: CGPoint(x: 155, y: 135), size: 16))
+        XCTAssertNil(sck.compareObservedAndLatestPatch(observedPt: CGPoint(x: 155, y: 135), currentPt: CGPoint(x: 155, y: 135)))
+
+        // 2) Executor gating: rejects reflow on click/double_click/right_click/drag/point when snapped == nil; allows translation & AX snap.
+        let (exec, frames, windows, ax, input, cursor, _) = await makeHarness()
+        frames.comparePatchHandler = { _, _ in 45.0 }
+        let actions: [(String, LiveControlAction)] = [
+            ("g-click", .click(x: 200, y: 200, button: .left, clicks: 1)),
+            ("g-dbl", .click(x: 200, y: 200, button: .left, clicks: 2)),
+            ("g-rclick", .click(x: 200, y: 200, button: .right, clicks: 1)),
+            ("g-drag", .drag(x: 200, y: 200, x2: 320, y2: 200)),
+            ("g-point", .point(x: 200, y: 200)),
+        ]
+        for (id, action) in actions {
+            let r = await exec.execute(act: .init(actionID: id, action: action, expectedFrameSeq: 1, expectedGeomGen: 1))
+            XCTAssertEqual(r.outcome, .rejected, id)
+            XCTAssertEqual(r.reason, "stale_target", id)
+        }
+        XCTAssertTrue(input.log.isEmpty)
+        XCTAssertTrue(cursor.glides.isEmpty)
+
+        // Pure window translation & blinking caret margin (mad <= 36.0) pass at translated coordinate.
+        let moved = LiveControlWindowInfo(windowID: slackWin.windowID, pid: slackWin.pid, appName: slackWin.appName,
+                                          bundleID: slackWin.bundleID, bounds: slackWin.bounds.offsetBy(dx: 40, dy: 20))
+        windows.windowsByID[moved.windowID] = moved
+        windows.hitAt = { _ in .window(moved) }
+        var seenPairs: [(CGPoint, CGPoint)] = []
+        frames.comparePatchHandler = { obsPt, curPt in seenPairs.append((obsPt, curPt)); return 30.0 }
+        let translated = await exec.execute(act: .init(
+            actionID: "g-trans", action: .click(x: 200, y: 200, button: .left, clicks: 1), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(translated.outcome, .posted)
+        XCTAssertEqual(seenPairs.first?.0, CGPoint(x: 200, y: 200))
+        XCTAssertEqual(seenPairs.first?.1, CGPoint(x: 240, y: 220))
+        XCTAssertEqual(input.log, ["click:101:240,220:left:1/1"])
+
+        // Unique AX snap bypasses patch drift rejection even when MAD > 36.0.
+        windows.windowsByID[slackWin.windowID] = slackWin
+        windows.hitAt = nil
+        frames.comparePatchHandler = { _, _ in 90.0 }
+        ax.directElement = .init(role: "AXButton", label: "OK", frame: CGRect(x: 200, y: 194, width: 20, height: 12), interactive: true, windowID: 101)
+        let snappedClick = await exec.execute(act: .init(
+            actionID: "g-snap", action: .click(x: 200, y: 200, button: .left, clicks: 1), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(snappedClick.outcome, .posted)
+        XCTAssertEqual(snappedClick.snappedAX?.pt, CGPoint(x: 210, y: 200))
+
+        // Invalidate observation notifies frameSource to drop observed pixel buffer.
+        exec.invalidateObservation()
+        XCTAssertEqual(frames.invalidatePatchCount, 1)
+    }
+
+    func testPostActionEffectChangedReportsPixelAndAXDelta() async throws {
+        let provider = MockAXProvider()
+        let axNodes = LockedBox<[LiveControlAXRawElement]>([
+            .init(key: .token("btn"), role: "AXButton", frame: CGRect(x: 190, y: 190, width: 40, height: 20), label: "Off"),
+        ])
+        provider.handler = { _, _, _, _, _ in .elements(axNodes.get(), truncated: false) }
+        let diff = LiveControlAXDiff(provider: provider, schedule: { $0() })
+        let (exec, frames, _, _, _, _, _) = await makeHarness(axDiff: diff, seedObserved: false)
+        let f1 = LiveControlFrame(jpegData: Data([0xFF, 0xD8]), imageWidth: 1280, imageHeight: 800, captureTsMs: 1000, frameSeq: 1, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        let f2 = LiveControlFrame(jpegData: Data([0xFF, 0xD8]), imageWidth: 1280, imageHeight: 800, captureTsMs: 2000, frameSeq: 2, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        let f3 = LiveControlFrame(jpegData: Data([0xFF, 0xD8]), imageWidth: 1280, imageHeight: 800, captureTsMs: 3000, frameSeq: 3, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        let f4 = LiveControlFrame(jpegData: Data([0xFF, 0xD8]), imageWidth: 1280, imageHeight: 800, captureTsMs: 4000, frameSeq: 4, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        frames.frames = [f1, f2, f3, f4]
+        guard case let .frame(obs1) = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(obs1.frameSeq, 1)
+        frames.captureClockMs = 1500
+
+        // 1) Pixel unchanged (MAD 2 < 6) & AX unchanged -> effect_changed == false.
+        let currentPatch = LockedBox<[UInt8]?>([UInt8](repeating: 100, count: 256))
+        frames.observedPatchHandler = { _, _ in currentPatch.get() }
+        frames.onCapture = { currentPatch.set([UInt8](repeating: 102, count: 256)) }
+        let rFalse = await LiveControlConnection.handleMessage([
+            "op": "act", "action_id": "eff-1", "expected_frame_seq": 1, "expected_geom_gen": 1, "return_frame_after_ms": 50,
+            "action": ["type": "click", "x": 200, "y": 200],
+        ], executor: exec).reply
+        XCTAssertEqual(rFalse["outcome"] as? String, "posted")
+        XCTAssertEqual(rFalse["effect_changed"] as? Bool, false)
+
+        // 2) Pixel changed (MAD 30 >= 6) -> effect_changed == true (scroll action too).
+        frames.captureClockMs = 2500
+        frames.onCapture = { currentPatch.set([UInt8](repeating: 132, count: 256)) }
+        let rTruePixel = await LiveControlConnection.handleMessage([
+            "op": "act", "action_id": "eff-2", "expected_frame_seq": 2, "expected_geom_gen": 1, "return_frame_after_ms": 50,
+            "action": ["type": "scroll", "x": 200, "y": 200, "dx": 0, "dy": -200],
+        ], executor: exec).reply
+        XCTAssertEqual(rTruePixel["outcome"] as? String, "posted")
+        XCTAssertEqual(rTruePixel["effect_changed"] as? Bool, true)
+
+        // 3) Pixel unchanged (MAD 0) BUT AX summary changed -> effect_changed == true.
+        frames.captureClockMs = 3500
+        frames.onCapture = {
+            axNodes.set([.init(key: .token("btn"), role: "AXButton", frame: CGRect(x: 190, y: 190, width: 40, height: 20), label: "On")])
+        }
+        let rTrueAX = await LiveControlConnection.handleMessage([
+            "op": "act", "action_id": "eff-3", "expected_frame_seq": 3, "expected_geom_gen": 1, "return_frame_after_ms": 50,
+            "action": ["type": "drag", "x": 200, "y": 200, "x2": 260, "y2": 200],
+        ], executor: exec).reply
+        XCTAssertEqual(rTrueAX["outcome"] as? String, "posted")
+        XCTAssertEqual(rTrueAX["effect_changed"] as? Bool, true)
+
+        // 4) Without return_frame_after_ms or without observedPatch -> effect_changed omitted.
+        let rNoFrame = await LiveControlConnection.handleMessage([
+            "op": "act", "action_id": "eff-4", "expected_frame_seq": 4, "expected_geom_gen": 1,
+            "action": ["type": "click", "x": 200, "y": 200],
+        ], executor: exec).reply
+        XCTAssertEqual(rNoFrame["outcome"] as? String, "posted")
+        XCTAssertNil(rNoFrame["effect_changed"])
+
+        // 5) Delta-mode .unchanged -> .full fallback with unchanged pixels does NOT false-positive effect_changed == true.
+        let deltaDiff = LiveControlAXDiff(provider: provider, schedule: { $0() })
+        let dFrames = MockFrameSource()
+        let dWindows = MockWindowResolver(); dWindows.active = slackWin; dWindows.windowsByID[slackWin.windowID] = slackWin
+        let dExec = LiveControlExecutor(
+            frameSource: dFrames, windowResolver: dWindows, axSnapper: MockAXSnapper(), inputSink: MockInputSink(),
+            cursorSink: MockCursorSink(), clock: MockClock(), isScreenLocked: { false }, axMode: .delta, axDiff: deltaDiff
+        )
+        dFrames.frames = [f1, f2, f3]
+        dFrames.observedPatchHandler = { _, _ in [UInt8](repeating: 80, count: 256) }
+        guard case .frame = await dExec.requestFrame(.init()) else { return XCTFail() }
+        guard case let .frame(obsUnchanged) = await dExec.requestFrame(.init(minFrameSeq: 2, axBaseSeq: 1)) else { return XCTFail() }
+        XCTAssertEqual(obsUnchanged.ax?.mode, .unchanged)
+        dFrames.captureClockMs = 2500
+        let rDeltaFallback = await dExec.execute(act: .init(
+            actionID: "eff-delta-full", action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 2, expectedGeomGen: 1, returnFrameAfterMs: 50, axBaseSeq: 999
+        ))
+        XCTAssertEqual(rDeltaFallback.outcome, .posted)
+        XCTAssertEqual(rDeltaFallback.nextFrame?.ax?.mode, .full)
+        XCTAssertEqual(rDeltaFallback.effectChanged, false)
+    }
+
+    func testTypeWithCoordsPostClickFocusGuardAbortsBeforeTyping() async throws {
+        let otherWin = LiveControlWindowInfo(windowID: 202, pid: 9001, appName: "Terminal", bundleID: "com.apple.Terminal", bounds: slackWin.bounds)
+
+        // 1) Focus escapes to another PID after click -> unknown stale_target, zero chars, zero submit.
+        let (exec1, _, windows1, _, input1, _, _) = await makeHarness()
+        input1.onTypeAfterClick = { windows1.active = otherWin }
+        let escaped = await exec1.execute(act: .init(
+            actionID: "tf-1", action: .type(x: 200, y: 200, text: "secret", submit: true), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(escaped.outcome, .unknown)
+        XCTAssertEqual(escaped.reason, "stale_target")
+        XCTAssertNil(escaped.postActionTsMs)
+        XCTAssertEqual(input1.log, ["type_click:101:200,200"])
+
+        // 2) Target window closes or vault appears after click -> unknown stale_target, zero chars.
+        let (exec2, _, windows2, _, input2, _, _) = await makeHarness()
+        input2.onTypeAfterClick = { windows2.windowsByID.removeValue(forKey: 101) }
+        let closed = await exec2.execute(act: .init(
+            actionID: "tf-2", action: .type(x: 200, y: 200, text: "secret", submit: true), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(closed.outcome, .unknown); XCTAssertEqual(closed.reason, "stale_target")
+        XCTAssertEqual(input2.log, ["type_click:101:200,200"])
+
+        let (exec3, _, windows3, _, input3, _, _) = await makeHarness()
+        input3.onTypeAfterClick = { windows3.hitAt = { _ in .blockedVault } }
+        let vault = await exec3.execute(act: .init(
+            actionID: "tf-3", action: .type(x: 200, y: 200, text: "secret", submit: true), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(vault.outcome, .unknown); XCTAssertEqual(vault.reason, "stale_target")
+        XCTAssertEqual(input3.log, ["type_click:101:200,200"])
+
+        // 3) activeWindow == nil while target window keeps same PID -> allowed; windowLayer > 0 popup -> allowed.
+        let (exec4, _, windows4, _, input4, _, _) = await makeHarness()
+        input4.onTypeAfterClick = { windows4.active = nil }
+        let nilActive = await exec4.execute(act: .init(
+            actionID: "tf-4", action: .type(x: 200, y: 200, text: "ok", submit: true), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(nilActive.outcome, .posted)
+        XCTAssertEqual(input4.log, ["type_click:101:200,200", "type_char:o", "type_char:k", "type_submit:101"])
+
+        let popup = LiveControlWindowInfo(windowID: 303, pid: 4001, appName: "Slack", bundleID: slackWin.bundleID, bounds: slackWin.bounds, windowLayer: 1)
+        let (exec5, _, windows5, _, input5, _, _) = await makeHarness(seedObserved: false)
+        windows5.active = slackWin; windows5.visible = [popup, slackWin]
+        windows5.windowsByID = [slackWin.windowID: slackWin, popup.windowID: popup]
+        windows5.hitAt = { _ in .window(popup) }
+        guard case .frame = await exec5.requestFrame(.init()) else { return XCTFail() }
+        input5.onTypeAfterClick = { windows5.active = otherWin }
+        let popupType = await exec5.execute(act: .init(
+            actionID: "tf-5", action: .type(x: 200, y: 200, text: "a", submit: false), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(popupType.outcome, .posted)
+        XCTAssertEqual(input5.log, ["type_click:303:200,200", "type_char:a"])
+
+        // 3b) Background visible window of another app (frontmost stays slackWin under focusWithoutRaise) -> allowed!
+        let bgWin = LiveControlWindowInfo(windowID: 205, pid: 9001, appName: "Terminal", bundleID: "com.apple.Terminal",
+                                          bounds: CGRect(x: 1310, y: 100, width: 120, height: 400))
+        let (execBg, _, windowsBg, _, inputBg, _, _) = await makeHarness(seedObserved: false)
+        windowsBg.active = slackWin
+        windowsBg.visible = [slackWin, bgWin]
+        windowsBg.windowsByID = [slackWin.windowID: slackWin, bgWin.windowID: bgWin]
+        let frontWin = slackWin
+        windowsBg.hitAt = { bgWin.bounds.contains($0) ? .window(bgWin) : .window(frontWin) }
+        guard case .frame = await execBg.requestFrame(.init(crop: "display")) else { return XCTFail() }
+        let bgType = await execBg.execute(act: .init(
+            actionID: "tf-bg", action: .type(x: 1350, y: 150, text: "bg", submit: true), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(bgType.outcome, .posted)
+        XCTAssertEqual(inputBg.log, ["type_click:205:1350,150", "type_char:b", "type_char:g", "type_submit:205"])
+        inputBg.log.removeAll()
+        inputBg.onTypeAfterClick = { windowsBg.windowsByID.removeValue(forKey: 205) }
+        let bgClosed = await execBg.execute(act: .init(
+            actionID: "tf-bg-closed", action: .type(x: 1350, y: 150, text: "no", submit: true), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(bgClosed.outcome, .unknown); XCTAssertEqual(bgClosed.reason, "stale_target")
+        XCTAssertEqual(inputBg.log, ["type_click:205:1350,150"])
+
+        // 4) Direct LiveControlMacAdapters.typeText invokes verifyFocus after click and aborts before any keystrokes.
+        let adapter = LiveControlMacAdapters()
+        let mouseEvents = LockedBox<[CGEventType]>([])
+        adapter.mouseEventSink = { ev in mouseEvents.set(mouseEvents.get() + [ev.type]) }
+        var verifiedAfterClick = false
+        let testWin = LiveControlWindowInfo(windowID: 404, pid: getpid(), appName: "Test", bundleID: "com.example.test", bounds: CGRect(x: 0, y: 0, width: 400, height: 300))
+        do {
+            try adapter.typeText(window: testWin, point: CGPoint(x: 100, y: 100), text: "never", submit: true, shouldContinue: { nil }, verifyFocus: {
+                verifiedAfterClick = mouseEvents.get().count == 2
+                return "stale_target"
+            })
+            XCTFail("Expected LiveControlPartialExecutionError")
+        } catch let e as LiveControlPartialExecutionError {
+            XCTAssertEqual(e.reason, "stale_target")
+        }
+        XCTAssertTrue(verifiedAfterClick)
+        XCTAssertEqual(mouseEvents.get(), [.leftMouseDown, .leftMouseUp])
+    }
+
+    func testPointDoesNotTriggerUserTakeoverOnLocalPointerInput() async throws {
+        let (exec, _, _, ax, input, cursor, _) = await makeHarness()
+        let bounds = CGRect(x: 200, y: 194, width: 24, height: 12)
+        ax.directElement = .init(role: "AXButton", label: "Send", frame: bounds, interactive: true, windowID: 101)
+        ax.onElementAt = {
+            XCTAssertFalse(exec.isActing)
+            exec.handleLocalPointerInput(isScroll: false)
+        }
+
+        let pt = await exec.execute(act: .init(
+            actionID: "pt-idle-click", action: .point(x: 200, y: 200),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: 101
+        ))
+        XCTAssertFalse(exec.isUserTakenOver)
+        XCTAssertFalse(exec.isActing)
+        XCTAssertEqual(pt.outcome, .rejected)
+        XCTAssertEqual(pt.reason, "stale_target")
+        XCTAssertTrue(cursor.glides.isEmpty)
+        XCTAssertTrue(input.log.isEmpty)
+
+        ax.onElementAt = nil
+        guard case let .frame(nextFrame) = await exec.requestFrame(.init(crop: "active_window")) else {
+            return XCTFail("Expected fresh frame after idle pointer input")
+        }
+        let click = await exec.execute(act: .init(
+            actionID: "clk-after-pt", action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: nextFrame.frameSeq, expectedGeomGen: nextFrame.geomGen, anchorWindowID: 101
+        ))
+        XCTAssertEqual(click.outcome, .posted)
+        XCTAssertFalse(exec.isUserTakenOver)
+        XCTAssertEqual(input.log.count, 1)
     }
 }

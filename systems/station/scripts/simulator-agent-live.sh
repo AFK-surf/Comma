@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 SIMCTL=/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl
-HELPER_APP="${COMMA_SIM_LIVE_HELPER:-$HOME/Library/Application Support/Comma Computer Use/surf.comma.desktop.dev.computer-use/Comma Dev Computer Use.app}"
+HELPER_APP="${COMMA_SIM_LIVE_HELPER:-$HOME/Applications/Comma Computer Use/surf.comma.desktop.dev.computer-use/Comma Dev Computer Use.app}"
 TYPE="${COMMA_SIM_LIVE_TYPE:-com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro}"
 RUNTIME="${COMMA_SIM_LIVE_RUNTIME:-$("$SIMCTL" list runtimes | awk '/^iOS / && !/iPhone/ {id=$NF} END {print id}')}"
 

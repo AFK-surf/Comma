@@ -114,24 +114,6 @@ fn nh_task(
   }
 }
 
-test "notch_bridge_socket_path_for_runtime: respects 104-byte sun_path and staging reserve" {
-  let short = notch_bridge_socket_path_for_runtime("/Users/lin/Library/Application Support/Comma", temp_root="/tmp")
-  debug_assert(short.starts_with("/tmp/comma-notch/"), "uses temp_root/comma-notch when short")
-  debug_assert(short.ends_with(".sock"), "ends with .sock")
-  debug_assert(short.length() + 1 <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES, "fits sun_path")
-
-  // Trailing & duplicate slashes normalize identically.
-  let dup = notch_bridge_socket_path_for_runtime("/Users/lin//Library/Application Support/Comma/", temp_root="/tmp/")
-  debug_assert(short == dup, "normalized paths hash identically")
-
-  // Deep temp_root exceeding 104 bytes with staging reserve falls back to /tmp/comma-n-<12hex>/<16hex>.sock.
-  let deep_temp = "/var/folders/ab/cdefghijklmnopqrstuvwxyz0123456789/T/very-long-sandbox-container-temp-dir"
-  let fallback = notch_bridge_socket_path_for_runtime("/Users/lin/Comma", temp_root=deep_temp)
-  debug_assert(fallback.starts_with("/tmp/comma-n-"), "falls back to /tmp/comma-n-<digest>")
-  debug_assert(fallback.ends_with(".sock"), "fallback ends with .sock")
-  debug_assert(fallback.length() + 1 <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES, "fallback fits sun_path <= 104")
-}
-
 test "encode_notch_command_line: strict CommaNotchContracts compliance (zero explicit nulls, clamped bounds)" {
   let task_min = nh_task("t1", 100.0)
   let task_full = nh_task("t2", 200.0, subtitle="Running tests", progress_text=Some("Running tests"), run_started_at=Some(1700000000000L))
@@ -192,15 +174,14 @@ test "decode_notch_event_line: accepts valid events and rejects malformed shapes
   debug_assert(decode_notch_event_line("{\"type\":\"ack\",\"payload\":{\"running\":\"yes\"}}").is_none(), "wrong payload field type rejected")
 }
 
-test "NotchService: non-macOS no-op, presentation lifecycle, configure + bridge ordering" {
+test "NotchService: non-macOS no-op, presentation lifecycle, configure ordering" {
   // Non-macOS never spawns or sends anything.
   let win = NotchService::new(false, binary_path="/fake/NotchHost")
   debug_assert(win.set_presentation(NotchPresentation::{ visible: true, side_width: 180 }).length() == 0, "non-macOS no-op")
   debug_assert(win.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([nh_task("t1", 10.0)]) }).length() == 0, "non-macOS update no-op")
 
-  // macOS: hidden retains scene without spawning; showing spawns configure -> bridge -> update.
+  // macOS: hidden retains scene without spawning; showing spawns configure -> update.
   let mac = NotchService::new(true, binary_path="/app/NotchHost", presentation=NotchPresentation::{ visible: false, side_width: 170 })
-  debug_assert(mac.set_bridge_config(Some(NotchBridgeConfig::{ socket_path: "/tmp/comma-notch/a.sock", token: "tok" })).length() == 0, "hidden bridge does not spawn")
   debug_assert(mac.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([nh_task("t1", 10.0)]) }).length() == 0, "hidden update retains only")
   debug_assert(!mac.is_running(), "not running while hidden")
 
@@ -208,10 +189,9 @@ test "NotchService: non-macOS no-op, presentation lifecycle, configure + bridge 
   debug_assert(outs.length() == 1, "single SpawnAndSend")
   match outs[0] {
     NotchOut::SpawnAndSend(gen, prog, lines) => {
-      debug_assert(gen == 1 && prog == "/app/NotchHost" && lines.length() == 3, "configure, bridge, update")
+      debug_assert(gen == 1 && prog == "/app/NotchHost" && lines.length() == 2, "configure, update")
       debug_assert(nh_validate_swift_contract_line(lines[0]).get_str("method") == Some("configure"), "1st: configure")
-      debug_assert(nh_validate_swift_contract_line(lines[1]).get_str("method") == Some("bridge"), "2nd: bridge")
-      debug_assert(nh_validate_swift_contract_line(lines[2]).get_str("method") == Some("update"), "3rd: update")
+      debug_assert(nh_validate_swift_contract_line(lines[1]).get_str("method") == Some("update"), "2nd: update")
     }
     _ => debug_assert(false, "expected SpawnAndSend")
   }
@@ -348,20 +328,17 @@ test "P0 regression: DeskHost::notch_to makes NotchHost the sole child process o
   desk.set_show_in_notch(true)
   t.frame(ms=16.0)
 
-  // Drain desk worker: MUST see SaveSecret for notch-bridge.json, MUST NEVER see DeskCmd::NotchBridge!
+  // Drain desk worker: MUST NEVER see DeskCmd::NotchStart when notch_to is wired!
   desk_w.close()
-  let mut saw_secret = false
-  let mut saw_desk_notch_bridge = false
+  let mut saw_desk_notch_start = false
   while true {
     match desk_ctx.recv() {
       None => break
-      Some(DeskCmd::SaveSecret(path, _)) => if path.ends_with("/computer-use/notch-bridge.json") { saw_secret = true }
-      Some(DeskCmd::NotchBridge(_, _)) => saw_desk_notch_bridge = true
+      Some(DeskCmd::NotchStart(_)) => saw_desk_notch_start = true
       _ => ()
     }
   }
-  debug_assert(saw_secret, "DeskHost still atomically writes 0600 notch-bridge.json")
-  debug_assert(!saw_desk_notch_bridge, "DeskHost MUST NOT spawn a second NotchHost via desk worker when notch_to is wired")
+  debug_assert(!saw_desk_notch_start, "DeskHost MUST NOT spawn a second NotchHost via desk worker when notch_to is wired")
 
   // NotchHost worker is the sole spawner.
   let link = match notch_ctx.recv() {

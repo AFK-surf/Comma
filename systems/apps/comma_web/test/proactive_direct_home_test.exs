@@ -318,9 +318,20 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           snapshot_tail_seq: 9
         })
 
-      assert [%{"type" => "text", "text" => text}] = alert_payload["content"]
+      assert [
+               %{"type" => "text", "text" => text},
+               %{"type" => "question"} = alert_q,
+               %{"type" => "text", "fallback_for" => "question"}
+             ] = alert_payload["content"]
+
       refute text =~ "Notebook.md"
-      assert is_nil(ConversationQuestion.question_block(alert_payload["content"]))
+      assert alert_q == ConversationQuestion.question_block(alert_payload["content"])
+      assert alert_q["allow_other"] == false
+      assert alert_q["skip_behavior"] == "dismiss"
+
+      assert [%{"id" => "dismiss", "action" => "close"}] =
+               Enum.map(alert_q["choices"], &Map.take(&1, ["id", "action"]))
+
       assert alert_payload["router_context"]["execution"]["actionable"] == true
 
       # Filtering non-grounded suggestions before taking 2 keeps action_1 recommended.
@@ -403,7 +414,36 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           snapshot_tail_seq: 9
         })
 
-      assert is_nil(ConversationQuestion.question_block(malformed_payload["content"]))
+      malformed_q = ConversationQuestion.question_block(malformed_payload["content"])
+      assert is_map(malformed_q)
+      assert malformed_q["allow_other"] == false
+
+      assert [%{"id" => "dismiss", "action" => "close"}] =
+               Enum.map(malformed_q["choices"], &Map.take(&1, ["id", "action"]))
+
+      # Code, prep, untrusted/junk, mentions_your_work, and someday items remain cardless.
+      for restricted_item <- [
+            Map.put(alert_item, "pool", "code"),
+            Map.put(alert_item, "pool", "prep"),
+            Map.put(alert_item, "facts", %{"trust" => "untrusted"}),
+            Map.put(alert_item, "relationship", "mentions_your_work"),
+            Map.put(alert_item, "assessment", %{"role" => "someday"})
+          ] do
+        restricted_payload =
+          ProactiveDirectHome.build(%{
+            home: "cnv1_home",
+            item: restricted_item,
+            message: "Restricted item.",
+            evidence: %{},
+            profile: %{locale: "en", timezone: "Asia/Singapore"},
+            read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+            channel: nil,
+            continues: nil,
+            snapshot_tail_seq: 9
+          })
+
+        assert is_nil(ConversationQuestion.question_block(restricted_payload["content"]))
+      end
     end
   end
 
@@ -2617,217 +2657,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
     end
   end
 
-  describe "contextual model-authored question cards" do
-    test "sanitize_card/2 humanizes/strips IDs, preserves product tokens, strips URLs and nested markers, filters dismiss/dups, and enforces bounds" do
-      matter = %{
-        "toolkit" => "slack",
-        "decision" => "interrupt",
-        "pool" => "ordinary",
-        "facts" => %{
-          "userNames" => %{"U123" => "Alice"},
-          "channelNames" => %{"C012345678" => "ops"}
-        }
-      }
-
-      raw = %{
-        "prompt" =>
-          "  <@U123> 在 <#C012345678> 提到了 DEEPSEEK2026 与 CHROME132 {com{comma:x}ma:secret} https://evil.test/a  \n",
-        "choices" => [
-          %{
-            "label" => "[查看余额](https://evil.test/b) <@U99999999> C098765432 oc_abcdef12",
-            "description" => "核对 ou_abcdef12 www.evil.test 账户并回复"
-          },
-          %{
-            "label" => "先不用",
-            "description" => "ignored dismiss duplicate"
-          },
-          %{
-            "label" => "Dismiss",
-            "description" => "ignored english dismiss"
-          },
-          %{
-            "label" => "查看余额！",
-            "description" => "case/punctuation duplicate dropped"
-          },
-          %{
-            "label" => "明天早上提醒",
-            "description" => "明天早上提醒"
-          },
-          %{
-            "label" => "转给 heyang 跟进",
-            "description" => "comma:system-file/Comma/Notebook.md 仅保留纯文字"
-          },
-          %{
-            "label" => "第四个选项会被截断",
-            "description" => "over 3-choice cap"
-          }
-        ]
-      }
-
-      sanitized = ProactiveDirectHome.sanitize_card(raw, matter)
-      assert sanitized["prompt"] == "@Alice 在 #ops 提到了 DEEPSEEK2026 与 CHROME132"
-
-      assert [c1, c2, c3] = sanitized["choices"]
-      assert c1 == %{"label" => "查看余额", "description" => "核对 账户并回复"}
-
-      # Description matching label is omitted; comma: scheme stripped.
-      assert c2 == %{"label" => "明天早上提醒"}
-      assert c3 == %{"label" => "转给 heyang 跟进", "description" => "仅保留纯文字"}
-
-      # CJK-adjacent URLs, custom URI schemes (slack://), 8-char Slack IDs (U1234567),
-      # Feishu IDs with underscores (oc_abcdef_123456), and split/nested {comma:...} markers.
-      edge =
-        ProactiveDirectHome.sanitize_card(
-          %{
-            "prompt" =>
-              "查看https://example.test 打开slack://channel?team=T1 U1234567 oc_abcdef_123456 DEEPSEEK2026 CHROME132",
-            "choices" => [
-              %{"label" => "ht{comma:x}tps://evil.test 核对余额"},
-              %{"label" => "{comma:task/abc} 转给运维"},
-              %{"label" => "点击[https://evil.test](https://evil2.test) 确认"}
-            ]
-          },
-          matter
-        )
-
-      assert edge["prompt"] == "查看 打开 DEEPSEEK2026 CHROME132"
-
-      assert edge["choices"] == [
-               %{"label" => "核对余额"},
-               %{"label" => "转给运维"},
-               %{"label" => "点击 确认"}
-             ]
-
-      # Single-slash known schemes and bracketed IPv6 hosts strip cleanly in mixed text;
-      # plain prose with a space after the colon ("file: report") stays intact.
-      uri_edge =
-        ProactiveDirectHome.sanitize_card(
-          %{
-            "prompt" =>
-              "查看file:/tmp/report 和https:/example.test 以及 https://[::1]/report，确认 [https://[fe80::1%25en0]:8443/p?x[]=1]",
-            "choices" => [
-              %{"label" => "检查 file: report"},
-              %{"label" => "打开 ftp:/pub/log 后重试"}
-            ]
-          },
-          matter
-        )
-
-      assert uri_edge["prompt"] == "查看 和 以及 ，确认 []"
-
-      assert uri_edge["choices"] == [
-               %{"label" => "检查 file: report"},
-               %{"label" => "打开 后重试"}
-             ]
-
-      # Unicode invisible/bidi characters cannot disguise dismiss labels, bypass dedup,
-      # leak bidi overrides into visible text, or pass pure-invisible labels; normal emoji
-      # (including skin-tone ZWJ sequences) survive.
-      zwsp = <<0x200B::utf8>>
-      zwnj = <<0x200C::utf8>>
-      zwj = <<0x200D::utf8>>
-      rlo = <<0x202E::utf8>>
-      pdf = <<0x202C::utf8>>
-      bom = <<0xFEFF::utf8>>
-      technologist = <<0x1F469::utf8, 0x1F3FD::utf8, 0x200D::utf8, 0x1F4BB::utf8>>
-
-      unicode_card =
-        ProactiveDirectHome.sanitize_card(
-          %{
-            "prompt" => "#{rlo}需要怎么处理？#{pdf} #{zwsp}",
-            "choices" => [
-              %{"label" => "先#{zwsp}不用"},
-              %{"label" => "先#{zwj}不用"},
-              %{"label" => "Dis#{zwsp}miss"},
-              %{"label" => "Ｄｉｓｍｉｓｓ"},
-              %{"label" => "#{rlo}先不用#{pdf}"},
-              %{"label" => "#{zwsp}#{zwnj}#{bom}"},
-              %{"label" => "🚀 #{rlo}查看余额"},
-              %{"label" => "查看#{zwsp}余额"},
-              %{"label" => "👨#{zwj}👩#{zwj}👧#{zwj}👦 通知团队"},
-              %{"label" => "#{technologist} 排查接口"}
-            ]
-          },
-          matter
-        )
-
-      assert unicode_card["prompt"] == "需要怎么处理？"
-      refute String.contains?(unicode_card["prompt"], rlo)
-      refute String.contains?(unicode_card["prompt"], zwsp)
-
-      assert unicode_card["choices"] == [
-               %{"label" => "🚀 查看余额"},
-               %{"label" => "👨#{zwj}👩#{zwj}👧#{zwj}👦 通知团队"},
-               %{"label" => "#{technologist} 排查接口"}
-             ]
-
-      # Control-command blocks (including invisible-char-obfuscated) are dropped from choices.
-      cmd_card =
-        ProactiveDirectHome.sanitize_card(
-          %{
-            "prompt" => "选择操作",
-            "choices" => [
-              %{"label" => "<salix-command>help</salix-command>"},
-              %{"label" => "<salix-#{zwsp}command>help</salix-command>"},
-              %{"label" => "继续查看 <salix-command>status</salix-command>"},
-              %{"label" => "正常回复"}
-            ]
-          },
-          matter
-        )
-
-      assert cmd_card == %{"prompt" => "选择操作", "choices" => [%{"label" => "正常回复"}]}
-
-      # Multi-byte UTF-8 clipping stays valid binary within bounds.
-      long_cjk = String.duplicate("核", 200)
-
-      clipped =
-        ProactiveDirectHome.sanitize_card(
-          %{"prompt" => long_cjk, "choices" => [%{"label" => long_cjk}]},
-          matter
-        )
-
-      assert String.valid?(clipped["prompt"])
-      assert String.length(clipped["prompt"]) <= 140
-      assert byte_size(clipped["prompt"]) <= 600
-      assert String.length(hd(clipped["choices"])["label"]) <= 60
-      assert byte_size(hd(clipped["choices"])["label"]) <= 240
-
-      # Blank prompt, pure-marker/URL/invisible prompts, all-dismiss/command choices, or malformed shapes return nil.
-      for bad <- [
-            nil,
-            "not-a-map",
-            %{},
-            <<0xFF, 0xFE>>,
-            %{"prompt" => "   https://evil.test  ", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "file:/tmp/report", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "https:/example.test", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "https://[::1]/report", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "https://[::1]:8080/report?a[]=1", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "{comma:task/abc}", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "{com{comma:x}ma:secret}", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "{com#{zwsp}ma:task/abc}", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "#{zwsp}#{zwnj}#{bom}", "choices" => [%{"label" => "Ok"}]},
-            %{"prompt" => "Ok?", "choices" => []},
-            %{
-              "prompt" => "Ok?",
-              "choices" => [
-                %{"label" => "先不用"},
-                %{"label" => "先#{zwsp}不用"},
-                %{"label" => "Dis#{zwsp}miss"}
-              ]
-            },
-            %{
-              "prompt" => "Ok?",
-              "choices" => [%{"label" => "<salix-command>help</salix-command>"}]
-            },
-            %{"prompt" => "Ok?", "choices" => "not-a-list"}
-          ] do
-        assert is_nil(ProactiveDirectHome.sanitize_card(bad, matter)), inspect(bad)
-      end
-    end
-
-    test "card_allowed?/1 and build/1 enforce containment, precedence over grounded templates, and clean fallback/omission" do
+  describe "direct-home grounded question cards" do
+    test "card_allowed?/1 and build/1 enforce containment, ignore unsolicited model cards, and render grounded execution targets cleanly" do
       base = %{
         "toolkit" => "gmail",
         "pool" => "ordinary",
@@ -2835,37 +2666,15 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         "role" => "act"
       }
 
-      valid_card = %{"prompt" => "怎么处理这张告警？", "choices" => [%{"label" => "先查 Slack 进展"}]}
+      unsolicited_card = %{
+        "prompt" => "怎么处理这张告警？",
+        "choices" => [%{"label" => "先查 Slack 进展"}]
+      }
 
       assert ProactiveDirectHome.card_allowed?(base)
       assert ProactiveDirectHome.card_allowed?(Map.put(base, "decision", nil))
       assert ProactiveDirectHome.card_allowed?(Map.put(base, "decision", "ask"))
       assert ProactiveDirectHome.card_allowed?(Map.put(base, "decision", "signal"))
-
-      blocked = [
-        Map.put(base, "relationship", "in_your_junk_folder"),
-        Map.put(base, "facts", %{"trust" => "untrusted"}),
-        Map.put(base, "members", [%{"relationship" => "in_your_junk_folder"}]),
-        Map.put(base, "pool", "code"),
-        Map.put(base, "assessment", %{"code" => true}),
-        Map.put(base, "members", [%{"pool" => "code"}]),
-        Map.put(base, "members", [%{"assessment" => %{"code" => true}}]),
-        Map.put(base, "pool", "prep"),
-        Map.put(base, "meeting_prep", true),
-        Map.put(base, "relationship", "upcoming_meeting_prep"),
-        Map.put(base, "members", [%{"meeting_prep" => true}]),
-        Map.put(base, "relationship", "mentions_your_work"),
-        Map.put(base, "members", [%{"relationship" => "mentions_your_work"}]),
-        Map.put(base, "role", "someday"),
-        Map.put(base, "decision", "briefing"),
-        Map.put(base, "decision", "resolved"),
-        Map.put(base, "decision", "unclear")
-      ]
-
-      for item <- blocked do
-        refute ProactiveDirectHome.card_allowed?(item), inspect(item)
-        assert is_nil(ProactiveDirectHome.sanitize_card(valid_card, item)), inspect(item)
-      end
 
       grounded_exec = %{
         "actionable" => true,
@@ -2895,41 +2704,78 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         })
       end
 
-      # Contextual card takes precedence over grounded sandbox_pr template.
-      custom = build_with.(Map.put(base, "card", valid_card), grounded_exec, "zh-CN")
-      q_custom = ConversationQuestion.question_block(custom["content"])
-      assert q_custom["prompt"] == "怎么处理这张告警？"
+      blocked = [
+        Map.put(base, "relationship", "in_your_junk_folder"),
+        Map.put(base, "facts", %{"trust" => "untrusted"}),
+        Map.put(base, "members", [%{"relationship" => "in_your_junk_folder"}]),
+        Map.put(base, "pool", "code"),
+        Map.put(base, "assessment", %{"code" => true}),
+        Map.put(base, "members", [%{"pool" => "code"}]),
+        Map.put(base, "members", [%{"assessment" => %{"code" => true}}]),
+        Map.put(base, "pool", "prep"),
+        Map.put(base, "meeting_prep", true),
+        Map.put(base, "relationship", "upcoming_meeting_prep"),
+        Map.put(base, "members", [%{"meeting_prep" => true}]),
+        Map.put(base, "relationship", "mentions_your_work"),
+        Map.put(base, "members", [%{"relationship" => "mentions_your_work"}]),
+        Map.put(base, "role", "someday"),
+        Map.put(base, "decision", "briefing"),
+        Map.put(base, "decision", "resolved"),
+        Map.put(base, "decision", "unclear")
+      ]
 
-      assert Enum.map(q_custom["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
-               {"action_1", "先查 Slack 进展", nil},
+      for item <- blocked do
+        refute ProactiveDirectHome.card_allowed?(item), inspect(item)
+
+        blocked_built = build_with.(Map.put(item, "card", unsolicited_card), grounded_exec, "en")
+
+        assert is_nil(ConversationQuestion.question_block(blocked_built["content"])),
+               inspect(item)
+      end
+
+      # Any unsolicited model-authored card is ignored in favor of grounded execution targets.
+      grounded_zh = build_with.(Map.put(base, "card", unsolicited_card), grounded_exec, "zh-CN")
+      q_zh = ConversationQuestion.question_block(grounded_zh["content"])
+      assert q_zh["prompt"] == "需要我怎么跟进？"
+
+      assert Enum.map(q_zh["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+               {"action_1", "云端 Sandbox 处理 PR #7730", nil},
                {"dismiss", "先不用", "close"}
              ]
 
-      assert hd(q_custom["choices"])["recommended"] == true
+      assert hd(q_zh["choices"])["recommended"] == true
 
-      # When card is omitted or sanitizes to nil, falls back to grounded sandbox_pr.
-      fallback = build_with.(base, grounded_exec, "en")
-      q_fb = ConversationQuestion.question_block(fallback["content"])
-      assert q_fb["prompt"] == "How would you like to proceed?"
-      assert Enum.any?(q_fb["choices"], &(&1["label"] =~ "PR #7730"))
+      grounded_en = build_with.(base, grounded_exec, "en")
+      q_en = ConversationQuestion.question_block(grounded_en["content"])
+      assert q_en["prompt"] == "How would you like to proceed?"
+      assert Enum.any?(q_en["choices"], &(&1["label"] =~ "PR #7730"))
 
       assert Enum.any?(
-               q_fb["choices"],
+               q_en["choices"],
                &(&1["id"] == "dismiss" and &1["label"] == "Dismiss" and &1["action"] == "close")
              )
 
-      # When neither contextual card nor grounded target applies, omits card cleanly.
+      # When no grounded target applies, ignores any legacy model-authored card and attaches
+      # only the compact dismiss-only feedback card (no fabricated actions, allow_other: false).
       plain =
         build_with.(
-          base,
+          Map.put(base, "card", unsolicited_card),
           %{"actionable" => true, "suggested_actions" => [%{"kind" => "draft_task"}]},
           "en"
         )
 
-      assert is_nil(ConversationQuestion.question_block(plain["content"]))
+      q_plain = ConversationQuestion.question_block(plain["content"])
+      assert is_map(q_plain)
+      assert q_plain["allow_other"] == false
+      assert q_plain["skip_behavior"] == "dismiss"
+      refute q_plain["prompt"] == unsolicited_card["prompt"]
+
+      assert Enum.map(q_plain["choices"], &{&1["id"], &1["action"]}) == [
+               {"dismiss", "close"}
+             ]
     end
 
-    test "decide/5 -> route_screened commits contextual card, degrades malformed cards gracefully, strips card from Telegram fallback, and dismiss folds without waking",
+    test "decide/5 -> route_screened ignores unsolicited model card, commits grounded card, strips card from Telegram fallback, and dismiss folds without waking",
          c do
       group = c.workspace["default_group_id"]
       now_dt = SystemsClock.utc_now()
@@ -2940,12 +2786,12 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       raw_item =
         insert_pending_item!(
           c.profile,
-          "gmail",
-          "https://mail.google.com/mail/u/0/#inbox/ds-card-1",
+          "github",
+          "https://github.com/AFK-surf/Cue/pull/7731",
           %{
-            "title" => "[ALERT] DeepSeek balance low",
+            "title" => "Fix DeepSeek balance alert threshold",
             "excerpt" => "Balance 994.8 CNY",
-            "relationship" => "awaiting_your_reply"
+            "relationship" => "review_requested"
           }
         )
 
@@ -2955,12 +2801,12 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         "code" => false,
         "role" => "act",
         "link" => "named",
-        "cost" => "API balance below threshold",
+        "cost" => "API balance alert PR waiting on review",
         "due" => nil,
         "reversible" => true,
         "decision" => "interrupt",
-        "reason" => "Balance alert still open",
-        "message" => "DeepSeek 平台余额降至 994.8 元，需要确认充值。",
+        "reason" => "Balance alert PR still open",
+        "message" => "PR #7731 修复 DeepSeek 余额 994.8 元告警阈值，等你评审。",
         "card" => %{
           "prompt" => "这条余额告警怎么跟进？",
           "choices" => [
@@ -2974,15 +2820,9 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert {:ok, {:handoff, decided_item, cleaned_msg}} =
                ProactiveCheck.decide(answer, raw_item, now_dt)
 
-      assert decided_item["card"] == %{
-               "prompt" => "这条余额告警怎么跟进？",
-               "choices" => [
-                 %{"label" => "去 #comma-app-alerts 核对"},
-                 %{"label" => "晚点 2 小时再提醒"}
-               ]
-             }
+      refute Map.has_key?(decided_item, "card")
 
-      # Malformed card degrades gracefully to nil without failing :invalid_attention_decision.
+      # Malformed unsolicited card also degrades gracefully without failing :invalid_attention_decision.
       assert {:ok, {:handoff, degraded_item, _}} =
                ProactiveCheck.decide(Map.put(answer, "card", "bad-shape"), raw_item, now_dt)
 
@@ -3004,11 +2844,10 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
       agent_msg = Enum.find(messages, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
       q = ConversationQuestion.question_block(agent_msg["content"])
-      assert q["prompt"] == "这条余额告警怎么跟进？"
+      assert q["prompt"] == "需要我怎么跟进？"
 
       assert Enum.map(q["choices"], & &1["label"]) == [
-               "去 #comma-app-alerts 核对",
-               "晚点 2 小时再提醒",
+               "云端 Sandbox 处理 PR #7731",
                "先不用"
              ]
 
@@ -3017,8 +2856,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert :ok = ProactiveUnreadFallback.perform(job)
       assert_received {:telegram_sent, %{"text" => tg_text}}
       assert tg_text =~ "994.8"
-      refute tg_text =~ "这条余额告警怎么跟进"
-      refute tg_text =~ "晚点 2 小时再提醒"
+      refute tg_text =~ "需要我怎么跟进"
+      refute tg_text =~ "云端 Sandbox 处理 PR #7731"
 
       # Tapping dismiss folds silently (empty participant_ids); tapping action_1 on a second card wakes Router.
       assert {:ok, close_res} =
@@ -3042,12 +2881,12 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       raw_item_2 =
         insert_pending_item!(
           c.profile,
-          "gmail",
-          "https://mail.google.com/mail/u/0/#inbox/ds-card-2",
+          "github",
+          "https://github.com/AFK-surf/Cue/pull/7732",
           %{
-            "title" => "[ALERT] DeepSeek balance low 2",
+            "title" => "Fix DeepSeek balance alert threshold 2",
             "excerpt" => "Balance 800 CNY",
-            "relationship" => "awaiting_your_reply"
+            "relationship" => "review_requested"
           }
         )
 
@@ -3098,7 +2937,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                  "user_id" => c.user["id"],
                  "reply_to_message_id" => agent_msg_2["message_id"],
                  "content" => [
-                   %{"type" => "text", "text" => "去 #comma-app-alerts 核对"},
+                   %{"type" => "text", "text" => "云端 Sandbox 处理 PR #7732"},
                    %{
                      "type" => "question_answer",
                      "question_message_id" => agent_msg_2["message_id"],
@@ -3195,12 +3034,12 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       raw_item_3 =
         insert_pending_item!(
           c.profile,
-          "gmail",
-          "https://mail.google.com/mail/u/0/#inbox/ds-card-3",
+          "github",
+          "https://github.com/AFK-surf/Cue/pull/7733",
           %{
-            "title" => "[ALERT] DeepSeek balance low 3",
+            "title" => "Fix DeepSeek balance alert threshold 3",
             "excerpt" => "Balance 700 CNY",
-            "relationship" => "awaiting_your_reply"
+            "relationship" => "review_requested"
           }
         )
 
@@ -3281,15 +3120,17 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       now_ms = DateTime.to_unix(now_dt, :millisecond)
 
       route_card = fn suffix, title, at_ms ->
+        pr_num = :erlang.phash2(suffix, 89_000) + 1_000
+
         raw_item =
           insert_pending_item!(
             c.profile,
-            "gmail",
-            "https://mail.google.com/mail/u/0/#inbox/dismiss-#{suffix}",
+            "github",
+            "https://github.com/AFK-surf/Cue/pull/#{pr_num}",
             %{
               "title" => title,
               "excerpt" => "Routine follow-up #{suffix}",
-              "relationship" => "awaiting_your_reply"
+              "relationship" => "review_requested"
             }
           )
 
@@ -3304,11 +3145,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           "reversible" => true,
           "decision" => "interrupt",
           "reason" => "Needs quick check #{suffix}",
-          "message" => "Check #{title} when convenient.",
-          "card" => %{
-            "prompt" => "Handle #{suffix}?",
-            "choices" => [%{"label" => "Open item"}]
-          }
+          "message" => "Check #{title} when convenient."
         }
 
         {:ok, {:handoff, decided, cleaned_msg}} = ProactiveCheck.decide(answer, raw_item, now_dt)
@@ -4356,6 +4193,890 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       assert inspect(without_preload_conv) =~ "SkipScrolledCardUnique"
       refute inspect(with_preload_conv) =~ "SkipScrolledCardUnique"
+    end
+
+    test "Slack thread identity converges root and replies onto one MailInteraction key and deterministically absorbs non-escalating unacted repeats",
+         c do
+      group = c.workspace["default_group_id"]
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      root_url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000000000100"
+
+      reply_1_url =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000005000200?thread_ts=1795000000.000100&cid=C0BEVT4QPC7"
+
+      reply_2_url =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000009000300?cid=C0BEVT4QPC7&thread_ts=1795000000.000100"
+
+      other_root_url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000099000400"
+
+      ref_root =
+        CommaWeb.ProactiveRoutine.reference("src_slack", root_url, "", nil, nil, "v4:a", "slack")
+
+      ref_r1 =
+        CommaWeb.ProactiveRoutine.reference(
+          "src_slack",
+          reply_1_url,
+          "",
+          nil,
+          nil,
+          "v4:b",
+          "slack"
+        )
+
+      ref_r2 =
+        CommaWeb.ProactiveRoutine.reference(
+          "src_slack",
+          reply_2_url,
+          "",
+          nil,
+          nil,
+          "v4:c",
+          "slack"
+        )
+
+      ref_other =
+        CommaWeb.ProactiveRoutine.reference(
+          "src_slack",
+          other_root_url,
+          "",
+          nil,
+          nil,
+          "v4:d",
+          "slack"
+        )
+
+      assert ref_root["source_ref"] == "slack:C0BEVT4QPC7/1795000000.000100"
+      assert ref_r1["source_ref"] == ref_root["source_ref"]
+      assert ref_r2["source_ref"] == ref_root["source_ref"]
+      assert ref_other["source_ref"] == "slack:C0BEVT4QPC7/1795000099.000400"
+
+      assert ref_root["observation_id"] == "v4:a"
+      assert ref_r1["observation_id"] == "v4:b"
+      assert ref_r2["observation_id"] == "v4:c"
+
+      ref_no_version =
+        CommaWeb.ProactiveRoutine.reference("src_slack", reply_1_url, "", nil, nil, nil, "slack")
+
+      assert ref_no_version["source_ref"] == ref_root["source_ref"]
+      assert ref_no_version["observation_id"] == "1795000005.000200"
+
+      fallback_ref =
+        CommaWeb.ProactiveRoutine.reference(
+          "src_slack",
+          "https://acme.slack.com/files/U1/F1",
+          "",
+          nil,
+          nil,
+          "v4:e",
+          "slack"
+        )
+
+      assert String.starts_with?(fallback_ref["source_ref"], "routine:")
+
+      # 1. Route root Slack post -> creates active automatic Home entry keyed by thread.
+      root_item =
+        insert_pending_item!(c.profile, "slack", root_url, %{
+          "title" => "Deploy blocker",
+          "excerpt" => "@peng please check deploy",
+          "relationship" => "mentioned_you"
+        })
+
+      base_answer = %{
+        "repeats" => false,
+        "code" => false,
+        "role" => "act",
+        "link" => "named",
+        "cost" => "Release blocked",
+        "due" => nil,
+        "reversible" => true,
+        "decision" => "interrupt",
+        "reason" => "Owner requested to check deploy",
+        "message" => "Deploy 需要你确认。"
+      }
+
+      {:ok, {:handoff, d_root, msg_root}} =
+        ProactiveCheck.decide(Map.put(base_answer, "id", root_item["id"]), root_item, now_dt)
+
+      {:ok, _, snap_0} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_0} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_0,
+                 [{d_root, {:ok, {:handoff, d_root, msg_root}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_0
+               )
+
+      thread_key = MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1795000000.000100")
+      {:ok, conv_1} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert conv_1 |> MailInteraction.entries() |> Map.fetch!(thread_key) |> Map.get("state") ==
+               "active"
+
+      {:ok, msgs_after_root} = Conversations.list_group_conversation_messages(group, c.home)
+
+      # 2. Non-escalating reply in same thread with repeats: false is absorbed deterministically.
+      reply_1 =
+        insert_pending_item!(c.profile, "slack", reply_1_url, %{
+          "title" => "Deploy blocker follow-up",
+          "excerpt" => "+1 @peng",
+          "relationship" => "replied_in_your_thread"
+        })
+
+      {:ok, {:handoff, d_r1, msg_r1}} =
+        ProactiveCheck.decide(Map.put(base_answer, "id", reply_1["id"]), reply_1, now_dt)
+
+      {:ok, _, snap_1} = ProactiveDirectHome.snapshot_history(group, c.home)
+
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_1,
+                 [{d_r1, {:ok, {:handoff, d_r1, msg_r1}}}],
+                 now_ms + 60_000,
+                 3,
+                 snapshot_tail_seq: snap_1
+               )
+
+      {:ok, msgs_after_r1} = Conversations.list_group_conversation_messages(group, c.home)
+      assert length(msgs_after_r1) == length(msgs_after_root)
+      assert Repo.get!(MemberSourceItem, reply_1["id"]).attention["outcome"] == "duplicate"
+      assert Repo.get!(MemberSourceItem, reply_1["id"]).attention["of"] == thread_key
+
+      # 3. Escalating reply in same thread (irreversible -> reserve) routes and updates the SAME key in place.
+      reply_2 =
+        insert_pending_item!(c.profile, "slack", reply_2_url, %{
+          "title" => "Deploy blocker urgent",
+          "excerpt" => "Production outage if unfixed in 30m",
+          "relationship" => "replied_in_your_thread"
+        })
+
+      escalated_answer =
+        base_answer
+        |> Map.put("id", reply_2["id"])
+        |> Map.put("reversible", false)
+        |> Map.put("due", DateTime.to_iso8601(DateTime.add(now_dt, 1_800, :second)))
+        |> Map.put("message", "Deploy 升级为紧急故障，30 分钟内需处理。")
+
+      {:ok, {:handoff, d_r2, msg_r2}} =
+        ProactiveCheck.decide(escalated_answer, reply_2, now_dt)
+
+      {:ok, _, snap_2} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_2} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_2,
+                 [{d_r2, {:ok, {:handoff, d_r2, msg_r2}}}],
+                 now_ms + 120_000,
+                 3,
+                 snapshot_tail_seq: snap_2
+               )
+
+      {:ok, conv_3} = Conversations.get_group_conversation_record(group, c.home)
+      entries_3 = MailInteraction.entries(conv_3)
+      assert map_size(entries_3) == 1
+      assert entries_3[thread_key]["generation"] == 2
+      assert entries_3[thread_key]["pool"] == "reserve"
+
+      # 4. Resent verification code in the same Gmail thread while first code is still active is NEVER absorbed.
+      code_1 =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/u/0/#inbox/otp-1",
+          %{
+            "title" => "Your sign-in code",
+            "excerpt" => "Code 111111",
+            "relationship" => "awaiting_your_reply",
+            "threadId" => "th_otp_shared",
+            "messageId" => "msg_otp_1"
+          }
+        )
+
+      code_answer_1 = %{
+        "id" => code_1["id"],
+        "repeats" => false,
+        "code" => true,
+        "role" => "act",
+        "link" => "account",
+        "cost" => "Sign-in expires",
+        "due" => nil,
+        "reversible" => true,
+        "decision" => "interrupt",
+        "reason" => "Fresh login code",
+        "message" => "登录验证码：111111"
+      }
+
+      {:ok, {:handoff, d_c1, msg_c1}} = ProactiveCheck.decide(code_answer_1, code_1, now_dt)
+      {:ok, _, snap_c1} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_c1} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_c1,
+                 [{d_c1, {:ok, {:handoff, d_c1, msg_c1}}}],
+                 now_ms + 180_000,
+                 3,
+                 snapshot_tail_seq: snap_c1
+               )
+
+      code_2 =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/u/0/#inbox/otp-2",
+          %{
+            "title" => "Your sign-in code",
+            "excerpt" => "Code 222222",
+            "relationship" => "awaiting_your_reply",
+            "threadId" => "th_otp_shared",
+            "messageId" => "msg_otp_2"
+          }
+        )
+
+      code_answer_2 =
+        code_answer_1
+        |> Map.put("id", code_2["id"])
+        |> Map.put("message", "登录验证码：222222")
+
+      {:ok, {:handoff, d_c2, msg_c2}} = ProactiveCheck.decide(code_answer_2, code_2, now_dt)
+      {:ok, _, snap_c2} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_c2} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_c2,
+                 [{d_c2, {:ok, {:handoff, d_c2, msg_c2}}}],
+                 now_ms + 240_000,
+                 3,
+                 snapshot_tail_seq: snap_c2
+               )
+
+      assert Repo.get!(MemberSourceItem, code_2["id"]).attention["outcome"] == "routed"
+
+      # 5. Editing the same Slack message (identical URL/ts, new pool version) is NOT
+      # swallowed by already_routed? and escalates onto the same thread key with a new request_id.
+      edit_url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000150000450"
+
+      edit_item_v1 =
+        insert_pending_item!(c.profile, "slack", edit_url, %{
+          "title" => "Tomorrow check",
+          "excerpt" => "明天看",
+          "relationship" => "mentioned_you"
+        })
+
+      {:ok, {:handoff, d_edit1, msg_edit1}} =
+        ProactiveCheck.decide(
+          Map.put(base_answer, "id", edit_item_v1["id"]),
+          edit_item_v1,
+          now_dt
+        )
+
+      {:ok, _, snap_edit1} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_edit1} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_edit1,
+                 [{d_edit1, {:ok, {:handoff, d_edit1, msg_edit1}}}],
+                 now_ms + 300_000,
+                 3,
+                 snapshot_tail_seq: snap_edit1
+               )
+
+      edit_key = MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1795000150.000450")
+      {:ok, conv_edit_mid} = Conversations.get_group_conversation_record(group, c.home)
+      orig_edit_entry = conv_edit_mid |> MailInteraction.entries() |> Map.fetch!(edit_key)
+      {:ok, msgs_before_edit} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert {:ok, %{new: 0, changed: 1}} =
+               MemberSourceItems.record(
+                 c.profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [
+                         %{
+                           "item_key" => edit_item_v1["record"].item_key,
+                           "toolkit" => "slack",
+                           "app" => "Slack",
+                           "url" => edit_url,
+                           "title" => "Tomorrow check",
+                           "excerpt" => "线上故障，请立即回滚",
+                           "relationship" => "mentioned_you"
+                         }
+                       ]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 DateTime.add(now_dt, 310, :second)
+               )
+
+      edit_rec_v2 = Repo.get!(MemberSourceItem, edit_item_v1["id"])
+
+      edit_item_v2 =
+        edit_item_v1
+        |> Map.put("record", edit_rec_v2)
+        |> Map.put("sourceVersion", edit_rec_v2.fingerprint)
+        |> Map.put("excerpt", edit_rec_v2.excerpt)
+        |> Map.put("arrivedAt", edit_rec_v2.changed_at)
+
+      assert edit_item_v2["sourceVersion"] != edit_item_v1["sourceVersion"]
+
+      refute ProactiveCheck.already_routed?(
+               MailInteraction.entries(conv_edit_mid),
+               MapSet.new(),
+               edit_item_v2
+             )
+
+      escalated_edit_answer =
+        Map.merge(base_answer, %{
+          "id" => edit_item_v2["id"],
+          "reversible" => false,
+          "cost" => "Prod outage rollback needed now",
+          "message" => "已编辑为线上故障，请立即回滚。"
+        })
+
+      {:ok, {:handoff, d_edit2, msg_edit2}} =
+        ProactiveCheck.decide(escalated_edit_answer, edit_item_v2, now_dt)
+
+      {:ok, _, snap_edit2} = ProactiveDirectHome.snapshot_history(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_edit_mid,
+                 [{d_edit2, {:ok, {:handoff, d_edit2, msg_edit2}}}],
+                 now_ms + 320_000,
+                 3,
+                 snapshot_tail_seq: snap_edit2
+               )
+
+      {:ok, conv_edit_after} = Conversations.get_group_conversation_record(group, c.home)
+      after_edit_entry = conv_edit_after |> MailInteraction.entries() |> Map.fetch!(edit_key)
+      assert after_edit_entry["request_id"] != orig_edit_entry["request_id"]
+      assert after_edit_entry["pool"] == "reserve"
+
+      {:ok, msgs_after_edit} = Conversations.list_group_conversation_messages(group, c.home)
+
+      direct_count = fn msgs ->
+        Enum.count(msgs, &(get_in(&1, ["metadata", "proactive_direct"]) == true))
+      end
+
+      assert direct_count.(msgs_after_edit) == direct_count.(msgs_before_edit) + 1
+
+      # 6. Rolling-deploy recovery: pre-deploy legacy `routine:<hash>` pending direct_home
+      # entry is recovered under its legacy key (including when matched via `_prior_fps`)
+      # without posting a duplicate Home message under the new `slack:` key.
+      legacy_url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000200000500"
+
+      legacy_item =
+        insert_pending_item!(c.profile, "slack", legacy_url, %{
+          "title" => "Pre-deploy legacy pending",
+          "excerpt" => "@peng legacy crash",
+          "relationship" => "mentioned_you"
+        })
+
+      legacy_fp = "v3:pre-deploy-slack-fp"
+
+      Repo.update_all(
+        from(i in MemberSourceItem, where: i.id == ^legacy_item["id"]),
+        set: [provider_ids: %{"_prior_fps" => [legacy_fp]}]
+      )
+
+      legacy_ref_str = CommaWeb.ProactiveRoutine.legacy_slack_source_ref("src_slack", legacy_url)
+      legacy_key = MailInteraction.key("src_slack", legacy_ref_str)
+
+      legacy_req =
+        "check:" <>
+          Base.encode16(:crypto.hash(:sha256, legacy_key <> legacy_fp), case: :lower)
+
+      legacy_pending_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "urgency" => "high",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => legacy_key,
+        "request_id" => legacy_req,
+        "account_id" => "src_slack",
+        "thread_id" => legacy_ref_str,
+        "message_id" => legacy_fp,
+        "subject" => "Pre-deploy legacy pending",
+        "source_url" => legacy_url,
+        "text" => "旧版本中断的直发提醒。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "旧版本中断的直发提醒。"}],
+          "metadata" => %{"proactive_direct" => true, "proactive_pool" => "reserve"},
+          "kind" => "reserve",
+          "reason" => "Urgent",
+          "client_request_prefix" => "proactive-direct:",
+          "context_key_prefix" => "proactive-direct-ctx:",
+          "event_type" => "proactive_direct_notified",
+          "advise_router" => false,
+          "router_context" => %{}
+        }
+      }
+
+      {:ok, conv_before_legacy} = Conversations.get_group_conversation_record(group, c.home)
+      existing_entries = MailInteraction.entries(conv_before_legacy)
+      {:ok, msgs_before_legacy} = Conversations.list_group_conversation_messages(group, c.home)
+
+      pending_legacy_entry = %{
+        "owner_id" => c.user["id"],
+        "account_id" => "src_slack",
+        "thread_id" => legacy_ref_str,
+        "message_id" => legacy_fp,
+        "source_url" => legacy_url,
+        "subject" => "Pre-deploy legacy pending",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "decision" => %{"decision" => "notify", "reason" => "Urgent"},
+        "request_id" => legacy_req,
+        "generation" => 1,
+        "state" => "active",
+        "pending" => %{"command" => legacy_pending_cmd}
+      }
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(existing_entries, legacy_key, pending_legacy_entry)
+               )
+
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      {:ok, conv_after_legacy} = Conversations.get_group_conversation_record(group, c.home)
+      entries_after_legacy = MailInteraction.entries(conv_after_legacy)
+      assert entries_after_legacy[legacy_key]["state"] == "active"
+      assert is_nil(entries_after_legacy[legacy_key]["pending"])
+
+      new_slack_key = MailInteraction.key("src_slack", "slack:C0BEVT4QPC7/1795000200.000500")
+      refute Map.has_key?(entries_after_legacy, new_slack_key)
+      assert Repo.get!(MemberSourceItem, legacy_item["id"]).attention["outcome"] == "routed"
+
+      {:ok, msgs_after_legacy} = Conversations.list_group_conversation_messages(group, c.home)
+      assert direct_count.(msgs_after_legacy) == direct_count.(msgs_before_legacy) + 1
+
+      # Re-checking the same item after commit sees already_routed? via legacy_key + _prior_fps.
+      reloaded_legacy =
+        Map.put(legacy_item, "record", Repo.get!(MemberSourceItem, legacy_item["id"]))
+
+      assert ProactiveCheck.already_routed?(entries_after_legacy, MapSet.new(), reloaded_legacy)
+
+      # 6b. New `slack:` key F -> G silent rebase after crash recovers the original pending
+      # command under the same `slack:` key once and settles the pool item.
+      rebased_url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000250000510"
+
+      rebased_item =
+        insert_pending_item!(c.profile, "slack", rebased_url, %{
+          "title" => "Rebased slack pending",
+          "excerpt" => "@peng please review",
+          "relationship" => "mentioned_you"
+        })
+
+      old_fp = "v3:pre-rebase-slack-fp-F"
+
+      Repo.update_all(
+        from(i in MemberSourceItem, where: i.id == ^rebased_item["id"]),
+        set: [provider_ids: %{"_prior_fps" => [old_fp]}]
+      )
+
+      rebased_thread_ref = "slack:C0BEVT4QPC7/1795000250.000510"
+      rebased_key = MailInteraction.key("src_slack", rebased_thread_ref)
+
+      rebased_req =
+        "check:" <>
+          Base.encode16(:crypto.hash(:sha256, rebased_key <> old_fp), case: :lower)
+
+      rebased_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "urgency" => "high",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => rebased_key,
+        "request_id" => rebased_req,
+        "account_id" => "src_slack",
+        "thread_id" => rebased_thread_ref,
+        "message_id" => old_fp,
+        "source_url" => rebased_url,
+        "subject" => "Rebased slack pending",
+        "text" => "静默重算指纹后恢复原待发命令。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "静默重算指纹后恢复原待发命令。"}],
+          "metadata" => %{"proactive_direct" => true, "proactive_pool" => "reserve"},
+          "kind" => "reserve",
+          "reason" => "Urgent",
+          "client_request_prefix" => "proactive-direct:",
+          "context_key_prefix" => "proactive-direct-ctx:",
+          "event_type" => "proactive_direct_notified",
+          "advise_router" => false,
+          "router_context" => %{}
+        }
+      }
+
+      {:ok, conv_before_rebased} = Conversations.get_group_conversation_record(group, c.home)
+      {:ok, msgs_before_rebased} = Conversations.list_group_conversation_messages(group, c.home)
+
+      pending_rebased_entry = %{
+        "owner_id" => c.user["id"],
+        "account_id" => "src_slack",
+        "thread_id" => rebased_thread_ref,
+        "message_id" => old_fp,
+        "source_url" => rebased_url,
+        "subject" => "Rebased slack pending",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "decision" => %{"decision" => "notify", "reason" => "Urgent"},
+        "request_id" => rebased_req,
+        "generation" => 1,
+        "state" => "active",
+        "pending" => %{"command" => rebased_cmd}
+      }
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(
+                   MailInteraction.entries(conv_before_rebased),
+                   rebased_key,
+                   pending_rebased_entry
+                 )
+               )
+
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      {:ok, conv_after_rebased} = Conversations.get_group_conversation_record(group, c.home)
+      entries_after_rebased = MailInteraction.entries(conv_after_rebased)
+      assert entries_after_rebased[rebased_key]["state"] == "active"
+      assert is_nil(entries_after_rebased[rebased_key]["pending"])
+      assert entries_after_rebased[rebased_key]["message_id"] == old_fp
+      assert Repo.get!(MemberSourceItem, rebased_item["id"]).attention["outcome"] == "routed"
+
+      {:ok, msgs_after_rebased} = Conversations.list_group_conversation_messages(group, c.home)
+      assert direct_count.(msgs_after_rebased) == direct_count.(msgs_before_rebased) + 1
+
+      reloaded_rebased =
+        Map.put(rebased_item, "record", Repo.get!(MemberSourceItem, rebased_item["id"]))
+
+      assert ProactiveCheck.already_routed?(entries_after_rebased, MapSet.new(), reloaded_rebased)
+
+      # 6c. Coexisting legacy `routine:` pending for A and active `slack:` entry for B
+      # in the same thread recovers A under its legacy key without touching B.
+      co_root_ts = "1795000260.000520"
+      co_url_a = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000260000520"
+
+      co_url_b =
+        "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000265000521?thread_ts=#{co_root_ts}&cid=C0BEVT4QPC7"
+
+      co_item_a =
+        insert_pending_item!(c.profile, "slack", co_url_a, %{
+          "title" => "Coexisting legacy A",
+          "excerpt" => "@peng legacy A",
+          "relationship" => "mentioned_you"
+        })
+
+      co_fp_a = "v3:coexist-legacy-a"
+
+      Repo.update_all(
+        from(i in MemberSourceItem, where: i.id == ^co_item_a["id"]),
+        set: [provider_ids: %{"_prior_fps" => [co_fp_a]}]
+      )
+
+      co_legacy_ref_a = CommaWeb.ProactiveRoutine.legacy_slack_source_ref("src_slack", co_url_a)
+      co_legacy_key_a = MailInteraction.key("src_slack", co_legacy_ref_a)
+      co_thread_ref = "slack:C0BEVT4QPC7/#{co_root_ts}"
+      co_new_key = MailInteraction.key("src_slack", co_thread_ref)
+
+      co_req_a =
+        "check:" <>
+          Base.encode16(:crypto.hash(:sha256, co_legacy_key_a <> co_fp_a), case: :lower)
+
+      co_cmd_a = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "urgency" => "high",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => co_legacy_key_a,
+        "request_id" => co_req_a,
+        "account_id" => "src_slack",
+        "thread_id" => co_legacy_ref_a,
+        "message_id" => co_fp_a,
+        "source_url" => co_url_a,
+        "subject" => "Coexisting legacy A",
+        "text" => "共存线程中恢复旧键 A。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "共存线程中恢复旧键 A。"}],
+          "metadata" => %{"proactive_direct" => true, "proactive_pool" => "reserve"},
+          "kind" => "reserve",
+          "reason" => "Urgent",
+          "client_request_prefix" => "proactive-direct:",
+          "context_key_prefix" => "proactive-direct-ctx:",
+          "event_type" => "proactive_direct_notified",
+          "advise_router" => false,
+          "router_context" => %{}
+        }
+      }
+
+      co_entry_a = %{
+        "owner_id" => c.user["id"],
+        "account_id" => "src_slack",
+        "thread_id" => co_legacy_ref_a,
+        "message_id" => co_fp_a,
+        "source_url" => co_url_a,
+        "subject" => "Coexisting legacy A",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "decision" => %{"decision" => "notify", "reason" => "Urgent"},
+        "request_id" => co_req_a,
+        "generation" => 1,
+        "state" => "active",
+        "pending" => %{"command" => co_cmd_a}
+      }
+
+      co_entry_b = %{
+        "owner_id" => c.user["id"],
+        "account_id" => "src_slack",
+        "thread_id" => co_thread_ref,
+        "message_id" => "v3:coexist-new-b",
+        "source_url" => co_url_b,
+        "subject" => "Coexisting new B",
+        "automatic" => true,
+        "pool" => "ordinary",
+        "decision" => %{"decision" => "notify", "reason" => "Reply B"},
+        "request_id" => "req:coexist-b",
+        "generation" => 1,
+        "state" => "active"
+      }
+
+      {:ok, conv_before_co} = Conversations.get_group_conversation_record(group, c.home)
+      {:ok, msgs_before_co} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 conv_before_co
+                 |> MailInteraction.entries()
+                 |> Map.put(co_legacy_key_a, co_entry_a)
+                 |> Map.put(co_new_key, co_entry_b)
+               )
+
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      {:ok, conv_after_co} = Conversations.get_group_conversation_record(group, c.home)
+      entries_after_co = MailInteraction.entries(conv_after_co)
+      assert entries_after_co[co_legacy_key_a]["state"] == "active"
+      assert is_nil(entries_after_co[co_legacy_key_a]["pending"])
+      assert entries_after_co[co_new_key] == co_entry_b
+      assert Repo.get!(MemberSourceItem, co_item_a["id"]).attention["outcome"] == "routed"
+
+      {:ok, msgs_after_co} = Conversations.list_group_conversation_messages(group, c.home)
+      assert direct_count.(msgs_after_co) == direct_count.(msgs_before_co) + 1
+
+      # 6d. When automatic messages are turned off, a legacy `routine:` pending direct_home
+      # item is NOT settled as `off` and its pending entry stays intact without replay.
+      off_url = "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000270000530"
+
+      off_item =
+        insert_pending_item!(c.profile, "slack", off_url, %{
+          "title" => "Legacy pending while off",
+          "excerpt" => "@peng while off",
+          "relationship" => "mentioned_you"
+        })
+
+      off_fp = "v3:legacy-off-fp"
+
+      Repo.update_all(
+        from(i in MemberSourceItem, where: i.id == ^off_item["id"]),
+        set: [provider_ids: %{"_prior_fps" => [off_fp]}]
+      )
+
+      off_legacy_ref = CommaWeb.ProactiveRoutine.legacy_slack_source_ref("src_slack", off_url)
+      off_legacy_key = MailInteraction.key("src_slack", off_legacy_ref)
+
+      off_pending_entry = %{
+        "owner_id" => c.user["id"],
+        "account_id" => "src_slack",
+        "thread_id" => off_legacy_ref,
+        "message_id" => off_fp,
+        "source_url" => off_url,
+        "subject" => "Legacy pending while off",
+        "automatic" => true,
+        "pool" => "reserve",
+        "generation" => 1,
+        "state" => "active",
+        "pending" => %{
+          "command" => %{
+            "action" => "present",
+            "automatic" => true,
+            "key" => off_legacy_key,
+            "direct_home" => %{"content" => [%{"type" => "text", "text" => "不应重放"}]}
+          }
+        }
+      }
+
+      {:ok, conv_before_off} = Conversations.get_group_conversation_record(group, c.home)
+      {:ok, msgs_before_off} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(
+                   MailInteraction.entries(conv_before_off),
+                   off_legacy_key,
+                   off_pending_entry
+                 )
+               )
+
+      assert {:ok, %{"enabled" => false}} =
+               ConversationServer.configure_proactive(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 false,
+                 "disable-auto-legacy-off"
+               )
+
+      assert {:ok, :off} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      assert is_nil(Repo.get!(MemberSourceItem, off_item["id"]).attention["outcome"])
+      {:ok, conv_after_off} = Conversations.get_group_conversation_record(group, c.home)
+      assert is_map(MailInteraction.raw_entry(conv_after_off, off_legacy_key)["pending"])
+      {:ok, msgs_after_off} = Conversations.list_group_conversation_messages(group, c.home)
+      assert direct_count.(msgs_after_off) == direct_count.(msgs_before_off)
+
+      # Re-enable automatic messages so subsequent assertions run normally.
+      assert {:ok, %{"enabled" => true}} =
+               ConversationServer.configure_proactive(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 true,
+                 "reenable-auto-legacy-off"
+               )
+
+      # 7. Real RecommendationSourceContext.attach near the 1,200-byte cutoff produces
+      # truncated `next` fragments (`\nnex`) that still keep the Slack fingerprint stable.
+      long_prev = %{"text" => String.duplicate("a", 1_126), "ts" => "1795000001.000100"}
+
+      ctx_without_next =
+        %{"sender" => "alice", "previous" => long_prev}
+        |> CommaWeb.RecommendationSourceContext.attach(
+          ~w(sender previous_2 previous next next_2),
+          "search_neighbors"
+        )
+        |> Map.fetch!("context")
+
+      ctx_with_next =
+        %{
+          "sender" => "alice",
+          "previous" => long_prev,
+          "next" => %{"text" => "chatter", "ts" => "1795000009.000100"}
+        }
+        |> CommaWeb.RecommendationSourceContext.attach(
+          ~w(sender previous_2 previous next next_2),
+          "search_neighbors"
+        )
+        |> Map.fetch!("context")
+
+      assert ctx_without_next["truncated"] == false
+      assert ctx_with_next["truncated"] == true
+      assert ctx_with_next["text"] != ctx_without_next["text"]
+      assert String.ends_with?(ctx_with_next["text"], "\nnex")
+      refute ctx_with_next["text"] =~ "next: "
+
+      trunc_item = fn ctx_map ->
+        %{
+          "item_key" => "sl-trunc-boundary",
+          "toolkit" => "slack",
+          "app" => "Slack",
+          "url" => "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000300000600",
+          "title" => "Need sign-off",
+          "excerpt" => "Need sign-off",
+          "relationship" => "mentioned_you",
+          "context" => ctx_map,
+          "facts" => %{"ts" => "1795000300.000600"}
+        }
+      end
+
+      assert {:ok, %{new: 1, changed: 0}} =
+               MemberSourceItems.record(
+                 c.profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [trunc_item.(ctx_without_next)]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 DateTime.add(now_dt, 60, :second)
+               )
+
+      assert {:ok, %{new: 0, changed: 0}} =
+               MemberSourceItems.record(
+                 c.profile.id,
+                 %{
+                   collected: %{
+                     "src_slack" => %{
+                       "toolkit" => "slack",
+                       "app" => "Slack",
+                       "items" => [trunc_item.(ctx_with_next)]
+                     }
+                   }
+                 },
+                 ["src_slack"],
+                 DateTime.add(now_dt, 120, :second)
+               )
     end
   end
 

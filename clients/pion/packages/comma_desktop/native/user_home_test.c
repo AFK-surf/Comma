@@ -5,8 +5,9 @@
  * none, never a guess. Then the canonical Downloads directory and the download slot check on a temporary directory.
  *
  * Windows: the system's Downloads read on a bare thread (COM set up there) and in another apartment; the canonical
- * Downloads directory an MBUI_DOWNLOADS_DIR override gives (the long, final path; nothing for
- * a relative, missing or file path, never the person's own Downloads) and the download slot check (a file or a
+ * Downloads directory an INVAR_DOWNLOADS_DIR override gives (the long, final path; nothing for
+ * a relative, missing or file path, never the person's own Downloads; its old name MBUI_DOWNLOADS_DIR read only where
+ * the new one is not set, never over it) and the download slot check (a file or a
  * directory takes it, only a missing name leaves it free; a path that cannot be looked at is taken).
  *
  *   cc -std=gnu11 -Wall -Wextra -Werror user_home_test.c -o /tmp/user_home_test && /tmp/user_home_test
@@ -27,6 +28,11 @@ static char *utf8(const wchar_t *w) {
 }
 
 static void set_override(const wchar_t *value) {
+  assert(_wputenv_s(L"INVAR_DOWNLOADS_DIR", value) == 0);
+}
+
+// (the override's old name, read only where INVAR_DOWNLOADS_DIR is not set; "" removes it)
+static void set_old_override(const wchar_t *value) {
   assert(_wputenv_s(L"MBUI_DOWNLOADS_DIR", value) == 0);
 }
 
@@ -94,6 +100,16 @@ int main(void) {
   s = comma_canonical_downloads_dir(&n);
   assert(s && !strcmp(s, want) && "forward slashes, the same directory");
   free(s);
+
+  // (the old name where the new one is not set; the new one, where set, wins over it)
+  set_override(L"");
+  set_old_override(dir);
+  s = comma_canonical_downloads_dir(&n);
+  assert(s && !strcmp(s, want) && "MBUI_DOWNLOADS_DIR where INVAR_DOWNLOADS_DIR is not set");
+  free(s);
+  set_override(L"Downloads");
+  assert(!comma_canonical_downloads_dir(&n) && n == -1 && "INVAR_DOWNLOADS_DIR wins over MBUI_DOWNLOADS_DIR");
+  set_old_override(L"");
 
   set_override(L"Downloads");
   assert(!comma_canonical_downloads_dir(&n) && n == -1 && "a relative override: none, never the person's Downloads");
@@ -190,21 +206,36 @@ int main(void) {
   char downloads[128], link[128];
   snprintf(downloads, sizeof downloads, "%s/Downloads", tmp);
   snprintf(link, sizeof link, "%s/redirected", tmp);
-  assert(setenv("HOME", tmp, 1) == 0 && unsetenv("MBUI_DOWNLOADS_DIR") == 0);
+  assert(setenv("HOME", tmp, 1) == 0 && unsetenv("INVAR_DOWNLOADS_DIR") == 0 && unsetenv("MBUI_DOWNLOADS_DIR") == 0);
   s = comma_canonical_downloads_dir(&n);
   char *real = realpath(downloads, NULL);
   assert(s && real && !strcmp(s, real) && n == (int64_t)strlen(real));
   free(s);
-  assert(symlink(downloads, link) == 0 && setenv("MBUI_DOWNLOADS_DIR", link, 1) == 0);
+  assert(symlink(downloads, link) == 0 && setenv("INVAR_DOWNLOADS_DIR", link, 1) == 0);
   assert(setenv("HOME", "relative", 1) == 0);
   s = comma_canonical_downloads_dir(&n);
   assert(s && !strcmp(s, real) && n == (int64_t)strlen(real));
   free(s);
+  // (the old name, MBUI_DOWNLOADS_DIR, where the new one is not set at all)
+  assert(unsetenv("INVAR_DOWNLOADS_DIR") == 0 && setenv("MBUI_DOWNLOADS_DIR", link, 1) == 0);
+  s = comma_canonical_downloads_dir(&n);
+  assert(s && !strcmp(s, real) && "MBUI_DOWNLOADS_DIR where INVAR_DOWNLOADS_DIR is not set");
+  free(s);
+  // (the new name, where set, wins over the old one: even set empty, which leaves the default, never the old name's)
+  assert(setenv("INVAR_DOWNLOADS_DIR", "relative", 1) == 0);
+  assert(!comma_canonical_downloads_dir(&n) && n == -1 && "INVAR_DOWNLOADS_DIR wins over MBUI_DOWNLOADS_DIR");
+  assert(setenv("INVAR_DOWNLOADS_DIR", "", 1) == 0 && setenv("MBUI_DOWNLOADS_DIR", "relative", 1) == 0);
+  assert(setenv("HOME", tmp, 1) == 0);
+  s = comma_canonical_downloads_dir(&n);
+  assert(s && !strcmp(s, real) && "INVAR_DOWNLOADS_DIR set empty: the default, not MBUI_DOWNLOADS_DIR");
+  free(s);
+  assert(unsetenv("MBUI_DOWNLOADS_DIR") == 0 && setenv("HOME", "relative", 1) == 0);
+  assert(setenv("INVAR_DOWNLOADS_DIR", link, 1) == 0);
   assert(unlink(link) == 0);
   assert(!comma_canonical_downloads_dir(&n) && n == -1);
-  assert(setenv("MBUI_DOWNLOADS_DIR", "relative", 1) == 0);
+  assert(setenv("INVAR_DOWNLOADS_DIR", "relative", 1) == 0);
   assert(!comma_canonical_downloads_dir(&n) && n == -1);
-  assert(unsetenv("MBUI_DOWNLOADS_DIR") == 0 && unsetenv("HOME") == 0);
+  assert(unsetenv("INVAR_DOWNLOADS_DIR") == 0 && unsetenv("HOME") == 0);
   g_mode = 1;
   assert(!comma_canonical_downloads_dir(&n) && n == -1);
   g_mode = 0;

@@ -1,5 +1,5 @@
 // The desktop's loopback sign-ins through the Bridge (useSubscriptionSignIn.ts, useTokenDanceConnect.ts): where the
-// desktop listens, Codex and Claude go to the core's listener, elsewhere they sign in as before; the dialog put away
+// desktop listens, Codex and Claude go to the core's listener, elsewhere they sign in as before; Settings put away
 // leaves the sign-in under way (its account still added), Cancel ends it; TokenDance's state reaches the page, its key
 // never does.
 
@@ -7,7 +7,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_core"
 
-test "loopback bridge: a plan's sign-in goes to the core's listener only where the desktop listens; leaving the dialog lets it finish" {
+test "loopback bridge: a plan's sign-in goes to the core's listener only where the desktop listens; putting Settings away lets it finish" {
   let r = ms_loaded()
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("codex", "", ""))))
   r.settle()
@@ -15,7 +15,7 @@ test "loopback bridge: a plan's sign-in goes to the core's listener only where t
   r.answer("POST", MS_WS + "/subscription-accounts/oauth", 503, "{\"error\":\"unavailable\"}")
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInClear)))
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::loopback_sign_in]))))
-  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsConnect("anthropic", "subscription"))))
   r.settle()
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("claude", "pf_lapsed", ""))))
   r.settle()
@@ -30,8 +30,8 @@ test "loopback bridge: a plan's sign-in goes to the core's listener only where t
     Some(si) => debug_assert(si.mode == "loopback" && si.url.starts_with("https://claude.ai/") && si.provider == "claude", "waiting, its page to open again")
     None => debug_assert(false, "waiting")
   }
-  // (the dialog put away: shown nowhere, the browser's return still finishes it)
-  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  // (Settings put away: the page shown nowhere, the browser's return still finishes it)
+  r.b.act(comma_app_state::AppAction::CloseSettings)
   r.settle()
   debug_assert(r.b.model.settings_feed.get().sign_in is None && !r.host.loop_closes.contains(id), "cleared, not cancelled")
   r.host.loopback_visit(id, 1, "/callback?code=c&state=st_c")

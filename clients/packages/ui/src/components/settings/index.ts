@@ -28,7 +28,7 @@ export type {
   SettingsRegistryDefinition,
   SettingsSearchResult,
 } from "./settingsRegistry";
-export { DeviceSettings, DeviceSettingsRows } from "./DeviceSettings";
+export { DeviceAddDialog, DeviceSettings, DeviceSettingsRows } from "./DeviceSettings";
 export { CreatedSecretPanel } from "./CreatedSecretPanel";
 export { DeviceSetupStatus, DeviceSetupHelp } from "./DeviceSetupContent";
 export { NotchWidthSetting } from "./NotchWidthSetting";

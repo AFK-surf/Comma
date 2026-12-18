@@ -237,6 +237,8 @@ pub fn button_node(
   compact? : (Double, Double),
   hover_ground? : () -> Int64,
   held_ground? : () -> Int64,
+  disabled_ground? : () -> Int64,
+  disabled_edge? : () -> Int64,
   height? : Double,
   words? : comma_tokens::TypeRole,
   icon_side? : Double,
@@ -343,7 +345,9 @@ pub fn button_node(
             (mix(on.0, h, rest.0), mix(on.1, h, rest.1), mix(on.2, h, rest.2))
           }
         } else {
-          let (dg, de, dw) = disabled_looks(hierarchy, c)
+          let (dg0, de0, dw) = disabled_looks(hierarchy, c)
+          let dg = match disabled_ground { Some(f) => f(); None => dg0 }
+          let de = match disabled_edge { Some(f) => f(); None => de0 }
           let one = fn(a : Int64, b : Int64, d : Int64) -> Int64 { mix(d, o, mix(b, h, a)) }
           (one(rest.0, on.0, dg), one(rest.1, on.1, de), one(rest.2, on.2, dw))
         }
@@ -370,7 +374,10 @@ pub fn button_node(
           }
           None => {
             let _ = v.height(view::Live::Is(Some(height.unwrap_or(size.height()))))
-            let _ = v.padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+            // (optical horizontal padding: trim 2px on leading/trailing icon sides to match Button.tsx)
+            let pad_l = if !icon_only && !dot && leading is Some(_) { pad - comma_tokens::space_xxs } else { pad }
+            let pad_r = if !icon_only && trailing is Some(_) { pad - comma_tokens::space_xxs } else { pad }
+            let _ = v.padding(view::Live::Is((pad_l, 0.0, pad_r, 0.0)))
           }
         }
         if icon_only {
@@ -397,7 +404,7 @@ pub fn button_node(
           } else {
             None
           },
-          gradient?=if surf == Surface::Lit { Some(fn() { if !held() { Some(surface_sheen()) } else { None } }) } else { None },
+          gradient?=if surf == Surface::Lit { Some(fn() { if !is_disabled() && !held() { Some(surface_sheen()) } else { None } }) } else { None },
           insets?=if surf != Surface::Bare { Some(fn() { if is_disabled() { [] } else { surface_insets(surf, held(), is_dark()) } }) } else { None },
           radius=corner,
         )

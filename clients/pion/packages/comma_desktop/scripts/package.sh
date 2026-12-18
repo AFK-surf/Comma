@@ -589,8 +589,8 @@ SGPLIST
   <!-- the host's app identity: one run per person, notifications, the Dock's badge -->
   <key>LSEnvironment</key>
   <dict>
-    <key>MBUI_APP_ID</key><string>$bundle_id</string>
-    <key>MBUI_APP_NAME</key><string>$app_name</string>
+    <key>INVAR_APP_ID</key><string>$bundle_id</string>
+    <key>INVAR_APP_NAME</key><string>$app_name</string>
   </dict>
 </dict>
 </plist>
@@ -843,7 +843,7 @@ cat > "\$data/applications/$bundle_id.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=$app_name
-Exec=env MBUI_APP_ID=$bundle_id "MBUI_APP_NAME=$app_name" MBUI_SCHEMES=$scheme "\$dest/comma_desktop" %u
+Exec=env INVAR_APP_ID=$bundle_id "INVAR_APP_NAME=$app_name" INVAR_SCHEMES=$scheme "\$dest/comma_desktop" %u
 Icon=\$dest/resources/comma.png
 Categories=Office;
 MimeType=x-scheme-handler/$scheme;

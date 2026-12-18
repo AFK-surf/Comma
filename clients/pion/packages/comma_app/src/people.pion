@@ -477,7 +477,7 @@ fn mono_count(parent : view::View, n : Int, role : comma_tokens::TypeRole) -> vi
 
 // (a request's mark (InviteIcon): orange while the account must answer it, quiet while the other person must)
 fn invite_mark(slot : view::View, waiting : Bool) -> Unit {
-  let _ = comma_ui::icon_node(slot, ic("InviteIcon"), comma_tokens::space_2xl, fn() { let c = comma_ui::colors(); if waiting { c.fg_warning_primary } else { c.text_quaternary } })
+  let _ = comma_ui::icon_node(slot, ic("NoteTextIcon"), comma_tokens::space_2xl, fn() { let c = comma_ui::colors(); if waiting { c.fg_warning_primary } else { c.text_quaternary } })
 }
 
 // (AvatarStack: faces side by side, each overlapping the one before by xxs and cut out of it by a ring of the surface

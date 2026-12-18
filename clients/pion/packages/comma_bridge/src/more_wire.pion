@@ -163,6 +163,8 @@ struct MoreWire {
   mut drive_attach : Array[(String, String, String)]
   mut drive_attach_serial : Int
   mut together : Array[String]
+  // `(version_tasks, version_task_work, version_account)` the Tasks together were last read under (-1: read again).
+  mut together_key : (Int, Int, Int)
   // A Task's work beside its conversation (task_work.pion).
   work : WorkLink
   // Desktop Router voice call projection (voice_call_wire.pion).
@@ -270,6 +272,7 @@ fn MoreWire::new() -> MoreWire {
     drive_attach: [],
     drive_attach_serial: 0,
     together: [],
+    together_key: (-1, -1, -1),
     work: WorkLink::new(),
     voice_call: VoiceCallWire::new(),
   }
@@ -313,6 +316,7 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.mentions = []
   self.drive_attach = []
   self.together = []
+  self.together_key = (-1, -1, -1)
   self.work.forget()
   self.voice_call.forget()
   self.mention_for = ("", "")
@@ -4430,13 +4434,20 @@ fn Bridge::drive_attach_from_core(self : Bridge) -> Unit {
 // The Tasks together the account hosts or joined (ConversationView.tsx `togetherRole`), as the composer's `@` menu and
 // the status line need them (a Task together's chat mentions its Worker alone; its line follows its Worker alone).
 fn Bridge::together_from_core(self : Bridge) -> Unit {
+  // (the Task list and the memberships, which are the current workspace's: read again only when one moved)
+  let core = self.ports.core
+  let key = (core.version_tasks(), core.version_task_work(), core.version_account())
+  if key == self.wire.together_key {
+    return
+  }
+  self.wire.together_key = key
   let ids : Array[String] = []
-  for t in self.ports.core.tasks_in(None) {
+  for t in core.tasks_in(None) {
     if t.together.length() > 0 {
       ids.push(t.id)
     }
   }
-  match self.ports.core.memberships() {
+  match core.memberships() {
     Some(ms) => {
       for mb in ms {
         if mb.status == "active" && !ids.contains(mb.task) {

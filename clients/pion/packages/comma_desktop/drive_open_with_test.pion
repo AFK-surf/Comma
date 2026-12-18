@@ -15,7 +15,7 @@ test "P2-197 open with: the listing's lines become the menu's apps, the system's
 }
 
 test "P2-197 open with: the file chosen is saved to Downloads, then handed to the app by its path; a refusal is said" {
-  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")])
   let b = signed_in_bridge()
   install_surfaces(b, [])
   let opened : Array[(String, String)] = []
@@ -45,7 +45,7 @@ test "P2-197 open with: the file chosen is saved to Downloads, then handed to th
 }
 
 test "P2-197 open with: two Open in picks of one file open each app once, with its own save" {
-  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")])
   let b = signed_in_bridge()
   install_surfaces(b, [])
   let opens : Array[String] = []

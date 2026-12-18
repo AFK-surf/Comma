@@ -3,7 +3,7 @@
 // app's bundle, read by the core and kept by digest, served from memory under a host of the view's own, each file
 // with its type and a Content-Security-Policy that lets the page reach nothing but that host (no network of its own:
 // what it needs goes through the broker). The page's `window.comma` (the SDK the web runtime gives a frame,
-// `/__comma/sdk.js`, put first in its `index.html`) calls the broker through the host's bridge (`mbuiHost.post`, said
+// `/__comma/sdk.js`, put first in its `index.html`) calls the broker through the host's bridge (`invarHost.post`, said
 // to the app) and gets its answers back by a script the app runs in the page; the session is the host's, bound to the
 // view, never the frame's to name. A link out of the app is not followed. What the core answers as the host's
 // (`host`) is done here: an outside link opened (after the viewer confirmed), the clipboard written or read, a
@@ -45,7 +45,7 @@ import "view"
 let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "const init=__INIT__;\n" +
 "const pending=new Map();let seq=0;\n" +
-"const post=(m)=>{if(window.mbuiHost)window.mbuiHost.post(JSON.stringify(m));};\n" +
+"const post=(m)=>{const h=window.invarHost||window.mbuiHost;if(h)h.post(JSON.stringify(m));};\n" +
 "class CommaError extends Error{constructor(code,message){super(message);this.name=\"CommaError\";Object.defineProperty(this,\"code\",{value:code,enumerable:true});}}\n" +
 "const bytes=(v)=>{if(v&&typeof v===\"object\"&&typeof v.$bytes===\"string\"){const s=atob(v.$bytes);const u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u.buffer;}return v;};\n" +
 "const enc=(v)=>{const u=v instanceof ArrayBuffer?new Uint8Array(v):ArrayBuffer.isView(v)?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):null;if(!u)throw new CommaError(\"invalid\",\"data is text or bytes\");let s=\"\";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return{$bytes:btoa(s)};};\n" +

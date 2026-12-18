@@ -45,6 +45,10 @@ export interface QuickChatCua {
   preemptVoiceCall?(workspace?: string): void;
   /** The overlay listens (`epoch`) in `workspace`: it shows that workspace's run, and the call is dialled ahead. */
   listen(epoch: number, workspace: string | undefined): void;
+  /** The helper's microphone goes over Live Control's own socket (`audio`): no dictation ticket is asked for it. */
+  readonly liveAudio?: boolean;
+  /** The helper's `cuaAudio…` event, of the listening in `workspace`. */
+  audio?(event: Record<string, unknown>, workspace: string | undefined): void;
   /** Request the first frame while the helper waits for the final transcript. */
   warm?(workspace: string | undefined, draft?: string): void;
   cancel?(workspace: string): void;
@@ -272,6 +276,8 @@ const STOP_TIMEOUT_MS = 2_000;
 const PREPARING_TIMEOUT_MS = 30_000;
 /** A send made before the workspace list loaded waits this long for it to name the workspace. */
 const UNPLACED_TIMEOUT_MS = 30_000;
+/** A ticket asked for as Quick CUA opens serves the helper's next ask for this long. */
+const TICKET_AHEAD_MS = 30_000;
 /**
  * A helper that ends on its own comes back after a delay that doubles up to a
  * minute, so one that cannot run is restarted at most once a minute. One
@@ -324,6 +330,14 @@ export class QuickChatService {
    */
   #cuaListening: { epoch: number; workspace: string | undefined } | undefined;
   #cuaListenings = 0;
+  /** A ticket asked for as Quick CUA opens: the helper's microphone and its ticket's request start together. */
+  #ticketAhead:
+    | {
+        epoch: number;
+        expiresAt: number;
+        ticket: Promise<{ url: string; ticket: string }>;
+      }
+    | undefined;
   #available = false;
   readonly #clock: MainClock;
   readonly #supported: boolean;
@@ -483,8 +497,18 @@ export class QuickChatService {
       workspace: this.#cua.workspace(),
     };
     this.#cuaListening = listening;
+    const liveAudio = this.#cua.liveAudio === true;
+    if (!liveAudio && this.#dictationTicket && !this.#freshTicketAhead()) {
+      const ticket = this.#dictationTicket();
+      ticket.catch(() => {
+        if (this.#ticketAhead?.ticket === ticket) this.#ticketAhead = undefined;
+      });
+      const expiresAt = this.#clock.now() + TICKET_AHEAD_MS;
+      this.#ticketAhead = { epoch: this.#epoch, expiresAt, ticket };
+    }
     this.#cua.preemptVoiceCall?.(listening.workspace);
-    this.#write(host, { type: "listenCua", epoch: listening.epoch });
+    const epoch = listening.epoch;
+    this.#write(host, { type: "listenCua", epoch, liveAudio: liveAudio || undefined });
     this.#cua.listen(listening.epoch, listening.workspace);
     return true;
   }
@@ -577,6 +601,7 @@ export class QuickChatService {
   /** Stops the helper and the list, and takes Main's Tasks out of the Notch. */
   #end() {
     this.#epoch += 1;
+    this.#ticketAhead = undefined;
     this.#cuaListening = undefined;
     this.#cua?.sessionEnded();
     this.#cancelRestart?.();
@@ -764,6 +789,13 @@ export class QuickChatService {
       }
       return;
     }
+    if (String(event.type).startsWith("cuaAudio")) {
+      // Live Control's client checks that the focus is still in its workspace.
+      const listening = this.#cuaListening;
+      if (listening && listening.epoch === event.epoch)
+        this.#cua?.audio?.(event, listening.workspace);
+      return;
+    }
     if (
       this.#cua &&
       event.type === "cuaSubmit" &&
@@ -820,10 +852,15 @@ export class QuickChatService {
     if (this.#cua && event.type === "cuaStop") {
       // Only the open listening stops, and only its workspace's run: an earlier one's stop arriving late does nothing.
       const listening = this.#cuaListening;
-      if (!listening || event.epoch !== listening.epoch || !listening.workspace) return;
-      if (event.keepListening === true && this.#cua.cancel)
-        this.#cua.cancel(listening.workspace);
-      else void this.#cua.stop(listening.workspace);
+      if (!listening || event.epoch !== listening.epoch) return;
+      const close = event.keepListening !== true;
+      if (close) this.#cuaListening = undefined;
+      if (listening.workspace) {
+        if (!close && this.#cua.cancel) this.#cua.cancel(listening.workspace);
+        else void this.#cua.stop(listening.workspace);
+      }
+      // The later cuaDismiss no longer matches. Release the Router call's view now.
+      if (close) this.#cua.dismiss();
       return;
     }
     if (this.#cua && event.type === "cuaOpenTask" && typeof event.taskId === "string") {
@@ -1097,12 +1134,25 @@ export class QuickChatService {
       });
   }
 
-  /** A ticket for the helper's live dictation, answered once: without `url` when there is none. */
+  /** The ticket asked ahead in this session while fresh. */
+  #freshTicketAhead() {
+    const ahead = this.#ticketAhead;
+    if (ahead?.epoch === this.#epoch && this.#clock.now() < ahead.expiresAt)
+      return ahead;
+  }
+
+  /**
+   * A ticket for the helper's live dictation, answered once: without `url` when there is none. The ticket asked ahead
+   * in this session goes once while fresh; when it failed, one is asked for at once.
+   */
   #giveDictationTicket(host: QuickChatHostGeneration, requestId: string) {
     if (!REQUEST_ID.test(requestId)) return;
     const epoch = this.#epoch;
-    const asked =
-      this.#dictationTicket?.() ?? Promise.reject(new Error("no live dictation"));
+    const ask = () =>
+      (epoch === this.#epoch && this.#dictationTicket?.()) ||
+      Promise.reject(new Error("no live dictation"));
+    const asked = this.#freshTicketAhead()?.ticket.catch(ask) ?? ask();
+    this.#ticketAhead = undefined;
     void asked.then(
       ({ url, ticket }) => {
         if (epoch === this.#epoch)

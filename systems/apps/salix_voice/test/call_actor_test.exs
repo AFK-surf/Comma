@@ -1552,7 +1552,7 @@ defmodule SalixVoice.CallActorTest do
     assert attrs.tenant_id == "ten_1"
     assert attrs.owner_snapshot["billing_account_id"] == "ba_voice"
     assert attrs.provider == "openai"
-    assert attrs.sku == "gpt-live-1"
+    assert attrs.sku == "gpt-live-1.2"
 
     assert [
              %{component: :model_seconds, meter_unit: :second, quantity: 42},

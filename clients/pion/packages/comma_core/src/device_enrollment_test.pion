@@ -1,0 +1,68 @@
+// Add device's install command (`devices.enroll`, workspace_extra.pion): the dialog closed while its first ask is still
+// out and opened again at once asks anew and shows the new command; the first answer, success or failure, arriving
+// late changes nothing. Made-up data (`lin@example.com`, `tok_a`).
+
+fn en_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_en", "sess_en", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond(
+    "GET",
+    "/v1/comma/auth/session",
+    200,
+    "{\"expires_at\":2000000000,\"session_id\":\"sess_en\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}",
+  )
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}")
+  h
+}
+
+fn en_answer(token : String) -> String {
+  "{\"token\":\"" + token + "\",\"command\":\"curl -fsSL https://example.com/install.sh | sh -s " + token + "\",\"expires_at\":2000000000}"
+}
+
+fn en_path() -> String {
+  "/v1/comma/workspaces/ws_1/stations/enrollments"
+}
+
+fn en_count(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.inbox {
+    if r.req.method == "POST" && r.req.path.starts_with(en_path()) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "device enrollment: closed and opened again before the first answer, the dialog asks anew and the late answer changes nothing" {
+  let h = en_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnrollDevice))
+  debug_assert(en_count(h) == 1, "the first ask is out")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearEnrollment))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnrollDevice))
+  debug_assert(en_count(h) == 2, "opened again: a new ask, not a wait for the one let go: \{en_count(h)}")
+  debug_assert(h.core.extra().busy.contains("devices:enroll"), "the new ask is busy")
+  // (the first, let go, answers first: nothing of it is shown, and the new ask stays busy)
+  debug_assert(h.respond("POST", en_path(), 200, en_answer("tok_a")), "the first answered")
+  debug_assert(h.core.extra().enrollment.is_none() && !h.core.extra().enrollment_error, "the late answer is dropped")
+  debug_assert(h.core.extra().busy.contains("devices:enroll"), "the new ask still busy")
+  debug_assert(h.respond("POST", en_path(), 200, en_answer("tok_b")), "the new one answered")
+  match h.core.extra().enrollment {
+    Some(en) => debug_assert(en.token == "tok_b", "the new command shown: \{en.token}")
+    None => debug_assert(false, "a command to show")
+  }
+  debug_assert(!h.core.extra().busy.contains("devices:enroll"), "settled")
+}
+
+test "device enrollment: a late failure of the ask let go says nothing wrong over the new one" {
+  let h = en_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnrollDevice))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearEnrollment))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnrollDevice))
+  debug_assert(en_count(h) == 2, "a new ask")
+  debug_assert(h.respond("POST", en_path(), 500, "{\"error\":\"internal\"}"), "the first failed")
+  debug_assert(!h.core.extra().enrollment_error && h.core.extra().failed.is_none(), "no failure said for the one let go")
+  debug_assert(h.core.extra().busy.contains("devices:enroll"), "the new ask still busy")
+  debug_assert(h.respond("POST", en_path(), 200, en_answer("tok_c")), "the new one answered")
+  debug_assert(h.core.extra().enrollment is Some(_) && !h.core.extra().enrollment_error, "its command shown")
+}

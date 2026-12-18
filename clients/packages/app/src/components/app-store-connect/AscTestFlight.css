@@ -1,0 +1,34 @@
+/*
+ * TestFlight in the sidebar: how its parts move. Only what the person does moves (a group added or taken back, a
+ * link copied); what a read brings takes its place at once. Every value is a design-system token.
+ */
+
+/* A group the person adds to a build grows in; one taken back shrinks away before it goes. */
+.comma-asc-tf-tag {
+  transition:
+    opacity var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    scale var(--motion-duration-state-change) var(--motion-easing-smooth-out);
+}
+
+@starting-style {
+  .comma-asc-tf-tag[data-enter] {
+    opacity: 0;
+    scale: 0.5;
+  }
+}
+
+.comma-asc-tf-tag[data-leaving] {
+  opacity: 0;
+  scale: 0.5;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-asc-tf-tag {
+    transition: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-asc-tf-tag {
+  transition: none;
+}

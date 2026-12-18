@@ -41,7 +41,7 @@ fn tab_icon(t : comma_app_state::SettingsTab) -> comma_icons::Icon {
     comma_app_state::SettingsTab::About => ic("CircleInfoIcon")
     comma_app_state::SettingsTab::ArchivedTasks => ic("ArchiveIcon")
     comma_app_state::SettingsTab::SharedTasks => ic("GlobeIcon")
-    comma_app_state::SettingsTab::TaskRequests => ic("InviteIcon")
+    comma_app_state::SettingsTab::TaskRequests => ic("NoteTextIcon")
     comma_app_state::SettingsTab::MiniApps => ic("SquareGridCircleIcon")
     comma_app_state::SettingsTab::InboundApi => ic("ChainLinkIcon")
     comma_app_state::SettingsTab::Devices => ic("DevicesIcon")
@@ -781,35 +781,22 @@ fn general_category(c : view::View, f : Frame) -> Unit {
       })
     })
   }
-  // Notch & Computer Use in notch (shown only on macOS desktop when the host exposes `notch` / `computer_use_notch`).
+  // Notch (shown only on macOS desktop when the host exposes `notch`).
   let show_notch = m.platform == comma_app_state::Platform::MacOS && !signals::untracked(is_web) && signals::untracked(fn() { m.can("notch") })
-  let show_cu_notch = m.platform == comma_app_state::Platform::MacOS && !signals::untracked(is_web) && signals::untracked(fn() { m.can("computer_use_notch") })
-  if show_notch || show_cu_notch {
+  if show_notch {
     section(c, msg("settings_notch"), fn(card : view::View) {
-      if show_notch {
-        let _ = card.box(fn(group : view::View) -> Unit {
-          row(group, msg("settings_show_in_notch"), msg("settings_show_in_notch_description"), fn(x : view::View) {
-            pref_toggle(x, m, "showInNotch", false, msg("settings_show_in_notch"))
-          }, last=true)
-          // (AppSettingsRoute.tsx `app.notch`'s content: while the Notch is shown, its width's preview and slider under
-          // the row (NotchWidthSetting), opening and closing its way down the card as SettingsRowContent's Collapse does)
-          let shown = fn() { m.pref_on("showInNotch", false) }
-          group.show(shown, fn(sub : view::View) -> Unit {
-            comma_ui::fold_look(sub, shown)
-            notch_width_setting(sub, m)
-          })
-          if show_cu_notch {
-            let _ = group.box(fn(rule : view::View) -> Unit {
-              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-            })
-          }
-        })
-      }
-      if show_cu_notch {
-        row(card, msg("settings_computer_use_notch"), msg("settings_computer_use_notch_description"), fn(x : view::View) {
-          pref_toggle(x, m, "showComputerUseInNotch", false, msg("settings_computer_use_notch"))
+      let _ = card.box(fn(group : view::View) -> Unit {
+        row(group, msg("settings_show_in_notch"), msg("settings_show_in_notch_description"), fn(x : view::View) {
+          pref_toggle(x, m, "showInNotch", false, msg("settings_show_in_notch"))
         }, last=true)
-      }
+        // (AppSettingsRoute.tsx `app.notch`'s content: while the Notch is shown, its width's preview and slider under
+        // the row (NotchWidthSetting), opening and closing its way down the card as SettingsRowContent's Collapse does)
+        let shown = fn() { m.pref_on("showInNotch", false) }
+        group.show(shown, fn(sub : view::View) -> Unit {
+          comma_ui::fold_look(sub, shown)
+          notch_width_setting(sub, m)
+        })
+      })
     })
   }
   // Onboarding replay (AppSettingsRoute.tsx:1600; stays clickable while first-run auto-launch is not yet wired in hosts).
@@ -1262,13 +1249,27 @@ fn models_waiting(card : view::View, m : comma_app_state::AppModel, failed : sig
   }, last=true)
 }
 
+// (Model & API's page as the model has it (useModelsCategory.tsx `view`): its rows, or one page of its own in their place;
+// a local model server's form stays one page while its Agent changes (`runtime`), its address and key kept)
 fn models_category(c : view::View, f : Frame) -> Unit {
-  c.switch_by(fn() { settings_subpage_now(comma_app_state::SettingsTab::Models) }, fn(v : view::View, sub : Option[SettingsSubpage]) -> Unit {
+  let m = f.model
+  let shown = fn() -> comma_app_state::ModelsPage {
+    match m.models_page.get() {
+      comma_app_state::ModelsPage::ModelsLocalConnect(_, editing) => comma_app_state::ModelsPage::ModelsLocalConnect("", editing)
+      p => p
+    }
+  }
+  c.switch_by(shown, fn(v : view::View, page : comma_app_state::ModelsPage) -> Unit {
     let _ = v.gap(view::Live::Is(comma_tokens::space_3xl))
-    match sub {
-      Some(SettingsSubpage::ModelsPick) => models_pick_page(v, f)
-      Some(SettingsSubpage::ModelsTokenDance) => models_token_dance_page(v, f)
-      _ => models_page(v, f)
+    match page {
+      comma_app_state::ModelsPage::ModelsRoot => models_page(v, f)
+      comma_app_state::ModelsPage::ModelsPick => models_pick_page(v, f)
+      comma_app_state::ModelsPage::ModelsTokenDance => models_token_dance_page(v, f)
+      comma_app_state::ModelsPage::ModelsConnect(id, way) => models_connect_page(v, f, id, way)
+      comma_app_state::ModelsPage::ModelsLocalConnect(_, editing) => models_local_connect_page(v, f, editing)
+      comma_app_state::ModelsPage::ModelsLocalDetail(rt) => models_local_page(v, f, rt)
+      comma_app_state::ModelsPage::ModelsProfile(id) => models_profile_page(v, f, id)
+      comma_app_state::ModelsPage::ModelsReplaceKey(id) => models_replace_key_page(v, f, id)
     }
   })
 }
@@ -1368,7 +1369,7 @@ fn models_page(c : view::View, f : Frame) -> Unit {
             if meters != "" {
               let _ = words_node(x, fn() { meters }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
             }
-            let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", p.name)]) }, fn() { open_dialog(m, comma_app_state::SettingsDialog::ManageProfile(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
+            let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", p.name)]) }, fn() { models_go(m, comma_app_state::ModelsPage::ModelsProfile(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
           }, last=is_last, leading=fn(g : view::View) {
             device_tile(g, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { provider_mark(t, brand, pname) })
           })
@@ -1742,7 +1743,8 @@ let dialog_from : Double = 0.97
 // --- Unified Settings Subpage Stack (P2-244) & Content Scroll Edge Fades (P2-066) -----------------------------------
 
 ///|
-/// A second-level page pushed inside a Settings category (shared by Tailscale, Team Plugins, Team General edit).
+/// A second-level page pushed inside a Settings category (shared by Tailscale, Team Plugins, Team General edit; Model &
+/// API's own are the model's, `comma_app_state::ModelsPage`).
 #derive(Eq)
 pub enum SettingsSubpage {
   TailscaleEdit
@@ -1756,10 +1758,8 @@ pub enum SettingsSubpage {
   SwarmDetail(comma_app_state::SwarmRow)
   TaskRequestReview(comma_app_state::IncomingRequestRow)
   TaskRequestInvite
-  // Settings › Model & API: the Add profile page (useModelsCategory.tsx `view.kind === "pick"`), and TokenDance's
-  // one-click connect (`view.kind === "tokendance"`).
-  ModelsPick
-  ModelsTokenDance
+  // Settings › Condensed workspace: Add (None) or Edit (Some(id)) statement subpage.
+  CondensedWorkspaceEditor(Option[String])
 }
 
 let settings_subpage_stack : signals::Signal[Array[(comma_app_state::SettingsTab, SettingsSubpage)]] = signals::signal([])
@@ -1819,6 +1819,11 @@ pub fn settings_clear_subpages() -> Unit {
 /// Whether the category `t` currently shows a second-level subpage over its rows.
 pub fn settings_detail_open(t : comma_app_state::SettingsTab) -> Bool {
   settings_subpage_now(t) != None
+}
+
+// (whether the category `t` shows a second-level page now: one on the stack, or Model & API's own page the model has)
+fn settings_detail_shown(m : comma_app_state::AppModel, t : comma_app_state::SettingsTab) -> Bool {
+  settings_detail_open(t) || (t == comma_app_state::SettingsTab::Models && m.models_page.get() != comma_app_state::ModelsPage::ModelsRoot)
 }
 
 fn settings_subpage_head(page : view::View, back_label : String, title : String, back~ : () -> Unit, description~ : String = "", action~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
@@ -1881,10 +1886,6 @@ pub fn settings_modal(f : Frame) -> Unit {
   // the trail itself showed (a step back or forward) no step)
   let was_open = [false]
   f.layer.node().reacts(fn() { (m.settings.get(), m.ui.workspace_id.get(), m.account.get().workspace) }, fn(st : (Option[comma_app_state::SettingsTab], String, String)) {
-    // (TokenDance's page left: its sign-in goes on, shown nowhere (useTokenDanceConnect.ts `clear`))
-    if signals::untracked(fn() { settings_subpage_now(comma_app_state::SettingsTab::Models) }) == Some(SettingsSubpage::ModelsTokenDance) {
-      act_do(m, comma_app_state::SettingsCmd::SignInClear)
-    }
     settings_clear_subpages()
     match st.0 {
       Some(tab) => {
@@ -1980,14 +1981,14 @@ pub fn settings_modal(f : Frame) -> Unit {
             // (leaving: its keys are no longer its own)
             false
           } else if k.code == ui::key_escape {
-            if settings_pop_subpage() {
+            if settings_pop_subpage() || models_step_back(m) {
               true
             } else {
               m.act(comma_app_state::AppAction::CloseSettings)
               true
             }
           } else if (primary && k.code == ui::key_of_char('[')) || (alt && k.code == ui::key_code_left) {
-            if settings_pop_subpage() {
+            if settings_pop_subpage() || models_step_back(m) {
               true
             } else {
               let _ = settings_step(m, trail, -1)
@@ -2034,12 +2035,12 @@ pub fn settings_modal(f : Frame) -> Unit {
               // labels' table, inset `5xl - xl` with the column's own `xl` making up the rest; every other page
               // `mx-auto w-[640px] max-w-full`)
               let wide = fn() { let t = shown_tab(); t == Some(comma_app_state::SettingsTab::InboundApi) || t == Some(comma_app_state::SettingsTab::Labels) }
-              let _ = col.width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).max_width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).fills_across(view::Live::By(wide)).margin(view::Live::By(fn() { if wide() { (comma_tokens::space_5xl - comma_tokens::space_xl, 0.0, comma_tokens::space_5xl - comma_tokens::space_xl, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::By(fn() { if (match shown_tab() { Some(t) => settings_detail_open(t); None => false }) { 0.0 } else { comma_tokens::space_3xl } }))
+              let _ = col.width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).max_width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).fills_across(view::Live::By(wide)).margin(view::Live::By(fn() { if wide() { (comma_tokens::space_5xl - comma_tokens::space_xl, 0.0, comma_tokens::space_5xl - comma_tokens::space_xl, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::By(fn() { if (match shown_tab() { Some(t) => settings_detail_shown(m, t); None => false }) { 0.0 } else { comma_tokens::space_3xl } }))
               let _ = col.box(fn(h : view::View) -> Unit {
                 let _ = h.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
                 // (the title, a page's own action beside it (Devices' Add device) and its description under it)
                 // (a page of the category's own (Tailscale's connection settings) brings its own head)
-                h.switch_by(fn() { let t = shown_tab(); (match t { Some(x) => if settings_detail_open(x) { None } else { t }; None => None }, locale()) }, fn(hv : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
+                h.switch_by(fn() { let t = shown_tab(); (match t { Some(x) => if settings_detail_shown(m, x) { None } else { t }; None => None }, locale()) }, fn(hv : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
                   match k.0 {
                     Some(t) => {
                       let (action, about) = category_head(t)
@@ -2054,10 +2055,7 @@ pub fn settings_modal(f : Frame) -> Unit {
                         })
                         if action != "" {
                           if t == comma_app_state::SettingsTab::Devices {
-                            let _ = comma_ui::button_node(r, fn() { action }, fn() {
-                              act_do(m, comma_app_state::SettingsCmd::EnrollDevice)
-                              open_dialog(m, comma_app_state::SettingsDialog::AddDevice)
-                            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() {
+                            let _ = comma_ui::button_node(r, fn() { action }, fn() { open_add_device(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() {
                               // (useDeviceSettingsCategory.tsx `addDisabled={!shownWorkspace}`: the workspace the list was
                               // read for, else the active one; never the account's display name)
                               m.devices.get().workspace == "" && m.ui.workspace_id.get() == ""
@@ -2270,7 +2268,7 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
           add(t, g, msg(s.title_key()), match comma_i18n::key_named(s.title_key() + "_description") { Some(_) => msg(s.title_key() + "_description"); None => "" }, [])
         }
         add(t, msg("settings_commands"), msg("settings_open_comma"), msg("settings_open_comma_description"), [])
-        if m.platform == comma_app_state::Platform::MacOS && m.settings_feed.get().point_to_ask_enabled {
+        if m.platform == comma_app_state::Platform::MacOS {
           add(t, msg("settings_commands"), msg("settings_debug_point_to_ask_title"), msg("settings_open_comma_description"), ["hotkey", "shortcut", "点选", "快捷键"])
         }
       }

@@ -41,6 +41,8 @@ pub struct TaskMachinesView {
   pub settled : Bool
   // A refused list can settle the dialog, but can never authorize a cached station.
   pub verified : Bool
+  // The computers were read from the server in the workspace (not only kept from before).
+  pub computers_live : Bool
   pub stations : Array[comma_protocol::TaskMachine]
   pub installs : Array[comma_protocol::TaskInstall]
 }
@@ -85,7 +87,7 @@ pub fn Core::coding_branches(self : Core, owner : String, name : String) -> Opti
 pub fn Core::task_machines(self : Core) -> TaskMachinesView {
   let d = self.devices
   if d.machines_ws != self.current_workspace.unwrap_or("") {
-    return TaskMachinesView::{ known: false, live: false, settled: false, verified: false, stations: [], installs: [] }
+    return TaskMachinesView::{ known: false, live: false, settled: false, verified: false, computers_live: false, stations: [], installs: [] }
   }
   let listed = self.station_list_view(d.machines_ws)
   let enrolled = match listed {
@@ -101,7 +103,7 @@ pub fn Core::task_machines(self : Core) -> TaskMachinesView {
   }
   let verified = known && d.computers_live && (d.stations_live || following)
   let live = verified || (known && d.computers_live && refused)
-  TaskMachinesView::{ known, live, verified, settled: live && read && d.machines_out == 0, stations, installs }
+  TaskMachinesView::{ known, live, verified, computers_live: d.computers_live, settled: live && read && d.machines_out == 0, stations, installs }
 }
 
 ///|

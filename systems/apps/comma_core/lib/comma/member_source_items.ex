@@ -286,22 +286,12 @@ defmodule Comma.MemberSourceItems do
   current profile under its lock, so a late read cannot restore a disabled
   source.
   """
-  def retain_sources(profile_id, source_ids, opts \\ [])
-      when is_binary(profile_id) and is_list(source_ids) and is_list(opts) do
-    deleted_any? =
-      Enum.reduce(@source_schemas, false, fn schema, acc ->
-        {count, _} =
-          from(r in schema, where: r.profile_id == ^profile_id and r.source_id not in ^source_ids)
-          |> Repo.delete_all()
-
-        acc or count > 0
-      end)
-
-    removed = Keyword.get(opts, :removed_source_ids)
-
-    if not (is_list(removed) and removed == [] and not deleted_any?) do
-      Comma.ProactiveV2.retain_sources(profile_id, source_ids, deleted_pool_rows: deleted_any?)
-    end
+  def retain_sources(profile_id, source_ids, _opts \\ [])
+      when is_binary(profile_id) and is_list(source_ids) do
+    Enum.each(@source_schemas, fn schema ->
+      from(r in schema, where: r.profile_id == ^profile_id and r.source_id not in ^source_ids)
+      |> Repo.delete_all()
+    end)
 
     :ok
   end
@@ -607,6 +597,103 @@ defmodule Comma.MemberSourceItems do
   end
 
   @doc """
+  At most `limit` newest current items for one collected, non-failed `source_id`
+  whose `changed_at` falls on or after `since_dt`. Used by
+  `CommaWeb.ProactiveFirstAudit` with zero extra provider API calls.
+  """
+  def recent_source_items(profile_id, source_id, %DateTime{} = since_dt, limit \\ 24)
+      when is_binary(profile_id) and is_binary(source_id) and is_integer(limit) and limit > 0 do
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and
+          i.source_id == ^source_id and
+          not is_nil(s.collected_at) and
+          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          fragment("? = ANY(?)", i.item_key, s.current_keys) and
+          i.changed_at >= ^since_dt,
+      order_by: [
+        desc_nulls_last:
+          fragment(
+            "coalesce(nullif(?->>'messageTimestamp', ''), nullif(?->>'occurredAt', ''))",
+            i.facts,
+            i.facts
+          ),
+        desc: i.changed_at,
+        asc: i.id
+      ],
+      limit: ^limit
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  At most `limit` current items downgraded by an owner `brief_only` scope rule
+  (`attention.assessment.scope_brief_only == true`) settled on or after
+  `since_ms`, excluding terminal `resolved`/`dismissed`/`duplicate` outcomes.
+  """
+  def recent_brief_only_items(profile_id, since_ms, limit \\ 8)
+      when is_binary(profile_id) and is_integer(since_ms) and is_integer(limit) and limit > 0 do
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(s.collected_at) and
+          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          fragment("? = ANY(?)", i.item_key, s.current_keys) and
+          not is_nil(i.attention) and
+          fragment(
+            "coalesce(?->'assessment'->>'scope_brief_only', 'false') = 'true'",
+            i.attention
+          ) and
+          fragment(
+            "coalesce(?->>'outcome', '') NOT IN ('resolved', 'dismissed', 'duplicate')",
+            i.attention
+          ) and
+          fragment(
+            "coalesce(?->>'at', '') ~ '^[0-9]+$' AND (?->>'at')::bigint >= ?",
+            i.attention,
+            i.attention,
+            ^since_ms
+          ),
+      order_by: [desc: fragment("(?->>'at')::bigint", i.attention), desc: i.id],
+      limit: ^limit
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  At most `limit` current items deferred within `[since_ms, now]` (such as
+  overnight quiet-hours or busy-meeting deferrals) for the daily personal
+  morning brief.
+  """
+  def recent_deferred_items(profile_id, since_ms, limit \\ 8)
+      when is_binary(profile_id) and is_integer(since_ms) and is_integer(limit) and limit > 0 do
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(s.collected_at) and
+          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          fragment("? = ANY(?)", i.item_key, s.current_keys) and
+          not is_nil(i.attention) and
+          fragment("?->>'outcome'", i.attention) == "deferred" and
+          fragment(
+            "coalesce(?->>'at', '') ~ '^[0-9]+$' AND (?->>'at')::bigint >= ?",
+            i.attention,
+            i.attention,
+            ^since_ms
+          ),
+      order_by: [desc: fragment("(?->>'at')::bigint", i.attention), desc: i.id],
+      limit: ^limit
+    )
+    |> Repo.all()
+  end
+
+  @doc """
   Returns the unique pooled Gmail URL for `(profile_id, source_id, message_id)`,
   or `nil` when absent or ambiguous across multiple rows.
   """
@@ -848,9 +935,7 @@ defmodule Comma.MemberSourceItems do
     existing =
       from(i in MemberSourceItem,
         where: i.profile_id == ^profile_id and i.source_id == ^source_id and i.item_key in ^keys,
-        select:
-          {i.item_key,
-           {i.id, i.fingerprint, i.quote, i.facts, i.relationship, i.provider_ids, i.attention}}
+        select: {i.item_key, i}
       )
       |> Repo.all()
       |> Map.new()
@@ -859,24 +944,25 @@ defmodule Comma.MemberSourceItems do
 
     {rebased, current_version} =
       Enum.split_with(known, fn item ->
-        {_id, old_fp, _quote, old_facts, old_rel, old_pids, old_att} = existing[item.item_key]
+        old = existing[item.item_key]
 
-        not String.starts_with?(old_fp, @fingerprint_version) or
-          relationship_only_change?(item, old_fp, old_rel) or
+        not String.starts_with?(old.fingerprint, @fingerprint_version) or
+          slack_fingerprint_rebase?(item, old) or
+          relationship_only_change?(item, old.fingerprint, old.relationship) or
           answered_due_drift?(
             item,
             baseline,
-            old_fp,
-            old_facts,
-            old_rel,
-            old_pids,
-            old_att,
+            old.fingerprint,
+            old.facts,
+            old.relationship,
+            old.provider_ids,
+            old.attention,
             merged_answered
           )
       end)
 
     {changed, unchanged} =
-      Enum.split_with(current_version, &(elem(existing[&1.item_key], 1) != &1.fingerprint))
+      Enum.split_with(current_version, &(existing[&1.item_key].fingerprint != &1.fingerprint))
 
     legacy_budget_cutoff = DateTime.add(now, -@legacy_budget_deferred_max_age_s, :second)
 
@@ -936,17 +1022,38 @@ defmodule Comma.MemberSourceItems do
       |> Repo.update_all(set: updates)
     end
 
-    # One-time version rebase (and trusted mail relationship-only refresh):
-    # refresh stored content and fingerprint without disturbing `baseline`,
-    # `attention` or `changed_at`, so deploy or SentItems pagination does not
-    # re-queue previously baselined or settled items.
+    # One-time version rebase, Slack neighbor-only fingerprint migration, and
+    # trusted mail relationship-only refresh: refresh stored content and
+    # fingerprint without disturbing `baseline`, `attention` or `changed_at`,
+    # recording the prior fingerprint in `_prior_fps` so in-flight settlements
+    # and rolling-deploy crash recovery remain aligned.
     for item <- rebased do
-      {id, _fingerprint, _quoted, _facts, _rel, old_pids, _old_att} = existing[item.item_key]
+      old = existing[item.item_key]
 
       kept_pids =
-        merge_preserved_provider_ids(item.provider_ids, old_pids, ~w(_prior_urls _prior_fps))
+        merge_preserved_provider_ids(
+          item.provider_ids,
+          old.provider_ids,
+          ~w(_prior_urls _prior_fps)
+        )
+        |> then(fn pids ->
+          if is_binary(old.fingerprint) and old.fingerprint != item.fingerprint do
+            next_fps =
+              merge_prior_list(
+                pids,
+                "_prior_fps",
+                old.fingerprint,
+                item.fingerprint,
+                @max_prior_fps
+              )
 
-      from(i in MemberSourceItem, where: i.id == ^id)
+            maybe_put_list(pids, "_prior_fps", next_fps)
+          else
+            pids
+          end
+        end)
+
+      from(i in MemberSourceItem, where: i.id == ^old.id)
       |> Repo.update_all(
         set:
           Enum.to_list(Map.take(%{item | provider_ids: kept_pids}, [:quote | @content])) ++
@@ -957,10 +1064,12 @@ defmodule Comma.MemberSourceItems do
     # Changed source text is new evidence: the item returns to every consumer,
     # unless this recording is a baseline.
     for item <- changed do
-      {id, _fingerprint, _quoted, _facts, _rel, old_pids, _old_att} = existing[item.item_key]
-      kept_pids = merge_preserved_provider_ids(item.provider_ids, old_pids, ~w(_prior_urls))
+      old = existing[item.item_key]
 
-      from(i in MemberSourceItem, where: i.id == ^id)
+      kept_pids =
+        merge_preserved_provider_ids(item.provider_ids, old.provider_ids, ~w(_prior_urls))
+
+      from(i in MemberSourceItem, where: i.id == ^old.id)
       |> Repo.update_all(
         set:
           Enum.to_list(Map.take(%{item | provider_ids: kept_pids}, [:quote | @content])) ++
@@ -968,24 +1077,26 @@ defmodule Comma.MemberSourceItems do
       )
     end
 
-    # The quote is display text, not evidence, and calendar prep facts
-    # (`attendeeCount` / `attendeesSummary`) are excluded from the fingerprint
-    # so rollout or attendee refreshes do not re-screen settled rows. Refresh
-    # changed quote/facts in place while keeping version, outcomes, and queue order.
+    # The quote is display text, not evidence, and non-versioned fields
+    # (calendar prep facts, Slack display names, Slack search_neighbors
+    # `next`/`next_2`) are excluded from the fingerprint so refreshes do not
+    # re-screen settled rows. Refresh changed quote/facts/context in place
+    # while keeping version, outcomes, and queue order.
     for item <- unchanged,
-        {id, _fingerprint, quote, facts, _rel, _old_pids, _old_att} = existing[item.item_key],
+        old = existing[item.item_key],
         updates =
-          if(quote != item.quote, do: [quote: item.quote], else: []) ++
-            if(facts != item.facts, do: [facts: item.facts], else: []),
+          if(old.quote != item.quote, do: [quote: item.quote], else: []) ++
+            if(old.facts != item.facts, do: [facts: item.facts], else: []) ++
+            if(old.context != item.context, do: [context: item.context], else: []),
         updates != [] do
-      from(i in MemberSourceItem, where: i.id == ^id)
+      from(i in MemberSourceItem, where: i.id == ^old.id)
       |> Repo.update_all(set: updates)
     end
 
     close_answered_threads(profile_id, source_id, merged_answered, now_ms)
 
     stale = DateTime.add(now, -@touch_after_s, :second)
-    unchanged_ids = Enum.map(unchanged, &elem(existing[&1.item_key], 0))
+    unchanged_ids = Enum.map(unchanged, &existing[&1.item_key].id)
 
     from(i in MemberSourceItem, where: i.id in ^unchanged_ids and i.last_seen_at < ^stale)
     |> Repo.update_all(set: [last_seen_at: now])
@@ -1778,9 +1889,32 @@ defmodule Comma.MemberSourceItems do
   end
 
   defp fingerprint_content(%{toolkit: "slack"} = content) do
-    Map.update(content, :facts, %{}, fn
+    content
+    |> Map.update(:facts, %{}, fn
       %{} = facts -> Map.drop(facts, ~w(channelName userNames channelNames botUserIds groupDm))
       other -> other
+    end)
+    |> Map.update(:context, nil, fn
+      %{"scope" => "search_neighbors", "text" => text} when is_binary(text) ->
+        stable_text =
+          text
+          |> String.split("\n")
+          |> Enum.filter(
+            &(String.starts_with?(&1, "sender: ") or
+                String.starts_with?(&1, "previous_2: ") or
+                String.starts_with?(&1, "previous: "))
+          )
+          |> Enum.sort()
+          |> Enum.join("\n")
+
+        if stable_text == "" do
+          nil
+        else
+          %{"scope" => "search_neighbors", "text" => stable_text}
+        end
+
+      other ->
+        other
     end)
   end
 
@@ -1799,6 +1933,27 @@ defmodule Comma.MemberSourceItems do
   end
 
   defp fingerprint_content(content), do: content
+
+  defp slack_fingerprint_rebase?(
+         %{toolkit: "slack"} = item,
+         %MemberSourceItem{toolkit: "slack"} = old
+       ) do
+    if old.fingerprint != item.fingerprint do
+      old_content =
+        old
+        |> Map.take(@content -- [:fingerprint])
+        |> Map.update(:provider_ids, %{}, fn
+          %{} = pids -> Map.drop(pids, ~w(_prior_urls _prior_fps))
+          other -> other
+        end)
+
+      compute_fingerprint(old_content) == item.fingerprint
+    else
+      false
+    end
+  end
+
+  defp slack_fingerprint_rebase?(_item, _old), do: false
 
   @envelope_fact_keys ~w(
     kind trust sender occurredAt messageTimestamp ts updated_at updatedAt
@@ -2435,7 +2590,6 @@ defmodule Comma.MemberSourceItems do
       # Silent PRD drafts the account contributed to leave in the same
       # transaction, under the same profile lock.
       Comma.ProactiveDrafts.purge_source(ids, source_id)
-      Comma.ProactiveV2.purge_source(ids, source_id)
     end)
   end
 
@@ -2454,7 +2608,6 @@ defmodule Comma.MemberSourceItems do
         end
 
         Comma.ProactiveDrafts.purge_profile(profile_id)
-        Comma.ProactiveV2.purge_profile(profile_id)
 
         # A draft judged before this reset can no longer be written
         # (`Comma.ProactiveDrafts.put/3` compares it under this lock).
@@ -2474,7 +2627,6 @@ defmodule Comma.MemberSourceItems do
       end
 
       Comma.ProactiveDrafts.purge_toolkits(ids, toolkits)
-      Comma.ProactiveV2.purge_toolkits(ids, toolkits)
     end)
   end
 

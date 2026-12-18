@@ -1349,6 +1349,11 @@ napi_value Init(napi_env env, napi_value exports) {
   add("beginSession",Submit<Begin>); add("endSession",Submit<End>);
   add("hitTestAsync",Submit<Hover>); add("snapshotAsync",Submit<Capture>);
   add("snapshotRegionAsync",Submit<Region>); add("fillBackAsync",Submit<FillBack>);
+  add("requestScreenCaptureAccess",[](napi_env e, napi_callback_info) {
+    napi_value out = nullptr;
+    napi_get_boolean(e, CGRequestScreenCaptureAccess(), &out);
+    return out;
+  });
   return exports;
 }
 }

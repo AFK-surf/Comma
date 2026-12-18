@@ -97,6 +97,20 @@ class WorkspacePagesModelTest {
     }
 
     @Test
+    fun presetVoicesIncludeGptLive12MetadataAndAccentedTitles() {
+        val bailin = VoiceOption.preset("bailin")
+        assertEquals("Bailin", bailin.title)
+        assertEquals("zh", bailin.presetLocale)
+        assertEquals(true, bailin.female)
+        val tanyang = VoiceOption.preset("tanyang")
+        assertEquals("Tanyang", tanyang.title)
+        assertEquals("zh", tanyang.presetLocale)
+        assertEquals(false, tanyang.female)
+        assertEquals("Compás", VoiceOption.preset("compas").title)
+        assertEquals("Luciérnaga", VoiceOption.preset("luciernaga").title)
+    }
+
+    @Test
     fun aCreatedKeyShowsOnceAndARetiredPageCreatesNone() {
         val keys = ApiKeysModel(VoiceModel(h.scope, Playback()).feed, voice = true)
         h.core.on("voice.createKey") { json("key_id" to "key-1", "key" to "once-only-secret") }

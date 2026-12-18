@@ -55,9 +55,9 @@ defmodule BridgeForTeams.Projects do
   `create_approved_project/4`, never through this function: an
   `opts[:approved_by]` given here is dropped.
 
-  `BridgeForTeams.Operators.hire/3` passes three more options: `:operator`
-  (the AI colleague profile columns, `Project.put_operator/2`),
-  `:router_system_prompt` (the default Router's initial instructions) and
+  No Project is created as an AI colleague: an `:operator` option is ignored.
+  Two more options: `:router_system_prompt` (the default Router's initial
+  instructions) and
   `:after_create`, a function of the new Project and its Router that runs in
   the same transaction after the create rows are enqueued and answers `:ok`
   or `{:error, reason}` (which rolls the whole create back).
@@ -116,7 +116,6 @@ defmodule BridgeForTeams.Projects do
              %Project{}
              |> Project.changeset(merged_attrs)
              |> Project.put_department(dept_id)
-             |> Project.put_operator(Keyword.get(opts, :operator))
              |> Repo.insert(),
            :ok <- Departments.check_effective_target_limit(org_id),
            {:ok, router} <-
@@ -672,6 +671,11 @@ defmodule BridgeForTeams.Projects do
              }),
            {:ok, _colab_cleanup} <-
              Outbox.enqueue("project", archived.id, "retire_group_colab", %{
+               "tenant_id" => org.salix_tenant_id,
+               "group_id" => archived.salix_group_id
+             }),
+           {:ok, _asc_cleanup} <-
+             Outbox.enqueue("project", archived.id, "retire_group_asc", %{
                "tenant_id" => org.salix_tenant_id,
                "group_id" => archived.salix_group_id
              }),

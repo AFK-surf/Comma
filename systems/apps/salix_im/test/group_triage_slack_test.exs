@@ -402,10 +402,11 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert Enum.map(request["recent_context"], & &1["message_id"]) == Enum.take(earlier, -10)
   end
 
-  test "an outside channel hears no team context, knowledge or still.fail state", %{
-    connect: connect,
-    router: router
-  } do
+  test "an outside channel still reads workspace knowledge, while hiding team context and still.fail state",
+       %{
+         connect: connect,
+         router: router
+       } do
     shared()
     SlackApi.route("conversations.history", fn _ -> {:ok, []} end)
     target = ts(0)
@@ -438,11 +439,10 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert [{_id, "applied"}] = run(knowledge)
     assert_received {:evaluated, request, _identity}
     refute Map.has_key?(request, "team_context")
-    refute Map.has_key?(request, "team_knowledge")
     refute Map.has_key?(request, "stillfail_session")
-    refute_received :knowledge_read
+    assert_received :knowledge_read
 
-    # Inside, the same question hears the session waits for a person's login.
+    # Inside, the same question also hears the session waits for a person's login.
     internal()
     Repo.query!("DELETE FROM slack_group_triage_batches")
 
@@ -1439,6 +1439,49 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert [%{"thread_ts" => ^external_target}] = SlackApi.calls("chat.postMessage")
   end
 
+  test "full CMFT :router hand_to_router passes knowledge_query without command_text for human batches and omits it for bot-only batches",
+       %{connect: connect} do
+    owner = SystemsRuntime.Proc.self()
+
+    defmodule RouterVoice do
+      @moduledoc false
+      def triage_voice(_group_id), do: {:ok, :router}
+    end
+
+    handoff = fn _group_id, _content, _metadata, _source_id, enqueue_opts ->
+      SystemsRuntime.Proc.send(owner, {:router_enqueue_opts, enqueue_opts})
+      {:ok, :queued}
+    end
+
+    # Human batch passes knowledge_query and never command_text.
+    :ok =
+      GroupTriage.Slack.observe_slack(
+        connect,
+        event(ts(0), %{"text" => "部署窗口是什么时候？"})
+      )
+
+    assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+    assert_received {:router_enqueue_opts, enqueue_opts}
+    assert Keyword.get(enqueue_opts, :knowledge_query) == "部署窗口是什么时候？"
+    refute Keyword.has_key?(enqueue_opts, :command_text)
+
+    # Pure bot batch omits knowledge_query.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+
+    bot_event =
+      event(ts(1), %{
+        "subtype" => "bot_message",
+        "bot_id" => "B0PAGER",
+        "text" => "alert firing"
+      })
+      |> Map.delete("user")
+
+    :ok = GroupTriage.Slack.observe_slack(connect, bot_event)
+    assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+    assert_received {:router_enqueue_opts, bot_enqueue_opts}
+    assert bot_enqueue_opts == []
+  end
+
   ## Reread
 
   test "an alert rewritten without an edit mark is not answered; an unchanged one is", %{
@@ -1816,6 +1859,50 @@ defmodule SalixIM.GroupTriageSlackTest do
       assert_received {:evaluated, request, _identity}
       assert Enum.map(request["recent_context"], & &1["message_id"]) == [newest_ts]
       assert List.last(request["recent_context"])["text"] == "latest reply"
+    end
+
+    test "mirror error plus raising intake gate fails open to live history and router handoff",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+      SystemsRuntime.put_env(:salix_im, :error_history_mirror_owner, owner)
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :error_history_mirror_owner) end)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0), %{"text" => "db failover"}))
+
+      defmodule ErrorHistoryMirror do
+        def history(_scope, _opts) do
+          if pid = SystemsRuntime.get_env(:salix_im, :error_history_mirror_owner),
+            do: SystemsRuntime.Proc.send(pid, :mirror_error_called)
+
+          {:error, :clickhouse_unavailable}
+        end
+      end
+
+      SlackApi.route("conversations.history", fn _params ->
+        SystemsRuntime.Proc.send(owner, :live_history_called)
+        {:ok, %{"messages" => [], "next_cursor" => ""}}
+      end)
+
+      handoff = fn _group, content, _metadata, _source ->
+        SystemsRuntime.Proc.send(owner, {:dual_fault_handed_off, content})
+        {:ok, :queued}
+      end
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 mirror_reader: ErrorHistoryMirror,
+                 intake_gate: fn _, _ ->
+                   SystemsRuntime.Proc.send(owner, :intake_gate_raised)
+                   raise "jev crash"
+                 end,
+                 router_handoff: handoff
+               )
+
+      assert_received :mirror_error_called
+      assert_received :live_history_called
+      assert_received :intake_gate_raised
+      assert_received {:dual_fault_handed_off, content}
+      assert content =~ "db failover"
     end
 
     test "mixed text and file message appends attachment summary to stored text for Router and evaluator",

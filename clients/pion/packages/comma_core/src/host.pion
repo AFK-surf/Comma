@@ -185,7 +185,7 @@ pub enum Effect {
   VoiceCallSend(Int, String)
   // Ends the call's socket and desktop audio devices (`graceful = true` drains queued `session.end` + Close(1000) first).
   VoiceCallClose(Int, Bool)
-  LiveControlOpen(Int, Int, String, String, String); LiveControlSend(Int, String); LiveControlClose(Int)
+  LiveControlOpen(Int, Int, String, String, String); LiveControlSend(Int, String); LiveControlSendBinary(Int, ImmBytes); LiveControlClose(Int)
   // This device's endpoint on the mesh (id, its 32-byte key in hex ("" the host makes one), the control plane's
   // relays, its route policy): answered by `MeshOpened`.
   MeshOpen(Int, String, Array[String], String)

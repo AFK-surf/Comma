@@ -1,10 +1,10 @@
 // An inheriting Windows build's data folder for its host (native/host_data.c).
 //
 // Invar's Windows host keeps the app's data (its log, shaders, updater state, the browsers' kept partitions, the pages'
-// WebView2 data) in the folder the program names (MBUI_DATA_DIR), else in %LOCALAPPDATA%\<app id>. For an inheriting
-// build that default is the Electron app's Velopack install folder, which its uninstaller removes whole: its program
-// names %LOCALAPPDATA%\Comma\<Electron id>\<channel>\host (scripts/package-win.ps1). An own build names none and keeps
-// its data where it always has.
+// WebView2 data) in the folder the program names (INVAR_DATA_DIR; MBUI_DATA_DIR in a program packed before the
+// rename), else in %LOCALAPPDATA%\<app id>. For an inheriting build that default is the Electron app's Velopack install
+// folder, which its uninstaller removes whole: its program names %LOCALAPPDATA%\Comma\<Electron id>\<channel>\host
+// (scripts/package-win.ps1). An own build names none and keeps its data where it always has.
 //
 // Before the host is up (`host_data_begin`, ahead of `host::install`) the inheriting build makes that folder and writes
 // to it, then asks the host which folder it settled on. Where the folder cannot be made or written to, or the host
@@ -207,7 +207,7 @@ pub fn host_data_begin(w : World, info : BuildInfo) -> Unit {
   if info.identity != AppIdentity::Inherit {
     return
   }
-  let raw = packed_setting_of(packed_settings(), "MBUI_DATA_DIR")
+  let raw = packed_invar_setting(packed_settings(), "DATA_DIR")
   let wanted = if raw == "" {
     ""
   } else {
@@ -230,7 +230,7 @@ pub fn host_data_begin(w : World, info : BuildInfo) -> Unit {
     None => ()
   }
   let local = host_c_string(fn(out_len : Ptr) { comma_known_local_app_data(out_len) })
-  let id = packed_setting_of(packed_settings(), "MBUI_APP_ID")
+  let id = packed_invar_setting(packed_settings(), "APP_ID")
   if local != "" && id != "" {
     installs.push(local + "\\" + id)
   }

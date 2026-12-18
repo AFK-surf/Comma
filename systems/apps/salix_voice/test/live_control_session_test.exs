@@ -50,10 +50,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
       case result do
         :hold ->
           Proc.send(s.test, {:holding_frame, Proc.self()})
-
-          SystemsRuntime.Proc.receive do
-            {:release_frame, frame} -> frame
-          end
+          hold_frame(s.test)
 
         :raise ->
           raise "no frame"
@@ -67,6 +64,29 @@ defmodule SalixVoice.LiveControl.SessionTest do
     end
 
     @impl true
+    def act(s, %{action: %{"type" => "point"}} = payload) do
+      Proc.send(s.test, {:point, payload})
+
+      case s[:point] do
+        :hold ->
+          Proc.send(s.test, {:holding_point, Proc.self()})
+          hold_point(s.test)
+
+        :raise ->
+          raise "point-boom"
+
+        :kill ->
+          Proc.exit(Proc.self(), :kill)
+
+        {:error, _} = error ->
+          error
+
+        _ ->
+          {:ok,
+           %{"action_id" => payload.action_id, "outcome" => "posted", "post_action_ts_ms" => nil}}
+      end
+    end
+
     def act(s, payload) do
       if s[:latency], do: SystemsClock.sleep(13)
       Proc.send(s.test, {:act, payload})
@@ -94,6 +114,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     def heartbeat(s) do
       Proc.send(s.test, :beat)
       if s[:heartbeat] == :hold, do: SystemsClock.sleep(5000)
+      if is_integer(s[:heartbeat_ms]), do: SystemsClock.sleep(s[:heartbeat_ms])
       s[:heartbeat] || :ok
     end
 
@@ -102,6 +123,28 @@ defmodule SalixVoice.LiveControl.SessionTest do
       Atomics.add_get(s.index, 4, 1)
       Proc.send(s.test, :closed)
       Map.get(s, :close_result, :ok)
+    end
+
+    defp hold_frame(test) do
+      SystemsRuntime.Proc.receive do
+        {:watch, ref} ->
+          Proc.send(test, {:watching, ref})
+          hold_frame(test)
+
+        {:release_frame, frame} ->
+          frame
+      end
+    end
+
+    defp hold_point(test) do
+      SystemsRuntime.Proc.receive do
+        {:watch, ref} ->
+          Proc.send(test, {:watching, ref})
+          hold_point(test)
+
+        :release ->
+          {:ok, %{"outcome" => "posted", "post_action_ts_ms" => nil}}
+      end
     end
   end
 
@@ -112,13 +155,12 @@ defmodule SalixVoice.LiveControl.SessionTest do
     @impl true
     def delegate(%{target: nil, worker: nil, timer: nil} = s, req) do
       if s[:standing_memory] not in [nil, []], do: Proc.send(s.test, :preference_leak)
+      if Map.has_key?(s, :recent_commands), do: Proc.send(s.test, :recent_leak)
       Proc.send(s.test, {:delegate, Proc.self(), Atomics.get(s.index, 4), req})
 
       case s[:reply] do
         :hold ->
-          SystemsRuntime.Proc.receive do
-            :accept -> {:ok, :queued}
-          end
+          hold(s.test)
 
         :raise ->
           raise "unavailable"
@@ -128,6 +170,17 @@ defmodule SalixVoice.LiveControl.SessionTest do
 
         result ->
           result
+      end
+    end
+
+    defp hold(test) do
+      SystemsRuntime.Proc.receive do
+        {:watch, ref} ->
+          Proc.send(test, {:watching, ref})
+          hold(test)
+
+        :accept ->
+          {:ok, :queued}
       end
     end
   end
@@ -149,11 +202,19 @@ defmodule SalixVoice.LiveControl.SessionTest do
         Proc.send(s.test, {:hints, f["device_context"], f["ax_controls"], f["ax"]})
       end
 
+      if s[:trace_ctx], do: Proc.send(s.test, {:ctx, s[:ax_empty?], f[:recent_commands], s.step})
+
+      if s[:trace_effect],
+        do: Proc.send(s.test, {:effect, s[:no_effect?], s.stuck, List.last(history)})
+
       Proc.send(s.test, {:model, Proc.self(), text, history})
 
-      if action == :block,
-        do: block(s.test),
-        else: {:ok, action, s[:meta] || %{ttft_ms: 2, elapsed_ms: 5}}
+      case action do
+        :block -> block(s.test)
+        :raise -> raise "private-boom"
+        {:error, _} = error -> error
+        action -> {:ok, action, s[:meta] || %{ttft_ms: 2, elapsed_ms: 5}}
+      end
     end
 
     defp block(test) do
@@ -208,7 +269,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
   test "preferences stay out of device context, history, logs and handoff" do
     note = "private-preference"
     typed = %{"type" => "type", "text" => note}
-    handoff = %{@handoff | "summary" => note, "reason" => note}
+    handoff = %{@handoff | "summary" => note, "reason" => "multi_file"}
 
     log =
       ExUnit.CaptureLog.capture_log([level: :info], fn ->
@@ -380,7 +441,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     url = %{"type" => "open_url", "url" => "https://example.com"}
     zoom = %{"type" => "zoom", "x" => 0, "y" => 0, "x2" => 500, "y2" => 500}
     wait = %{"type" => "wait", "ms" => 10}
-    handoff = %{"type" => "handoff", "reason" => "private-reason", "summary" => "private-summary"}
+    handoff = %{"type" => "handoff", "reason" => "complex", "summary" => "private-summary"}
     posted = Map.merge(@posted, %{"elapsed_ms" => 4, "reason" => "private-receipt"})
 
     log =
@@ -495,7 +556,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:model, model, _, []})
     Session.command(pid, "c", "Open")
     settle_receive({:event, ^pid, %{state: "observing"}})
-    settle_after(2900)
+    settle_after(7900)
     refute Proc.alive?(model)
     assert_received {:frame, _}
     assert_received {:event, ^pid, %{type: "step", speculated: false, frame_source: "fetch"}}
@@ -507,7 +568,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:model, model, _, []})
     Session.command(pid, "c", "Open")
     settle_receive({:event, ^pid, %{state: "observing"}})
-    settle_after(3001)
+    settle_after(8001)
     Proc.send(model, {:return, %{"type" => "type", "text" => "stale"}})
     settle_receive({:act, %{action: action}})
     assert action["type"] == "click"
@@ -519,7 +580,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     pid = warm([:block, @click], nil)
     Session.command(pid, "c", "Open")
     settle_receive({:model, model, _, []})
-    settle_after(3001)
+    settle_after(8001)
     Proc.send(model, {:return, %{"type" => "type", "text" => "stale"}})
     settle_receive({:act, %{action: action}})
     assert action["type"] == "click"
@@ -594,15 +655,18 @@ defmodule SalixVoice.LiveControl.SessionTest do
     refute_received {:act, _}
   end
 
-  test "a new draft within 500 ms replaces stale work and expires with its frame" do
+  test "a newer draft queues behind in-flight speculation, runs on completion, and expires with its frame" do
     pid = warm([:block, :block, @done], "First")
-
-    for next <- ["Second", nil] do
-      settle_receive({:model, model, _, []})
-      ref = watch_worker(model)
-      if next, do: Session.prefetch(pid, next), else: settle_after(3000)
-      settle_receive({:DOWN, ^ref, :process, ^model, :killed})
-    end
+    settle_receive({:model, first, "First", []})
+    Session.prefetch(pid, "Second")
+    settle()
+    assert Proc.alive?(first)
+    refute_received {:model, _, _, _}
+    Proc.send(first, {:return, @click})
+    settle_receive({:model, second, "Second", []})
+    ref = watch_worker(second)
+    settle_after(8000)
+    settle_receive({:DOWN, ^ref, :process, ^second, :killed})
 
     Session.command(pid, "c", "Second")
     settle_receive({:frame, _})
@@ -719,7 +783,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     frame = Map.merge(@frame, %{"frame_seq" => 12, "capture_ts_ms" => 98})
     pid = start(%{receipts: [Map.put(@posted, "next_frame", frame)]})
     settle_receive({:frame, _})
-    settle_after(3000)
+    settle_after(8000)
     Session.command(pid, "cmd", "Open")
     settle_receive({:frame, %{crop: "active_window"}})
     settle_receive({:frame, %{min_frame_seq: 12, min_capture_ts_ms: 99}})
@@ -730,11 +794,11 @@ defmodule SalixVoice.LiveControl.SessionTest do
   test "a pause replaces an expired frame and the new TTL starts after capture" do
     pid = start(%{latency: true})
     settle_receive({:frame, _})
-    settle_after(3000)
+    settle_after(8000)
     Session.prefetch(pid)
     settle_receive({:frame, _})
     # Capture took 7 ms. Only the time since it finished counts.
-    settle_after(2999)
+    settle_after(7999)
     Session.command(pid, "first", "Open")
     settle_receive({:event, ^pid, %{step: 1, frame_source: "prefetch", observe_ms: 0}})
     settle_receive({:event, ^pid, %{type: "done"}})
@@ -923,7 +987,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
       })
 
     receipts = [receipt | List.duplicate(@posted, 5)]
-    handoff = %{@handoff | "summary" => "private-label", "reason" => "private-app"}
+    handoff = %{@handoff | "summary" => "private-label", "reason" => "multi_file"}
 
     opts = %{
       trace_ax: true,
@@ -1520,7 +1584,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
       %{"type" => "type", "text" => "secret-pin-9912"},
       %{"type" => "open_url", "url" => "https://example.org/private"},
       %{"type" => "open_app", "name" => "Private App"},
-      %{@handoff | "summary" => "Entered SECRET-PIN-9912", "reason" => "Private App"}
+      %{@handoff | "summary" => "Entered SECRET-PIN-9912", "reason" => "complex"}
     ]
 
     pid = run_command(%{actions: actions, receipts: List.duplicate(@posted, 3)})
@@ -1545,7 +1609,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
   test "stop during delegation terminates the outstanding task" do
     pid = run_command(%{actions: [@handoff], reply: :hold})
     settle_receive({:delegate, worker, 1, _})
-    ref = Proc.monitor(worker)
+    ref = watch_worker(worker)
     stop(pid)
     settle_receive({:DOWN, ^ref, :process, ^worker, :killed})
     refute_received {:event, ^pid, %{type: "handoff"}}
@@ -1573,7 +1637,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
       settle_receive({:delegate, worker, 1, _})
 
       if reply == :hold do
-        ref = Proc.monitor(worker)
+        ref = watch_worker(worker)
         settle_after(5000)
         settle_receive({:DOWN, ^ref, :process, ^worker, :killed})
       end
@@ -1751,14 +1815,14 @@ defmodule SalixVoice.LiveControl.SessionTest do
     refute_received {:frame, _}
   end
 
-  test "prefetch draft reuses hot frame at 2000 ms and refreshes at 2600 ms" do
+  test "prefetch draft reuses hot frame at 7400 ms and refreshes at 7600 ms" do
     scroll = %{"type" => "scroll", "x" => 500, "y" => 500, "dx" => 0, "dy" => 400}
 
     pid =
       start(%{actions: [scroll], receipts: [%{"outcome" => "rejected", "reason" => "bounds"}]})
 
     settle_receive({:frame, _})
-    settle_after(2000)
+    settle_after(7400)
     Session.prefetch(pid, "Scroll down")
     settle_receive({:model, _, "Scroll down", []})
     refute_received {:frame, _}
@@ -1775,7 +1839,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
       start(%{actions: [scroll], receipts: [%{"outcome" => "rejected", "reason" => "bounds"}]})
 
     settle_receive({:frame, _})
-    settle_after(2600)
+    settle_after(7600)
     Session.prefetch(pid2, "Scroll down")
     settle_receive({:frame, _})
     settle_receive({:model, _, "Scroll down", []})
@@ -1866,11 +1930,11 @@ defmodule SalixVoice.LiveControl.SessionTest do
     stop(pid)
   end
 
-  test "failed in-flight speculation reuses the frame within 3000 ms and refetches once expired" do
+  test "failed in-flight speculation reuses the frame within 8000 ms and refetches once expired" do
     f1 = Map.put(@frame, "frame_seq", 1)
     f2 = Map.put(@frame, "frame_seq", 2)
 
-    for {wait_ms, expected_seq, extra_frame?} <- [{200, 1, false}, {3000, 2, true}] do
+    for {wait_ms, expected_seq, extra_frame?} <- [{200, 1, false}, {8000, 2, true}] do
       pid =
         start(%{
           prefetch: {:ok, f1},
@@ -1907,7 +1971,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     end
   end
 
-  test "retry capture for A succeeds and subsequent draft B reuses frame 2 without a third capture" do
+  test "retry capture for A succeeds and subsequent draft B queues then reuses frame 2 without a third capture" do
     pid =
       start(%{
         latency: true,
@@ -1921,10 +1985,12 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:frame, _})
     settle_receive({:frame, _})
     settle_receive({:model, model_a, "A", []})
-    ref = watch_worker(model_a)
     settle_after(100)
     Session.prefetch(pid, "B")
-    settle_receive({:DOWN, ^ref, :process, ^model_a, :killed})
+    settle()
+    assert Proc.alive?(model_a)
+    refute_received {:model, _, "B", _}
+    Proc.send(model_a, {:return, @click})
     settle_receive({:model, _, "B", []})
     refute_received {:frame, _}
     refute_received {:act, _}
@@ -1987,11 +2053,11 @@ defmodule SalixVoice.LiveControl.SessionTest do
     stop(pid2)
   end
 
-  test "in-flight observe merges draft at 1499 ms and restarts capture at 1500 ms" do
+  test "in-flight observe merges draft at 3999 ms and restarts capture at 4000 ms" do
     f1 = Map.put(@frame, "frame_seq", 1)
     f2 = Map.put(@frame, "frame_seq", 2)
 
-    # 1499 ms: merges into in-flight observe #1 (1 frame_req total, frame_seq: 1)
+    # 3999 ms: merges into in-flight observe #1 (1 frame_req total, frame_seq: 1)
     pid1 =
       start(%{
         frames: [:hold, {:ok, f2}],
@@ -2001,7 +2067,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
 
     settle_receive({:frame, _})
     settle_receive({:holding_frame, obs1})
-    settle_after(1499)
+    settle_after(3999)
     Session.prefetch(pid1, "B")
     settle()
     refute_received {:frame, _}
@@ -2013,7 +2079,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:event, ^pid1, %{type: "step", speculated: true, frame_source: "prefetch"}})
     stop(pid1)
 
-    # 1500 ms: cancels old observe #1 and fetches frame 2 (2 frame_reqs total, frame_seq: 2)
+    # 4000 ms: cancels old observe #1 and fetches frame 2 (2 frame_reqs total, frame_seq: 2)
     pid2 =
       start(%{
         frames: [:hold, {:ok, f2}],
@@ -2023,8 +2089,8 @@ defmodule SalixVoice.LiveControl.SessionTest do
 
     settle_receive({:frame, _})
     settle_receive({:holding_frame, obs2})
-    ref = Proc.monitor(obs2)
-    settle_after(1500)
+    ref = watch_worker(obs2)
+    settle_after(4000)
     Session.prefetch(pid2, "B")
     settle_receive({:DOWN, ^ref, :process, ^obs2, :killed})
     settle_receive({:frame, _})
@@ -2035,7 +2101,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     stop(pid2)
   end
 
-  test "an observe result delayed 3000 ms in mailbox is discarded and refetched on command" do
+  test "an observe result delayed 8000 ms in mailbox is discarded and refetched on command" do
     f1 = Map.put(@frame, "frame_seq", 1)
     f2 = Map.put(@frame, "frame_seq", 2)
 
@@ -2050,7 +2116,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:holding_frame, obs1})
     captured_at = SystemsClock.monotonic_time(:millisecond)
     Session.command(pid, "c", "Open")
-    settle_after(3000)
+    settle_after(8000)
     Proc.send(pid, {:obs, obs1, {:ok, f1}, captured_at})
     settle_receive({:frame, _})
     settle_receive({:model, _, "Open", []})
@@ -2059,7 +2125,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     Proc.exit(obs1, :kill)
     stop(pid)
 
-    # Idle case: delayed observe result >= 3000 ms is not cached and does not trigger speculation.
+    # Idle case: delayed observe result >= 8000 ms is not cached and does not trigger speculation.
     pid2 =
       start(%{
         frames: [:hold, {:ok, f2}],
@@ -2071,7 +2137,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:holding_frame, obs2})
     captured_at2 = SystemsClock.monotonic_time(:millisecond)
     Session.prefetch(pid2, "Open")
-    settle_after(3000)
+    settle_after(8000)
     Proc.send(pid2, {:obs, obs2, {:ok, f1}, captured_at2})
     settle()
     refute_received {:model, _, _, _}
@@ -2291,7 +2357,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
   end
 
   test "active_window.app_name alone marks the session private and redacts handoff" do
-    handoff = %{@handoff | "reason" => "PrivateMail", "summary" => "Read PrivateMail inbox"}
+    handoff = %{@handoff | "reason" => "multi_file", "summary" => "Read PrivateMail inbox"}
     frame_with_app = put_in(@frame, ["active_window", "app_name"], "PrivateMail")
 
     pid = run_command(%{frame: {:ok, frame_with_app}, actions: [handoff]})
@@ -2510,11 +2576,11 @@ defmodule SalixVoice.LiveControl.SessionTest do
     end
   end
 
-  test "speculation extends deadline past 3000 ms and enforces the 4500 ms hard cap" do
+  test "speculation extends deadline past 8000 ms and enforces the 10000 ms hard cap" do
     f1 = Map.put(@frame, "frame_seq", 1)
     f2 = Map.put(@frame, "frame_seq", 2)
 
-    # Start speculation at t=2400 -> survives past 3000 ms (at t=3100) and reuses f1.
+    # Start speculation at t=7400 -> survives past 8000 ms (at t=8100) and reuses f1.
     pid =
       start(%{
         frames: [{:ok, f1}, {:ok, f2}],
@@ -2523,7 +2589,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
       })
 
     settle_receive({:frame, _})
-    settle_after(2400)
+    settle_after(7400)
     Session.prefetch(pid, "Open")
     settle_receive({:model, model, "Open", []})
     Session.command(pid, "c", "Open")
@@ -2535,7 +2601,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:event, ^pid, %{type: "step", speculated: true, frame_source: "prefetch"}})
     stop(pid)
 
-    # Start speculation at t=2700 (t + 2000 = 4700) -> capped strictly at captured_at + 4500.
+    # Start speculation at t=7700 (t + 2500 = 10200) -> capped strictly at captured_at + 10000.
     pid2 =
       start(%{
         frames: [:hold, {:ok, f2}],
@@ -2546,14 +2612,14 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:frame, _})
     settle_receive({:holding_frame, obs})
     captured_at = SystemsClock.monotonic_time(:millisecond)
-    settle_after(1400)
+    settle_after(3900)
     Session.prefetch(pid2, "Open")
-    settle_after(1300)
+    settle_after(3800)
     Proc.send(pid2, {:obs, obs, {:ok, f1}, captured_at})
     settle_receive({:model, model2, "Open", []})
     Session.command(pid2, "c2", "Open")
     settle_receive({:event, ^pid2, %{state: "observing"}})
-    settle_after(1799)
+    settle_after(2299)
     assert Proc.alive?(model2)
     settle_after(1)
     refute Proc.alive?(model2)
@@ -2565,12 +2631,18 @@ defmodule SalixVoice.LiveControl.SessionTest do
     stop(pid2)
   end
 
-  test "internal punctuation and CJK space normalization matches actions but requires exact text for non-actions" do
+  test "edge punctuation and CJK space normalization matches actions while preserving internal punctuation" do
     scroll = %{"type" => "scroll", "x" => 500, "y" => 500, "dx" => 0, "dy" => 400}
+    sys_vol = %{"type" => "system", "action" => "volume_down", "done" => true, "say" => "好了"}
+    sys_mute = %{"type" => "system", "action" => "mute", "done" => true, "say" => "已静音"}
+    open_app = %{"type" => "open_app", "name" => "Settings", "done" => true}
 
     for {draft, command, action} <- [
-          {"点一下设置", "点一下，设置。", @click},
-          {"帮我 往下 滚", "帮我往下滚", scroll}
+          {"点一下设置", " 点一下设置。 ", @click},
+          {"帮我 往下 滚", "帮我往下滚！", scroll},
+          {"调低音量", "调低音量！", sys_vol},
+          {"打开设置", "打开设置。", open_app},
+          {"打开设置!", "  打开设置... ", open_app}
         ] do
       pid = warm([action], draft)
       settle_receive({:model, _, ^draft, []})
@@ -2581,12 +2653,40 @@ defmodule SalixVoice.LiveControl.SessionTest do
       refute_received {:frame, _}
     end
 
+    # `done` also accepts safe trailing [.。!！]+ without re-running model, while rejecting ?/？.
+    pid_done = warm([@done], "帮我看看")
+    settle_receive({:model, _, "帮我看看", []})
+    Session.command(pid_done, "c", "帮我看看。")
+    settle_receive({:event, ^pid_done, %{type: "done", command_id: "c", steps: 0}})
+    stop(pid_done)
+    refute_received {:model, _, _, _}
+    refute_received {:frame, _}
+
+    for {draft, command} <- [
+          {"不点确认", "不，点确认"},
+          {"点一下设置", "点一下，设置。"}
+        ] do
+      pid = warm([@click, @click], draft)
+      settle_receive({:model, _, ^draft, []})
+      Session.command(pid, "c", command)
+      settle_receive({:model, _, ^command, []})
+      settle_receive({:event, ^pid, %{type: "step", speculated: false, frame_source: "prefetch"}})
+      stop(pid)
+      refute_received {:frame, _}
+    end
+
     typed = %{"type" => "type", "text" => "你好世界", "done" => true}
-    open_app = %{"type" => "open_app", "name" => "Settings", "done" => true}
 
     for {draft, command, predicted} <- [
-          {"输入你好世界", "输入，你好 世界。", typed},
-          {"打开设置", "打开，设置。", open_app}
+          {"输入你好世界", "输入 你好世界。", typed},
+          {"打开设置", "打开设置？", open_app},
+          {"打开设置", "打开设置?", open_app},
+          {"帮我看看", "帮我看看？", @done},
+          {"静音", "静音？", sys_mute},
+          {"静音", "静音?", sys_mute},
+          {"Open https://example.org/a", "Open https://example.org/a!",
+           %{"type" => "open_url", "url" => "https://example.org/a", "done" => true}},
+          {"Hand off", "Hand off?", @handoff}
         ] do
       pid = warm([predicted, @click], draft)
       settle_receive({:model, _, ^draft, []})
@@ -2597,5 +2697,790 @@ defmodule SalixVoice.LiveControl.SessionTest do
       stop(pid)
       refute_received {:frame, _}
     end
+  end
+
+  test "open_app, done and system match case-insensitively after safe punctuation while ?/？ and type stay strict" do
+    open_safari = %{"type" => "open_app", "name" => "Safari", "done" => true}
+    sys_vol = %{"type" => "system", "action" => "volume_down", "done" => true, "say" => "Done"}
+
+    for {draft, command, action} <- [
+          {"打开 safari", "打开 Safari。", open_safari},
+          {"turn down volume", "Turn down volume!", sys_vol}
+        ] do
+      pid = warm([action], draft)
+      settle_receive({:model, _, ^draft, []})
+      Session.command(pid, "c", command)
+      settle_receive({:event, ^pid, %{type: "step", speculated: true, frame_source: "prefetch"}})
+      stop(pid)
+      refute_received {:model, _, _, _}
+      refute_received {:frame, _}
+    end
+
+    pid_done = warm([@done], "all done")
+    settle_receive({:model, _, "all done", []})
+    Session.command(pid_done, "c", "All Done.")
+    settle_receive({:event, ^pid_done, %{type: "done", command_id: "c", steps: 0}})
+    stop(pid_done)
+    refute_received {:model, _, _, _}
+    refute_received {:frame, _}
+
+    typed = %{"type" => "type", "text" => "hello", "done" => true}
+    open_url = %{"type" => "open_url", "url" => "https://example.org", "done" => true}
+
+    for {draft, command, predicted} <- [
+          {"打开 safari", "打开 Safari?", open_safari},
+          {"打开 safari", "打开 Safari？", open_safari},
+          {"turn down volume", "Turn down volume?", sys_vol},
+          {"type hello", "type Hello", typed},
+          {"open https://example.org", "Open https://example.org", open_url},
+          {"hand off", "Hand off", @handoff}
+        ] do
+      pid = warm([predicted, @click], draft)
+      settle_receive({:model, _, ^draft, []})
+      Session.command(pid, "c", command)
+      settle_receive({:model, _, ^command, []})
+      settle_receive({:act, %{action: %{"type" => "click"}}})
+      settle_receive({:event, ^pid, %{type: "step", speculated: false, frame_source: "prefetch"}})
+      stop(pid)
+      refute_received {:frame, _}
+    end
+  end
+
+  test "system action enforces strict enum/value validation and records zero-PII history" do
+    for act <-
+          ~w(volume_up volume_down mute unmute brightness_up brightness_down play_pause next_track previous_track) do
+      raw = %{"type" => "system", "action" => act}
+      assert {:ok, ^raw} = Protocol.action(Jason.encode!(raw))
+      term = Map.merge(raw, %{"done" => true, "say" => "Done"})
+      assert {:ok, ^term} = Protocol.action(Jason.encode!(term))
+      assert {:error, :invalid_action} = Protocol.action(Jason.encode!(Map.put(raw, "value", 50)))
+
+      assert {:error, :invalid_action} =
+               Protocol.action(Jason.encode!(Map.put(raw, "value", nil)))
+    end
+
+    for v <- [0, 50, 100] do
+      raw = %{"type" => "system", "action" => "set_volume", "value" => v}
+      assert {:ok, ^raw} = Protocol.action(Jason.encode!(raw))
+    end
+
+    for bad <- [
+          %{"type" => "system", "action" => "set_volume"},
+          %{"type" => "system", "action" => "set_volume", "value" => -1},
+          %{"type" => "system", "action" => "set_volume", "value" => 101},
+          %{"type" => "system", "action" => "set_volume", "value" => 50.5},
+          %{"type" => "system", "action" => "set_volume", "value" => "50"},
+          %{"type" => "system", "action" => "set_volume", "value" => true},
+          %{"type" => "system", "action" => "shutdown"},
+          %{"type" => "system", "action" => ""}
+        ] do
+      assert {:error, :invalid_action} = Protocol.action(Jason.encode!(bad))
+    end
+
+    sys_act = %{"type" => "system", "action" => "volume_down"}
+    pid = run_command(%{actions: [sys_act, @done], receipts: [@posted]})
+    settle_receive({:frame, _})
+    settle_receive({:model, _, "Open", []})
+    settle_receive({:act, %{action: ^sys_act}})
+    settle_receive({:event, ^pid, %{type: "step", action: ^sys_act}})
+    settle_receive({:frame, %{min_frame_seq: 12}})
+    settle_receive({:model, _, "Open", history})
+    assert history == [%{action: "system", outcome: "posted", system: "volume_down"}]
+    settle_receive({:event, ^pid, %{type: "done", steps: 1}})
+    stop(pid)
+  end
+
+  test "non-allowlisted handoff reasons complete safely instead of delegating while complex still delegates" do
+    safe_reply = "Could not hear clearly or find the target. Please try again."
+    private_frame = {:ok, put_in(@frame, ["active_window", "app_name"], "PrivateMail")}
+
+    for {opts, expected_steps} <- [
+          {%{
+             standing_memory: ["private-pref"],
+             frame: private_frame,
+             actions: [
+               %{"type" => "handoff", "reason" => "uncertain", "summary" => "private-screen"}
+             ]
+           }, 0},
+          {%{
+             standing_memory: ["private-pref"],
+             frame: private_frame,
+             actions: [
+               %{"type" => "handoff", "reason" => "ambiguous", "summary" => "private-ambiguous"}
+             ]
+           }, 0},
+          {%{
+             actions: [
+               %{"type" => "handoff", "reason" => "unclear", "summary" => "private-unclear"}
+             ]
+           }, 0},
+          {%{
+             actions: [
+               @click,
+               %{"type" => "handoff", "reason" => " UNCERTAIN ", "summary" => "private-detail"}
+             ]
+           }, 1}
+        ] do
+      pid = run_command(opts)
+      settle_receive({:event, ^pid, %{type: "say", command_id: "first", text: ^safe_reply}})
+
+      settle_receive(
+        {:event, ^pid,
+         %{type: "done", command_id: "first", say: ^safe_reply, steps: ^expected_steps}}
+      )
+
+      settle_receive({:event, ^pid, %{state: "idle"}})
+      refute_received {:delegate, _, _, _}
+      refute_received {:event, ^pid, %{type: "handoff"}}
+      refute_received {:event, ^pid, %{state: "handed_off"}}
+      refute_received :closed
+      stop(pid)
+    end
+
+    for {opts, expected_summary} <- [
+          {%{actions: [@handoff]}, "Review"},
+          {%{standing_memory: ["private-pref"], frame: private_frame, actions: [@handoff]},
+           "Handed off to Worker"}
+        ] do
+      pid = run_command(opts)
+      settle_receive({:delegate, _, 1, %{reason: "complex", summary: ^expected_summary}})
+
+      settle_receive(
+        {:event, ^pid, %{type: "handoff", reason: "complex", summary: ^expected_summary}}
+      )
+    end
+  end
+
+  test "bounds and model_unavailable surface explicitly and error logs record sanitized raw_reason" do
+    oob_click = %{"type" => "click", "x" => 1500, "y" => 250}
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        pid = run_command(%{actions: [{:error, :model_unavailable}]})
+        settle_receive({:event, ^pid, %{code: "model_unavailable", command_id: "first"}})
+        stop(pid)
+
+        pid = run_command(%{actions: [oob_click]})
+        settle_receive({:event, ^pid, %{code: "bounds", command_id: "first"}})
+        stop(pid)
+
+        pid = run_command(%{actions: [:raise]})
+        settle_receive({:event, ^pid, %{code: "step_failed", command_id: "first"}})
+        stop(pid)
+
+        pid = run_command(%{prefetch: {:error, :capture_failed}, frame: {:error, :disconnected}})
+        settle_receive({:event, ^pid, %{code: "step_failed", command_id: "first"}})
+        stop(pid)
+
+        pid =
+          run_command(%{
+            prefetch: {:error, :capture_failed},
+            frame: {:error, "private_secret_123"}
+          })
+
+        settle_receive({:event, ^pid, %{code: "step_failed", command_id: "first"}})
+        stop(pid)
+
+        pid = run_command(%{actions: [@handoff], reply: :hold})
+        settle_receive({:delegate, worker, 1, _})
+        Session.command(pid, "cmd2", "Ignore")
+        settle_receive({:event, ^pid, %{code: "step_failed", command_id: "cmd2"}})
+        Proc.send(worker, :accept)
+        settle_receive({:event, ^pid, %{type: "handoff"}})
+      end)
+
+    assert log =~ "code=model_unavailable raw_reason=model_unavailable"
+    assert log =~ "code=bounds raw_reason=bounds"
+    assert log =~ "code=step_failed raw_reason=exception_error"
+    assert log =~ "code=step_failed raw_reason=disconnected"
+    assert log =~ "code=step_failed raw_reason=other"
+    assert log =~ "code=step_failed raw_reason=handoff_in_progress"
+    refute log =~ ~r/private-boom|private_secret_123/
+  end
+
+  test "empty prefetch preserves in-flight and ready speculation past 800 ms" do
+    pid =
+      start(%{actions: [:block], receipts: [%{"outcome" => "rejected", "reason" => "bounds"}]})
+
+    settle_receive({:frame, _})
+    settle_after(100)
+    Session.prefetch(pid, "Open")
+    settle_receive({:model, model, "Open", []})
+    settle_after(800)
+    Session.prefetch(pid)
+    settle()
+    assert Proc.alive?(model)
+    refute_received {:frame, _}
+    Session.command(pid, "c", "Open")
+    Proc.send(model, {:return, @click})
+
+    settle_receive(
+      {:event, ^pid, %{type: "step", speculated: true, frame_source: "prefetch", observe_ms: 0}}
+    )
+
+    stop(pid)
+
+    pid2 =
+      start(%{actions: [@click], receipts: [%{"outcome" => "rejected", "reason" => "bounds"}]})
+
+    settle_receive({:frame, _})
+    settle_after(100)
+    Session.prefetch(pid2, "Open")
+    settle_receive({:model, _, "Open", []})
+    settle_after(800)
+    Session.prefetch(pid2)
+    settle()
+    refute_received {:frame, _}
+    Session.command(pid2, "c2", "Open")
+
+    settle_receive(
+      {:event, ^pid2, %{type: "step", speculated: true, frame_source: "prefetch", observe_ms: 0}}
+    )
+
+    stop(pid2)
+    refute_received {:model, _, _, _}
+    refute_received {:frame, _}
+  end
+
+  test "ax_empty? is true only for clean non-truncated empty AX scans and false for timeouts, truncation, or ax_mode off" do
+    empty_full = ax_frame(11, "full", nil, [])
+    empty_unchanged = ax_frame(12, "unchanged", 11, [])
+    nil_frame = fn seq -> Map.put(@frame, "frame_seq", seq) end
+    trunc_full = put_in(ax_frame(15, "full", nil, []), ["ax", "truncated"], true)
+    with_btn = ax_frame(17, "full", nil, [@button])
+
+    pid =
+      run_command(%{
+        trace_ctx: true,
+        actions: List.duplicate(@click, 6) ++ [@done],
+        receipts: List.duplicate(@posted, 6),
+        frames: [
+          {:ok, empty_full},
+          {:ok, empty_unchanged},
+          {:ok, nil_frame.(13)},
+          {:ok, nil_frame.(14)},
+          {:ok, trunc_full},
+          {:ok, nil_frame.(16)},
+          {:ok, with_btn}
+        ]
+      })
+
+    # 1: clean empty full -> true; 2: unchanged non-truncated -> true; 3: 1st nil keeps clean empty -> true
+    settle_receive({:ctx, true, [], 1})
+    settle_receive({:ctx, true, [], 2})
+    settle_receive({:ctx, true, [], 3})
+
+    # 4: 2nd consecutive nil clears baseline -> false; 5: truncated empty -> false; 6: nil after truncated -> false; 7: has button -> false
+    settle_receive({:ctx, false, [], 4})
+    settle_receive({:ctx, false, [], 5})
+    settle_receive({:ctx, false, [], 6})
+    settle_receive({:ctx, false, [], 7})
+    settle_receive({:event, ^pid, %{type: "done"}})
+    stop(pid)
+
+    # First frame ax=nil (timeout/unavailable) with no prior empty baseline -> false.
+    pid_nil = run_command(%{trace_ctx: true, actions: [@done], frame: {:ok, @frame}})
+    settle_receive({:ctx, false, [], 1})
+    settle_receive({:event, ^pid_nil, %{type: "done"}})
+    stop(pid_nil)
+
+    # ax_mode: "off" -> always false even if frame carries empty AX.
+    pid_off =
+      run_command(%{trace_ctx: true, ax_mode: "off", actions: [@done], frame: {:ok, empty_full}})
+
+    settle_receive({:ctx, false, [], 1})
+    settle_receive({:event, ^pid_off, %{type: "done"}})
+    stop(pid_off)
+  end
+
+  test "recent_commands retains last 3 structured action summaries without raw command text and isolates logs and handoff" do
+    secret_text = "red-secret"
+    secret_url = "https://u:pw@example.org/secret-path!"
+    snapped = Map.put(@posted, "snapped_ax", %{"role" => "button", "label" => "SECRET-LBL"})
+    scroll = %{"type" => "scroll", "x" => 500, "y" => 500, "dx" => 0, "dy" => 400}
+
+    actions = [
+      # Cmd 1: 4 actions (kept last 3: open_url origin, type len/submit, snapped click)
+      scroll,
+      %{"type" => "open_url", "url" => secret_url},
+      %{"type" => "type", "text" => secret_text, "submit" => true},
+      Map.merge(@click, %{"done" => true, "say" => "OK"}),
+      # Speculation for Cmd 2 (consumed by prefetch)
+      @done,
+      # Cmd 2: 0-action failure -> NOT added to recent_commands
+      {:error, :unsupported_action},
+      # Cmd 3: 1 posted action then failure -> added with error outcome
+      %{"type" => "key", "key" => "cmd+k"},
+      {:error, :unsupported_action},
+      # Cmd 4: terminal open_app
+      %{"type" => "open_app", "name" => "Notes", "done" => true, "say" => "Opened"},
+      # Cmd 5: terminal scroll -> rolls out Cmd 1 (cap 3)
+      Map.merge(scroll, %{"done" => true, "say" => "Scrolled"}),
+      # Cmd 6: 0-action done -> NOT added; Cmd 7: handoff
+      @done,
+      %{@handoff | "reason" => "multi_file", "summary" => "Leaked summary"}
+    ]
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        pid =
+          start(%{
+            trace_ctx: true,
+            actions: actions,
+            receipts: [@posted, @posted, @posted, snapped, @posted, @posted, @posted]
+          })
+
+        settle_receive({:event, ^pid, %{type: "session.started"} = started})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+        refute inspect(started) =~ "recent_commands"
+
+        # Cmd 1 speaks raw secret URL & secret text
+        Session.command(pid, "c1", "Open https://example.org/secret-path! and Type red-secret")
+        for step <- 1..4, do: settle_receive({:ctx, false, [], ^step})
+        settle_receive({:event, ^pid, %{type: "done", command_id: "c1"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+
+        # Speculation after Cmd 1 receives only structured sanitized fields (zero raw command text/secrets)
+        settle_after(200)
+        settle_receive({:frame, _})
+        Session.prefetch(pid, "Type red-secret")
+        settle_receive({:ctx, false, [spec_r1], 1})
+        assert spec_r1.outcome == "done"
+        refute Map.has_key?(spec_r1, :command)
+
+        assert spec_r1.actions == [
+                 %{action: "open_url", outcome: "posted", url: "https://example.org"},
+                 %{action: "type", outcome: "posted", submit: true, typed_len: 10},
+                 %{action: "click", outcome: "posted", target: "button"}
+               ]
+
+        refute inspect(spec_r1) =~
+                 ~r/secret-path|red-secret|SECRET-LBL|u:pw|typed_inputs|Open https/
+
+        # Cmd 2 (different text so speculation discarded, fails with 0 actions -> not recorded)
+        Session.command(pid, "c2", "Type another-secret-cmd")
+        settle_receive({:ctx, false, [^spec_r1], 1})
+        settle_receive({:event, ^pid, %{code: "unsupported_action", command_id: "c2"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+
+        # Cmd 3 (still sees only Cmd 1; executes key then fails -> recorded)
+        Session.command(pid, "c3", "Press shortcut")
+        settle_receive({:ctx, false, [^spec_r1], 1})
+        settle_receive({:ctx, false, [^spec_r1], 2})
+        settle_receive({:event, ^pid, %{code: "unsupported_action", command_id: "c3"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+
+        # Cmd 4 (open_app terminal)
+        Session.command(pid, "c4", "Open notes")
+        settle_receive({:ctx, false, [^spec_r1, r3], 1})
+
+        assert r3 == %{
+                 actions: [%{action: "key", key: "cmd+k", outcome: "posted"}],
+                 outcome: "unsupported_action"
+               }
+
+        settle_receive({:event, ^pid, %{type: "done", command_id: "c4"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+
+        # Cmd 5 (scroll terminal -> cap 3 evicts Cmd 1)
+        Session.command(pid, "c5", "Scroll more")
+        settle_receive({:ctx, false, [^spec_r1, ^r3, r4], 1})
+
+        assert r4 == %{
+                 actions: [%{action: "open_app", name: "Notes", outcome: "posted"}],
+                 outcome: "done"
+               }
+
+        settle_receive({:event, ^pid, %{type: "done", command_id: "c5"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+
+        # Cmd 6 (0-action done -> not recorded)
+        Session.command(pid, "c6", "Nothing to do")
+        settle_receive({:ctx, false, [^r3, ^r4, r5], 1})
+
+        assert r5 == %{
+                 actions: [%{action: "scroll", dx: 0, dy: 400, outcome: "posted"}],
+                 outcome: "done"
+               }
+
+        settle_receive({:event, ^pid, %{type: "done", command_id: "c6"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+
+        # Cmd 7 still sees [r3, r4, r5] and handoff is forced private_ui redacted without recent_commands
+        Session.command(pid, "c7", "Delegate")
+        settle_receive({:ctx, false, [^r3, ^r4, ^r5], 1})
+        settle_receive({:delegate, _, 1, req})
+        settle_receive({:event, ^pid, %{type: "handoff"} = event})
+        assert req.reason == "complex"
+        assert req.summary == "Handed off to Worker"
+        refute_received :recent_leak
+
+        refute inspect({req, event}) =~
+                 ~r/secret-path|red-secret|another-secret-cmd|recent_commands/
+      end)
+
+    refute log =~ ~r/secret-path|red-secret|another-secret-cmd|recent_commands/
+
+    # Cancelled command is not recorded into recent_commands, and speculation receives step: 1 + ax_empty?
+    empty_full = ax_frame(11, "full", nil, [])
+    pid2 = start(%{trace_ctx: true, frame: {:ok, empty_full}, actions: [:block, :block, @done]})
+    settle_receive({:frame, _})
+    settle_after(100)
+    Session.prefetch(pid2, "Click")
+    settle_receive({:ctx, true, [], 1})
+    settle_receive({:model, _, "Click", []})
+    Session.command(pid2, "c-cancel", "Cancel me")
+    settle_receive({:ctx, true, [], 1})
+    settle_receive({:model, _, "Cancel me", []})
+    Session.cancel_command(pid2)
+    settle_receive({:event, ^pid2, %{state: "idle"}})
+    Session.command(pid2, "c-after", "After cancel")
+    settle_receive({:ctx, true, [], 1})
+    settle_receive({:event, ^pid2, %{type: "done", command_id: "c-after"}})
+    stop(pid2)
+  end
+
+  test "high-frequency interim drafts keep one in-flight speculation, follow up with only the latest draft, and still yield to a confirmed command" do
+    # 1) Rapid interims overwrite a single pending slot and follow up once on completion (success or failure).
+    for finish_msg <- [{:return, @click}, :resume] do
+      pid = warm([:block, @click], "Open")
+      settle_receive({:model, first, "Open", []})
+      Session.prefetch(pid, "Open S")
+      Session.prefetch(pid, "Open Se")
+      Session.prefetch(pid, "Open Settings")
+      settle()
+      assert Proc.alive?(first)
+      refute_received {:model, _, _, _}
+      Proc.send(first, finish_msg)
+      settle_receive({:model, _, "Open Settings", []})
+      refute_received {:model, _, "Open S", _}
+      refute_received {:model, _, "Open Se", _}
+      Session.command(pid, "c1", "Open Settings")
+      settle_receive({:event, ^pid, %{type: "step", speculated: true, frame_source: "prefetch"}})
+      stop(pid)
+    end
+
+    # 2) Reverting draft to the in-flight normalized text clears pending_draft so no redundant rerun happens.
+    pid2 = warm([:block, @done], "Open")
+    settle_receive({:model, m2, "Open", []})
+    Session.prefetch(pid2, "Open Settings")
+    Session.prefetch(pid2, "OPEN!")
+    Proc.send(m2, {:return, @click})
+    settle()
+    refute_received {:model, _, _, _}
+    stop(pid2)
+
+    # 3) Confirmed command immediately interrupts mismatched in-flight speculation instead of waiting.
+    pid3 = warm([:block, @done], "Open")
+    settle_receive({:model, m3, "Open", []})
+    ref = watch_worker(m3)
+    Session.prefetch(pid3, "Open Settings")
+    Session.command(pid3, "c3", "Open Settings")
+    settle_receive({:DOWN, ^ref, :process, ^m3, :killed})
+    settle_receive({:model, _, "Open Settings", []})
+    settle_receive({:event, ^pid3, %{type: "done", command_id: "c3"}})
+    stop(pid3)
+  end
+
+  test "protocol validates single-WS audio frames and clamps right/bottom screen point edges strictly inside the crop" do
+    base_start = %{"type" => "session.start", "device_id" => "d1", "environment" => "desktop"}
+    assert {:ok, _} = Protocol.client(Jason.encode!(base_start))
+    assert {:ok, _} = Protocol.client(Jason.encode!(Map.put(base_start, "audio", nil)))
+
+    assert {:ok, _} =
+             Protocol.client(
+               Jason.encode!(Map.put(base_start, "audio", %{"format" => "pcm16_16k"}))
+             )
+
+    for bad_audio <- [
+          %{},
+          %{"format" => "opus"},
+          %{"format" => "pcm16_16k", "extra" => 1},
+          true,
+          "pcm16_16k"
+        ] do
+      assert :error = Protocol.client(Jason.encode!(Map.put(base_start, "audio", bad_audio)))
+    end
+
+    id128 = String.duplicate("a", 128)
+    id129 = String.duplicate("a", 129)
+
+    for type <- ~w(audio.begin audio.end) do
+      assert {:ok, %{"command_id" => ^id128}} =
+               Protocol.client(Jason.encode!(%{"type" => type, "command_id" => id128}))
+
+      for bad_id <- [nil, "", "   ", id129, 123] do
+        assert :error = Protocol.client(Jason.encode!(%{"type" => type, "command_id" => bad_id}))
+      end
+    end
+
+    assert {:ok, _} = Protocol.client(Jason.encode!(%{"type" => "audio.cancel"}))
+
+    assert {:ok, _} =
+             Protocol.client(Jason.encode!(%{"type" => "audio.cancel", "command_id" => nil}))
+
+    assert {:ok, _} =
+             Protocol.client(Jason.encode!(%{"type" => "audio.cancel", "command_id" => id128}))
+
+    for bad_id <- ["", "  ", id129, 42] do
+      assert :error =
+               Protocol.client(Jason.encode!(%{"type" => "audio.cancel", "command_id" => bad_id}))
+    end
+
+    # Right/bottom screen-point edge [0, w]/[0, h] clamps strictly inside [ox, ox+cw) x [oy, oy+ch)
+    # while preserving interior linearity and closed-interval from_screen_point rect bounds.
+    neg_5k = %{
+      @frame
+      | "crop_origin_pt" => %{"x" => -4800, "y" => -800},
+        "crop_size_pt" => %{"width" => 2560, "height" => 1440}
+    }
+
+    tiny = %{
+      @frame
+      | "crop_origin_pt" => %{"x" => 10, "y" => 20},
+        "crop_size_pt" => %{"width" => 0.0004, "height" => 0.0004}
+    }
+
+    for f <- [@frame, neg_5k, tiny],
+        {space, w, h} <- [{:pixel, 1280, 720}, {:normalized_1000, 1000, 1000}] do
+      %{"x" => ox, "y" => oy} = f["crop_origin_pt"]
+      %{"width" => cw, "height" => ch} = f["crop_size_pt"]
+
+      assert {:ok, {px, py}} = Protocol.to_screen_point(w, h, space, f)
+      assert px >= ox and px < ox + cw
+      assert py >= oy and py < oy + ch
+      assert {:error, :bounds} = Protocol.to_screen_point(w + 1, h, space, f)
+      assert {:error, :bounds} = Protocol.to_screen_point(w, h + 1, space, f)
+      assert {:ok, {^w, ^h}} = Protocol.from_screen_point(ox + cw, oy + ch, space, f)
+    end
+  end
+
+  test "speculative prefetch fires deduplicated unlinked point(x, y) only for coordinate actions while idle" do
+    # 1) Coordinate actions fire point(x, y) with zero client events; same point dedupes across follow-up draft, new point re-aims.
+    typed_xy = %{"type" => "type", "x" => 250, "y" => 500, "text" => "hi", "submit" => true}
+    click_b = %{"type" => "click", "x" => 250, "y" => 500}
+
+    pid = warm([:block, @click, typed_xy], "Open")
+    settle_receive({:model, m1, "Open", []})
+    Session.prefetch(pid, "Open Settings")
+    Proc.send(m1, {:return, @click})
+
+    settle_receive(
+      {:point,
+       %{
+         action_id: id1,
+         action: %{"type" => "point", "x" => 680.0, "y" => 305.0},
+         expected_frame_seq: 11,
+         expected_geom_gen: 7,
+         anchor_window_id: 42
+       }}
+    )
+
+    assert is_binary(id1)
+    settle_receive({:model, _, "Open Settings", []})
+    settle()
+    refute_received {:point, _}
+    refute_received {:act, _}
+    refute_received {:event, ^pid, _}
+
+    Session.prefetch(pid, "Type hi")
+    settle_receive({:model, _, "Type hi", []})
+
+    settle_receive(
+      {:point,
+       %{
+         action: %{"type" => "point", "x" => 280.0, "y" => 530.0},
+         expected_frame_seq: 11,
+         expected_geom_gen: 7
+       }}
+    )
+
+    refute_received {:event, ^pid, _}
+    stop(pid)
+
+    # 2) Non-coordinate actions never fire point.
+    for action <- [
+          %{"type" => "key", "key" => "cmd+k"},
+          %{"type" => "open_app", "name" => "Notes"},
+          %{"type" => "system", "action" => "mute"},
+          %{"type" => "type", "text" => "hello"},
+          %{"type" => "zoom", "x" => 0, "y" => 0, "x2" => 500, "y2" => 500}
+        ] do
+      p = warm([action], "Do it")
+      settle_receive({:model, _, "Do it", []})
+      settle()
+      refute_received {:point, _}
+      stop(p)
+    end
+
+    # 3) Queued command suppresses point when in-flight speculation resolves.
+    pq = warm([:block], "Open")
+    settle_receive({:model, mq, "Open", []})
+    Session.command(pq, "cq", "Open")
+    settle_receive({:event, ^pq, %{state: "observing"}})
+    Proc.send(mq, {:return, @click})
+    settle_receive({:act, %{action: %{"type" => "click"}}})
+    settle_receive({:event, ^pq, %{type: "step", speculated: true}})
+    refute_received {:point, _}
+    stop(pq)
+
+    # 4) Failed or crashing point never takes down Session.
+    for mode <- [:raise, :kill, {:error, :transport_error}] do
+      pf =
+        start(%{
+          point: mode,
+          actions: [@click, @done],
+          receipts: [%{"outcome" => "rejected", "reason" => "bounds"}]
+        })
+
+      settle_receive({:frame, _})
+      settle_after(100)
+      Session.prefetch(pf, "Click")
+      settle_receive({:model, _, "Click", []})
+      settle_receive({:point, _})
+      settle()
+      assert Proc.alive?(pf)
+      Session.command(pf, "c", "Click")
+      settle_receive({:act, %{action: %{"type" => "click"}}})
+      settle_receive({:event, ^pf, %{type: "step", speculated: true}})
+      stop(pf)
+    end
+
+    # 5) In-flight aim_pid is killed on cancel_command, new command, re-aim, and stop.
+    for trigger <- [:cancel, :command, :stop, :reaim] do
+      ph =
+        start(%{
+          point: :hold,
+          actions: [@click, click_b, @done],
+          receipts: [%{"outcome" => "rejected", "reason" => "bounds"}]
+        })
+
+      settle_receive({:frame, _})
+      settle_after(100)
+      Session.prefetch(ph, "First")
+      settle_receive({:model, _, "First", []})
+      settle_receive({:point, _})
+      settle_receive({:holding_point, aim1})
+      ref1 = watch_worker(aim1)
+
+      case trigger do
+        :cancel ->
+          Session.cancel_command(ph)
+          settle_receive({:DOWN, ^ref1, :process, ^aim1, :killed})
+          stop(ph)
+
+        :command ->
+          Session.command(ph, "c", "First")
+          settle_receive({:DOWN, ^ref1, :process, ^aim1, :killed})
+          settle_receive({:event, ^ph, %{type: "step", speculated: true}})
+          stop(ph)
+
+        :stop ->
+          stop(ph)
+          settle_receive({:DOWN, ^ref1, :process, ^aim1, :killed})
+
+        :reaim ->
+          Session.prefetch(ph, "Second")
+          settle_receive({:model, _, "Second", []})
+          settle_receive({:DOWN, ^ref1, :process, ^aim1, :killed})
+          settle_receive({:point, %{action: %{"type" => "point", "x" => 280.0, "y" => 530.0}}})
+          settle_receive({:holding_point, aim2})
+          ref2 = watch_worker(aim2)
+          stop(ph)
+          settle_receive({:DOWN, ^ref2, :process, ^aim2, :killed})
+      end
+    end
+  end
+
+  test "effect_changed enters history and step receipt, sets no_effect? for non-scroll pointers, and drops non-booleans" do
+    f = fn seq, tag ->
+      Map.merge(@frame, %{"frame_seq" => seq, "jpeg_base64" => Base.encode64(tag)})
+    end
+
+    scroll = %{"type" => "scroll", "x" => 500, "y" => 250, "dx" => 0, "dy" => 200}
+    drag = %{"type" => "drag", "x" => 100, "y" => 100, "x2" => 200, "y2" => 200}
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        pid =
+          run_command(%{
+            trace_effect: true,
+            frames: [
+              {:ok, f.(11, "a")},
+              {:ok, f.(12, "b")},
+              {:ok, f.(13, "c")},
+              {:ok, f.(14, "d")},
+              {:ok, f.(15, "e")}
+            ],
+            actions: [@click, drag, scroll, @click, @done],
+            receipts: [
+              Map.put(@posted, "effect_changed", false),
+              Map.put(@posted, "effect_changed", true),
+              Map.put(@posted, "effect_changed", false),
+              Map.put(@posted, "effect_changed", "private-forged")
+            ]
+          })
+
+        settle_receive({:effect, false, 0, nil})
+
+        settle_receive(
+          {:event, ^pid, %{type: "step", step: 1, receipt: %{"effect_changed" => false}}}
+        )
+
+        settle_receive({:effect, true, 0, %{action: "click", effect_changed: false}})
+
+        settle_receive(
+          {:event, ^pid, %{type: "step", step: 2, receipt: %{"effect_changed" => true}}}
+        )
+
+        settle_receive({:effect, false, 0, %{action: "drag", effect_changed: true}})
+
+        settle_receive(
+          {:event, ^pid, %{type: "step", step: 3, receipt: %{"effect_changed" => false}}}
+        )
+
+        settle_receive({:effect, false, 0, %{action: "scroll", effect_changed: false}})
+        settle_receive({:event, ^pid, %{type: "step", step: 4, receipt: r4}})
+        refute Map.has_key?(r4, "effect_changed")
+        settle_receive({:effect, false, 0, h4})
+        refute Map.has_key?(h4, :effect_changed)
+        settle_receive({:event, ^pid, %{type: "done", steps: 4}})
+        stop(pid)
+      end)
+
+    assert log =~ "effect_changed=false"
+    assert log =~ "effect_changed=true"
+    refute log =~ "private-forged"
+  end
+
+  test "live_control.step logs device_rtt_ms=nil before first heartbeat and monotonic RTT after heartbeat completes" do
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        pid = start(%{actions: [@done, @done], heartbeat_ms: 37})
+        settle_receive({:event, ^pid, %{type: "session.started"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+        settle_receive({:frame, _})
+
+        Session.command(pid, "before-beat", "First")
+        settle_receive({:event, ^pid, %{type: "done", command_id: "before-beat"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+
+        settle_after(2500)
+        assert_received :beat
+        settle_after(37)
+
+        Session.command(pid, "after-beat", "Second")
+        settle_receive({:event, ^pid, %{type: "done", command_id: "after-beat"}})
+        stop(pid)
+      end)
+
+    lines =
+      log
+      |> String.split("\n")
+      |> Enum.filter(&String.contains?(&1, "live_control.step"))
+
+    assert [first, second] = lines
+    assert first =~ "device_rtt_ms=nil "
+    assert second =~ "device_rtt_ms=37 "
   end
 end

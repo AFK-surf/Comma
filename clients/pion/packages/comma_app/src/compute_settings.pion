@@ -339,12 +339,16 @@ pub fn compute_dismissed() -> Unit {
 /// controller's reset does.
 pub fn compute_dialogs(layer : comma_ui::Layer) -> Unit {
   let open = signals::signal(false)
-  let conf = fn() -> ComputeConfirm {
-    match compute_asked.get() {
-      Some((c, _)) => c
-      None => ComputeConfirm::{ title: "", detail: "", action: "", destructive: false }
+  // (what it asks, kept while it leaves: confirmed or put away, it fades out as it was, its words never emptied nor its
+  // action's colour changed)
+  let last : signals::Signal[ComputeConfirm] = signals::signal(ComputeConfirm::{ title: "", detail: "", action: "", destructive: false })
+  let _ = layer.node().reacts(fn() { compute_asked.get() }, fn(now : Option[(ComputeConfirm, ComputeAction)]) -> Unit {
+    match now {
+      Some((c, _)) => last.set(c)
+      None => ()
     }
-  }
+  })
+  let conf = fn() -> ComputeConfirm { last.get() }
   // (a confirmed reset, uninstall or Force recovery may take over a maintenance request under way)
   let pending = fn() -> Bool {
     let over = match compute_asked.get() { Some((_, a)) => compute_takes_over(a.id); None => false }

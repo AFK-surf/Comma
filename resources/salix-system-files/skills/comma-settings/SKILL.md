@@ -43,7 +43,7 @@ Only a live query can give you the current value.
 | Quick Chat (语音输入) | Desktop. Turns Quick Chat and its shortcut on or off. | You (desktop): `global-settings` `quickChatEnabled` |
 | Keep awake with lid closed (合盖保持唤醒) | macOS. Read the `global-settings` description before you change it. | You (desktop): `global-settings` `keepAwakeWhenLidClosed` |
 | AirDrop › Show Comma in AirDrop (在 AirDrop 中显示 Comma) | macOS. Also the name that nearby devices see. | You (desktop): `global-settings` `showInAirDrop`, `airDropName` |
-| Notch › Show in notch (在刘海中显示) | macOS. Also notch width and whether Computer Use runs on a virtual desktop with the notch island. | You (desktop): `global-settings` `showInNotch`, `notchSideWidth`, `showComputerUseInNotch` |
+| Notch › Show in notch (在刘海中显示) | macOS. Also notch width. | You (desktop): `global-settings` `showInNotch`, `notchSideWidth` |
 | Onboarding › Replay onboarding (新手引导 › 重播新手引导) | Shows the first-launch introduction again. | User |
 
 The order of the icon rail has no row in Settings. The user drags items in the rail to change it.

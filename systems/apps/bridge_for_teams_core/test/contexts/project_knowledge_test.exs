@@ -17,6 +17,10 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
     end
 
     def triage_knowledge_context(_project_id, _group_id, _agent_id, _opts) do
+      if pid = SystemsRuntime.get_env(:bridge_for_teams_core, :project_knowledge_usage_test_pid) do
+        SystemsRuntime.Proc.send(pid, :triage_knowledge_context_called)
+      end
+
       SystemsRuntime.get_env(
         :bridge_for_teams_core,
         :project_knowledge_triage_result,
@@ -237,57 +241,6 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
     assert result.retained_context_complete
   end
 
-  test "retained personal decisions use the existing person subject without inventing a BFT member",
-       ctx do
-    previous_client = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
-
-    previous_triage =
-      SystemsRuntime.get_env(:bridge_for_teams_core, :project_knowledge_triage_result)
-
-    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, UsageClient)
-    person_id = "slack-user://T1/U_PENG"
-
-    item = %{
-      context_ref: "personal-codex",
-      source_ref: "triage-context://personal-codex",
-      kind: "decision",
-      state: :active,
-      subject: "Codex 工作流",
-      value: "Peng 个人偏好先实现再补测试",
-      confidence: "explicit",
-      source_count: 1,
-      updated_at_ms: 1_788_300_001_000,
-      knowledge_scope: "person",
-      scope_owner: %{"kind" => "person", "id" => person_id},
-      source_attribution: [
-        %{
-          "actor_id" => "U_PENG",
-          "message_ts" => "123.000001",
-          "source_ref" => "slack://T1/C1/123/123"
-        }
-      ]
-    }
-
-    SystemsRuntime.put_env(
-      :bridge_for_teams_core,
-      :project_knowledge_triage_result,
-      {:ok, %{items: [item], complete: true}}
-    )
-
-    on_exit(fn ->
-      restore_env(:salix_client, previous_client)
-      restore_env(:project_knowledge_triage_result, previous_triage)
-    end)
-
-    assert {:ok, result} = ProjectKnowledge.ground_retained_for_agent(ctx.agent.id, "Codex 工作流")
-    assert [%{kind: :person, id: ^person_id}] = result.entities
-    assert [fact] = result.facts
-    assert fact.about == [{:person, person_id}]
-    refute {:project, ctx.project.id} in fact.about
-    assert fact.content =~ "123.000001"
-    assert fact.source_refs == [%{type: "triage_context", ref: "triage-context://personal-codex"}]
-  end
-
   test "the production Salix adapter turns PostgreSQL knowledge into the exact runtime payload",
        ctx do
     source = %{type: :slack_receipt, ref: "s3://triage/receipts/runtime.json"}
@@ -337,21 +290,7 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
            ]
   end
 
-  test "retained context without a named project entity never reaches the Agent", ctx do
-    use_retained_context([retained_item("station-move", "Station migration", "Moved to pvg")])
-
-    task =
-      "Router Task: check the slack bot on staging, review the pr, then 查上海办公室厕所最新密码"
-
-    assert :none =
-             SalixAgent.ProjectKnowledgeContext.prepare(
-               ctx.agent.salix_agent_id,
-               "session-unknown",
-               %{messages: [%{id: 1, role: "user", content: task}]}
-             )
-  end
-
-  test "a named member gets assertions and retained context under one reading rule", ctx do
+  test "a named member gets assertions, never retained Triage context", ctx do
     source = %{type: :slack_receipt, ref: "s3://triage/receipts/lin.json"}
 
     assert {:ok, _} =
@@ -379,11 +318,8 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
              )
 
     content = Jason.decode!(payload["content"])
-    facts = Enum.map(content["facts"], & &1["content"])
-
-    assert "Lin owns the incident follow-up." in facts
-    assert Enum.any?(facts, &(&1 =~ "Lin runs the incident room"))
-    assert Enum.any?(facts, &(&1 =~ "Lin reviews incidents on Friday"))
+    assert Enum.map(content["facts"], & &1["content"]) == ["Lin owns the incident follow-up."]
+    refute_received :triage_knowledge_context_called
 
     rule = "Explicit team rules take precedence over conflicting personal preferences."
     assert content["contract"] =~ rule
@@ -515,6 +451,7 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
     previous_provider = SystemsRuntime.get_env(:salix_agent, :project_knowledge_provider_mod)
 
     SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, UsageClient)
+    SystemsRuntime.put_env(:bridge_for_teams_core, :project_knowledge_usage_test_pid, self())
 
     SystemsRuntime.put_env(
       :bridge_for_teams_core,
@@ -531,6 +468,7 @@ defmodule BridgeForTeams.ProjectKnowledgeTest do
     on_exit(fn ->
       restore_env(:salix_client, previous_client)
       restore_env(:project_knowledge_triage_result, previous_triage)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :project_knowledge_usage_test_pid)
 
       if previous_provider,
         do:

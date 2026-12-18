@@ -950,34 +950,6 @@ defmodule CommaWeb.ProactiveReplayTest do
     assert Enum.all?(promos["judgment"]["screened"], &(&1["outcome"] == "quiet"))
   end
 
-  test "forwards allow_card into contentSchema based on candidate eligibility", %{kase: kase} do
-    test_pid = self()
-
-    judge = fn messages ->
-      input = user_input(messages)
-      %{"candidates" => [candidate]} = input
-      assert %{"properties" => props} = input["contentSchema"]
-      assert is_map(props)
-      assert Map.has_key?(props, "decision")
-      has_card? = Map.has_key?(props, "card")
-      send(test_pid, {:schema_card, candidate["relationship"], candidate["id"], has_card?})
-      {:ok, Jason.encode!(screened(candidate["id"], nil))}
-    end
-
-    # Trusted candidate from fixture receives card in schema.
-    _ = ProactiveReplay.run(scenarios(kase, ~w(judge_if_collected)), judge)
-    assert_received {:schema_card, _rel, _id, true}
-
-    # Untrusted junk-folder candidate from real replay fixture omits card from schema.
-    junk_kase =
-      "fixtures/proactive_replay/screencam_junk_2026_10_22.json"
-      |> Path.expand(__DIR__)
-      |> ProactiveReplay.load!()
-
-    _ = ProactiveReplay.run(junk_kase, judge)
-    assert_received {:schema_card, "in_your_junk_folder", _id, false}
-  end
-
   defp scenarios(kase, names),
     do: Map.update!(kase, "scenarios", fn all -> Enum.filter(all, &(&1["name"] in names)) end)
 

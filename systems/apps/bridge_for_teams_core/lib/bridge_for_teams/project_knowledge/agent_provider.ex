@@ -1,11 +1,8 @@
 defmodule BridgeForTeams.ProjectKnowledge.AgentProvider do
   @moduledoc """
-  Runtime adapter from a Salix Agent identity to BFT project knowledge.
-
-  Retained Triage context only supplements a `:resolved` alias result. An
-  `:unknown` result fails closed: no named project entity means no retained
-  context, because a full-text match alone does not show the context is about
-  the question.
+  Runtime adapter from a Salix Agent identity to BFT project knowledge: its
+  project assertions and the sourced-context overlay. Triage context is never
+  added here.
   """
 
   alias BridgeForTeams.{ProjectKnowledge, Repo}
@@ -26,8 +23,7 @@ defmodule BridgeForTeams.ProjectKnowledge.AgentProvider do
                 Grounding.project_agent_capability(agent)
               )
 
-            base = Grounding.merge_results(base, overlay)
-            add_retained(base, agent.id, question)
+            Grounding.merge_results(base, overlay)
           else
             :none
           end
@@ -39,20 +35,4 @@ defmodule BridgeForTeams.ProjectKnowledge.AgentProvider do
       :none
     end
   end
-
-  defp add_retained(
-         {:ok, %{status: :resolved, facts: facts, entities: entities}} = base,
-         agent_id,
-         question
-       )
-       when length(facts) < 20 and length(entities) < 20 do
-    retained =
-      ProjectKnowledge.ground_retained_for_agent(agent_id, question,
-        limit: min(20 - length(facts), 20 - length(entities))
-      )
-
-    Grounding.merge_results(base, retained)
-  end
-
-  defp add_retained(base, _agent_id, _question), do: base
 end

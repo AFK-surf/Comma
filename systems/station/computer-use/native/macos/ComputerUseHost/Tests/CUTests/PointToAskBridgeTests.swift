@@ -265,12 +265,6 @@ final class PointToAskBridgeTests: XCTestCase {
     }
 
     func testPhysicalScreenGuardAndSnapshotCoordinateMapping() throws {
-        // Physical-screen guard rejects virtual desktop mode and allows physical mode.
-        XCTAssertNoThrow(try BackgroundModeRuntime.validatePointToAskMode(virtualDesktopActive: false))
-        XCTAssertThrowsError(try BackgroundModeRuntime.validatePointToAskMode(virtualDesktopActive: true)) { error in
-            XCTAssertTrue("\(error)".contains("virtual_desktop: false"))
-        }
-
         // Retina 2x screenshot point -> global AX screen point (including negative secondary display origin).
         let windowFrame = CGRect(x: -1000, y: 120, width: 600, height: 400)
         let screenshotSize = CGSize(width: 1200, height: 800)

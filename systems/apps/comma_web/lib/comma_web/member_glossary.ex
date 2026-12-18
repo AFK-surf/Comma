@@ -145,14 +145,22 @@ defmodule CommaWeb.MemberGlossary do
          true <- personal?(workspace, owner),
          {:ok, workspace, ctx, home} <-
            HomeMail.context(user, %{}, workspace["default_group_id"]) do
-      case refresh(workspace, ctx.group_id, home, owner) do
-        {:ok, result} ->
-          Logger.info("member_glossary #{result}")
-          :ok
+      cooling_down? = owner_billing_cooldown_active?(workspace_id)
+      recovered? = cooling_down? and ProactiveCheck.billing_recovered?(workspace)
 
-        {:error, reason} ->
-          Logger.warning("member_glossary failed reason=#{inspect(reason, limit: 3)}")
-          ProactivePeriodicRetry.disposition(reason, job)
+      if cooling_down? and not recovered? do
+        Logger.info("member_glossary skipped reason=billing_cooldown")
+        :ok
+      else
+        case refresh(workspace, ctx.group_id, home, owner) do
+          {:ok, result} ->
+            Logger.info("member_glossary #{result}")
+            :ok
+
+          {:error, reason} ->
+            Logger.warning("member_glossary failed reason=#{inspect(reason, limit: 3)}")
+            ProactivePeriodicRetry.disposition(reason, job)
+        end
       end
     else
       _ -> :ok

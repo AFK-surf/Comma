@@ -53,5 +53,22 @@ defmodule Mix.Tasks.Salix.MessageThreads.Backfill do
           Mix.raise("message thread backfill stopped at #{cursor}: #{inspect(reason)}")
       end
     end)
+
+    # Also backfill indexed SQL column `thread_root_message_id` and
+    # `salix_conversation_threads` projection via ConversationServer -> Actor.
+    Enum.reduce_while(1..max_batches, after_seq, fn _batch, cursor ->
+      case SalixIM.ConversationServer.backfill_thread_projection(
+             group_id,
+             conversation_id,
+             cursor
+           ) do
+        {:ok, result} ->
+          Mix.shell().info(Jason.encode!(Map.put(result, :phase, "projection")))
+          if result.done, do: {:halt, result.after_seq}, else: {:cont, result.after_seq}
+
+        {:error, reason} ->
+          Mix.raise("thread projection backfill stopped at #{cursor}: #{inspect(reason)}")
+      end
+    end)
   end
 end

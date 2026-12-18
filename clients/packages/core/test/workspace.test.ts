@@ -285,7 +285,7 @@ describe("the workspace the app works in", () => {
     t.api.on("PUT", FLAGS, json(403, { error: "forbidden" }));
     await expect(ask()).rejects.toMatchObject({ status: 403 });
     expect(list().proactivityEnabled).toBe(true);
-    expect(list().pointToAskEnabled).toBeUndefined();
+    expect(list().pointToAskEnabled).toBe(true);
     const release = t.api.hold("GET", LIST);
     const reading = t.client.call("workspace.refresh", {});
     await t.time.pass(100);
@@ -297,7 +297,7 @@ describe("the workspace the app works in", () => {
     const saving = ask();
     await t.time.pass(100);
     expect(list().proactivityEnabled).toBeUndefined();
-    expect(list().pointToAskEnabled).toBeUndefined();
+    expect(list().pointToAskEnabled).toBe(true);
     release();
     await t.time.pass(100);
     await Promise.all([reading, saving]);
@@ -338,30 +338,30 @@ describe("the workspace the app works in", () => {
     expect(t.api.seen("PUT", FLAGS)).toHaveLength(1);
     expect(list().workspaces[0]?.id).toBe("next");
     expect(list().proactivityEnabled).toBeUndefined();
-    expect(list().pointToAskEnabled).toBeUndefined();
+    expect(list().pointToAskEnabled).toBe(true);
   });
 
-  it("takes Point to Ask only from an explicit true on the latest read, independently of Proactivity", async () => {
+  it("keeps Point to Ask enabled when ready regardless of Proactivity or wire flag", async () => {
     const t = setup();
     const data = [ws("own")];
     t.api.on("GET", LIST, { data, proactivity_enabled: true });
     const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
     await t.time.pass(100);
-    expect(list().pointToAskEnabled).toBeUndefined();
+    expect(list().pointToAskEnabled).toBe(true);
     expect(list().proactivityEnabled).toBe(true);
 
-    for (const value of [true, false, "true", 1, null, true, undefined, true]) {
+    for (const value of [true, false, "true", 1, null, undefined]) {
       t.api.on("GET", LIST, { data, point_to_ask_enabled: value });
       await t.client.call("workspace.refresh", {});
       await t.time.pass(100);
-      expect(list().pointToAskEnabled).toBe(value === true ? true : undefined);
+      expect(list().pointToAskEnabled).toBe(true);
       expect(list().proactivityEnabled).toBeUndefined();
     }
     t.api.on("GET", LIST, () => offline());
     await t.client.call("workspace.refresh", {}).catch(() => undefined);
     await t.time.pass(100);
     expect(list().status).toBe("ready");
-    expect(list().pointToAskEnabled).toBeUndefined();
+    expect(list().pointToAskEnabled).toBe(true);
   });
 
   it("offers Proactivity only while the server's list says so", async () => {
@@ -396,7 +396,7 @@ describe("the workspace the app works in", () => {
     expect(list().proactivityEnabled).toBeUndefined();
   });
 
-  it("does not transfer Point to Ask to another account", async () => {
+  it("keeps Point to Ask enabled after switching accounts", async () => {
     const t = setup();
     t.api.on("GET", LIST, { data: [ws("own")], point_to_ask_enabled: true });
     const list = t.watch({ topic: "workspaces" }) as unknown as () => WorkspacesValue;
@@ -407,11 +407,11 @@ describe("the workspace the app works in", () => {
     t.core.observeSession(signedIn("user-2", { generation: 3 }));
     await t.time.pass(100);
     expect(list().workspaces[0]?.id).toBe("next");
-    expect(list().pointToAskEnabled).toBeUndefined();
+    expect(list().pointToAskEnabled).toBe(true);
     expect(list().proactivityEnabled).toBe(true);
   });
 
-  it("keeps both features off after a restart until the server says so again, even with the list kept", async () => {
+  it("keeps Proactivity off after a restart until the server says so again, while Point to Ask stays enabled", async () => {
     const host = new FakeHost();
     const t = setup(host);
     t.api.on("GET", LIST, {
@@ -433,13 +433,13 @@ describe("the workspace the app works in", () => {
     await u.time.pass(100);
     expect(again()).toMatchObject({ status: "ready", workspaces: [{ id: "own" }] });
     expect(again().proactivityEnabled).toBeUndefined();
-    expect(again().pointToAskEnabled).toBeUndefined();
+    expect(again().pointToAskEnabled).toBe(true);
 
     u.api.on("GET", LIST, { data: [ws("own")] });
     await u.client.call("workspace.refresh", {});
     await u.time.pass(100);
     expect(again().proactivityEnabled).toBeUndefined();
-    expect(again().pointToAskEnabled).toBeUndefined();
+    expect(again().pointToAskEnabled).toBe(true);
   });
 
   it("falls back to no other workspace when the selected team workspace is revoked, until one is selected", async () => {

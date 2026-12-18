@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prints the phone app's Info.plist for one platform (iPhoneSimulator or iPhoneOS) and bundle id. Edge to edge
-# (MBUIEdge: the view reaches under the status bar and the home indicator, which the system says to the app as its safe
-# area), the page's colour under the bars light and dark (MBUIGround: Comma's bg-primary), a launch screen so the app
+# (InvarEdge: the view reaches under the status bar and the home indicator, which the system says to the app as its safe
+# area), the page's colour under the bars light and dark (InvarGround: Comma's bg-primary), a launch screen so the app
 # takes the whole screen, iPhone only. The camera and microphone usage texts are the native iOS app's
 # (clients/apps/apple/iOS/Info.plist): without them WKWebView gives a Mini App no navigator.mediaDevices, and iOS ends
 # the app when it asks for the camera or the microphone.
@@ -26,8 +26,8 @@ cat <<EOF
   <key>UILaunchScreen</key><dict/>
   <key>UIApplicationSupportsIndirectInputEvents</key><true/>
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
-  <key>MBUIEdge</key><true/>
-  <key>MBUIGround</key><string>#FFFFFF,#0E0F11</string>
+  <key>InvarEdge</key><true/>
+  <key>InvarGround</key><string>#FFFFFF,#0E0F11</string>
   <key>NSCameraUsageDescription</key><string>Take photos for your chats, profile, or a mini app you choose. You confirm each photo before sharing it with a mini app.</string>
   <key>NSMicrophoneUsageDescription</key><string>Talk with Comma in a voice call, or dictate a message.</string>
 </dict>

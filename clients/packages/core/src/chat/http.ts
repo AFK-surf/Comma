@@ -19,6 +19,10 @@ import {
   commaSkillSchema,
   commaPageSchema,
   commaTaskParticipantStatusesSchema,
+  commaThreadMessagesPageSchema,
+  commaThreadsPageSchema,
+  commaThreadsReadAllSchema,
+  commaThreadStateMutationSchema,
   commaWorkspaceBootstrapSchema,
   commaWorkspaceSchema,
 } from "../comma/api-schemas.ts";
@@ -122,6 +126,7 @@ const DRAFT_DELTA_KEYS = new Set([
   "text",
   "delta",
   "source_message_ids",
+  "thread_root_message_id",
 ]);
 
 /**
@@ -163,7 +168,10 @@ export function parseConversationEvent(value: unknown): CommaConversationEvent {
         (Array.isArray(raw.source_message_ids) &&
           raw.source_message_ids.every(
             (id) => typeof id === "string" && id.length >= 1
-          )))
+          ))) &&
+      (raw.thread_root_message_id === undefined ||
+        (typeof raw.thread_root_message_id === "string" &&
+          raw.thread_root_message_id.length >= 1))
     ) {
       return raw as CommaConversationEvent;
     }
@@ -409,6 +417,7 @@ export function createChatApi(
       if (query.before !== undefined) params.set("before", String(query.before));
       if (query.after !== undefined) params.set("after", String(query.after));
       if (query.view !== undefined) params.set("view", query.view);
+      if (query.scope !== undefined) params.set("scope", query.scope);
       return json(
         "GET",
         () => `${conversationPath(task)}/messages?${params}`,
@@ -421,9 +430,75 @@ export function createChatApi(
           covered: page.covered ?? undefined,
           bounds: page.bounds ?? undefined,
           hasOlder: page.has_older === true,
+          ...(page.threads_indexed !== undefined
+            ? { threadsIndexed: page.threads_indexed }
+            : {}),
+          ...(page.applied_scope !== undefined
+            ? { appliedScope: page.applied_scope }
+            : {}),
         }))
       );
     },
+    listThreads: (task, query = {}) => {
+      const params = new URLSearchParams();
+      if (query.limit !== undefined) params.set("limit", String(query.limit));
+      if (query.cursor) params.set("cursor", query.cursor);
+      if (query.unreadOnly !== undefined)
+        params.set("unread_only", query.unreadOnly ? "true" : "false");
+      if (query.platform) params.set("platform", query.platform);
+      if (query.includeMuted !== undefined)
+        params.set("include_muted", query.includeMuted ? "true" : "false");
+      const search = params.size ? `?${params}` : "";
+      return json(
+        "GET",
+        () => `${conversationPath(task)}/threads${search}`,
+        commaThreadsPageSchema,
+        undefined,
+        task.groupId
+      );
+    },
+    listThreadMessages: (task, rootMessageId, query = {}) => {
+      const params = new URLSearchParams();
+      if (query.limit !== undefined) params.set("limit", String(query.limit));
+      if (query.before !== undefined) params.set("before", String(query.before));
+      if (query.after !== undefined) params.set("after", String(query.after));
+      if (query.around !== undefined) params.set("around", String(query.around));
+      const search = params.size ? `?${params}` : "";
+      return json(
+        "GET",
+        () =>
+          `${conversationPath(task)}/threads/${encodeURIComponent(rootMessageId)}/messages${search}`,
+        commaThreadMessagesPageSchema,
+        undefined,
+        task.groupId
+      );
+    },
+    markThreadRead: (task, rootMessageId, body) =>
+      json(
+        "POST",
+        () =>
+          `${conversationPath(task)}/threads/${encodeURIComponent(rootMessageId)}/read`,
+        commaThreadStateMutationSchema,
+        "unread" in body ? { unread: true } : { read_seq: body.readSeq },
+        task.groupId
+      ),
+    setThreadMuted: (task, rootMessageId, muted) =>
+      json(
+        "PUT",
+        () =>
+          `${conversationPath(task)}/threads/${encodeURIComponent(rootMessageId)}/mute`,
+        commaThreadStateMutationSchema,
+        { muted },
+        task.groupId
+      ),
+    markAllThreadsRead: (task, body = {}) =>
+      json(
+        "POST",
+        () => `${conversationPath(task)}/threads/read-all`,
+        commaThreadsReadAllSchema,
+        body.upToSeq !== undefined ? { up_to_seq: body.upToSeq } : {},
+        task.groupId
+      ),
     pollConversation: (task, opts = {}) =>
       lift(
         Effect.suspend(() =>
@@ -601,6 +676,7 @@ export function createChatApi(
       });
       if (opts.afterSeq !== undefined) query.set("after_seq", String(opts.afterSeq));
       if (opts.waitMs !== undefined) query.set("wait", String(opts.waitMs));
+      if (opts.scope !== undefined) query.set("scope", opts.scope);
       return stream(
         () => `${conversationPath(task)}/events?${query}`,
         (value, name) => opts.onEvent(parseConversationEvent(value), name),

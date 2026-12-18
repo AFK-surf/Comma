@@ -358,7 +358,7 @@ fn picker_choice_trigger(parent : view::View, picker : ModelPicker, value : () -
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_sm))
     .height(view::Live::Is(Some(tw(9.0))))
-    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_sm, 0.0)))
     .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
     if fixed {
       let _ = t.width(view::Live::Is(Some(tw(64.0))))

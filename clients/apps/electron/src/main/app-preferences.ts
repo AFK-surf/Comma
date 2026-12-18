@@ -797,7 +797,6 @@ async function writePreferences(filePath: string, preferences: AppPreferences) {
     showInAirDrop: preferences.showInAirDrop,
     showInDock: preferences.showInDock,
     showInMenuBar: preferences.showInMenuBar,
-    showComputerUseInNotch: preferences.showComputerUseInNotch,
     showInNotch: preferences.showInNotch,
     sideChatEnabled: false,
     systemNotifications: preferences.systemNotifications,
@@ -829,7 +828,6 @@ function samePreferenceValues(left: AppPreferences, right: AppPreferences) {
     left.showInAirDrop === right.showInAirDrop &&
     left.showInDock === right.showInDock &&
     left.showInMenuBar === right.showInMenuBar &&
-    left.showComputerUseInNotch === right.showComputerUseInNotch &&
     left.showInNotch === right.showInNotch &&
     left.systemNotifications === right.systemNotifications &&
     left.systemNotificationsStatus === right.systemNotificationsStatus &&

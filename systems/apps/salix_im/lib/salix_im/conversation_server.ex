@@ -548,6 +548,13 @@ defmodule SalixIM.ConversationServer do
       )
 
   @doc false
+  def backfill_thread_projection(group_id, conversation_id, after_seq \\ 0, batch_size \\ 100),
+    do:
+      call(group_id, conversation_id, {:backfill_thread_projection, after_seq, batch_size},
+        wake_on_recovery: false
+      )
+
+  @doc false
   def archive_messages(group_id, conversation_id, limit \\ 1_000),
     do: call(group_id, conversation_id, {:archive_messages, limit}, wake_on_recovery: false)
 
@@ -634,16 +641,30 @@ defmodule SalixIM.ConversationServer do
         question_message_id,
         dismiss_kind,
         request_id,
-        agent_id \\ nil
+        agent_id \\ nil,
+        opts \\ []
       ) do
-    command = %{
-      :internal_question_dismiss => true,
-      "action" => "dismiss_for_question",
-      "key" => key,
-      "question_message_id" => question_message_id,
-      "dismiss_kind" => dismiss_kind,
-      "request_id" => request_id
-    }
+    command =
+      %{
+        :internal_question_dismiss => true,
+        "action" => "dismiss_for_question",
+        "key" => key,
+        "question_message_id" => question_message_id,
+        "dismiss_kind" => dismiss_kind,
+        "request_id" => request_id
+      }
+      |> then(fn map ->
+        case Keyword.get(opts, :scope) do
+          %{} = scope -> Map.put(map, "scope", scope)
+          _ -> map
+        end
+      end)
+      |> then(fn map ->
+        case Keyword.get(opts, :locale) do
+          loc when is_binary(loc) and loc != "" -> Map.put(map, "locale", loc)
+          _ -> map
+        end
+      end)
 
     case call(group_id, conversation_id, {:mail_interaction, owner_id, agent_id, command}) do
       {:error, reason}
@@ -677,6 +698,23 @@ defmodule SalixIM.ConversationServer do
         conversation_id,
         {:configure_stillfail_notifications, owner_id, level, request_id}
       )
+
+  def configure_proactive_scope_rule(
+        group_id,
+        conversation_id,
+        owner_id,
+        scope_key,
+        mode,
+        label,
+        request_id,
+        opts \\ []
+      ) do
+    call(
+      group_id,
+      conversation_id,
+      {:configure_proactive_scope_rule, owner_id, scope_key, mode, label, request_id, opts}
+    )
+  end
 
   def desktop_meeting(group_id, conversation_id, owner_id, command, message \\ nil),
     do: call(group_id, conversation_id, {:desktop_meeting, owner_id, command, message})

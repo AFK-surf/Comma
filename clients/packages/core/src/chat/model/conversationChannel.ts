@@ -14,11 +14,18 @@ import {
   type ChatTaskAction,
   type ChatTaskRun,
   type ChatTaskRunChoice,
+  type ChatThreadParticipant,
+  type ChatThreadScope,
+  type ChatThreadSummary,
   type ChatWorkerSession,
   type ConversationProjection,
   type ManualTaskStatus,
 } from "@comma/chat-contract";
-import type { CommaGroupFile, CommaTaskRun } from "../../comma/api-schemas";
+import type {
+  CommaGroupFile,
+  CommaTaskRun,
+  SalixThreadSummary,
+} from "../../comma/api-schemas";
 import { toCodingUsage, toPullRequest } from "../../coding-wire";
 
 /** The message a Task's station writes when its model cannot start (`SalixWeb.StationTasks`). */
@@ -201,6 +208,8 @@ export type ChatAssistantDraft = {
   sourceMessageIds: string[];
   status: "streaming" | "completed";
   text: string;
+  /** The thread root this draft replies into, when streaming a Router thread reply. */
+  threadRootMessageId?: string | undefined;
   /** The text as the core parsed it so far: what every client draws (`draftMarkdown`). */
   markdown?: ContractChatMessage["markdown"];
 };
@@ -376,6 +385,9 @@ export type ConversationChannelState = {
   serverMessages: ChatMessage[];
   status: "idle" | "loading" | "ready" | "error";
   syncWarning: ChatSyncWarning | undefined;
+  unreadThreadCount?: number | undefined;
+  threadsIndexed?: boolean | undefined;
+  appliedScope?: ChatThreadScope | undefined;
   /** A Task's Activity, as a window receives it; the core reads it from `serverMessages` when it projects. */
   taskActivity?: ChatTaskActivity | undefined;
   /** Originating user message(s) from the parent chat (e.g. Home) when Router opened this Task. */
@@ -503,6 +515,23 @@ export function channelEnv(
   };
 }
 
+export type ConversationThreadEvent =
+  | {
+      kind: "message";
+      message: ChatMessage;
+      summary?: ChatThreadSummary | undefined;
+    }
+  | {
+      kind: "snapshot";
+      unreadThreadCount?: number | undefined;
+      threadsIndexed?: boolean | undefined;
+      appliedScope?: ChatThreadScope | undefined;
+    }
+  | {
+      kind: "draft";
+      draft: ChatAssistantDraft | undefined;
+    };
+
 export type ConversationChannelOptions = {
   api: CommaApiClient;
   getClientDeviceId?: () => string | undefined;
@@ -510,6 +539,7 @@ export type ConversationChannelOptions = {
   groupId: string;
   env: ConversationChannelEnv;
   initialKind?: CommaConversationKind;
+  initialScope?: ChatThreadScope | undefined;
   /** Seeded state; `initialState.serverMessages` must hold canonical server rows, never `getSnapshot().serverMessages`. */
   initialState?: ConversationChannelState;
   locale?: CommaLocale;
@@ -525,6 +555,7 @@ export type ConversationChannelOptions = {
     files: readonly CommaLocalFileRef[],
     committedAtMs: number | undefined
   ) => void;
+  onThreadEvent?: (event: ConversationThreadEvent) => void;
   workspaceId: string;
 };
 
@@ -569,6 +600,15 @@ export class ConversationChannel {
   private readonly onLocalFilesCommitted:
     | ((files: readonly CommaLocalFileRef[], committedAtMs: number | undefined) => void)
     | undefined;
+  private readonly onThreadEvent:
+    | ((event: ConversationThreadEvent) => void)
+    | undefined;
+  private messageScope: ChatThreadScope | undefined;
+  private suppressNextInvalidation = false;
+  /** Bounded set of folded thread reply IDs already reported via `onCanonicalMessagesAppended`. */
+  private readonly seenFoldedReplyIds = new Set<string>();
+  /** Highest canonical seq observed across roots and folded replies, for notification dedupe. */
+  private highestObservedSeq: number | undefined;
   /** Each attachment's upload under way: a fiber, stopped when the attachment is removed or the channel stops. */
   private readonly uploads = new Map<string, Fiber.Fiber<void>>();
   private readonly attachmentFiles = new Map<string, AttachmentUploadInput>();
@@ -678,6 +718,8 @@ export class ConversationChannel {
     this.onLocalFilesCommitted = options.onLocalFilesCommitted;
     this.onCanonicalMessagesAppended = options.onCanonicalMessagesAppended;
     this.onInitialCanonicalSnapshot = options.onInitialCanonicalSnapshot;
+    this.onThreadEvent = options.onThreadEvent;
+    this.messageScope = options.initialScope;
     this.env = normalizeEnv(options.env);
     if (options.initialState) {
       this.state = options.initialState;
@@ -2169,6 +2211,7 @@ export class ConversationChannel {
         this.activeStreamIncarnation = currentStreamIncarnation;
         this.activityStreamIncarnation = currentStreamIncarnation;
         this.activitySnapshotReadyIncarnation = undefined;
+        this.suppressNextInvalidation = false;
         // The producer cursor is a high watermark that must survive reconnects:
         // clearing it here would let a stale same-epoch frame with a lower
         // sequence, or the first frame of a retired epoch, re-establish an old
@@ -2203,6 +2246,12 @@ export class ConversationChannel {
         // Messages never change once written: what is held is not sent again, only what came after it.
         const heldThrough = this.coverage.tail?.[1];
         if (heldThrough !== undefined) streamOpts.afterSeq = heldThrough;
+        if (
+          this.messageScope !== undefined &&
+          this.state.conversation?.kind !== "agent_task"
+        ) {
+          streamOpts.scope = this.messageScope;
+        }
 
         yield* this.api.streamConversationEvents(this, streamOpts);
 
@@ -2269,12 +2318,21 @@ export class ConversationChannel {
       }
 
       if (result.conversation) {
+        this.transportMode =
+          result.conversation.kind === "agent_task" ? "task-events" : "events";
+        if (result.conversation.kind === "user_chat" && this.messageScope === "main") {
+          // Do not populate main-timeline coverage with unfiltered messages; the SSE
+          // stream immediately below opens with `scope=main` for the canonical window.
+          this.state = {
+            ...this.state,
+            conversation: { ...result.conversation, messages: [] },
+          };
+          return false;
+        }
         this.applyConversation(result.conversation, {
           emit: result.conversation.kind !== "agent_task",
           resumed: result.conversation.after_seq !== undefined,
         });
-        this.transportMode =
-          result.conversation.kind === "agent_task" ? "task-events" : "events";
       }
 
       if (this.transportMode !== "task-events") {
@@ -2455,6 +2513,15 @@ export class ConversationChannel {
       return;
     }
 
+    if (
+      (eventName === "message" || event.type === "message") &&
+      event.message !== undefined &&
+      typeof event.message === "object"
+    ) {
+      this.applyLiveMessageEvent(event, streamIncarnation);
+      return;
+    }
+
     if (isUserMessageCreated(event, eventName)) {
       this.recordMessageObservation(event);
       return;
@@ -2470,6 +2537,10 @@ export class ConversationChannel {
       eventName === "conversation_invalidated" ||
       event.type === "conversation_invalidated"
     ) {
+      if (this.suppressNextInvalidation) {
+        this.suppressNextInvalidation = false;
+        return;
+      }
       this.restartCurrentStream();
       return;
     }
@@ -2478,6 +2549,7 @@ export class ConversationChannel {
       return;
     }
 
+    this.suppressNextInvalidation = false;
     const raw = event as CommaConversationEvent & Record<string, unknown>;
     this.detectStreamCapability(event);
     const nextConversation: CommaConversation = {
@@ -2495,17 +2567,382 @@ export class ConversationChannel {
       updated_at: this.state.conversation?.updated_at,
     };
 
+    const participantDraft = this.snapshotParticipantDraft(event);
     this.applyConversation(nextConversation, {
       eventStatus: event.status,
       resumed: event.after_seq !== undefined,
       streamIncarnation,
-      participantDraft: this.snapshotParticipantDraft(event),
+      participantDraft,
       participantStatus: participantStatusValue(
         event.participant_status,
         this.conversationId
       ),
+      unreadThreadCount: event.unread_thread_count,
+      threadsIndexed: event.threads_indexed,
+      appliedScope: event.applied_scope,
+    });
+    this.onThreadEvent?.({
+      kind: "snapshot",
+      unreadThreadCount: event.unread_thread_count,
+      threadsIndexed: event.threads_indexed,
+      appliedScope: event.applied_scope,
+    });
+    this.onThreadEvent?.({
+      kind: "draft",
+      draft: this.visibleReplyPresentation.activeDraft,
     });
     this.activitySnapshotReadyIncarnation = streamIncarnation;
+  }
+
+  getMessageScope(): ChatThreadScope | undefined {
+    return this.messageScope;
+  }
+
+  private shouldFoldThreadReplies(kind: CommaConversationKind): boolean {
+    return kind === "user_chat" && this.messageScope === "main";
+  }
+
+  private filterVisibleRawMessages(
+    raw: SalixMessage[],
+    kind: CommaConversationKind
+  ): SalixMessage[] {
+    if (!this.shouldFoldThreadReplies(kind)) return raw;
+    return raw.filter(
+      (m) => !m.thread_root_message_id || m.thread_root_message_id === m.message_id
+    );
+  }
+
+  private visibleMainPending(): PendingSend[] {
+    const kind = this.state.conversation?.kind ?? "user_chat";
+    if (!this.shouldFoldThreadReplies(kind)) return this.state.pending;
+    if (!this.state.pending.some((item) => Boolean(item.replyToMessageId))) {
+      return this.state.pending;
+    }
+    return this.state.pending.filter((item) => !item.replyToMessageId);
+  }
+
+  /**
+   * Switches the active message scope (`"main"` vs `"all"`) for a `user_chat` without
+   * losing composer draft, attachments, pending sends, or runtime status.
+   * Never folds or alters `agent_task` conversations.
+   */
+  setMessageScope(nextScope: ChatThreadScope | undefined) {
+    if (
+      this.state.conversation?.kind === "agent_task" ||
+      this.transportMode === "task-events"
+    ) {
+      return;
+    }
+    const prevEffective: ChatThreadScope = this.messageScope ?? "all";
+    const nextEffective: ChatThreadScope = nextScope ?? "all";
+    this.messageScope = nextScope;
+    if (prevEffective === nextEffective) return;
+
+    this.epoch += 1;
+    this.loadingOlder = false;
+    this.fillingGaps = false;
+    this.serverMessages = [];
+    this.coverage = SeqCoverage.EMPTY;
+    this.historyHead = undefined;
+    this.suppressNextInvalidation = false;
+    this.seenFoldedReplyIds.clear();
+    this.highestObservedSeq = undefined;
+    this.state = {
+      ...this.state,
+      serverMessages: [],
+      history: undefined,
+      appliedScope: nextScope,
+    };
+    this.rebuildState({ emit: true });
+    if (this.active) {
+      this.restartCurrentStreamOrPoll();
+    }
+  }
+
+  /** O(1) patches a single root message's `threadSummary` and optional `unreadThreadCount` in place. */
+  applyThreadSummaryPatch(
+    rootMessageId: string,
+    patch: Partial<ChatThreadSummary>,
+    unreadThreadCount?: number
+  ) {
+    let changed = false;
+    let nextServerMessages = this.serverMessages;
+    const index = this.serverMessages.findIndex((m) => m.messageId === rootMessageId);
+    if (index >= 0) {
+      const current = this.serverMessages[index]!;
+      if (current.threadSummary) {
+        const merged: ChatThreadSummary = { ...current.threadSummary, ...patch };
+        if (!sameThreadSummary(current.threadSummary, merged)) {
+          nextServerMessages = this.serverMessages.slice();
+          nextServerMessages[index] = {
+            ...current,
+            threadSummary: share(current.threadSummary, merged),
+          };
+          this.serverMessages = nextServerMessages;
+          changed = true;
+        }
+      }
+    }
+    const nextUnreadCount =
+      unreadThreadCount !== undefined
+        ? unreadThreadCount
+        : this.state.unreadThreadCount;
+    if (nextUnreadCount !== this.state.unreadThreadCount) {
+      changed = true;
+    }
+    if (!changed) return;
+    this.state = {
+      ...this.state,
+      serverMessages: this.serverMessages,
+      ...(nextUnreadCount !== undefined ? { unreadThreadCount: nextUnreadCount } : {}),
+    };
+    this.rebuildState({ emit: true });
+  }
+
+  /** O(N_visible) marks all loaded root summaries read up to `threadsReadAllSeq`. */
+  markAllThreadsReadLocal(threadsReadAllSeq: number, unreadThreadCount: number) {
+    let changed = unreadThreadCount !== this.state.unreadThreadCount;
+    const nextServerMessages = this.serverMessages.map((msg) => {
+      const summary = msg.threadSummary;
+      if (!summary) return msg;
+      const nextReadSeq = Math.max(summary.readSeq, threadsReadAllSeq);
+      const nextUnread = summary.muted ? false : summary.lastReplySeq > nextReadSeq;
+      if (summary.readSeq === nextReadSeq && summary.unread === nextUnread) return msg;
+      changed = true;
+      return {
+        ...msg,
+        threadSummary: { ...summary, readSeq: nextReadSeq, unread: nextUnread },
+      };
+    });
+    if (!changed) return;
+    this.serverMessages = nextServerMessages;
+    this.state = {
+      ...this.state,
+      serverMessages: this.serverMessages,
+      unreadThreadCount,
+    };
+    this.rebuildState({ emit: true });
+  }
+
+  /**
+   * 100x zero-reconnect SSE `event: message` hot path: incrementally merges one
+   * committed `SalixMessage` (and optional `thread_summary`), reconciles pending/draft,
+   * and suppresses the immediately following legacy `conversation_invalidated` frame.
+   */
+  private applyLiveMessageEvent(
+    event: CommaConversationEvent,
+    streamIncarnation: number
+  ) {
+    const rawMessage = event.message;
+    if (!rawMessage || typeof rawMessage !== "object") return;
+    // Never establish canonical baseline or suppress invalidation before the first snapshot arrives.
+    if (!this.hasObservedCanonicalSnapshot) {
+      return;
+    }
+
+    const kind: CommaConversationKind = this.state.conversation?.kind ?? "user_chat";
+    const foldReplies = this.shouldFoldThreadReplies(kind);
+    const prevTail = this.coverage.tail?.[1];
+    const seq = messageSeq(rawMessage);
+    const existingById = this.serverMessages.find(
+      (m) => m.messageId === rawMessage.message_id
+    );
+    const normalizedList = normalizeServerMessages(
+      [rawMessage],
+      existingById ? [existingById] : [],
+      kind,
+      this.conversationId
+    );
+    if (seq !== undefined) {
+      this.coverage =
+        foldReplies && prevTail !== undefined && seq > prevTail
+          ? this.coverage.add(prevTail, seq)
+          : this.coverage.addRuns([seq]);
+    }
+    const normalized = normalizedList[0];
+    const incomingSummary = event.thread_summary
+      ? normalizeThreadSummary(event.thread_summary)
+      : undefined;
+
+    if (!normalized) {
+      if (
+        foldReplies ||
+        prevTail === undefined ||
+        seq === undefined ||
+        seq <= prevTail + 1
+      ) {
+        this.suppressNextInvalidation = true;
+      }
+      return;
+    }
+
+    this.recordConversationObservations([normalized]);
+    this.settleLocallyAwaitedReplyFromTranscript([normalized]);
+    this.notifyCommittedLocalFiles([rawMessage]);
+
+    const rootId = normalized.threadRootMessageId ?? rawMessage.thread_root_message_id;
+    const isThreadReply = Boolean(rootId && rootId !== normalized.messageId);
+    const wasAlreadyKnown =
+      existingById !== undefined || this.seenFoldedReplyIds.has(normalized.messageId);
+    const newestKnownSeq = this.highestObservedSeq;
+    if (
+      seq !== undefined &&
+      (this.highestObservedSeq === undefined || seq > this.highestObservedSeq)
+    ) {
+      this.highestObservedSeq = seq;
+    }
+    if (isThreadReply && foldReplies) {
+      this.seenFoldedReplyIds.add(normalized.messageId);
+      if (this.seenFoldedReplyIds.size > 256) {
+        const oldest = this.seenFoldedReplyIds.values().next().value;
+        if (oldest !== undefined) this.seenFoldedReplyIds.delete(oldest);
+      }
+    }
+
+    let prevRootUnread: boolean | undefined;
+    let nextServerMessages = this.serverMessages;
+    if (isThreadReply && foldReplies) {
+      // Main timeline folded mode: do NOT insert thread reply into main messages;
+      // O(1) patch the corresponding root message's threadSummary in place.
+      if (incomingSummary) {
+        const rootIdx = nextServerMessages.findIndex(
+          (m) => m.messageId === incomingSummary.rootMessageId
+        );
+        if (rootIdx >= 0) {
+          const rootMsg = nextServerMessages[rootIdx]!;
+          prevRootUnread = rootMsg.threadSummary?.unread;
+          const nextSummary = normalizeThreadSummary(
+            event.thread_summary!,
+            rootMsg.threadSummary
+          );
+          if (rootMsg.threadSummary !== nextSummary) {
+            nextServerMessages = nextServerMessages.slice();
+            nextServerMessages[rootIdx] = { ...rootMsg, threadSummary: nextSummary };
+          }
+        }
+      }
+    } else {
+      // Root message or inline (`scope=all`) mode: incrementally upsert into serverMessages.
+      const existingIdx = nextServerMessages.findIndex(
+        (m) => m.messageId === normalized.messageId
+      );
+      if (existingIdx >= 0) {
+        const existing = nextServerMessages[existingIdx]!;
+        if (existing !== normalized && !sameMessage(existing, normalized)) {
+          nextServerMessages = nextServerMessages.slice();
+          nextServerMessages[existingIdx] = share(existing, normalized);
+        }
+      } else {
+        const last = nextServerMessages[nextServerMessages.length - 1];
+        if (
+          !last ||
+          last.seq === undefined ||
+          normalized.seq === undefined ||
+          normalized.seq >= last.seq
+        ) {
+          nextServerMessages = [...nextServerMessages, normalized];
+        } else {
+          nextServerMessages = bySeq([...nextServerMessages, normalized]);
+        }
+      }
+      // Also update the root's threadSummary if this message carried one.
+      if (incomingSummary) {
+        const rootIdx = nextServerMessages.findIndex(
+          (m) => m.messageId === incomingSummary.rootMessageId
+        );
+        if (rootIdx >= 0) {
+          const rootMsg = nextServerMessages[rootIdx]!;
+          prevRootUnread = rootMsg.threadSummary?.unread;
+          const nextSummary = normalizeThreadSummary(
+            event.thread_summary!,
+            rootMsg.threadSummary
+          );
+          if (rootMsg.threadSummary !== nextSummary) {
+            if (nextServerMessages === this.serverMessages) {
+              nextServerMessages = nextServerMessages.slice();
+            }
+            nextServerMessages[rootIdx] = { ...rootMsg, threadSummary: nextSummary };
+          }
+        }
+      }
+    }
+
+    this.serverMessages = nextServerMessages;
+
+    const reconciledPending = reconcilePending(this.state.pending, [normalized]);
+
+    // Retire the streaming assistant draft when the committed assistant message arrives.
+    if (normalized.role === "assistant" && this.visibleReplyPresentation.activeDraft) {
+      this.visibleReplyPresentation = reconcileVisibleReplySnapshot(
+        this.visibleReplyPresentation,
+        streamIncarnation,
+        [normalized],
+        undefined
+      );
+      this.onThreadEvent?.({
+        kind: "draft",
+        draft: this.visibleReplyPresentation.activeDraft,
+      });
+    }
+
+    if (
+      this.onCanonicalMessagesAppended &&
+      this.state.conversation &&
+      !wasAlreadyKnown &&
+      (newestKnownSeq === undefined ||
+        normalized.seq === undefined ||
+        normalized.seq > newestKnownSeq)
+    ) {
+      this.onCanonicalMessagesAppended({
+        conversation: this.state.conversation,
+        messages: [normalized],
+      });
+    }
+
+    this.onThreadEvent?.({
+      kind: "message",
+      message: normalized,
+      summary: incomingSummary,
+    });
+
+    let nextUnreadThreadCount = this.state.unreadThreadCount;
+    if (event.unread_thread_count !== undefined) {
+      nextUnreadThreadCount = event.unread_thread_count;
+    } else if (incomingSummary && nextUnreadThreadCount !== undefined) {
+      if (prevRootUnread !== undefined) {
+        if (!prevRootUnread && incomingSummary.unread) {
+          nextUnreadThreadCount += 1;
+        } else if (prevRootUnread && !incomingSummary.unread) {
+          nextUnreadThreadCount = Math.max(0, nextUnreadThreadCount - 1);
+        }
+      } else if (incomingSummary.replyCount === 1 && incomingSummary.unread) {
+        // Brand-new thread receiving its first reply: increment; for older off-window threads (replyCount > 1), do not inflate.
+        nextUnreadThreadCount += 1;
+      }
+    }
+
+    this.state = {
+      ...this.state,
+      assistantDraft: this.visibleReplyPresentation.activeDraft,
+      pending: reconciledPending,
+      serverMessages: this.serverMessages,
+      ...this.loopRunsOf([rawMessage]),
+      history: this.historyState(),
+      ...(nextUnreadThreadCount !== undefined
+        ? { unreadThreadCount: nextUnreadThreadCount }
+        : {}),
+      status: "ready",
+    };
+    this.rebuildState({ emit: true });
+    // In `scope=all`, if a seq gap was skipped, do not suppress `conversation_invalidated` so reconnect recovers it.
+    if (
+      foldReplies ||
+      prevTail === undefined ||
+      seq === undefined ||
+      seq <= prevTail + 1
+    ) {
+      this.suppressNextInvalidation = true;
+    }
   }
 
   private snapshotParticipantDraft(
@@ -2528,6 +2965,9 @@ export class ConversationChannel {
       sourceMessageIds,
       kind: "started",
       text: draft.text,
+      ...(draft.thread_root_message_id
+        ? { threadRootMessageId: draft.thread_root_message_id }
+        : {}),
     };
   }
 
@@ -2611,6 +3051,7 @@ export class ConversationChannel {
         revision: nonNegativeIntegerValue(raw.revision),
         sourceMessageIds,
         text: stringValue(raw.text) ?? "",
+        threadRootMessageId: stringValue(raw.thread_root_message_id),
       }
     );
     if (reduction.presentation !== this.visibleReplyPresentation) {
@@ -2619,6 +3060,7 @@ export class ConversationChannel {
       this.visibleReplyPresentation = reduction.presentation;
       this.settleLocallyAwaitedReplyForSources(sourceMessageIds);
       const nextDraft = this.visibleReplyPresentation.activeDraft;
+      this.onThreadEvent?.({ kind: "draft", draft: nextDraft });
       if (nextDraft && !this.draftFirstObservedSequences.has(draftId)) {
         setBoundedObservation(
           this.draftFirstObservedSequences,
@@ -2861,6 +3303,9 @@ export class ConversationChannel {
       streamIncarnation?: number | undefined;
       participantDraft?: VisibleReplyDraftFrame | null | undefined;
       participantStatus?: ChatParticipantStatus | undefined;
+      unreadThreadCount?: number | undefined;
+      threadsIndexed?: boolean | undefined;
+      appliedScope?: ChatThreadScope | undefined;
     } = {}
   ) {
     if (
@@ -2870,6 +3315,11 @@ export class ConversationChannel {
       throw new Error("Conversation response crossed its canonical Group boundary.");
     }
     const nextRawMessages = conversation.messages ?? [];
+    const foldReplies = this.shouldFoldThreadReplies(conversation.kind);
+    const visibleRawMessages = this.filterVisibleRawMessages(
+      nextRawMessages,
+      conversation.kind
+    );
     const suspiciousEmpty =
       opts.resumed !== true &&
       this.serverMessages.length > 0 &&
@@ -2877,11 +3327,22 @@ export class ConversationChannel {
     const nextServerMessages = suspiciousEmpty
       ? this.serverMessages
       : normalizeServerMessages(
-          nextRawMessages,
+          visibleRawMessages,
           this.serverMessages,
           conversation.kind,
           conversation.id
         );
+    // When folded in main timeline, a reply returned by POST /messages still needs to
+    // reconcile pending sends and local waits even though it is not added to serverMessages.
+    const reconciliationMessages =
+      foldReplies && visibleRawMessages.length < nextRawMessages.length
+        ? normalizeServerMessages(
+            nextRawMessages,
+            [],
+            conversation.kind,
+            conversation.id
+          )
+        : nextServerMessages;
 
     // Streamed deltas live in the assistant draft, so a message id reaching
     // serverMessages is always a committed message. The baseline separates the
@@ -2890,8 +3351,8 @@ export class ConversationChannel {
     const previousServerMessages = this.serverMessages;
 
     if (!suspiciousEmpty) {
-      this.recordConversationObservations(nextServerMessages);
-      this.settleLocallyAwaitedReplyFromTranscript(nextServerMessages);
+      this.recordConversationObservations(reconciliationMessages);
+      this.settleLocallyAwaitedReplyFromTranscript(reconciliationMessages);
       this.notifyCommittedLocalFiles(nextRawMessages);
     }
 
@@ -2899,7 +3360,23 @@ export class ConversationChannel {
     if (!suspiciousEmpty) {
       this.hasObservedCanonicalSnapshot = true;
       this.receivedCanonicalSnapshot = true;
-      this.coverage = this.coverage.addRuns(messageSeqs(nextRawMessages));
+      const seqs = messageSeqs(nextRawMessages);
+      if (seqs.length > 0) {
+        const minSeq = seqs[0]!;
+        const maxSeq = seqs[seqs.length - 1]!;
+        if (this.highestObservedSeq === undefined || maxSeq > this.highestObservedSeq) {
+          this.highestObservedSeq = maxSeq;
+        }
+        if (foldReplies) {
+          const prevTail = this.coverage.tail?.[1];
+          this.coverage =
+            opts.resumed && prevTail !== undefined && maxSeq > prevTail
+              ? this.coverage.add(Math.min(prevTail, minSeq), maxSeq)
+              : this.coverage.add(minSeq, maxSeq);
+        } else {
+          this.coverage = this.coverage.addRuns(seqs);
+        }
+      }
     }
 
     if (!suspiciousEmpty && hadCanonicalBaseline && this.onCanonicalMessagesAppended) {
@@ -2956,7 +3433,10 @@ export class ConversationChannel {
       }
     }
 
-    const reconciledPending = reconcilePending(this.state.pending, nextServerMessages);
+    const reconciledPending = reconcilePending(
+      this.state.pending,
+      reconciliationMessages
+    );
     const snapshotSettledActivity = isSettledActivityStatus(
       conversation.activity_status
     );
@@ -3015,6 +3495,13 @@ export class ConversationChannel {
       history: this.historyState(),
       status: "ready",
       syncWarning: suspiciousEmpty ? "suspect-empty" : undefined,
+      ...(opts.unreadThreadCount !== undefined
+        ? { unreadThreadCount: opts.unreadThreadCount }
+        : {}),
+      ...(opts.threadsIndexed !== undefined
+        ? { threadsIndexed: opts.threadsIndexed }
+        : {}),
+      ...(opts.appliedScope !== undefined ? { appliedScope: opts.appliedScope } : {}),
     };
     this.rebuildState({ emit: opts.emit !== false });
     this.fillGaps();
@@ -3035,18 +3522,45 @@ export class ConversationChannel {
   }
 
   /** Holds a page's messages and the seq it proves read. */
-  private applyPage(page: CommaMessagePage) {
+  private applyPage(
+    page: CommaMessagePage,
+    req?: { before?: number; after?: number; nextRangeStart?: number }
+  ) {
+    const kind = this.state.conversation?.kind ?? "user_chat";
+    const foldReplies = this.shouldFoldThreadReplies(kind);
     const bounds = page.bounds;
     let coverage = this.coverage;
     // History before the server's first message is gone; the ranges cannot claim it.
     if (bounds && coverage.ranges.some((range) => range[0] < bounds.first))
       coverage = coverage.clip(bounds.first, Number.MAX_SAFE_INTEGER);
-    if (page.covered) coverage = coverage.add(page.covered.first, page.covered.last);
+    if (page.covered) {
+      if (foldReplies && req?.before !== undefined) {
+        coverage = coverage.add(
+          page.covered.first,
+          Math.max(page.covered.last, req.before - 1)
+        );
+      } else if (foldReplies && req?.after !== undefined) {
+        coverage = coverage.add(
+          Math.min(page.covered.first, req.after + 1),
+          page.covered.last
+        );
+      } else {
+        coverage = coverage.add(page.covered.first, page.covered.last);
+      }
+    } else if (
+      foldReplies &&
+      req?.after !== undefined &&
+      req.nextRangeStart !== undefined &&
+      req.after + 1 <= req.nextRangeStart - 1
+    ) {
+      // Empty `scope=main` gap fill proves no root messages exist between the two ranges.
+      coverage = coverage.add(req.after + 1, req.nextRangeStart - 1);
+    }
     this.coverage = coverage;
     if (bounds) this.historyHead = bounds.first;
-    const kind = this.state.conversation?.kind ?? "user_chat";
+    const visibleRawMessages = this.filterVisibleRawMessages(page.messages, kind);
     this.serverMessages = normalizeServerMessages(
-      page.messages,
+      visibleRawMessages,
       this.serverMessages,
       kind,
       this.conversationId
@@ -3056,6 +3570,10 @@ export class ConversationChannel {
       history: this.historyState(),
       pending: reconcilePending(this.state.pending, this.serverMessages),
       serverMessages: this.serverMessages,
+      ...(page.threadsIndexed !== undefined
+        ? { threadsIndexed: page.threadsIndexed }
+        : {}),
+      ...(page.appliedScope !== undefined ? { appliedScope: page.appliedScope } : {}),
       ...this.loopRunsOf(page.messages),
     };
     this.rebuildState({ emit: true });
@@ -3093,12 +3611,16 @@ export class ConversationChannel {
         const page = yield* this.api.listMessages(this, {
           before,
           limit: OLDER_PAGE,
+          ...(this.messageScope !== undefined &&
+          this.state.conversation?.kind !== "agent_task"
+            ? { scope: this.messageScope }
+            : {}),
         });
         if (this.epoch !== epoch) return;
         // An empty page means nothing precedes the oldest message held.
         if (!page.covered && !page.hasOlder && !page.bounds) this.historyHead = before;
         const shown = this.state.messages.length;
-        this.applyPage(page);
+        this.applyPage(page, { before });
         if (this.state.messages.length > shown || !this.historyState()?.hasOlder)
           return;
         // A page that reaches no further back would read the same page forever.
@@ -3112,8 +3634,8 @@ export class ConversationChannel {
         Effect.ignore,
         Effect.ensuring(
           Effect.sync(() => {
-            this.loadingOlder = false;
             if (this.epoch !== epoch) return;
+            this.loadingOlder = false;
             this.state = { ...this.state, history: this.historyState() };
             this.rebuildState({ emit: true });
           })
@@ -3228,14 +3750,22 @@ export class ConversationChannel {
     const fill = Effect.gen({ self: this }, function* () {
       for (let pages = 0; pages < MAX_GAP_PAGES; pages++) {
         const watermark = this.coverage.beforeTail?.[1];
+        const nextRangeStart = this.coverage.tail?.[0];
         if (watermark === undefined || this.epoch !== epoch) return;
         const page = yield* this.api.listMessages(this, {
           after: watermark,
           limit: GAP_PAGE,
+          ...(this.messageScope !== undefined &&
+          this.state.conversation?.kind !== "agent_task"
+            ? { scope: this.messageScope }
+            : {}),
         });
         if (this.epoch !== epoch) return;
         const before = this.coverage;
-        this.applyPage(page);
+        this.applyPage(page, {
+          after: watermark,
+          ...(nextRangeStart !== undefined ? { nextRangeStart } : {}),
+        });
         if (!page.covered || this.coverage.equals(before)) return;
       }
     });
@@ -3256,7 +3786,11 @@ export class ConversationChannel {
             }
           })
         ),
-        Effect.ensuring(Effect.sync(() => (this.fillingGaps = false)))
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (this.epoch === epoch) this.fillingGaps = false;
+          })
+        )
       )
     );
   }
@@ -3381,15 +3915,24 @@ export class ConversationChannel {
       };
     }
 
+    const visiblePending = this.visibleMainPending();
+    const locallyAwaitingMain =
+      this.locallyAwaitedClientRequestId !== undefined &&
+      (!this.shouldFoldThreadReplies(this.state.conversation?.kind ?? "user_chat") ||
+        !this.state.pending.some(
+          (item) =>
+            item.clientRequestId === this.locallyAwaitedClientRequestId &&
+            Boolean(item.replyToMessageId)
+        ));
     const awaitingReply = isTerminalStatus(this.state.conversation?.status)
       ? false
-      : this.locallyAwaitedClientRequestId !== undefined
+      : locallyAwaitingMain
         ? true
         : activitySettlesCurrentTurn(this.state.activity, this.serverMessages)
           ? false
           : deriveAwaitingReply(
               this.state.conversation,
-              this.state.pending,
+              visiblePending,
               this.serverMessages
             );
     const awaitingSince =
@@ -3409,9 +3952,8 @@ export class ConversationChannel {
     const messages = this.questionStates.inTranscript(this.combineMessagesCached());
     const awaited = awaitedRequest(this.serverMessages);
     const awaitingTurnKey = awaitingReply
-      ? (this.locallyAwaitedClientRequestId ??
-        this.state.pending.findLast((item) => item.status === "sending")
-          ?.clientRequestId ??
+      ? ((locallyAwaitingMain ? this.locallyAwaitedClientRequestId : undefined) ??
+        visiblePending.findLast((item) => item.status === "sending")?.clientRequestId ??
         (awaited ? conversationMessageTurnKey(awaited) : undefined))
       : undefined;
     this.state = {
@@ -3420,8 +3962,7 @@ export class ConversationChannel {
       awaitingSince,
       awaitingTimedOut,
       awaitingTurnKey,
-      locallyAwaitingReply:
-        this.locallyAwaitedClientRequestId !== undefined && !awaitingTimedOut,
+      locallyAwaitingReply: locallyAwaitingMain && !awaitingTimedOut,
       messages,
       questionAttachments: this.withoutClosedCardImages(messages),
       serverMessages: this.questionStates.inServerMessages(
@@ -3453,7 +3994,7 @@ export class ConversationChannel {
   // map is mutated in place, so the cache compares the resolved ids by value.
   private combineMessagesCached() {
     const serverMessages = this.serverMessages;
-    const pending = this.state.pending;
+    const pending = this.visibleMainPending();
     if (pending.length === 0) {
       this.combinedMessagesCache = undefined;
       return serverMessages;
@@ -3759,6 +4300,13 @@ export function toConversationProjection(
     serverMessages: transcriptMessages(state.serverMessages),
     status: state.status,
     ...(state.syncWarning ? { syncWarning: state.syncWarning } : {}),
+    ...(state.unreadThreadCount !== undefined
+      ? { unreadThreadCount: state.unreadThreadCount }
+      : {}),
+    ...(state.threadsIndexed !== undefined
+      ? { threadsIndexed: state.threadsIndexed }
+      : {}),
+    ...(state.appliedScope !== undefined ? { appliedScope: state.appliedScope } : {}),
     ...taskActivityOf(
       conversation?.kind,
       withActivityHistory(state.activityHistory, state.serverMessages),
@@ -3944,6 +4492,15 @@ export function normalizeServerMessages(
       ...(continuesTurn(message, messageType) ? { continuesTurn: true as const } : {}),
       ...(voiceCallId ? { voiceCallId } : {}),
       ...normalizedReplyFields(message, hiddenWatchReplies),
+      ...(message.thread_summary &&
+      message.thread_summary.root_message_id === message.message_id
+        ? {
+            threadSummary: normalizeThreadSummary(
+              message.thread_summary,
+              current?.threadSummary
+            ),
+          }
+        : {}),
       parts,
       refs: blockViews.refs,
       role,
@@ -4213,6 +4770,7 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     (a.sourceMessageIds?.every((id, i) => id === b.sourceMessageIds?.[i]) ?? true) &&
     a.replyToMessageId === b.replyToMessageId &&
     a.threadRootMessageId === b.threadRootMessageId &&
+    sameThreadSummary(a.threadSummary, b.threadSummary) &&
     sameReplyPreview(a.replyPreview, b.replyPreview) &&
     a.role === b.role &&
     a.platformSource === b.platformSource &&
@@ -4308,6 +4866,99 @@ function sameReplyPreview(
     a.text === b.text &&
     a.attachmentName === b.attachmentName
   );
+}
+
+export function normalizeThreadSummary(
+  raw: SalixThreadSummary,
+  previous?: ChatThreadSummary
+): ChatThreadSummary {
+  const participants: ChatThreadParticipant[] = raw.participants.map((p) => {
+    const authorName = p.author_name ?? p.name ?? undefined;
+    return {
+      actorType: p.actor_type,
+      ...(p.user_id != null && p.user_id !== "" ? { userId: p.user_id } : {}),
+      ...(p.agent_id != null && p.agent_id !== "" ? { agentId: p.agent_id } : {}),
+      ...(authorName != null && authorName !== "" ? { authorName } : {}),
+      ...(p.platform_source != null && p.platform_source !== ""
+        ? { platformSource: p.platform_source }
+        : {}),
+    };
+  });
+  const next: ChatThreadSummary = {
+    rootMessageId: raw.root_message_id,
+    rootSeq: raw.root_seq,
+    ...(raw.root_preview != null ? { rootPreview: raw.root_preview } : {}),
+    ...(raw.root_actor_type != null ? { rootActorType: raw.root_actor_type } : {}),
+    ...(raw.root_platform_source != null
+      ? { rootPlatformSource: raw.root_platform_source }
+      : {}),
+    ...(raw.root_created_at != null ? { rootCreatedAt: raw.root_created_at } : {}),
+    replyCount: raw.reply_count,
+    lastReplySeq: raw.last_reply_seq,
+    lastReplyMessageId: raw.last_reply_message_id,
+    lastReplyAt: raw.last_reply_at,
+    ...(raw.last_reply_preview != null
+      ? { lastReplyPreview: raw.last_reply_preview }
+      : {}),
+    ...(raw.last_reply_actor_type != null
+      ? { lastReplyActorType: raw.last_reply_actor_type }
+      : {}),
+    ...(raw.last_reply_platform_source != null
+      ? { lastReplyPlatformSource: raw.last_reply_platform_source }
+      : {}),
+    participants,
+    hasPendingCard: raw.has_pending_card,
+    unread: raw.unread,
+    muted: raw.muted,
+    readSeq: raw.read_seq,
+  };
+  return previous && sameThreadSummary(previous, next)
+    ? previous
+    : share(previous, next);
+}
+
+export function sameThreadSummary(
+  a: ChatThreadSummary | undefined,
+  b: ChatThreadSummary | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.rootMessageId !== b.rootMessageId ||
+    a.rootSeq !== b.rootSeq ||
+    a.rootPreview !== b.rootPreview ||
+    a.rootActorType !== b.rootActorType ||
+    a.rootPlatformSource !== b.rootPlatformSource ||
+    a.rootCreatedAt !== b.rootCreatedAt ||
+    a.replyCount !== b.replyCount ||
+    a.lastReplySeq !== b.lastReplySeq ||
+    a.lastReplyMessageId !== b.lastReplyMessageId ||
+    a.lastReplyAt !== b.lastReplyAt ||
+    a.lastReplyPreview !== b.lastReplyPreview ||
+    a.lastReplyActorType !== b.lastReplyActorType ||
+    a.lastReplyPlatformSource !== b.lastReplyPlatformSource ||
+    a.hasPendingCard !== b.hasPendingCard ||
+    a.unread !== b.unread ||
+    a.muted !== b.muted ||
+    a.readSeq !== b.readSeq ||
+    a.participants.length !== b.participants.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.participants.length; i++) {
+    const left = a.participants[i]!;
+    const right = b.participants[i]!;
+    if (
+      left.actorType !== right.actorType ||
+      left.userId !== right.userId ||
+      left.agentId !== right.agentId ||
+      left.authorName !== right.authorName ||
+      left.platformSource !== right.platformSource
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function writerOf(value: string): ChatMessage["actorType"] {

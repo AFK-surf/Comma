@@ -15,7 +15,6 @@ bundle_id="surf.comma.salix-connect.computer-use"
 resource_bundles=(
   "ComputerUseHost_CommaComputerUseDaemon.bundle"
   "ComputerUseHost_CUShared.bundle"
-  "PermissionFlow_PermissionFlow.bundle"
 )
 sign_identity="${COMMA_MACOS_DEV_SIGN_IDENTITY:--}"
 keychain=""
@@ -271,25 +270,6 @@ build_app() {
   fi
 
   if [ "$package_only" = "0" ]; then
-    swift package --manifest-cache local --package-path "$package_dir" resolve
-    local permission_flow="$package_dir/.build/checkouts/PermissionFlow"
-    local header_patch="$helper_dir/native/macos/patches/permission-flow-stable-header.patch"
-    # Keep the pinned dependency's header width stable across Settings focus changes.
-    if ! git -C "$permission_flow" apply --reverse --check "$header_patch" 2>/dev/null; then
-      git -C "$permission_flow" apply "$header_patch"
-    fi
-    local resources_patch="$helper_dir/native/macos/patches/permission-flow-resource-bundle.patch"
-    if ! git -C "$permission_flow" apply --reverse --check "$resources_patch" 2>/dev/null; then
-      git -C "$permission_flow" apply "$resources_patch"
-    fi
-    local drag_card_patch="$helper_dir/native/macos/patches/permission-flow-drag-card-resource.patch"
-    if ! git -C "$permission_flow" apply --reverse --check "$drag_card_patch" 2>/dev/null; then
-      git -C "$permission_flow" apply "$drag_card_patch"
-    fi
-    local display_name_patch="$helper_dir/native/macos/patches/permission-flow-display-name.patch"
-    if ! git -C "$permission_flow" apply --reverse --check "$display_name_patch" 2>/dev/null; then
-      git -C "$permission_flow" apply "$display_name_patch"
-    fi
     swift build "${build_args[@]}"
   fi
   [ "$build_only" = "1" ] && return 0

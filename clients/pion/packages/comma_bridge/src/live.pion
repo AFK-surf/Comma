@@ -196,7 +196,15 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
 // --- The Inbox ---------------------------------------------------------------------------------------------------------
 
 fn Bridge::inbox_from_core(self : Bridge) -> Unit {
-  let v = self.ports.core.inbox()
+  // (the Inbox is the core's marks, Task list and session: read again only when one of them moved, the Tasks were
+  // given again, or nothing was told yet)
+  let core = self.ports.core
+  let key = (core.version_inbox(), core.version_tasks(), core.version_session())
+  if key == self.inbox_core_key && !self.tasks_moved && self.inbox_seen is Some(_) {
+    return
+  }
+  self.inbox_core_key = key
+  let v = core.inbox()
   let rows : Array[comma_app_state::TaskItem] = []
   let unread : Array[String] = []
   self.inbox_ids.clear()
@@ -292,6 +300,8 @@ fn Bridge::inbox_from_model(self : Bridge) -> Unit {
       }
       let ids = self.inbox_rows_of(gone)
       self.inbox_seen = Some(f)
+      // (the core's Inbox is told again next, whether or not the deletion moved it)
+      self.inbox_core_key = (-1, -1, -1)
       if ids.length() > 0 {
         send(comma_core::CoreCmd::DeleteInboxItems(ids.to_imm()))
       }

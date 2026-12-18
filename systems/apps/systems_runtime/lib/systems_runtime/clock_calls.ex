@@ -36,12 +36,16 @@ defmodule SystemsRuntime.ClockCalls do
   @doc "The direct clock calls of the modules compiled into `ebin_dirs`."
   @spec scan([Path.t()]) :: report()
   def scan(ebin_dirs) do
-    for dir <- ebin_dirs,
-        path <- Path.wildcard(Path.join(dir, "*.beam")),
-        {module, calls} <- [module_calls(path)],
-        calls != [],
-        into: %{},
-        do: {module, calls}
+    ebin_dirs
+    |> Enum.flat_map(&Path.wildcard(Path.join(&1, "*.beam")))
+    |> Task.async_stream(&module_calls/1,
+      max_concurrency: System.schedulers_online(),
+      timeout: :infinity
+    )
+    |> Enum.reduce(%{}, fn
+      {:ok, {_module, []}}, report -> report
+      {:ok, {module, calls}}, report -> Map.put(report, module, calls)
+    end)
   end
 
   @doc "The function to call instead of `call`, a `\"Module.fun/arity\"` string."
@@ -68,15 +72,19 @@ defmodule SystemsRuntime.ClockCalls do
         do: {module, added}
   end
 
+  # One read of the three chunks. A module compiled without literals or
+  # compile information lacks that chunk, which counts as empty.
   defp module_calls(path) do
     path = String.to_charlist(path)
 
-    with {:ok, {module, [imports: imports]}} <- :beam_lib.chunks(path, [:imports]),
+    with {:ok, {module, chunks}} <-
+           :beam_lib.chunks(path, [:imports, :compile_info, :literals], [:allow_missing_chunks]),
+         imports when is_list(imports) <- chunks[:imports],
          name = Atom.to_string(module),
          false <- exempt?(name),
-         false <- test_source?(path) do
+         false <- test_source?(chunks[:compile_info]) do
       calls =
-        for {mod, fun, arity} <- imports ++ captures(path),
+        for {mod, fun, arity} <- imports ++ captures(chunks[:literals]),
             Map.has_key?(@replacements, {mod, fun}),
             uniq: true,
             do: "#{format_module(mod)}.#{fun}/#{arity}"
@@ -87,15 +95,10 @@ defmodule SystemsRuntime.ClockCalls do
     end
   end
 
-  defp captures(path) do
-    case :beam_lib.chunks(path, [:literals]) do
-      {:ok, {_, [literals: literals]}} ->
-        Enum.flat_map(literals, fn {_index, literal} -> external_funs(literal) end)
+  defp captures(literals) when is_list(literals),
+    do: Enum.flat_map(literals, fn {_index, literal} -> external_funs(literal) end)
 
-      _ ->
-        []
-    end
-  end
+  defp captures(:missing_chunk), do: []
 
   # A capture can sit inside a literal, as in `@defaults [sleep: &Process.sleep/1]`.
   defp external_funs(term) when is_function(term) do
@@ -117,15 +120,10 @@ defmodule SystemsRuntime.ClockCalls do
   defp exempt?(name),
     do: Enum.any?(@exempt, &(name == &1 or String.starts_with?(name, &1 <> ".")))
 
-  defp test_source?(path) do
-    case :beam_lib.chunks(path, [:compile_info]) do
-      {:ok, {_, [compile_info: info]}} ->
-        info |> Keyword.get(:source, ~c"") |> to_string() |> Path.split() |> Enum.member?("test")
+  defp test_source?(info) when is_list(info),
+    do: info |> Keyword.get(:source, ~c"") |> to_string() |> Path.split() |> Enum.member?("test")
 
-      _ ->
-        false
-    end
-  end
+  defp test_source?(:missing_chunk), do: false
 
   defp format_module(module) when is_atom(module) do
     case Atom.to_string(module) do

@@ -209,7 +209,7 @@ defmodule Comma.MemberSourceItemsTest do
     assert rebased_quiet.changed_at == quiet_row.changed_at
     assert rebased_quiet.context["text"] == "body: expanded quiet"
 
-    # Once on `v3:`, a genuine edit triggers `changed: 1` as usual.
+    # Once on `v3:`, a genuine edit on a non-Slack item triggers `changed: 1` immediately.
     edited_quiet =
       Map.put(expanded_quiet, "context", %{
         "scope" => "record_excerpt",
@@ -302,6 +302,149 @@ defmodule Comma.MemberSourceItemsTest do
 
     assert {stored.fingerprint, stored.changed_at, stored.attention} ==
              {arrived.fingerprint, arrived.changed_at, %{"outcome" => "quiet"}}
+
+    # Adding or mutating `next`/`next_2` neighbors in Slack `search_neighbors`
+    # context (including truncation fragments near the 1,200-byte boundary and
+    # nil-to-next-only transitions) updates stored context without changing the
+    # fingerprint or forcing re-screening, while legacy Slack `v3:` rows rebase
+    # silently only when substantive content matches (preserving `_prior_fps`).
+    long_prev = String.duplicate("x", 1_140)
+    near_limit_before = "sender: alice\nprevious: {\"text\":\"#{long_prev}\"}"
+
+    with_prev =
+      Map.put(named, "context", %{
+        "scope" => "search_neighbors",
+        "text" => near_limit_before,
+        "truncated" => false
+      })
+
+    assert {:ok, %{new: 0, changed: 1}} =
+             record(profile, %{"ca-slack" => [with_prev]}, ["ca-slack"], DateTime.add(now, 2_400))
+
+    assert [prev_row] = MemberSourceItems.pending(profile.id, 24)
+    :ok = MemberSourceItems.settle([prev_row], %{"outcome" => "quiet"})
+
+    # Simulate a legacy Slack `v3:` fingerprint written before `next`/`next_2` exclusion
+    # with old `previous` before `previous_2` line order.
+    legacy_slack_fp = "v3:" <> String.duplicate("c", 61)
+
+    Repo.update_all(
+      from(i in items(profile.id), where: i.id == ^prev_row.id),
+      set: [
+        fingerprint: legacy_slack_fp,
+        context: %{
+          "scope" => "search_neighbors",
+          "text" => near_limit_before <> "\nnext: {\"text\":\"old\"}",
+          "truncated" => false
+        }
+      ]
+    )
+
+    # Truncated fragment (`\nnex`) after the 1,200-byte cutoff must still match
+    # and silently rebase the legacy Slack row while preserving `_prior_fps`.
+    with_truncated_next =
+      Map.put(named, "context", %{
+        "scope" => "search_neighbors",
+        "text" => near_limit_before <> "\nnex",
+        "truncated" => true
+      })
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             record(
+               profile,
+               %{"ca-slack" => [with_truncated_next]},
+               ["ca-slack"],
+               DateTime.add(now, 2_700)
+             )
+
+    refute MemberSourceItems.pending?(profile.id)
+    rebased_slack = Repo.get!(MemberSourceItem, prev_row.id)
+    assert rebased_slack.fingerprint == prev_row.fingerprint
+    assert rebased_slack.attention == %{"outcome" => "quiet"}
+    assert legacy_slack_fp in (rebased_slack.provider_ids["_prior_fps"] || [])
+
+    # Full `next`/`next_2` arrival updates stored context in place without re-screening.
+    with_next =
+      Map.put(named, "context", %{
+        "scope" => "search_neighbors",
+        "text" =>
+          near_limit_before <>
+            "\nnext: {\"text\":\"chatter 1\"}\nnext_2: {\"text\":\"chatter 2\"}",
+        "truncated" => true
+      })
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             record(profile, %{"ca-slack" => [with_next]}, ["ca-slack"], DateTime.add(now, 3_000))
+
+    refute MemberSourceItems.pending?(profile.id)
+    stored_next = Repo.get!(MemberSourceItem, prev_row.id)
+    assert stored_next.fingerprint == prev_row.fingerprint
+    assert stored_next.attention == %{"outcome" => "quiet"}
+    assert stored_next.context["text"] =~ "next: "
+
+    # A legacy Slack row that ALSO changed substantively on first post-deploy
+    # collection must NOT be swallowed as a silent rebase.
+    Repo.update_all(
+      from(i in items(profile.id), where: i.id == ^prev_row.id),
+      set: [fingerprint: "v3:" <> String.duplicate("d", 61)]
+    )
+
+    edited_legacy = Map.put(with_next, "excerpt", "线上故障，请立即回滚")
+
+    assert {:ok, %{new: 0, changed: 1}} =
+             record(
+               profile,
+               %{"ca-slack" => [edited_legacy]},
+               ["ca-slack"],
+               DateTime.add(now, 3_300)
+             )
+
+    assert [%{item_key: "slack-msg-1"}] = MemberSourceItems.pending(profile.id, 24)
+
+    # Empty context (nil) transitioning to next-only search_neighbors stays unchanged.
+    no_sender = %{
+      "item_key" => "slack-msg-no-sender",
+      "toolkit" => "slack",
+      "url" => "https://afk-ai.slack.com/archives/C0BEVT4QPC7/p1795872099000100",
+      "app" => "Slack",
+      "title" => "Ping",
+      "excerpt" => "Ping",
+      "relationship" => "mentioned_you",
+      "facts" => %{"ts" => "1795872099.000100"}
+    }
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             record(
+               profile,
+               %{"ca-slack" => [edited_legacy, no_sender]},
+               ["ca-slack"],
+               DateTime.add(now, 3_600)
+             )
+
+    no_sender_row =
+      Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "slack-msg-no-sender")
+
+    :ok = MemberSourceItems.settle([no_sender_row], %{"outcome" => "quiet"})
+
+    no_sender_with_next =
+      Map.put(no_sender, "context", %{
+        "scope" => "search_neighbors",
+        "text" => "next: {\"text\":\"later\"}",
+        "truncated" => false
+      })
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             record(
+               profile,
+               %{"ca-slack" => [edited_legacy, no_sender_with_next]},
+               ["ca-slack"],
+               DateTime.add(now, 3_900)
+             )
+
+    stored_no_sender = Repo.get!(MemberSourceItem, no_sender_row.id)
+    assert stored_no_sender.fingerprint == no_sender_row.fingerprint
+    assert stored_no_sender.attention == %{"outcome" => "quiet"}
+    assert stored_no_sender.context["text"] == "next: {\"text\":\"later\"}"
 
     # Feishu/Lark channelName is also excluded from fingerprinting.
     assert {:ok, _} = record(profile, %{"ca-feishu" => []}, ["ca-feishu"], now)

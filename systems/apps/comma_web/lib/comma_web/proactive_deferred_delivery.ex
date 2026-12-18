@@ -228,9 +228,10 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
 
   def deliver_implicit_watch(_args), do: :ok
 
-  defp closure_message_text(args, locale) do
-    subject = String.trim(args["subject"] || "")
-    summary = String.trim(args["closure_text"] || "")
+  @doc false
+  def closure_message_text(args, locale) do
+    subject = sanitize_closure_text(args["subject"] || "", 80)
+    summary = sanitize_closure_text(args["closure_text"] || "", 240)
     url = args["url"]
 
     body =
@@ -268,4 +269,25 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
 
     Proactive.message(body, subject, url)
   end
+
+  defp sanitize_closure_text(text, max_graphemes) when is_binary(text) do
+    cleaned =
+      text
+      |> String.replace(~r/<https?:\/\/[^>|]+\|([^>]+)>/u, "\\1")
+      |> String.replace(~r/<https?:\/\/[^>]+>/u, "")
+      |> String.replace(~r/<#[A-Z0-9]+\|([^>]+)>/u, "#\\1")
+      |> String.replace(~r/<@[UW][A-Z0-9]+\|([^>]+)>/u, "@\\1")
+      |> String.replace(~r/<@[UW][A-Z0-9]+>/u, "")
+      |> String.replace(~r/[\p{Co}\p{Cc}]+/u, " ")
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
+
+    if String.length(cleaned) > max_graphemes do
+      String.slice(cleaned, 0, max_graphemes - 1) <> "…"
+    else
+      cleaned
+    end
+  end
+
+  defp sanitize_closure_text(_other, _max_graphemes), do: ""
 end

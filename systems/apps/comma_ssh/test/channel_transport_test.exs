@@ -7,6 +7,41 @@ defmodule CommaSSH.ChannelTransportTest.HostKey do
   def is_auth_key(_, _, _), do: false
 end
 
+defmodule CommaSSH.ChannelTransportTest.Backend do
+  require SystemsRuntime.Proc
+
+  # Answers chat submits like the real session. Channel.terminate/2 stops it
+  # through the server protocol, so teardown does not wait for the stop timeout.
+  use SystemsRuntime.Server
+
+  def init({owner, lines}) do
+    SystemsRuntime.Proc.monitor(owner)
+    {:ok, %{owner: owner, lines: lines}}
+  end
+
+  def handle_cast({:submit, :chat, text}, %{owner: owner, lines: lines} = state) do
+    lines =
+      lines ++
+        CommaSSH.Chat.transcript([
+          %{"actor_type" => "user", "content" => text},
+          %{"actor_type" => "agent", "content" => "Sent: " <> text}
+        ])
+
+    SystemsRuntime.Proc.send(owner, {:ui, {:chat, "Test", lines}})
+
+    SystemsRuntime.Proc.send(
+      owner,
+      {:ui, {:task_count, CommaSSH.Chat.task_count(%{"data" => [], "has_more" => false})}}
+    )
+
+    SystemsRuntime.Proc.send(owner, :done)
+    {:noreply, %{state | lines: lines}}
+  end
+
+  def handle_info({:DOWN, _, :process, owner, _}, %{owner: owner} = state),
+    do: {:stop, :normal, state}
+end
+
 defmodule CommaSSH.ChannelTransportTest.Shell do
   require SystemsRuntime.Proc
 
@@ -51,11 +86,8 @@ defmodule CommaSSH.ChannelTransportTest.Shell do
     model = %{model | busy: timer != nil}
     owner = SystemsRuntime.Proc.self()
 
-    backend =
-      SystemsRuntime.Proc.spawn(fn ->
-        SystemsRuntime.Proc.monitor(owner)
-        test_backend(owner, lines)
-      end)
+    {:ok, backend} =
+      SystemsRuntime.Server.start(CommaSSH.ChannelTransportTest.Backend, {owner, lines})
 
     SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), :render)
 
@@ -79,31 +111,6 @@ defmodule CommaSSH.ChannelTransportTest.Shell do
 
   def handle_ssh_msg(message, state), do: CommaSSH.Channel.handle_ssh_msg(message, state)
   def terminate(reason, state), do: CommaSSH.Channel.terminate(reason, state)
-
-  defp test_backend(owner, lines) do
-    SystemsRuntime.Proc.receive do
-      {:"$gen_cast", {:submit, :chat, text}} ->
-        lines =
-          lines ++
-            CommaSSH.Chat.transcript([
-              %{"actor_type" => "user", "content" => text},
-              %{"actor_type" => "agent", "content" => "Sent: " <> text}
-            ])
-
-        SystemsRuntime.Proc.send(owner, {:ui, {:chat, "Test", lines}})
-
-        SystemsRuntime.Proc.send(
-          owner,
-          {:ui, {:task_count, CommaSSH.Chat.task_count(%{"data" => [], "has_more" => false})}}
-        )
-
-        SystemsRuntime.Proc.send(owner, :done)
-        test_backend(owner, lines)
-
-      {:DOWN, _, :process, ^owner, _} ->
-        :ok
-    end
-  end
 end
 
 defmodule CommaSSH.ChannelTransportTest do

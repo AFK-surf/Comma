@@ -3,7 +3,7 @@
 // `browser_page_preload`): the Electron app's `element-inspector.ts`, its answers on Invar's bridge instead of a
 // promise Main awaits.
 //
-// Only the top frame picks. It keeps the app's bridge (`mbuiHost.post`, bound to its host) before the page's scripts
+// Only the top frame picks. It keeps the app's bridge (`invarHost.post`, bound to its host) before the page's scripts
 // run; `keepBridge` false (no passkey broker on this platform) takes the bridge from every frame here, so the guard
 // after it sees none. The app starts a pick with its own nonce and generation (`__commaElementInspector.start`), and
 // every answer carries both back (`{"commaInspector":1}`): an answer to a pick the app did not start, or to one it has
@@ -12,11 +12,12 @@
 // taken as it installs, before any script of the page can stand in for it and read a nonce, and it hears only the
 // person's own presses (`isTrusted`), on the window ahead of the page's listeners.
 function installBrowserSidebarElementInspector(keepBridge) {
-  const bridge = globalThis.mbuiHost;
+  const bridge = globalThis.invarHost || globalThis.mbuiHost;
   const topFrame = globalThis.top === globalThis.self;
   const say = topFrame && bridge && typeof bridge.post === "function" ? bridge.post.bind(bridge) : undefined;
   if (!keepBridge && bridge !== undefined) {
     try {
+      delete globalThis.invarHost;
       delete globalThis.mbuiHost;
     } catch {}
   }

@@ -1202,7 +1202,7 @@ config :comma_core,
 
 config :comma_core,
   point_to_ask_enabled:
-    SalixStore.ConfigJson.boolean(salix_config, ~w(comma point_to_ask_enabled)) == true,
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma point_to_ask_enabled)) != false,
   point_to_ask_user_ids:
     SalixStore.ConfigJson.get(salix_config, ~w(comma point_to_ask_user_ids))
     |> List.wrap()

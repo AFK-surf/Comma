@@ -48,7 +48,7 @@ defmodule BeamTestShard do
   @timings_path Path.join(__DIR__, "beam_test_timings.json")
   @default_seconds 1.0
   @file_overhead_seconds 0.3
-  @target_seconds 115
+  @target_seconds 95
   @max_partitions 10
   @systems_dir Path.expand("../..", __DIR__)
   @apps_dir Path.expand("../../apps", __DIR__)

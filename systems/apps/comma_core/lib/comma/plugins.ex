@@ -285,8 +285,11 @@ defmodule Comma.Plugins do
   # System runtime packages are implementation details unless they declare an
   # integration setup surface. Tenant/group definitions remain product-owned.
   # Lark and Feishu install by a scan that makes the member's own bot app
-  # (`CommaWeb.PluginConnections`).
-  defp product_plugin?(%{"plugin_id" => id}) when id in ["lark", "feishu"], do: true
+  # (`CommaWeb.PluginConnections`). App Store Connect installs in one click with
+  # no manual credential form and connects in-task via Comma Browser when needed.
+  defp product_plugin?(%{"plugin_id" => id})
+       when id in ["lark", "feishu", "app-store-connect"],
+       do: true
 
   defp product_plugin?(%{"owner_scope" => "system"} = definition) do
     get_in(definition, ["setup", "type"]) == "integration" or

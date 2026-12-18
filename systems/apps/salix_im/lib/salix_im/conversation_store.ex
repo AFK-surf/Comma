@@ -52,6 +52,9 @@ defmodule SalixIM.ConversationStore do
   def backfill_message_threads(pid, after_seq),
     do: call(pid, {:backfill_message_threads, after_seq})
 
+  def backfill_thread_projection(pid, after_seq, batch_size \\ 100),
+    do: call(pid, {:backfill_thread_projection, after_seq, batch_size})
+
   def list_participant_states_for_cleanup(pid, limit),
     do: call(pid, {:list_participant_states_for_cleanup, limit})
 
@@ -351,6 +354,7 @@ defmodule SalixIM.ConversationStore do
        do: true
 
   defp mutation?({:put_new_with_message, _, _}), do: true
+  defp mutation?({:backfill_thread_projection, _, _}), do: true
   defp mutation?(_), do: false
 
   defp normalize_create(record) do
@@ -455,6 +459,17 @@ defmodule SalixIM.ConversationStore do
 
   defp execute_cleanup({:backfill_message_threads, after_seq}, state) do
     case ConversationPGStore.prepare_backfill_message_threads(state.scope, after_seq) do
+      {:ok, pending} -> commit(pending, state)
+      error -> {error, state}
+    end
+  end
+
+  defp execute_cleanup({:backfill_thread_projection, after_seq, batch_size}, state) do
+    case ConversationPGStore.prepare_backfill_thread_projection(
+           state.scope,
+           after_seq,
+           batch_size
+         ) do
       {:ok, pending} -> commit(pending, state)
       error -> {error, state}
     end

@@ -956,16 +956,18 @@ enum ComputerUseCore {
                     ? ComputerUseError.pausedByUser(SessionRegistry.shared.currentPauseMessage)
                     : ComputerUseError.stoppedByUser
             }
+            let passStart = ProcessInfo.processInfo.systemUptime
             let candidate = try captureSnapshot(
                 app: snapshot.app,
                 selection: WindowSelection(titleSubstring: snapshot.windowTitle),
                 screenshotPolicy: .never,
                 preferredWindowID: snapshot.windowID
             )
+            let passDuration = ProcessInfo.processInfo.systemUptime - passStart
             latestSnapshot = candidate
 
-            // For synchronous AX mutations (like `set_value`), once the tree
-            // already reflects the mutation we don't need a redundant second walk.
+            // For synchronous AX mutations (like `set_value`, `type_text`, `scroll`),
+            // once the tree already reflects the mutation we don't need a redundant second walk.
             if fastSinglePassWhenChanged,
                !explicitPasses,
                candidate.fingerprint != snapshot.fingerprint
@@ -989,8 +991,14 @@ enum ComputerUseCore {
                 break
             }
 
+            // When the AX walk itself already took longer than `pollInterval` and the
+            // tree has already mutated, avoid sleeping a full extra poll interval before
+            // the stability confirmation pass.
+            let targetSleep: TimeInterval = (candidate.fingerprint != snapshot.fingerprint && passDuration >= ComputerUseActionSettleTiming.pollInterval)
+                ? 0.005
+                : ComputerUseActionSettleTiming.pollInterval
             ActionOverlayRuntime.pump(
-                for: min(ComputerUseActionSettleTiming.pollInterval, remaining)
+                for: min(targetSleep, remaining)
             )
         }
 
@@ -1134,9 +1142,31 @@ enum ComputerUseCore {
         return (match.cgWindow.windowID, match.cgWindow.layer, match.frame)
     }
 
+    internal static let commaSelfBundleIDs: Set<String> = [
+        "surf.comma.desktop",
+        "surf.comma.desktop.staging",
+        "surf.comma.desktop.dev",
+        "surf.cue.desktop",
+        "surf.cue.desktop.staging",
+        "surf.cue.desktop.dev",
+        "surf.cue.comma",
+    ]
+
+    internal static func rejectCommaSelfTarget(bundleIdentifier: String?) throws {
+        guard let id = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              commaSelfBundleIDs.contains(id)
+        else { return }
+        throw ComputerUseError.invalidArgument(
+            "computer_use_self_target: env.computer_use cannot automate Comma itself. "
+                + "Use env.exec with `comma run` / `comma call in-app-browser` for web tasks in Comma's in-app browser, "
+                + "or `comma call <module>` for Comma settings."
+        )
+    }
+
     private static func resolveRunningApplication(matching identifier: String) throws -> NSRunningApplication {
         let apps = NSWorkspace.shared.runningApplications
         if let app = AppIdentifierMatcher.runningApplication(matching: identifier, in: apps) {
+            try rejectCommaSelfTarget(bundleIdentifier: app.bundleIdentifier)
             return app
         }
         let candidates = AppIdentifierMatcher.suggestCandidateAppNames(
@@ -1449,6 +1479,35 @@ enum ComputerUseCore {
         )
     }
 
+    /// Roles that never expose a settable `kAXValueAttribute` in AppKit/WebKit/Chromium,
+    /// allowing `flattenTree` to skip one Mach IPC round-trip per node (~75–85% of nodes).
+    /// Note: `AXScrollBar` and `AXSplitter` are excluded because native `NSScroller` and
+    /// `NSSplitView` dividers expose settable `AXValue`; `set_value`/`type_text` also verify
+    /// live settability on demand so no control is ever falsely rejected.
+    internal static let nonSettableValueRoles: Set<String> = [
+        "AXStaticText", "AXImage", "AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem",
+        "AXTab", "AXHeading", "AXToolbar", "AXMenuBar", "AXMenu",
+        "AXWindow", "AXSheet", "AXDrawer", "AXGrowArea", "AXRuler",
+        "AXRulerMarker", "AXProgressIndicator", "AXBusyIndicator", "AXRelevanceIndicator",
+        "AXLevelIndicator", "AXDisclosureTriangle", "AXMenuButton", "AXHelpTag",
+    ]
+
+    /// Purely decorative/structural roles that never expose interactive AX actions,
+    /// skipping `AXUIElementCopyActionNames` IPC on those nodes.
+    internal static let nonActionableRoles: Set<String> = [
+        "AXImage", "AXRuler", "AXRulerMarker", "AXProgressIndicator",
+        "AXBusyIndicator", "AXRelevanceIndicator", "AXGrowArea",
+        "AXToolbar", "AXMenuBar", "AXHelpTag",
+    ]
+
+    internal static func shouldQueryActions(forRole role: String) -> Bool {
+        !nonActionableRoles.contains(role)
+    }
+
+    internal static func shouldQueryValueSettable(forRole role: String, enabled: Bool?) -> Bool {
+        enabled != false && !nonSettableValueRoles.contains(role)
+    }
+
     /// The window's elements, depth first, each once, at most `maxSnapshotNodes`; and whether elements were left out.
     @MainActor
     private static func flattenTree(
@@ -1470,8 +1529,10 @@ enum ComputerUseCore {
             }
             let element = current.key.element
             let attrs = fetchNodeAttributes(element)
-            let actions = cuActions(element)
-            let settable = cuIsAttributeSettable(element, name: kAXValueAttribute as String)
+            let actions = shouldQueryActions(forRole: attrs.role) ? cuActions(element) : []
+            let settable = shouldQueryValueSettable(forRole: attrs.role, enabled: attrs.enabled)
+                ? cuIsAttributeSettable(element, name: kAXValueAttribute as String)
+                : false
             rawNodes.append((current.depth, element, attrs, actions, settable))
 
             let maxNewChildren = maxSnapshotNodes - visited.count + 1

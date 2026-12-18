@@ -3,10 +3,10 @@ defmodule SalixAgent.Browser do
   alias SalixStore.{BrowserSettings, BrowserBindings, BrowserStorage, Ids}
   alias SalixAgent.Browser.Driver
 
-  @operations ~w(tabs new_tab close_tab navigate snapshot screenshot click fill press scroll select wait actions dialog request_control take_control return_control input release_keys close clear_storage checkpoint)
+  @operations ~w(tabs new_tab close_tab navigate snapshot screenshot click fill press scroll select wait actions dialog request_control take_control return_control input release_keys close clear_storage checkpoint asc_provision asc_revoke_key)
   @capture_size {1200, 630}
   # Failures before any input reached the page release admission at once.
-  @local_failures ~w(driver_busy invalid_input invalid_url stale_element tab_not_found unsupported_operation target_not_found ambiguous_target wait_timeout dialog_open)
+  @local_failures ~w(driver_busy invalid_input invalid_url stale_element tab_not_found unsupported_operation target_not_found ambiguous_target wait_timeout dialog_open not_on_app_store_connect)
   def owner(ctx) do
     agent = ctx.agent_id
 
@@ -72,6 +72,8 @@ defmodule SalixAgent.Browser do
   defp do_execute(owner, operation, args, principal) do
     with true <- operation in ["open" | @operations],
          true <- operation != "checkpoint" or principal == :checkpoint,
+         true <-
+           operation not in ["asc_provision", "asc_revoke_key"] or principal == :asc_provision,
          true <- operation != "clear_storage" or is_binary(principal),
          {:ok, settings} <- allowed_settings(owner, operation) do
       if operation == "open",
@@ -172,7 +174,10 @@ defmodule SalixAgent.Browser do
   end
 
   defp run(owner, operation, args, principal) do
-    with {:ok, row} <- BrowserBindings.claim(owner, principal, operation) do
+    claim_principal =
+      if principal == :asc_provision, do: :agent, else: principal
+
+    with {:ok, row} <- BrowserBindings.claim(owner, claim_principal, operation) do
       result = dispatch(row, operation, args, principal)
 
       case result do

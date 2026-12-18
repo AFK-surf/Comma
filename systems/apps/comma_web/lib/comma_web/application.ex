@@ -131,12 +131,23 @@ defmodule CommaWeb.Application do
       CommaWeb.PluginConnections
     )
 
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :asc_cache_invalidator,
+      CommaWeb.AppStoreConnectStudio.SummaryCache
+    )
+
     SystemsRuntime.put_env(:salix_meet, :comma_chat_mod, CommaWeb.PersonalMeetingPort)
 
     children =
       CommaWeb.ProactiveLocalDocs.child_specs() ++
         maybe_pubsub_child(pubsub_server()) ++
-        [CommaWeb.StationPresence, CommaWeb.StationReleases, CommaWeb.DictationSocket] ++
+        [
+          CommaWeb.StationPresence,
+          CommaWeb.StationReleases,
+          CommaWeb.AppStoreConnectStudio.SummaryCache,
+          CommaWeb.DictationSocket
+        ] ++
         [
           CommaWeb.ProactiveFileThread,
           {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveFileThread.Tasks},

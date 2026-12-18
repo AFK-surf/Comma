@@ -14,13 +14,11 @@ import { cx, definedProps } from "../utils";
  * `--comma-sidebar-rail-width` so the layout slot and the shell's width math
  * read one value.
  */
-export const LEFT_RAIL_WIDTH = 68;
+export const LEFT_RAIL_WIDTH = 44;
 
 export interface LeftRailItem {
   id: string;
   label: string;
-  /** Keep the label accessible while showing only the visual content. */
-  hideLabel?: boolean;
   /** SVG glyphs are sized to 20px; other content, such as avatars, keeps its size. */
   icon: ReactNode;
   /**
@@ -32,6 +30,8 @@ export interface LeftRailItem {
   href?: string;
   /** Anchors an item tooltip on the visible icon slot, not the full-width row. */
   iconRef?: RefObject<HTMLSpanElement | null>;
+  /** Shape of the 32px hover/selected icon slot. Defaults to `"square"`. */
+  iconShape?: "circle" | "square";
   selected?: boolean;
   /** Owns the press; a linked item then navigates through this, not its href. */
   onPress?: () => void;
@@ -50,20 +50,20 @@ export const leftRailNavClassName = "flex w-full min-w-0 flex-col items-center g
 
 const leftRailItemClassName = (item: LeftRailItem) =>
   cx(
-    // The shell already insets the window by --spacing-md, so a matching left
-    // padding would read as a double gap: the item keeps half of it on the
-    // leading edge and pulls its centred content back toward the window.
-    "group/left-rail-item flex w-full min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border-0 bg-transparent py-sm pl-xs pr-md no-underline outline-none",
+    // Symmetric 4px padding around the 32x32 slot yields a uniform 40px row
+    // height and centers the slot inside the 44px rail without clipping.
+    "group/left-rail-item flex w-full min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border-0 bg-transparent px-xs py-xs no-underline outline-none",
     item.className
   );
 
 const LeftRailItemContent = ({ item }: { item: LeftRailItem }) => (
-  <span className="flex w-full min-w-0 flex-col items-center gap-xxs">
-    {/* The selected state paints the icon slot and lifts the label to the
-        sidebar's highlight colour, the way the wide sidebar marked its row. */}
+  <span className="flex w-full min-w-0 flex-col items-center">
+    {/* The selected and hovered states paint a uniform 32x32 slot (rounded square
+        by default, circle when `iconShape="circle"`), matching the wide sidebar's highlight. */}
     <span
       className={cx(
-        "relative flex shrink-0 items-center justify-center rounded-sm px-sm py-xs text-sidebar-icon-primary transition-colors duration-[50ms] [&_svg]:size-5",
+        "relative flex size-8 shrink-0 items-center justify-center text-sidebar-icon-primary transition-colors duration-[50ms] [&_svg]:size-5",
+        item.iconShape === "circle" ? "rounded-full" : "rounded-sm",
         item.selected
           ? "bg-sidebar-bg-item"
           : "group-hover/left-rail-item:bg-sidebar-bg-item"
@@ -80,19 +80,13 @@ const LeftRailItemContent = ({ item }: { item: LeftRailItem }) => (
         />
       ) : null}
     </span>
-    <span
-      className={cx(
-        item.hideLabel ? "sr-only" : "w-full truncate text-center text-xs font-medium",
-        item.selected ? "text-sidebar-text-highlight" : "text-quaternary"
-      )}
-      data-slot="left-rail-item-label"
-    >
+    <span className="sr-only" data-slot="left-rail-item-label">
       {item.label}
     </span>
   </span>
 );
 
-/** Icon-over-label rail item shared by the product shell and the specimen. */
+/** Icon-only rail item shared by the product shell and the specimen. */
 export const LeftRailItemControl = ({ item }: { item: LeftRailItem }) => {
   const className = leftRailItemClassName(item);
   const stateProps = {

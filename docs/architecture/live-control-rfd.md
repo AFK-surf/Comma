@@ -33,6 +33,7 @@
 | `key` | `key` 组合键字符串 | Daemon，限目标窗口 |
 | `open_app` | `name` | Daemon，按本机授权打开应用 |
 | `open_url` | `url` | Daemon，按本机策略校验后打开 |
+| `system` | `action`，仅 `set_volume` 必填整数 `value`（`0..100`） | Daemon，设备级音量/静音/亮度/媒体控制，不依赖焦点窗口 |
 | `wait` | `ms` | Session，可中断等待 |
 | `zoom` | `zoom_rect` | Session，下一次取帧使用该区域 |
 | `done` | `say` | Session，结束命令 |
@@ -52,6 +53,7 @@
 {"type":"key","key":"cmd+k"}
 {"type":"open_app","name":"Spotify"}
 {"type":"open_url","url":"https://..."}
+{"type":"system","action":"volume_down","done":true,"say":"已调低音量"}
 {"type":"wait","ms":500}
 ```
 
@@ -67,7 +69,7 @@ Session 从设备请求和 `step.action` 中移除这两个字段。终结动作
 只有 Worker 能用 `voice.present_file` 显示文件浮卡。
 Station 的设备传输通道不授予 System 1 使用业务连接器的权限。
 
-两个系统只通过显式 `handoff` 交接工作。
+两个系统只通过显式 `handoff` 交接工作。模型提示词要求：指令听不清、有歧义或在当前屏幕找不到目标时直接返回简短 `done`，仅对明确的多文件、跨历史、后台、需审批或不安全任务使用 `handoff`（`reason` 仅选 `complex`/`multi_file`/`history`/`background`/`approval`/`unsafe`）。服务端硬保证：Session 在 `private_ui` 改写前仅放行该白名单内的 `reason`；其余理由（含 `uncertain`、`ambiguous`、`unclear` 等）一律原地转为固定安全提示的 `done` 并回到空闲，不调用 Worker 委托、不写 IM。
 Session 停止提交动作，结清在途回执，释放自己的租约，再提交委托。
 摘要只含用户目标、已确认进展和待处理事项。不得附带帧、凭据或原始输入。
 Worker 按原授权规则决定能否接收和创建 Task。
@@ -108,10 +110,13 @@ Sec-WebSocket-Protocol: comma.cua.v1
 
 | `type` | 字段 | 语义 |
 | --- | --- | --- |
-| `session.start` | `device_id`、`environment`、`crop`、`model_override` | 绑定设备和环境。`model_override` 为获准的模型名或 `null` |
-| `frame.prefetch` | 可选 `draft` | 空闲时预拉首帧。若有实时转写，Salix 可用它做只读预推理。运行中忽略 |
+| `session.start` | `device_id`、`environment`、`crop`、`model_override`、可选 `audio` | 绑定设备和环境。`model_override` 为获准的模型名或 `null`；`audio` 省略或 `null` 为纯文本旧模式，仅 `{"format":"pcm16_16k"}` 开启单连接音频 |
+| `frame.prefetch` | 可选 `draft` | 空闲时预拉首帧。若有实时转写，Salix 可用它做预推理，并在命中坐标动作后异步发送无副作用虚拟光标预瞄 `point(x, y)`（无 OS 输入、Daemon 不置 `_acting`）。运行中忽略 |
 | `user.command` | `command_id`、`text` | 确认指令并打断上一条指令。ID 在会话内唯一 |
-| `user.cancel` | 无 | 取消当前指令并回到 `idle`，保留连接、租约和心跳。空闲时也清除在途取帧、草稿和预推理 |
+| `user.cancel` | 无 | 取消当前指令并回到 `idle`，保留连接、租约和心跳。空闲时也清除在途取帧、草稿和预推理；开启单连接音频时同步丢弃活跃与已封口未定稿音频 `Segment`（绝不执行迟到 `final`）并在缺少 standby 时重开预热 |
+| `audio.begin` | `command_id`（非空，≤128 B） | 开启单句音频采集；若有未封口旧句则先丢弃（绝不执行），并立即触发 `Session.prefetch(nil)` 预拉热帧 |
+| `audio.end` | `command_id` | 仅匹配当前活跃句时封口 ASR `Segment`（15 s 封口超时）并预建下一个 standby `Segment` |
+| `audio.cancel` | 可选 `command_id` | 立即丢弃匹配（或全部未提交）的活跃/已封口音频 `Segment` 并重开 standby，不触发 `Session.command` |
 | `session.stop` | `reason` | 取消后续决策并关闭通道 |
 | `ping` | 无 | 检查连接 |
 
@@ -129,7 +134,10 @@ Session 在接纳指令时登记 `command_id`，包括等待上一条回执的�
 | `say` | `command_id`、`text` | 即时反馈，不写入 IM |
 | `done` | `command_id`、`say`、`steps` | 最终答复和已报告的步骤总数 |
 | `handoff` | `command_id`、`reason`、`summary` | Worker 已接受委托 |
-| `error` | `code`、`message`、可选 `command_id` | 命令级错误带指令 ID。会话级错误始终生效 |
+| `error` | `code`、`message`、可选 `command_id` | 命令级错误带指令 ID（含 `bounds`、`model_unavailable` 等具体错误码）。会话级错误始终生效；服务端告警日志仅记脱敏 `raw_reason`（安全 atom 或白名单短码，其余记 `other`） |
+| `transcript.partial` | `command_id`、`text` | 单连接音频模式下的实时非空增量转写（同值去重），并进程内零延迟喂入 `Session.prefetch` |
+| `transcript.final` | `command_id`、`text` | 仅在显式收到对应 `audio.end(command_id)` 且转写非空时推送，并进程内零延迟调用 `Session.command` |
+| `transcript.error` | `command_id`、`code` | 音频转写失败/超时/超 4096 B（`asr_failed`）、空转写/静默（`empty_transcript`）、被后续 `audio.end` 覆盖（`superseded`）或总时长超限（`audio_limit`）；绝不将未定稿 `partial` 当作指令执行 |
 | `pong` | 无 | 响应 `ping` |
 
 `receipt` 使用第 4 节的 `act_receipt` 载荷，去除 `next_frame` 及传输层 `id`、`ok` 和 `type`。
@@ -146,12 +154,16 @@ Session 在接纳指令时登记 `command_id`，包括等待上一条回执的�
 缓存过期、目标变化或安全熔断时丢弃缓存。仅在允许采集时重新取帧。
 
 命令正常完成后 200 毫秒，若会话仍处于空闲且无在途取帧或热帧，Session 自动触发一次空闲预拉；期间接纳新命令、收到预拉、取消或停止则取消该计时器。
-按最近一次起帧时间（`obs_at`）计时：在途取帧未满 1500 毫秒时合并新 `draft`，满 1500 毫秒后重新取帧；已缓存且未过期的热帧在规范化 `draft` 相同时直接去重，空 `draft` 预拉在 800 毫秒内复用热帧、满 800 毫秒后刷新帧；未满 2500 毫秒时，新增或变更有效的 `draft` 原地复用热帧升级预推理，满 2500 毫秒后重新取帧。客户端在冷启动握手完成前收到有效 `draft` 时缓存最新一份，待 `session.started` 后立即补发（若期间提交命令、取消或收起则丢弃）；已封口未落定队首段在 `dictated()` 收到更新文本时在空闲时尝试补发去重预拉。
-Salix 把去首尾空白后的草稿文本、规范化文本、帧、有效期和预测结果绑定在一起。规范化时转为小写，去除首尾空白，将句中空白及常用中英文停顿标点折叠为单空格并去掉相邻汉字周边空白。空结果不触发预推理。
-对 `type`、`open_url`、`open_app`、`done` 和 `handoff`，草稿和最终命令各自去除首尾空白后必须逐字节相同。
+按最近一次起帧时间（`obs_at`）计时：在途取帧未满 4000 毫秒时合并新 `draft`，满 4000 毫秒后重新取帧；已缓存且未过期的热帧在规范化 `draft` 相同时直接去重并清空待补推草稿，已有在途或已就绪预推理时收到空 `draft` 直接保留该预推理，仅纯热帧（无草稿）时在 800 毫秒内复用、满 800 毫秒后刷新帧；未满 7500 毫秒时，若当前无在途预推理则原地复用热帧启动预推理，若已有 1 个在途预推理则不中断它，而是覆写单槽 `pending_draft`（仅保留最新 1 份），待在途预推理返回或失败后若 `pending_draft` 规范化文本与刚完成草稿不同且热帧未过期，自动跟进下一轮预推理；满 7500 毫秒后重新取帧。收到正式 `user.command`（或单连接音频进程内 `Session.command`）时仍直接复用匹配预推理或立即中断不匹配的在途预推理。客户端在冷启动握手完成前收到有效 `draft` 时缓存最新一份，待 `session.started` 后立即补发（若期间提交命令、取消或收起则丢弃）；已封口未落定队首段在 `dictated()` 收到更新文本时在空闲时尝试补发去重预拉。
+
+**单连接音频通道（opt-in）**
+
+客户端可在 `session.start` 传入 `"audio": {"format": "pcm16_16k"}` 复用同一条 `comma.cua.v1` WebSocket 传输 16 kHz mono s16le PCM 二进制帧，向后兼容省略 `audio` 的纯文本模式。启用音频必须同时满足：语音 Key 由成员签发（`created_by` 为非空 `comma_user:<uid>`）、节点配置了可用实时 ASR provider，且该成员在同节点并发音频连接数不超过 2 路（`SalixWeb.LiveControl.AudioRegistry`）；不满足时服务端不打开设备会话，直接返回 `error`（`audio_unavailable` 或 `audio_limit`）并保持连接，便于客户端回退纯文本模式。单连接音频硬限：每帧二进制须为偶数长度且 ≤ 16,384 B（线上传输超过 WebSock `max_frame_size` 由 Bandit 以 `1009` 拒绝，未开音频或奇数字节/非法帧由 `Socket` 以 `1003` 关闭，开启音频但未处 `audio.begin` 期间的有效 PCM 帧安静丢弃防竞态），单会话累计音频 ≤ 10 分钟（19,200,000 B，超限推 `transcript.error`/`error` `audio_limit` 并以 `4009` 关闭）。`Socket` 直接持有 `SalixMeetNative.ASR.Segment`（零 `Segmenter` 固定 180 振幅门，预建 1 个 standby 并每 10 s 空闲轮换、最多轮换 2 次即累计空闲 30 s 后释放 standby，下次 `audio.begin` 自动冷启，`terminate/2` 清理全部 `Segment` 与注册项）。仅在显式收到 `audio.end(command_id)` 且 `final` 非空、≤ 4096 B 时才执行 `Session.command`（超过 4096 B 的 `interim` 忽略、`final` 报 `asr_failed` 不执行；被新 `audio.end` 挤掉的旧未落定 `sealed` 句报 `superseded`）；ASR 失败、超时、空转写、`user.cancel` 或 `audio.cancel` 绝不把之前的 `partial` 当作 `final` 执行，并在发送 `transcript.error` 后保持会话存活。服务端任何日志严禁记录转写文本或原始 PCM。
+Salix 把去首尾空白后的草稿文本、规范化文本、帧、有效期和预测结果绑定在一起。规范化时转为小写，仅去除首尾空白及常用中英文标点，将句中空白折叠为单空格并去掉相邻汉字周边空白，保留句中标点。空结果不触发预推理。
+对 `type`、`open_url` 和 `handoff`，草稿和最终命令各自去除首尾空白后必须逐字节相同。对 `open_app`、`done` 和 `system`，忽略首尾空白、末尾 `[.。!！]+` 标点与大小写差异后须相同（仍严禁剥离 `?`/`？`）。
 点击、拖拽、滚动、快捷键、等待和缩放可以按规范化文本匹配。
-收到 `user.command` 前，预推理只选择首步动作，禁止操作设备或发送步骤、答复和委托。
-每个会话最多保留一个预拉帧和一个到期计时器。预拉帧按取帧完成时间（`captured_at`）起初始有效 3 秒；基于热帧启动预推理时，有效期顺延至 `min(captured_at + 4.5s, max(deadline, now + 2s))`，等待在途推理不能超过此期限。
+收到 `user.command` 前，预推理只选择首步动作，禁止触发任何真实 OS 输入事件或发送步骤、答复和委托；仅允许在用户仍在说话且预推理命中带坐标动作（`click`/`double_click`/`right_click`/`drag`/`scroll`/`type`）时，按同点去重、非链接异步发送无副作用的虚拟光标预瞄 `point(x, y)`（不占 `acting` 锁、不入历史、不重试；命令到达、取消、停止或清理预拉时中止 Salix 侧等待进程，已下发的 `point` 由 Daemon 按 FIFO 执行完且无 OS 输入、不置 `_acting`）。
+每个会话最多保留一个预拉帧和一个到期计时器。预拉帧按取帧完成时间（`captured_at`）起初始有效 8 秒；基于热帧启动预推理时，有效期顺延至 `min(captured_at + 10s, max(deadline, now + 2.5s))`，等待在途推理不能超过此期限。
 只有文本匹配且执行前帧仍有效时，才能复用预测动作并标记 `speculated: true`。
 文本不符或推理失败时，只复用有效帧。帧过期时丢弃预推理并重新取帧。
 日志和步骤不得记录转写文本。客户端忽略旧指令的反馈，但任何未知执行结果都必须停止控制。
@@ -170,10 +182,13 @@ Salix 把去首尾空白后的草稿文本、规范化文本、帧、有效期�
 | `handed_off` | Worker 确认接收 | 终态，关闭控制通道且不补发 `stopped` |
 | `stopped` | 停止、锁屏（`screen_locked`）、失去租约或无法安全继续 | 终态 |
 
-Quick CUA 在静音 0.20 秒时预热。继续说话时，同一句的发声时长接着累计，间隔中的静音不计入。
-累计发声不超过 1.1 秒时，静音 0.38 秒断句。超过 1.1 秒时，静音 0.55 秒断句。
+Quick CUA 在静音 0.15 秒时预热。预热之后到断句之前，开放草稿每有更新就立即去重预拉一次。继续说话时，同一句的发声时长接着累计，间隔中的静音不计入。
+累计发声不超过 1.1 秒时，静音 0.32 秒断句。超过 1.1 秒时，静音 0.45 秒断句。
 
-Quick CUA 的停止按钮发送 `user.cancel` 后继续监听。Esc 停止运行中的会话并关闭浮层。
+点击 Quick CUA 的停止按钮或按 Esc 时，客户端立即关闭麦克风、浮层和 Live Control 会话。
+已预热或指令已完成的空闲会话也发送 `session.stop`，不等 15 秒保活期结束。`user.cancel` 仅用于程序化取消或本地抢占。
+停止时同一工作区剩余超过 60 秒的 voice key 保留，供下次唤起复用；关闭、切换工作区、登出或退出时立即吊销。
+macOS 客户端同时发送本机通知 `com.comma.cua.daemonStopRequested`。守护进程收到后立即停止采集并收起物理屏幕上的光标，无需等待云端回执。
 设备已开始执行动作时，取消和新指令只更新待处理意图。以最后一次为准。
 Salix 先报告原指令的真实回执，再回到空闲或执行新指令。新指令沿用已提交动作的帧序号和采集时间下限。
 回执未知，或等待回执期间命令超时、心跳失败或心跳超时，均报告 `outcome_unknown`，立即停止控制并丢弃待处理意图。
@@ -203,7 +218,7 @@ Salix 先报告原指令的真实回执，再回到空闲或执行新指令。�
 RPC 错误统一返回 `{"ok":false,"type":"error","code":"...","message":"..."}`。
 
 禁止经 `ConnectorRecovery.request` 自动重放变更动作。
-Station 不得缓存动作等待重连。一个会话最多有一个在途 `act`。
+Station 不得缓存动作等待重连。一个会话最多有一个在途真实输入 `act`（空闲预推理阶段发出的无副作用异步预瞄 `point(x, y)` 不占用 `acting` 锁、不入历史；命令进入前中止 Salix 侧等待进程，已下发的 `point` 由 Daemon 按 FIFO 执行完且无 OS 输入、不置 `_acting`）。
 `act` 期间断连、超时或回执丢失时，调用方必须生成同一 `action_id` 的回执。
 此时 `outcome` 为 `"unknown"`，`reason` 为 `"transport_error"`。
 按本次请求的实际耗时填写 `elapsed_ms`。未知的本机字段填 `null`。
@@ -322,7 +337,10 @@ Daemon 只返回同时满足两个下限的帧。到期仍无合格帧则返回 
 Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进程和几何版本。
 持续采集产生的新帧不使已交付的观察自动失效。
 指针动作可命中同一观察帧中已可见的非隐私窗口及应用弹窗。执行前重验目标的 `(window_id, pid)`、几何漂移和实时顶层遮挡。
-无坐标键盘动作仍绑定 `anchor_window_id`。未观察的新窗或失效的目标一律返回 `stale_target`。
+对 `click`/`double_click`/`right_click`/`drag`（起点）与 `point`，若未发生唯一可信 AX 吸附，Daemon 在纯内存中对比最近交付观察帧与 SCK 最新帧的目标 16×16 灰度块（补偿窗口平移，非 32BGRA 或无帧时放行），平均绝对差 MAD > 36.0 时直接拒绝返回 `stale_target`（持续动画的无 AX 区域可能触发重取帧）；观察帧像素缓冲仅保留 1 份，随新观察、失效或停止立即释放。
+无副作用预瞄动作 `point(x, y)` 走与 `click` 相同的窗口、隐私、吸附与局部画面校验，仅以 `hover` 驱动虚拟光标滑行（不播点击波纹），不提交任何 OS 输入事件、不推进 `post_action_ts_ms`、不采集回执后帧。
+无坐标键盘动作仍绑定 `anchor_window_id`，并在执行前重验该窗口仍为实时前台活跃窗口；前台应用切换时 Daemon 立即失效已缓存观察。带坐标 `type(x, y, text, submit)` 在 `windowLayer == 0` 目标点击后、派发首个字符前复核目标窗口归属、隐私遮挡，以及（当点前本就处于前台时）实时前台进程未逃逸，否则立即中止输入与回车并返回 `unknown`（`stale_target`）。未观察的新窗或失效的目标一律返回 `stale_target`。
+设备级 `system` 动作（`volume_up`/`volume_down`/`mute`/`unmute`/`set_volume`/`brightness_up`/`brightness_down`/`play_pause`/`next_track`/`previous_track`；仅 `set_volume` 必填 `0..100` 整数 `value`，其余禁带 `value`）不依赖 `active_window`（空桌面亦可执行），但仍执行全套安全前提检查（`user_takeover`/`lease_lost`/`screen_locked`/`secure_input`）与 64 槽 `action_id` 幂等环。音量与静音直接调用 CoreAudio（优先主音量，回退声道 0/1/2，禁止 `osascript`；不可写时返回 `unsupported_action`，多声道或取消静音部分写入失败返回 `unknown`），亮度与媒体键派发 `NX_KEYTYPE_*` 系统键事件且不移动光标（外接显示器硬件亮度键由 macOS HID 接管，不受支持的显示器可能无效果）。
 
 | 回执字段 | 含义 |
 | --- | --- |
@@ -333,6 +351,7 @@ Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进�
 | `cursor_pt` | 实际光标点，无位置时为 `null` |
 | `post_action_ts_ms` | 最后一个事件提交后的本机时间。未提交或无法确定时为 `null` |
 | `elapsed_ms` | Daemon 处理本次动作的毫秒数 |
+| `effect_changed` | 可选布尔值（未计算时省略）。指针动作（`click`/`double_click`/`right_click`/`drag`/`scroll`）成功带回执后帧且具备观察灰度块时，按局部灰度 MAD ≥ 6.0 或可比对的后帧 AX 摘要变化（`delta`/`clear` 或同构 `full` 差异；前帧非 `full`/`clear` 时的 `full` 回退仅依局部像素判断）报告是否发生局部效果变化 |
 | `next_frame` | 可选。第 4.1 节的帧载荷或 `null` |
 
 只有请求了后帧且 `outcome == "posted"` 时，Daemon 才随回执返回后帧。macOS 收到首个符合序号和时间下限的 `.complete` 帧即取用。
@@ -387,7 +406,7 @@ Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进�
 `session.started.coord_space` 对应字符串 `"normalized_1000"` 或 `"pixel"`。
 Session 在打开时选定配置。模型输出与当前帧绑定，不得沿用上一帧的尺寸。
 设模型横坐标为 `u`。归一化模型取 `D = 1000`，像素模型取 `D = image_width`。
-`Protocol` 计算 `x = crop_origin_pt.x + u * crop_size_pt.width / D`。
+`Protocol` 计算 `x = min(crop_origin_pt.x + u * crop_size_pt.width / D, crop_origin_pt.x + crop_size_pt.width - min(1e-3, crop_size_pt.width / 2))`，合法接受 `[0, D]` 并将右/下边缘点钳位在裁剪区半开可点击区间内（`from_screen_point` 矩形映射保持闭区间）。
 纵向同理，像素模型改用 `image_height`。拖动终点也执行同一转换。
 矩形尺寸只乘比例。越界或非有限值必须拒绝。Daemon 不得再次换算模型坐标。
 
@@ -397,8 +416,8 @@ Adapter B 按本次请求的坐标空间投影控件。切换模型时重新投�
 `ui_controls` 最多 50 项，JSON 数组最多 2500 字节。每项只含角色、中心、宽高、焦点、可用状态和可选标签。
 
 模型只接收最新一张 JPEG。设备上下文、当前帧非空的 `active_window.app_name`（`active_app`，不依赖 `device_context`）和控件均为不可信数据，只放在用户消息中。
-最近六次动作历史记录动作类型、结果、模型原计划（吸附前）归一化坐标 `at`、吸附控件 `role`（`target`，不含 `label`）、非敏感参数（`key`、`name`、`open_url` 的安全 origin `scheme://host[:port]`，剥离 `userinfo`/`path`/`query`/`fragment` 且超 268 字节省略 `url`、绝不截断域名、`typed_len`/`submit`、`dx`/`dy`）、重试拒绝 `reason` 与可用的 `ax_change`；不含原始输入 `text`，交接 `confirmed_steps` 仍仅保留 `posted` 的 `step`/`action`/`outcome`。
-仅图像哈希相同计一次无进展（`stuck + 1`）；历史仍只读记录可用的 `ax_change`（含 `unchanged` 与 `unchanged_truncated`），不以 AX 未变化单独判定卡顿。
+最近六次动作历史记录动作类型、结果、模型原计划（吸附前）归一化坐标 `at`、吸附控件 `role`（`target`，不含 `label`）、非敏感参数（`key`、`name`、`system` 枚举、`open_url` 的安全 origin `scheme://host[:port]`，剥离 `userinfo`/`path`/`query`/`fragment` 且超 268 字节省略 `url`、绝不截断域名、`typed_len`/`submit`、`dx`/`dy`）、回执布尔值 `effect_changed`、重试拒绝 `reason` 与可用的 `ax_change`；不含原始输入 `text`，交接 `confirmed_steps` 仍仅保留 `posted` 的 `step`/`action`/`outcome`。
+图像哈希相同计一次无进展（`stuck + 1`）；非滚动指针动作（`click`/`double_click`/`right_click`/`drag`）回执明确返回 `effect_changed: false` 时标记本步未产生局部效果（`no_effect?: true`），驱动下一步升级纠偏并在后续步骤产生效果后复位 `no_effect?` 标记（同命令后续步骤仍按第 5.1 节沿用 Terra）；历史仍只读记录可用的 `ax_change`（含 `unchanged` 与 `unchanged_truncated`），不以 AX 未变化单独判定卡顿。
 
 **只读复用 Standing Memory**
 
@@ -414,7 +433,8 @@ Session 冻结这份列表，结束时丢弃。预推理、正式推理和模型
 LiveControl 不调用记忆整合器，不写回偏好、截图或 AX 内容，不另查、修改或推进游标。
 
 禁止把偏好、`device_context` 或控件 `label` 写入日志、`session.started`、`step`、`receipt`、`history` 或 `handoff` 交接载荷。
-使用了偏好、`device_context`、`active_app` 或 AX 控件提示的命令交接时，保留用户目标和已确认动作，使用固定理由 `complex` 和摘要 `Handed off to Worker`。
+服务端零 PII 可观测日志：`live_control.step` 的 `device_rtt_ms` 记录命令开始（worker 派生）时最近一次完成的心跳单调往返 RTT，同命令内各步共用该快照（首次心跳完成前为 `nil`）；单连接音频在每句到达服务端终态（`final`/`empty_transcript`/`too_long`/`seal_timeout`/`asr_failed`/`superseded`）时记录 `live_control.asr`（客户端主动取消、`audio.begin` 覆盖未封口句或连接关闭不记），仅含 `outcome`、`standby_hit`、`first_interim_ms`、`seal_to_final_ms`（封口至该终态的单调耗时，未封口为 `nil`）、`interim_count`、`exact_match`、`norm_match`，严禁写入转写文本、`command_id`、用户/组/租户 ID 等任何 PII。
+使用了偏好、`device_context`、`active_app` 或 AX 控件提示的命令交接时，保留用户目标和已确认动作，使用固定理由 `complex` 和摘要 `Handed off to Worker`。Session 在 `private_ui` 改写前仅放行白名单理由（`complex`/`multi_file`/`history`/`background`/`approval`/`unsafe`）；任何白名单外理由（含 `uncertain`、`ambiguous`、`unclear` 等）均直接拦截并转为固定安全提示的 `done`，不透传模型 `summary`，也不发起 Worker 委托。
 `done.say` 是模型给用户的口语回复。Salix 将原文传给 `say` 和 `done` 事件，不按偏好、控件标签或应用名替换。
 
 模型应只返回一个 JSON 动作对象。Salix 先解析完整输出。若有解释前缀，只接受其后唯一完整的动作对象。
@@ -424,9 +444,10 @@ LiveControl 不调用记忆整合器，不写回偏好、截图或 AX 内容，�
 
 Adapter B 默认使用 `claude-haiku-5-5`，关闭 thinking，使用 AX Diff 和 `:pixel` 原生像素坐标，记录 `fallback: false`。
 显式指定 `model_override: "claude-haiku-5-5"` 时使用相同路由。
-仅当 Haiku 路由不可用（`:unavailable`）或 Adapter B 返回 `:model_response`（含 `Protocol.action/1` 动作语法/基础字段校验失败）、当前命令出现 `stuck >= 1`（像素哈希未变）或 `rejected >= 1`，或显式指定 `model_override: "gpt-6.1-terra"` 时升级 `gpt-6.1-terra`（`:normalized_1000`）。
-仅当 Haiku 路由不可用（`:unavailable`）或 Adapter B 返回 `:model_response` 时，当步立即用 `gpt-6.1-terra` 重试；计费拒绝、后续 `Session` 帧坐标投影越界（`:bounds`）或零面积/反向 `zoom` 几何校验失败不触发当步自动重试。
+当 Haiku 路由不可用（`:unavailable`）、Adapter B 返回 `:model_response`（含 `Protocol.action/1` 动作语法/基础字段校验失败）、当前帧经完整非截断 AX 扫描确认零交互控件（`ax_empty?: true`，即 `ax_mode != "off"`、`ax_state.nodes` 为空且本帧非截断 `mode in ["full", "unchanged"]` 或保留空基线；严格排除扫描超时/`ax == nil` 无空基线及 `truncated: true`，且 `model_override != "claude-haiku-5-5"`）、上一非滚动指针动作（`click`/`double_click`/`right_click`/`drag`）回执明确返回 `effect_changed: false`（`no_effect?: true` 且 `model_override != "claude-haiku-5-5"`）、当前命令出现 `stuck >= 1`（像素哈希未变）或 `rejected >= 1`，或显式指定 `model_override: "gpt-6.1-terra"` 时，路由至 `gpt-6.1-terra`（`:normalized_1000`）。
+仅当 Haiku 路由不可用（`:unavailable`）、Adapter B 返回 `:model_response`，或 Haiku 在首步零动作（`step == 1`、`history == []`、`model_override != "claude-haiku-5-5"`）直接返回 `done` 时，当步立即用 `gpt-6.1-terra` 重试或复核一次（诚实累加首轮与复核耗时到 `model_ms`；首步 `done` 复核若 Terra 不可用或失败则 fail-open 保留 Haiku 的 `done` 响应，并将失败复核耗时一并计入 `model_ms`）；计费拒绝、后续 `Session` 帧坐标投影越界（`:bounds`）或零面积/反向 `zoom` 几何校验失败不触发当步自动重试。
 由 Haiku 升级后，该命令的后续步骤沿用 Terra，升级当步和后续步骤均记录 `fallback: true`。
+Session 在纯内存状态维护同会话最近 3 条有动作命令的脱敏结构化摘要 `recent_commands`（每条仅保留最近 3 条已脱敏动作的 `action`/`target`/`key`/`name`/`system`/`dx`/`dy`/`submit`/`typed_len`/安全 origin `url`/`outcome` 与命令 `outcome`，空动作命令不入队；绝不存原指令文本、`typed_inputs`/原文 `text`、完整 URL 或控件 `label`），仅在非空时作为不可信上下文放入用户消息，随会话进程销毁；严禁写入日志、`session.started`、`step`、`receipt`、`history` 或 `handoff` 交接载荷，且一旦非空即维持 `private_ui` 隔离。
 
 显式指定 `model_override: "gpt-6.1-terra"` 时，所有步骤直接使用 Terra，记录 `fallback: false`。
 Terra 使用 `reasoning_effort: "low"` 和 `:normalized_1000` 坐标。
@@ -468,7 +489,7 @@ Salix 从美区直连 Anthropic 的 TTFT 估计为 500 至 600ms，尚待实测�
 
 ### 6.2 本地反射与因果帧
 
-单独打开 App、打开 HTTP(S) URL 或调节系统音量走本地快路径，目标为 `<50ms`。匹配超过 250ms 或未命中时，客户端将指令交给 LiveControl。
+单连接音频模式下，语音指令直接经服务端进程内 `Session.command` 执行（配合流式预推理省去 `DictationSocket` 往返）；回退纯文本或关闭 LiveControl 模式时，单独打开 App、打开 HTTP(S) URL 或调节系统音量走客户端本地快路径，目标为 `<50ms`（匹配超 250ms 或未命中时交给 LiveControl）。
 远端指令执行期间，以连接词开头的后续指令继续交给远端。
 
 本地反射目标为 `<50ms`。接管与 Esc 熔断不等待网络、模型或动画。
@@ -485,7 +506,7 @@ Salix 从美区直连 Anthropic 的 TTFT 估计为 500 至 600ms，尚待实测�
 
 每个活动设备会话只维护一条心跳和一个本地 5s 看门狗。
 在 5s 内未收到有效续期时，Daemon 停止输入并释放本次控制权。
-本机用户接管或按 Esc 时，必须在 50ms 内切断后续输入，不能等看门狗超时（鼠标按下仅在动作派发期间触发本机接管，`Esc` 键与远端接管始终生效）。
+本机用户接管或按 Esc 时，必须在 50ms 内切断后续输入，不能等看门狗超时（鼠标按下仅在动作派发期间触发本机接管，`Esc` 键与远端接管始终生效）。空闲时按下鼠标，或任何阶段滚动，均使 Daemon 缓存的观察失效，不终止会话。滚动不中断已派发动作。后续仍引用失效帧的设备 `act` 返回 `stale_target`，Session 在重试预算内重新观察。此机制不撤回 Salix 的预推理或独立终态决策。
 若熔断打断了组合动作，按部分提交处理，禁止补发余下事件。
 
 ## 7. 分阶段交付与退出条件

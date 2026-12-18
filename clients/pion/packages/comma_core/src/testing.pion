@@ -66,7 +66,7 @@ pub struct FakeHost {
   pub voice_sends : Array[(Int, String)]
   pub voice_closes : Array[Int]
   pub live_control_opens : Array[(Int, Int, String, String, String)]
-  pub live_control_sends : Array[(Int, String)]; pub live_control_closes : Array[Int]
+  pub live_control_sends : Array[(Int, String)]; pub live_control_binaries : Array[(Int, ImmBytes)]; pub live_control_closes : Array[Int]
   // The mesh: endpoints asked for (id, key, relays, policy), requests to stations (id, request), those given up.
   pub mesh_opens : Array[(Int, String, Array[String], String)]
   pub mesh_asks : Array[(Int, MeshAskRequest)]
@@ -139,7 +139,7 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     voice_opens_text_only: [],
     voice_sends: [],
     voice_closes: [],
-    live_control_opens: [], live_control_sends: [], live_control_closes: [],
+    live_control_opens: [], live_control_sends: [], live_control_binaries: [], live_control_closes: [],
     mesh_opens: [],
     mesh_asks: [],
     mesh_streams: [],
@@ -344,6 +344,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::VoiceCallClose(id, _graceful) => self.voice_closes.push(id)
     Effect::LiveControlOpen(id, gen, url, key, first) => self.live_control_opens.push((id, gen, url, key, first))
     Effect::LiveControlSend(id, text) => self.live_control_sends.push((id, text))
+    Effect::LiveControlSendBinary(id, data) => self.live_control_binaries.push((id, data))
     Effect::LiveControlClose(id) => self.live_control_closes.push(id)
     Effect::MeshOpen(id, key, relays, policy) => self.mesh_opens.push((id, key, relays, policy))
     Effect::MeshAsk(id, req, _timeout) => self.mesh_asks.push((id, req))

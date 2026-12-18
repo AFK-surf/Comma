@@ -115,3 +115,39 @@ test "live_control rollout uses channel defaults and exact operator overrides" {
     debug_assert(live_control_for(channel, Some("1")) && !live_control_for(channel, Some("0")), "operator override")
   }
 }
+
+test "live_control send_binary preserves strict FIFO order with audio.begin/end and guards bounds" {
+  let mgr = VoiceSocketManager::new()
+  let out_q = VoiceOutboundQueue::new(comma_tls::Interrupt::new())
+  out_q.mark_established()
+  mgr.active_id = 77
+  mgr.active_q = Some(out_q)
+
+  // Mismatched conn_id and invalid binary lengths are ignored.
+  mgr.send_binary(99, Bytes::new(1280).to_imm())
+  mgr.send_binary(77, Bytes::new(0).to_imm())
+  mgr.send_binary(77, Bytes::new(5).to_imm())
+  mgr.send_binary(77, Bytes::new(16386).to_imm())
+  debug_assert(!out_q.has_pending(), "invalid send_binary calls dropped")
+
+  let pcm = Bytes::new(1280)
+  pcm[0] = (0x12).to_byte()
+  pcm[1279] = (0x34).to_byte()
+  mgr.send_text(77, "{\"type\":\"audio.begin\",\"command_id\":\"c1\"}")
+  mgr.send_binary(77, pcm.to_imm())
+  mgr.send_text(77, "{\"type\":\"audio.end\",\"command_id\":\"c1\"}")
+
+  match out_q.pop_next() {
+    Some(VoiceOutMsg::Text(t)) => debug_assert(t.contains("\"audio.begin\""), "1st frame is audio.begin")
+    _ => panic("expected audio.begin first")
+  }
+  match out_q.pop_next() {
+    Some(VoiceOutMsg::Binary(b)) => debug_assert(b.length() == 1280 && b[0].to_int() == 0x12 && b[1279].to_int() == 0x34, "2nd frame is exact binary PCM")
+    _ => panic("expected binary PCM second")
+  }
+  match out_q.pop_next() {
+    Some(VoiceOutMsg::Text(t)) => debug_assert(t.contains("\"audio.end\""), "3rd frame is audio.end")
+    _ => panic("expected audio.end third")
+  }
+  debug_assert(out_q.pop_next() is None, "queue drained")
+}

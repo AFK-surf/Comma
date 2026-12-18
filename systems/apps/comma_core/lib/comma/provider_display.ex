@@ -239,6 +239,125 @@ defmodule Comma.ProviderDisplay do
 
   defp usable_label?(_id, _label), do: false
 
+  @slack_image_filetypes MapSet.new(~w(png jpg jpeg gif webp heic heif bmp svg avif))
+  @slack_host_re ~r/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+slack\.com$/i
+  @slack_archive_path_re ~r</archives/([CDG][A-Z0-9]+)/p(\d+)(?:$|[/?#])>
+  @slack_thread_ts_re ~r/^\d+\.\d{1,9}$/
+
+  @doc """
+  Parses a Slack archive message permalink into its channel ID, message
+  timestamp (when the `p` digits carry sub-second precision), and thread root
+  timestamp (`thread_ts` query parameter in any position, falling back to the
+  message timestamp).
+
+  Pass `require_slack_host: true` when the caller does not already know the
+  URL belongs to a Slack source.
+  """
+  @spec parse_slack_permalink(term(), keyword()) ::
+          {:ok,
+           %{
+             channel: String.t(),
+             message_ts: String.t() | nil,
+             message_seconds: integer() | nil,
+             thread_ts: String.t(),
+             reply?: boolean()
+           }}
+          | :error
+  def parse_slack_permalink(url, opts \\ [])
+
+  def parse_slack_permalink(url, opts) when is_binary(url) and is_list(opts) do
+    uri = URI.parse(url)
+    path = uri.path || ""
+    require_host? = Keyword.get(opts, :require_slack_host, false) == true
+
+    host_ok? =
+      not require_host? or
+        (uri.scheme == "https" and is_binary(uri.host) and Regex.match?(@slack_host_re, uri.host))
+
+    with true <- host_ok?,
+         [_, channel, digits] <- Regex.run(@slack_archive_path_re, path) do
+      {msg_ts, msg_seconds} =
+        if byte_size(digits) > 6 do
+          {seconds, micros} = String.split_at(digits, -6)
+          {seconds <> "." <> micros, String.to_integer(seconds)}
+        else
+          {nil, nil}
+        end
+
+      query_thread_ts = slack_query_thread_ts(uri.query)
+      thread_ts = query_thread_ts || msg_ts
+
+      if is_binary(thread_ts) do
+        {:ok,
+         %{
+           channel: channel,
+           message_ts: msg_ts,
+           message_seconds: msg_seconds,
+           thread_ts: thread_ts,
+           reply?: is_binary(query_thread_ts)
+         }}
+      else
+        :error
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  def parse_slack_permalink(_url, _opts), do: :error
+
+  defp slack_query_thread_ts(query) when is_binary(query) and query != "" do
+    case URI.decode_query(query)["thread_ts"] do
+      ts when is_binary(ts) ->
+        if Regex.match?(@slack_thread_ts_re, ts), do: ts
+
+      _ ->
+        nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp slack_query_thread_ts(_query), do: nil
+
+  @doc """
+  Returns a compact placeholder (`"[shared image]"` or `"[shared attachment]"`)
+  for a Slack message carrying `files` or `attachments`, or `""` when none are
+  present.
+  """
+  @spec slack_attachment_placeholder(term()) :: String.t()
+  def slack_attachment_placeholder(message) when is_map(message) do
+    files = List.wrap(message["files"])
+    attachments = List.wrap(message["attachments"])
+
+    cond do
+      Enum.any?(files, &slack_image_file?/1) or Enum.any?(attachments, &slack_image_attachment?/1) ->
+        "[shared image]"
+
+      files != [] or attachments != [] ->
+        "[shared attachment]"
+
+      true ->
+        ""
+    end
+  end
+
+  def slack_attachment_placeholder(_message), do: ""
+
+  defp slack_image_file?(%{"mimetype" => mime}) when is_binary(mime) do
+    String.starts_with?(String.downcase(mime), "image/")
+  end
+
+  defp slack_image_file?(%{"filetype" => ext}) when is_binary(ext) do
+    MapSet.member?(@slack_image_filetypes, String.downcase(String.trim(ext)))
+  end
+
+  defp slack_image_file?(_file), do: false
+
+  defp slack_image_attachment?(%{"image_url" => url}) when is_binary(url) and url != "", do: true
+  defp slack_image_attachment?(%{"thumb_url" => url}) when is_binary(url) and url != "", do: true
+  defp slack_image_attachment?(_attachment), do: false
+
   defp map_or_empty(%{} = map), do: map
   defp map_or_empty(_other), do: %{}
 end

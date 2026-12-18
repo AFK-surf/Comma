@@ -112,7 +112,11 @@ defmodule SalixAgent.Loops.Sdk do
 
   Call with `sf_host_call(name, params_object_handle, timeout_ms)`. There is
   no grant step: every capability below is callable by name, under the
-  authorization of the Agent that created the Loop; any other name returns
+  authorization of the Agent that created the Loop, unless the Loop was
+  created with `read_only: true` (which permits only `agent.notify`,
+  `loop.*`, `safety: read` tools excluding `env.*`, `device.*`, `ssh.*`,
+  and `live_activity.*`, `im_api.internal.read_conversation`, and
+  `loop_read` reads, with no pinned dynamic tools); any other name returns
   `SF_DENIED`. Results are JSON object handles.
 
   | capability | params | result |
@@ -310,13 +314,20 @@ defmodule SalixAgent.Loops.Sdk do
 
   defp dump_header do
     with {:ok, exe} <- Host.executable() do
-      case System.cmd(exe, ["--dump-sdk"], stderr_to_stdout: false) do
-        {header, 0} when byte_size(header) > 0 ->
-          SystemsRuntime.PersistentTerm.put(@header_key, header)
-          {:ok, header}
+      key = {__MODULE__, make_ref()}
+      SystemsClock.awaiting(key)
 
-        {output, status} ->
-          {:error, {:dump_failed, status, String.slice(output, 0, 200)}}
+      try do
+        case System.cmd(exe, ["--dump-sdk"], stderr_to_stdout: false) do
+          {header, 0} when byte_size(header) > 0 ->
+            SystemsRuntime.PersistentTerm.put(@header_key, header)
+            {:ok, header}
+
+          {output, status} ->
+            {:error, {:dump_failed, status, String.slice(output, 0, 200)}}
+        end
+      after
+        SystemsClock.replied(key)
       end
     end
   rescue

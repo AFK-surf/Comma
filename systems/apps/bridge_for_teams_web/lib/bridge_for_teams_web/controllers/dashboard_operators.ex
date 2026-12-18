@@ -1,8 +1,7 @@
 defmodule BridgeForTeamsWeb.DashboardOperators do
   @moduledoc """
   Existing AI colleagues (`BridgeForTeams.Operators`) for `DashboardAPIController`:
-  an Operator's badge, changes (charter, lead, mentor), pause, and corrections
-  of its plan and memory documents.
+  an Operator's badge and pause.
   Org membership and Swarm visibility are checked by the controller; the
   Swarm `admin` check for changes is read here, live, by `Operators`.
   """
@@ -18,15 +17,6 @@ defmodule BridgeForTeamsWeb.DashboardOperators do
     end
   end
 
-  def update(org, user, project, params) do
-    with {:ok, updated} <- Operators.update_operator(org, project, user, params),
-         {:ok, overview} <- Operators.overview(org, updated, user) do
-      {:ok, %{"operator" => overview}}
-    else
-      {:error, reason} -> error(reason)
-    end
-  end
-
   def pause(org, user, project, %{"paused" => paused}) when is_boolean(paused) do
     case Operators.set_paused(org, project, user, paused) do
       {:ok, result} -> {:ok, result}
@@ -35,24 +25,6 @@ defmodule BridgeForTeamsWeb.DashboardOperators do
   end
 
   def pause(_org, _user, _project, _params), do: error({:invalid, "paused"})
-
-  def update_doc(org, user, project, doc, params) do
-    if Map.has_key?(params, "base_revision") do
-      case Operators.update_doc(
-             org,
-             project,
-             user,
-             doc,
-             params["content"],
-             params["base_revision"]
-           ) do
-        {:ok, block} -> {:ok, %{"doc" => block}}
-        {:error, reason} -> error(reason)
-      end
-    else
-      error({:invalid, "base_revision"})
-    end
-  end
 
   defp error(:forbidden),
     do:

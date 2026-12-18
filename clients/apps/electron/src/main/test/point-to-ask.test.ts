@@ -54,6 +54,7 @@ function setup(
   enabled = true,
   extra?: {
     onOpen?: () => void;
+    ensurePermissions?: () => boolean;
     dictationTicket?: PointToAskDeps["dictationTicket"];
   }
 ) {
@@ -131,6 +132,7 @@ function setup(
     sendMessage,
     prepareScreenshotRef,
     ...(extra?.onOpen ? { onOpen: extra.onOpen } : {}),
+    ...(extra?.ensurePermissions ? { ensurePermissions: extra.ensurePermissions } : {}),
     ...(extra?.dictationTicket ? { dictationTicket: extra.dictationTicket } : {}),
   };
   const controller = new PointToAskController(deps);
@@ -1788,4 +1790,19 @@ it("marks bridge-owned views with bridgeOwned and rejects panel dictation while 
     url: "wss://example.test/dictation",
   });
   expect(dictationTicket).toHaveBeenCalledTimes(1);
+});
+
+it("aborts user-initiated picking when ensurePermissions returns false, and skips it for bridge", () => {
+  const onOpen = vi.fn();
+  const ensurePermissions = vi.fn(() => false);
+  const t = setup(true, { onOpen, ensurePermissions });
+
+  t.controller.startPicking("user");
+  expect(ensurePermissions).toHaveBeenCalledTimes(1);
+  expect(onOpen).not.toHaveBeenCalled();
+  expect(t.pointer.beginSession).not.toHaveBeenCalled();
+
+  t.controller.startPicking("bridge");
+  expect(ensurePermissions).toHaveBeenCalledTimes(1);
+  expect(t.pointer.beginSession).toHaveBeenCalledTimes(1);
 });

@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Effect } from "effect";
 import { wall } from "../ops/fibers.ts";
-import type { DaemonResponse } from "./computer-use.ts";
+import { commaSelfTargetError, type DaemonResponse } from "./computer-use.ts";
 
 type Result = Record<string, unknown>;
 type Args = Record<string, unknown>;
@@ -332,6 +332,11 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     const apps = ((await tool("list_apps", {})).structured.apps as Args[] | undefined) ?? [];
     const app = apps.find((entry) => appMatches(entry, wanted));
     if (!app || typeof app.pid !== "number") throw new Error(`app ${JSON.stringify(text(args.app))} is not running; list_apps names the running apps`);
+    const selfTargetError = commaSelfTargetError({
+      app: app.name,
+      apps: [app.bundle_id, app.launch_path, app.exe, app.process_name, app.path, app.executable],
+    });
+    if (selfTargetError) throw new Error(selfTargetError);
     const listed = ((await tool("list_windows", { pid: app.pid })).structured.windows as Args[] | undefined) ?? [];
     const title = text(args.window_title).trim().toLowerCase();
     const windows = listed.filter((window) => window.minimized !== true && window.is_on_screen !== false);

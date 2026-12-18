@@ -1036,7 +1036,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
   ExtraView::{
     desktop_flags_ready: self.desktop_flags_ready(),
     proactivity_enabled: self.proactivity_enabled(),
-    point_to_ask_enabled: self.desktop_flags_ready() && self.point_to_ask_enabled,
+    point_to_ask_enabled: self.desktop_flags_ready(),
     desktop_failures: self.desktop_failures.copy(),
     workspace: x.workspace,
     sessions: x.sessions,
@@ -2404,12 +2404,13 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       if id != "" {
         self.extra_change("condensed:" + id, "POST", comma_protocol::condensed_workspace_ops_path(group), Some(comma_protocol::condensed_remove_body(id)), ExtraReq::CondensedChange(group, "condensed:" + id))
       }
-    ExtraCmd::EnrollDevice => {
-      self.extra.enrollment = None
-      self.extra.enrollment_error = false
-      self.extra.enrollment_gen = self.extra.enrollment_gen + 1
-      let gen = self.extra.enrollment_gen
+    // (one asked at a time: a new one, under a new generation, only once none is out)
+    ExtraCmd::EnrollDevice =>
       if !self.extra.busy.contains("devices:enroll") {
+        self.extra.enrollment = None
+        self.extra.enrollment_error = false
+        self.extra.enrollment_gen = self.extra.enrollment_gen + 1
+        let gen = self.extra.enrollment_gen
         if self.extra_request("POST", comma_protocol::station_enrollments_path(ws), Some(comma_protocol::jobj([])), ExtraReq::EnrollDevice(ws, gen)) {
           self.extra.busy.push("devices:enroll")
           self.extra.failed = None
@@ -2418,13 +2419,16 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         }
         self.bump_extra()
       }
-    }
     ExtraCmd::ClearEnrollment => {
       self.extra.enrollment_gen = self.extra.enrollment_gen + 1
       if self.extra.enrollment.is_some() || self.extra.enrollment_error {
         self.extra.enrollment = None
         self.extra.enrollment_error = false
         self.bump_extra()
+      }
+      // (the command goes with the dialog: an answer still on its way is dropped, and the dialog opened again asks anew)
+      if self.extra.busy.contains("devices:enroll") {
+        self.extra_settled("devices:enroll", None)
       }
       // (the Linux server's command goes with the dialog: an answer still on its way is dropped, a new key next time)
       if self.extra.linux_request != "" {
@@ -2686,9 +2690,8 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
     self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
   } else if area == "meeting" {
-    // (usePersonalMeetingSettings.tsx: a personal workspace's, while the cloud meeting bot is turned on in Debug; a
-    // Team Workspace or a guest reads nothing)
-    if comma_workspace::workspace_grants(self.workspace_kind(ws)).personal_meeting_bot && self.extra.prefs.get("personalMeetingBotEnabled") == Some("true") {
+    // (usePersonalMeetingSettings.tsx: a personal workspace's; a Team Workspace or a guest reads nothing)
+    if comma_workspace::workspace_grants(self.workspace_kind(ws)).personal_meeting_bot {
       self.extra.meeting_bot_error = false
       self.extra_read("meeting_bot", comma_protocol::personal_meetings_settings_path(group), ExtraReq::MeetingBotSettings(group))
       self.bump_extra()
@@ -4139,20 +4142,20 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           }
         }
       }
+    // (only the one asked last in this workspace, the dialog still open: one let go is dropped untold, and leaves the
+    // one asked since busy)
     ExtraReq::EnrollDevice(ws, gen) =>
-      match then(r, comma_protocol::decode_station_enrollment) {
-        Ok(en) => {
-          if ws == x.workspace && gen == x.enrollment_gen {
+      if ws == x.workspace && gen == x.enrollment_gen {
+        match then(r, comma_protocol::decode_station_enrollment) {
+          Ok(en) => {
             x.enrollment = Some(en)
             x.enrollment_error = false
+            self.extra_settled("devices:enroll", None)
           }
-          self.extra_settled("devices:enroll", None)
-        }
-        Err(e) => {
-          if ws == x.workspace && gen == x.enrollment_gen {
+          Err(e) => {
             x.enrollment_error = true
+            self.extra_settled("devices:enroll", Some(e))
           }
-          self.extra_settled("devices:enroll", Some(e))
         }
       }
   }

@@ -44,8 +44,18 @@ export type HostCommand =
   /** A ticket for live dictation (`dictationTicket`), or none (no `url`) when there is no live dictation. */
   | { type: "dictationTicket"; requestId: string; url?: string; ticket?: string }
   | { type: "listen" }
-  /** Quick CUA (macOS): listen for work on this Mac. Its requests name `epoch`, this listening's number. */
-  | { type: "listenCua"; epoch: number }
+  /** Quick CUA (macOS): listen for work on this Mac, its requests naming `epoch`; with `liveAudio`, as audio. */
+  | { type: "listenCua"; epoch: number; liveAudio?: boolean | undefined }
+  /** Live Control's words for utterance `commandId`; final ones run there as its request. */
+  | {
+      type: "cuaTranscript";
+      epoch: number;
+      commandId: string;
+      text: string;
+      final: boolean;
+    }
+  /** Live Control took no request from utterance `commandId`: `asr_failed`, `empty_transcript`, `superseded`… */
+  | { type: "cuaTranscriptError"; epoch: number; commandId: string; code: string }
   /** Quick CUA was turned off: its overlay goes. */
   | { type: "cuaClose" }
   /**
@@ -60,10 +70,10 @@ export type HostCommand =
       taskTitle?: string;
     };
 
-/** Main → helper. The helper's `{ type: "cuaWarm", epoch, draft? }` hint takes no result. */
-export type QuickCuaCommand = Extract<
+/** Main → helper: all but Quick Chat's own. The helper's `{ type: "cuaWarm", epoch, draft? }` hint takes no result. */
+export type QuickCuaCommand = Exclude<
   HostCommand,
-  { type: "result" | "cuaStatus" | "cuaClose" }
+  { type: "configure" | "transcript" | "dictationTicket" | "listen" }
 >;
 
 /**

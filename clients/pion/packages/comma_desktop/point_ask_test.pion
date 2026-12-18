@@ -55,23 +55,13 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
       "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}],\"point_to_ask_enabled\":" + flag + "}"),"workspace refresh")
   }
   h.sync_from_core()
-  shells[0].tray_action(.PointAsk); h.enter_selection()
-  debug_assert(keys.length() == 0 && queue.length() == 0 && h.overlay == 0,"default off ignores both entry points")
-  debug_assert(!shells[0].tray_extras_now().point_to_ask_enabled,"no tray entry")
-  let write = fn(on : Bool) {
-    b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", on))))
-    debug_assert(b.model.settings_busy("point_to_ask_enabled"), "pending until reply")
-    debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,
-      "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":" + (if on { "true" } else { "false" }) + "}"), "desktop flag PUT")
-    app.settle()
-    h.sync_from_core()
-    let menu = comma_app::tray_menu_snapshot(b.model, shells[0].tray_extras_now())
-    debug_assert(menu.row_ids.contains("action:point-ask") == on, "menu follows the PUT response")
-    debug_assert(!b.model.settings_busy("point_to_ask_enabled") && b.model.settings_feed.get().point_to_ask_enabled == on, "published to Settings")
-  }
-  write(true); h.sync_from_core()
-  debug_assert(shells[0].tray_extras_now().point_to_ask_enabled,"tray enabled")
-  debug_assert(keys.length() == 1 && keys[0] == comma_app_state::point_to_ask_default,"register once after opt-in")
+  debug_assert(shells[0].tray_extras_now().point_to_ask_enabled,"tray enabled by default")
+  debug_assert(keys.length() == 1 && keys[0] == comma_app_state::point_to_ask_default,"register once by default")
+  // Missing permissions prompt the system and prevent opening the overlay for user-initiated picks.
+  h.request_permissions = fn() { 1 }
+  h.enter_selection()
+  debug_assert(h.overlay == 0, "missing permissions prevents opening overlay")
+  h.request_permissions = fn() { 0 }
   shells[0].tray_action(.PointAsk)
   debug_assert(h.overlay > 0 && queue.length() == 1,"custom tray opens selection")
   hit("First","20",false)
@@ -184,12 +174,10 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   let registered = keys.length()
   debug_assert(h.overlay > 0 && h.hotkey,"signed in")
   hit("Second","60",false); h.read(true); h.submit("pending")
-  write(false)
-  debug_assert(!shells[0].tray_extras_now().point_to_ask_enabled,"tray revoked")
-  emit(true,snapshot); h.enter_selection()
-  debug_assert(h.overlay == 0 && h.panel == 0 && h.context.is_none() && h.request == "" && h.account == "", "revoke during pick")
-  debug_assert(keys.length() == registered+1 && keys[registered] == "clear","unregister on revoke")
   h.shortcut = "off"
+  h.sync_from_core(); h.enter_selection()
+  debug_assert(h.overlay == 0 && h.panel == 0 && h.context.is_none() && h.request == "" && h.account == "", "local off cancels pick")
+  debug_assert(keys.length() == registered+1 && keys[registered] == "clear","unregister when locally off")
   refresh("again","true"); h.sync_from_core(); h.enter_selection()
   debug_assert(keys.length() == registered+1 && h.overlay == 0 && !shells[0].tray_extras_now().point_to_ask_enabled,"local off wins")
   h.shortcut = "Alt+Shift+P"; h.sync_from_core(); h.enter_selection()
@@ -263,17 +251,16 @@ test "point_ask: a selection ends hiding both windows, kept for the next with no
   debug_assert(ours() == 1, "a closed window forgotten")
   h.enter_selection(); t.run_for(32.0)
   debug_assert(h.overlay > 0 && ours() == 2, "a new overlay made")
-  // 4. Turning Point to Ask off really closes both.
+  // 4. Setting shortcut to "off" really closes both.
   h.cancel(); t.run_for(32.0)
   debug_assert(ours() == 2, "kept while on")
-  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", false))))
-  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":false}"), "opt out")
-  app.settle(); h.sync_from_core(); t.run_for(64.0)
+  let prev_shortcut = h.shortcut
+  h.shortcut = "off"
+  h.sync_from_core(); t.run_for(64.0)
   debug_assert(ours() == 0, "closed when turned off: \{ours()}")
   // 5. Kept for an account no longer the one in use: closed at the next sync, with no selection made.
-  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
-  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in again")
-  app.settle(); h.sync_from_core()
+  h.shortcut = prev_shortcut
+  h.sync_from_core()
   h.enter_selection(); pick(); h.cancel(); t.run_for(32.0)
   debug_assert(ours() == 2, "kept again")
   // (the account switch itself, as the core tells it: what the windows were kept for is no longer the account)

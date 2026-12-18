@@ -891,7 +891,7 @@ fn task_filter_sections(m : comma_app_state::AppModel) -> Array[TaskFilterSectio
   if people.length() > 0 || now.chosen(comma_app_state::task_by_request) is Some(_) {
     by_label_then_id(people)
     people.push(TaskFilterOption::{ id: comma_app_state::task_not_request, label: msg("tasks_filter_not_request"), count: of(by_request, comma_app_state::task_not_request), lead: None, group: "" })
-    out.push(multi(comma_app_state::task_by_request, msg("tasks_filter_request"), "InviteIcon", people))
+    out.push(multi(comma_app_state::task_by_request, msg("tasks_filter_request"), "NoteTextIcon", people))
   }
   // (Platform: TASK_ORIGIN_KEYS but a request's, those with Tasks or chosen)
   let by_platform = counts(comma_app_state::task_by_platform)

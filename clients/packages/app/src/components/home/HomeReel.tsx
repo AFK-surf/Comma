@@ -72,14 +72,6 @@ export type HomeReelPeer = {
 /** How many cards on each side are drawn (the second only to slide in from off screen). */
 const PEER_REACH = 2;
 
-/** Where the reel was opened from, in the window: its first card grows out of it. */
-export type HomeReelOrigin = { x: number; y: number };
-
-export function reelOriginOf(element: Element): HomeReelOrigin {
-  const box = element.getBoundingClientRect();
-  return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
-}
-
 // The opening is CSS (home-reel.css) and ends on its own event; this only tidies
 // up after a page that plays none.
 const OPENING_FALLBACK_MS = 5000;
@@ -119,7 +111,6 @@ export function HomeReel({
   label,
   onClose,
   open,
-  origin,
   stage,
   testId,
   tools,
@@ -129,7 +120,6 @@ export function HomeReel({
   label: string;
   onClose: () => void;
   open: boolean;
-  origin?: HomeReelOrigin | undefined;
   stage: HomeReelStage;
   testId?: string | undefined;
   /** The queue's own controls (a refresh), at the window's corner beside the close. */
@@ -137,24 +127,20 @@ export function HomeReel({
 }) {
   const isZh = useCommaLocale().toLowerCase().startsWith("zh");
   const { current: position, total, actions, onStep } = stage;
-  // The first card of an opening grows out of where it was opened from. Set
-  // before the first paint, so the card is never drawn in place first.
+  // Set before first paint so the centered entrance and side-card fan-out play
+  // on open without flashing the resting state first, and clear immediately on
+  // close so [data-opening] never competes with [data-exiting].
   const [opening, setOpening] = useState(false);
   useLayoutEffect(() => {
-    if (!open) return undefined;
+    if (!open) {
+      setOpening(false);
+      return undefined;
+    }
     setOpening(true);
     return uiClock.after(OPENING_FALLBACK_MS, () => setOpening(false));
   }, [open]);
-  const originStyle =
-    origin && typeof window !== "undefined"
-      ? ({
-          "--reel-from-x": `${origin.x - window.innerWidth / 2}px`,
-          "--reel-from-y": `${origin.y - window.innerHeight / 2}px`,
-        } as CSSProperties)
-      : undefined;
-  // The opening ends with its last part: the side cards' fade where there are
-  // any, else the card's own. Ended any sooner, the side cards would jump to
-  // their full look mid-fade.
+  // The opening ends with its last part: the side cards' fan-out where there
+  // are any, else the center card's own reveal.
   const besides = stage.peers.some(
     (_, at) => at !== position && Math.abs(at - position) <= PEER_REACH
   );
@@ -166,15 +152,18 @@ export function HomeReel({
     actionsRef.current = actions;
     stepRef.current = onStep;
   });
+  const step = useCallback((by: -1 | 1) => {
+    setOpening(false);
+    stepRef.current(by);
+  }, []);
 
   useEffect(() => {
     if (!open) return undefined;
     const act = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.defaultPrevented || isEditableTarget(event.target)) return;
-      if (event.key === "ArrowRight" || event.key === "ArrowDown") stepRef.current(1);
-      else if (event.key === "ArrowLeft" || event.key === "ArrowUp")
-        stepRef.current(-1);
+      if (event.key === "ArrowRight" || event.key === "ArrowDown") step(1);
+      else if (event.key === "ArrowLeft" || event.key === "ArrowUp") step(-1);
       else {
         const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
         const action = actionsRef.current.find(
@@ -191,23 +180,27 @@ export function HomeReel({
     };
     window.addEventListener("keydown", act);
     return () => window.removeEventListener("keydown", act);
-  }, [open]);
+  }, [open, step]);
 
   // A flick steps one card; a card that scrolls its own words keeps the wheel
   // until it reaches its end.
   const wheelAtRef = useRef(0);
-  const handleWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
-    // A sideways swipe moves the row; a vertical one only once the card's
-    // own words have no more to scroll.
-    const sideways = Math.abs(event.deltaX) > Math.abs(event.deltaY);
-    const delta = sideways ? event.deltaX : event.deltaY;
-    if (Math.abs(delta) < 24) return;
-    if (!sideways && canScrollWithin(event.target, event.currentTarget, delta)) return;
-    const now = uiClock.now();
-    if (now - wheelAtRef.current < 600) return;
-    wheelAtRef.current = now;
-    stepRef.current(delta > 0 ? 1 : -1);
-  }, []);
+  const handleWheel = useCallback(
+    (event: ReactWheelEvent<HTMLDivElement>) => {
+      // A sideways swipe moves the row; a vertical one only once the card's
+      // own words have no more to scroll.
+      const sideways = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+      const delta = sideways ? event.deltaX : event.deltaY;
+      if (Math.abs(delta) < 24) return;
+      if (!sideways && canScrollWithin(event.target, event.currentTarget, delta))
+        return;
+      const now = uiClock.now();
+      if (now - wheelAtRef.current < 600) return;
+      wheelAtRef.current = now;
+      step(delta > 0 ? 1 : -1);
+    },
+    [step]
+  );
 
   return (
     <ModalOverlay
@@ -239,7 +232,6 @@ export function HomeReel({
             className="comma-ig-reel-stage"
             data-opening={opening ? "true" : undefined}
             onWheelCapture={handleWheel}
-            style={originStyle}
           >
             {/* The cards beside the one on screen, grey and set back. */}
             {stage.peers.map((peer, at) => {
@@ -258,7 +250,7 @@ export function HomeReel({
                   onAnimationEnd={(event) => {
                     if (event.target === event.currentTarget) setOpening(false);
                   }}
-                  onClick={() => onStep(offset > 0 ? 1 : -1)}
+                  onClick={() => step(offset > 0 ? 1 : -1)}
                   style={{ "--reel-offset": offset } as CSSProperties}
                   tabIndex={-1}
                   type="button"
@@ -322,7 +314,7 @@ export function HomeReel({
                       data-testid={
                         stage.navTestId ? `${stage.navTestId}-prev` : undefined
                       }
-                      onClick={() => onStep(-1)}
+                      onClick={() => step(-1)}
                       type="button"
                     >
                       <ChevronLeftSmallIcon />
@@ -335,7 +327,7 @@ export function HomeReel({
                       data-testid={
                         stage.navTestId ? `${stage.navTestId}-next` : undefined
                       }
-                      onClick={() => onStep(1)}
+                      onClick={() => step(1)}
                       type="button"
                     >
                       <ChevronRightSmallIcon />

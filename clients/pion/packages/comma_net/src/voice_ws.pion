@@ -609,6 +609,13 @@ fn VoiceSocketManager::send_text(self : VoiceSocketManager, conn_id : Int, text 
   }
 }
 
+// Uses push_control (not push_pcm) so binary PCM frames preserve strict FIFO order with audio.begin/audio.end text frames.
+fn VoiceSocketManager::send_binary(self : VoiceSocketManager, conn_id : Int, data : ImmBytes) -> Unit {
+  if self.active_id == conn_id && data.length() > 0 && data.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && data.length() % 2 == 0 {
+    if self.active_q is Some(q) { let _ = q.push_control(VoiceOutMsg::Binary(data)) }
+  }
+}
+
 fn can_reuse_voice_slot(slot : VoiceCallSlot, call_gen : Int, subprotocol : String) -> Bool {
   slot.call_gen == call_gen && slot.subprotocol == subprotocol && slot.revoked.load() == 0
 }

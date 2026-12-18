@@ -1023,10 +1023,267 @@ defmodule SalixIM.MailInteractionTest do
     e2 = MailInteraction.entries(conv2)
     refute Map.has_key?(e2, newer_auto_key)
 
-    # Third insert fails: only <3d automatic, <14d manual, task-linked, and watched remain.
-    assert {:error, :mail_tracking_capacity} =
+    # Third insert has exhausted Tier-1, Tier-2, and Tier-3 (>=3d): Tier-4 overflow
+    # evicts the oldest remaining unlinked automatic active reminder (`recent-auto-1`)
+    # while still preserving manual, task-linked, and watched matters.
+    oldest_recent_auto_key = MailInteraction.key("ext-slack", "recent-auto-1")
+    second_recent_auto_key = MailInteraction.key("ext-slack", "recent-auto-2")
+
+    assert %{} =
+             conv3 =
              MailInteraction.reserve(conv2, @owner, cmd.("new-3"), now + 2, "t3",
                protected_keys: protected
+             )
+
+    e3 = MailInteraction.entries(conv3)
+    assert map_size(e3) == 128
+    refute Map.has_key?(e3, oldest_recent_auto_key)
+    assert Map.has_key?(e3, second_recent_auto_key)
+    assert Map.has_key?(e3, manual_6d_key)
+    assert Map.has_key?(e3, linked_auto_key)
+    assert Map.has_key?(e3, watched_auto_key)
+
+    # Watch lookup failure still fails closed on Tier-4 overflow.
+    assert {:error, :mail_tracking_capacity} =
+             MailInteraction.reserve(conv3, @owner, cmd.("blocked-t4"), now + 3, "t4",
+               protected_keys: :unavailable
+             )
+  end
+
+  test "Tier-4 overflow clears <3d automatic active reminders at both 128-entry and 256 KB byte capacity without touching protected matters" do
+    hour = 60 * @minute
+    now = 10 * 24 * hour
+    long_reason = String.duplicate("x", 180)
+
+    make_auto = fn i, changed_at, extra ->
+      Map.merge(
+        %{
+          "owner_id" => @owner,
+          "account_id" => "ext-slack",
+          "thread_id" => "routine:obs-#{i}",
+          "state" => "active",
+          "automatic" => true,
+          "generation" => 1,
+          "changed_at" => changed_at,
+          "subject" => "Thread burst #{i} " <> String.duplicate("s", 120),
+          "source_url" => "https://team.slack.com/archives/C1/p#{1_000_000 + i}",
+          "decision" => %{
+            "decision" => "notify",
+            "reason" => long_reason,
+            "decided_at" => changed_at
+          },
+          "assessment" => %{
+            "role" => "owner",
+            "cost" => long_reason,
+            "reversible" => true
+          },
+          "read" => %{
+            "tool" => "recommendation.read",
+            "arguments" => %{
+              "source_id" => "ext-slack",
+              "item_id" => "obs-#{i}",
+              "padding" => String.duplicate("r", 1_142)
+            }
+          }
+        },
+        extra
+      )
+    end
+
+    pending_auto_key = MailInteraction.key("ext-slack", "routine:pending-recent")
+    fresh_under_1h_key = MailInteraction.key("ext-slack", "routine:fresh-30m")
+    oldest_key = MailInteraction.key("ext-slack", "routine:obs-1")
+    second_key = MailInteraction.key("ext-slack", "routine:obs-2")
+
+    # 120 entries (<128) near 256 KB so adding one more exceeds 256 KB, all <3d old.
+    entries =
+      for i <- 1..118, into: %{} do
+        {MailInteraction.key("ext-slack", "routine:obs-#{i}"),
+         make_auto.(i, now - (125 - i) * 10 * @minute, %{})}
+      end
+      |> Map.put(
+        pending_auto_key,
+        make_auto.(999, now - 48 * hour, %{
+          "pending" => %{"command" => %{"action" => "present", "automatic" => true}}
+        })
+      )
+      |> Map.put(
+        fresh_under_1h_key,
+        make_auto.(998, now - 30 * @minute, %{})
+      )
+
+    assert byte_size(Jason.encode!(entries)) > 240_000
+    assert byte_size(Jason.encode!(entries)) <= 256_000
+
+    cmd = %{
+      "action" => "present",
+      "automatic" => true,
+      "key" => MailInteraction.key("ext-slack", "routine:new-burst"),
+      "request_id" => "req-burst",
+      "account_id" => "ext-slack",
+      "thread_id" => "routine:new-burst",
+      "message_id" => "m-burst",
+      "subject" => "New urgent reminder",
+      "text" => String.duplicate("z", 4_000)
+    }
+
+    assert %{} =
+             updated =
+             MailInteraction.reserve(
+               %{"metadata" => %{"mail_interactions" => entries}},
+               @owner,
+               cmd,
+               now,
+               "t1",
+               protected_keys: MapSet.new()
+             )
+
+    out = MailInteraction.entries(updated)
+    assert byte_size(Jason.encode!(out)) <= 256_000
+    assert Map.has_key?(out, cmd["key"])
+    assert Map.has_key?(out, pending_auto_key)
+    assert Map.has_key?(out, fresh_under_1h_key)
+    refute Map.has_key?(out, oldest_key)
+    refute Map.has_key?(out, second_key)
+
+    # Entries all <1h old cannot be evicted even under Tier-4.
+    all_fresh =
+      for i <- 1..128, into: %{} do
+        {MailInteraction.key("ext-slack", "routine:f-#{i}"),
+         make_auto.(i, now - 30 * @minute + i, %{"read" => %{"tool" => "recommendation.read"}})}
+      end
+
+    assert {:error, :mail_tracking_capacity} =
+             MailInteraction.reserve(
+               %{"metadata" => %{"mail_interactions" => all_fresh}},
+               @owner,
+               cmd,
+               now,
+               "t2",
+               protected_keys: MapSet.new()
+             )
+  end
+
+  test "Tier-2 evicts abandoned >=14d automatic present pending entries while protecting dismiss, unmarked, recent, manual, and task-linked pending" do
+    day = 24 * 60 * @minute
+    now = 40 * day
+
+    make_entry = fn thread, state, changed_at, extra ->
+      Map.merge(
+        %{
+          "owner_id" => @owner,
+          "account_id" => "ext-slack",
+          "thread_id" => thread,
+          "state" => state,
+          "generation" => 1,
+          "changed_at" => changed_at
+        },
+        extra
+      )
+    end
+
+    old_auto_pending_present = MailInteraction.key("ext-slack", "old-auto-pending-present")
+    old_auto_pending_dismiss = MailInteraction.key("ext-slack", "old-auto-pending-dismiss")
+    old_auto_pending_unmarked = MailInteraction.key("ext-slack", "old-auto-pending-unmarked")
+    recent_auto_pending = MailInteraction.key("ext-slack", "recent-auto-pending")
+    old_manual_pending = MailInteraction.key("ext-slack", "old-manual-pending")
+    old_auto_pending_task = MailInteraction.key("ext-slack", "old-auto-pending-task")
+
+    entries =
+      for i <- 1..122, into: %{} do
+        {MailInteraction.key("ext-slack", "manual-recent-#{i}"),
+         make_entry.("manual-recent-#{i}", "active", now - 2 * day + i, %{"automatic" => false})}
+      end
+      |> Map.put(
+        old_auto_pending_present,
+        make_entry.("old-auto-pending-present", "active", now - 25 * day, %{
+          "automatic" => true,
+          "pending" => %{"command" => %{"action" => "present", "automatic" => true}}
+        })
+      )
+      |> Map.put(
+        old_auto_pending_dismiss,
+        make_entry.("old-auto-pending-dismiss", "handled", now - 20 * day, %{
+          "automatic" => true,
+          "pending" => %{
+            "command" => %{
+              "action" => "handled",
+              "key" => old_auto_pending_dismiss,
+              "request_id" => "card-dismiss:msg-1",
+              "generation" => 1,
+              "resolution" => %{"dismissed" => true, "kind" => "card_dismissed"}
+            }
+          }
+        })
+      )
+      |> Map.put(
+        old_auto_pending_unmarked,
+        make_entry.("old-auto-pending-unmarked", "active", now - 25 * day, %{
+          "automatic" => true,
+          "pending" => %{"command" => %{"action" => "present"}}
+        })
+      )
+      |> Map.put(
+        recent_auto_pending,
+        make_entry.("recent-auto-pending", "active", now - 5 * day, %{
+          "automatic" => true,
+          "pending" => %{"command" => %{"action" => "present", "automatic" => true}}
+        })
+      )
+      |> Map.put(
+        old_manual_pending,
+        make_entry.("old-manual-pending", "active", now - 30 * day, %{
+          "automatic" => false,
+          "pending" => %{"command" => %{"action" => "present", "automatic" => false}}
+        })
+      )
+      |> Map.put(
+        old_auto_pending_task,
+        make_entry.("old-auto-pending-task", "active", now - 30 * day, %{
+          "automatic" => true,
+          "task_id" => "tsk_live",
+          "pending" => %{"command" => %{"action" => "present", "automatic" => true}}
+        })
+      )
+
+    cmd = fn id ->
+      %{
+        "action" => "present",
+        "automatic" => false,
+        "key" => MailInteraction.key("ext-slack", id),
+        "request_id" => "req-#{id}",
+        "account_id" => "ext-slack",
+        "thread_id" => id,
+        "message_id" => "m1",
+        "text" => "New matter #{id}"
+      }
+    end
+
+    assert %{} =
+             conv1 =
+             MailInteraction.reserve(
+               %{"metadata" => %{"mail_interactions" => entries}},
+               @owner,
+               cmd.("new-1"),
+               now,
+               "t1",
+               protected_keys: MapSet.new()
+             )
+
+    e1 = MailInteraction.entries(conv1)
+    refute Map.has_key?(e1, old_auto_pending_present)
+    assert Map.has_key?(e1, old_auto_pending_dismiss)
+    assert Map.has_key?(e1, old_auto_pending_unmarked)
+    assert Map.has_key?(e1, recent_auto_pending)
+    assert Map.has_key?(e1, old_manual_pending)
+    assert Map.has_key?(e1, old_auto_pending_task)
+
+    # All remaining entries are protected: recent manual, interrupted manual dismiss on an
+    # automatic card, unmarked pending present, recent automatic present pending, old manual
+    # pending, and active task-linked pending.
+    assert {:error, :mail_tracking_capacity} =
+             MailInteraction.reserve(conv1, @owner, cmd.("new-2"), now + 1, "t2",
+               protected_keys: MapSet.new()
              )
   end
 

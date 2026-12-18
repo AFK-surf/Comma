@@ -34,6 +34,32 @@ defmodule CommaWeb.RecommendationMemberIdentity do
     end
   end
 
+  def resolve(
+        workspace,
+        user_id,
+        %{"kind" => "app_store_connect", "appId" => "app_store_connect"} = source
+      ) do
+    with true <- is_binary(user_id) and workspace["owner_user_id"] == user_id,
+         true <- present?(source["connectionId"]),
+         {:ok, account} <-
+           asc_account_mod().get_active_account(
+             workspace["salix_tenant_id"],
+             workspace["default_group_id"]
+           ),
+         true <- account["binding_id"] == source["connectionId"],
+         true <- account["state"] in [nil, "active"] do
+      {:ok,
+       %{
+         "user_id" => user_id,
+         "connection_id" => account["binding_id"],
+         "provider_workspace_id" => account["issuer_id"],
+         "binding_id" => source["connectionId"]
+       }}
+    else
+      _ -> {:error, :member_identity_unavailable}
+    end
+  end
+
   def resolve(_workspace, _user_id, _source), do: {:error, :member_source_unsupported}
 
   @doc false
@@ -106,6 +132,14 @@ defmodule CommaWeb.RecommendationMemberIdentity do
       do: {:ok, %{"provider_user_id" => user_id, "provider_workspace_id" => workspace_id}},
       else: {:error, :member_identity_unavailable}
   end
+
+  defp asc_account_mod,
+    do:
+      SystemsRuntime.get_env(
+        :comma_web,
+        :recommendation_asc_account_mod,
+        SalixAgent.AppStoreConnect.Account
+      )
 
   defp present?(value), do: is_binary(value) and String.trim(value) != ""
 end

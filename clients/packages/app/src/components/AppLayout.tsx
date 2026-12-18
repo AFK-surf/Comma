@@ -24,7 +24,6 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import { scrubLegacyRendererAuthMetadata } from "../apiBaseUrl";
 import { AutomaticUpdates } from "./AutomaticUpdates";
@@ -48,7 +47,6 @@ import {
   useChatSidebarOpen,
 } from "./chat-sidebar/ChatSidebarContext";
 import { CommaSidebarPanel } from "./sidebar/SidebarPanel";
-import { CommaSidebarProvider, useCommaSidebar } from "./sidebar/SidebarContext";
 import {
   CommaSettingsOverlayProvider,
   useCommaSettingsOverlay,
@@ -57,7 +55,6 @@ import {
   chatSidebarMaxWidthForFrame,
   commaDefaultPrimaryContentMinWidth,
   commaSidebarRailWidth,
-  railFitsFrame,
 } from "./shellGeometry";
 import { isHomePath, showsProductRouteOutlet } from "./productShellPaths";
 import { FloatingRouterChatHost } from "./router-floating/FloatingRouterChat";
@@ -253,10 +250,10 @@ function CommaProductSessionLayout() {
   );
 }
 
-// The widest content minimum any matched route declares. Only the rail's fit
-// and the Chat Sidebar's ceiling depend on it, so each reads it where it is
-// used: a page switch that changes it re-renders those two and restyles the
-// sidebar, not the whole frame and every element under the shell root.
+// The widest content minimum any matched route declares. Only the Chat
+// Sidebar's ceiling depends on it, so ChatSidebarSlot reads it where it is
+// used: a page switch that changes it re-renders that slot, not the whole
+// frame and every element under the shell root.
 function usePrimaryContentMinWidth() {
   return useMatches({
     select: (matches) =>
@@ -273,88 +270,21 @@ function usePrimaryContentMinWidth() {
 }
 
 function CommaProductLayoutFrame({ nativeInfo }: { nativeInfo: NativeInfo }) {
-  // Held as state so the rail-fit observer attaches once the shell exists.
-  const [shellElement, setShellElement] = useState<HTMLElement | null>(null);
   // The shell tints the window over its material, by the window transparency.
   const { ref: windowTransparencyRef } = useCommaWindowTransparencyTarget();
-  const shellRef = useCallback(
-    (element: HTMLElement | null) => {
-      setShellElement(element);
-      windowTransparencyRef(element);
-    },
-    [windowTransparencyRef]
-  );
 
   return (
     <main
       className="comma-app-shell flex h-screen min-h-0 w-full min-w-0 bg-window pb-(--comma-window-gutter) pr-(--comma-window-gutter) text-primary"
       data-os={nativeInfo.os}
       data-platform={nativeInfo.platform}
-      ref={shellRef}
+      ref={windowTransparencyRef}
     >
       <CommaSettingsOverlayProvider>
-        <CommaRailFitProvider shellElement={shellElement}>
-          <CommaProductFrame />
-        </CommaRailFitProvider>
+        <CommaProductFrame />
       </CommaSettingsOverlayProvider>
     </main>
   );
-}
-
-// Feeds the rail its geometry veto. Lives between the shell and the frame so
-// the Chat Sidebar and route subscriptions re-render only this wrapper and the
-// rail provider; the frame below is the same element and is not re-rendered.
-function CommaRailFitProvider({
-  children,
-  shellElement,
-}: {
-  children: ReactNode;
-  shellElement: HTMLElement | null;
-}) {
-  const chatSidebarOpen = useChatSidebarOpen();
-  const primaryContentMinWidth = usePrimaryContentMinWidth();
-  const railFits = useRailFits({
-    chatSidebarOpen,
-    primaryContentMinWidth,
-    shellElement,
-  });
-
-  return (
-    <CommaSidebarProvider chatSidebarOpen={chatSidebarOpen} railFits={railFits}>
-      {children}
-    </CommaSidebarProvider>
-  );
-}
-
-// Whether the shell's content box (the window frame) holds the rail beside the
-// route and an open Chat Sidebar. Observed per frame like the sidebar ceiling,
-// but only the boolean reaches React: a resize within one answer re-renders
-// nothing.
-function useRailFits({
-  chatSidebarOpen,
-  primaryContentMinWidth,
-  shellElement,
-}: {
-  chatSidebarOpen: boolean;
-  primaryContentMinWidth: number;
-  shellElement: HTMLElement | null;
-}) {
-  const [fits, setFits] = useState(true);
-  useLayoutEffect(() => {
-    if (!shellElement) return undefined;
-    const observer = new ResizeObserver(([entry]) => {
-      setFits(
-        railFitsFrame({
-          chatSidebarOpen,
-          frameWidth: entry?.contentRect.width ?? 0,
-          primaryContentMinWidth,
-        })
-      );
-    });
-    observer.observe(shellElement);
-    return () => observer.disconnect();
-  }, [chatSidebarOpen, primaryContentMinWidth, shellElement]);
-  return fits;
 }
 
 // The window frame stacks the window bar over a row of the icon rail and the
@@ -425,7 +355,7 @@ function CommaContent({
     routeOutletRef.current = element;
     setRecorderArea(element);
   }, []);
-  const { chatSidebarOpen, collapsed } = useCommaSidebar();
+  const chatSidebarOpen = useChatSidebarOpen();
   const navigate = useNavigate();
   const handleConnectApps = useCallback(() => {
     void navigate({ to: "/plugins" });
@@ -532,7 +462,6 @@ function CommaContent({
       aria-label={messages.shell_content()}
       className="comma-content comma-content-split relative flex min-h-0 min-w-0 flex-1"
       data-chat-sidebar-open={chatSidebarOpen ? "true" : "false"}
-      data-sidebar-collapsed={collapsed ? "true" : "false"}
     >
       {/* A playing video keeps playing in a floating window, held in the route
           area like the recorder: native browser views paint above the DOM. */}
@@ -584,7 +513,7 @@ function CommaContent({
         {isGuest ? null : <DesktopCallAudio containment={recorderArea} />}
         <ChatConsumerBoundary>
           <ChatSidebarSlot
-            appSidebarFloor={collapsed ? 0 : commaSidebarRailWidth}
+            appSidebarFloor={commaSidebarRailWidth}
             frameElement={frameElement}
           />
         </ChatConsumerBoundary>

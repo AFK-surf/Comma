@@ -305,6 +305,25 @@ defmodule CommaWeb.ProactiveQuietHoursEgressTest do
 
     assert length(closure_msgs) == 1
     assert hd(closure_msgs)["content"] |> hd() |> Map.get("text") =~ "Certum"
+
+    # closure_message_text strips Slack angle-bracket links/mentions and Unicode PUA artifacts.
+    dirty_text =
+      ProactiveDeferredDelivery.closure_message_text(
+        %{
+          "subject" =>
+            "PR <https://github.com/AFK-surf/Cue/pull/8094|Cue #8094> \uE005 by <@U12345678|alice> in <#C12345678|eng>",
+          "summary" =>
+            "Merged via <https://github.com/AFK-surf/Cue/pull/8094> \uE005 pinged <@U12345678>."
+        },
+        "zh-CN"
+      )
+
+    assert dirty_text =~ "Cue #8094"
+    assert dirty_text =~ "@alice"
+    assert dirty_text =~ "#eng"
+    refute dirty_text =~ "<https://"
+    refute dirty_text =~ "\uE005"
+    refute dirty_text =~ "U12345678"
   end
 
   test "ProactiveUnreadFallback excludes task accounts and ProactiveTask snoozes overnight", f do

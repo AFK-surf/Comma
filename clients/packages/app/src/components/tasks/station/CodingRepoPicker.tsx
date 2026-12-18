@@ -566,7 +566,7 @@ export function CodingRepoPicker({
             <MenuTrigger>
               <AriaButton
                 aria-label={messages.coding_repo_organization()}
-                className="flex h-7 max-w-[12.5rem] min-w-0 cursor-pointer items-center gap-xs rounded-sm px-sm text-xs font-medium text-primary outline-none transition-colors hover:bg-quaternary data-[focus-visible]:shadow-focus-gray data-[pressed]:bg-quaternary"
+                className="flex h-7 max-w-[12.5rem] min-w-0 cursor-pointer items-center gap-xs rounded-sm ps-sm pe-xs text-xs font-medium text-primary outline-none transition-colors hover:bg-quaternary data-[focus-visible]:shadow-focus-gray data-[pressed]:bg-quaternary"
                 data-testid="coding-repo-org-trigger"
               >
                 <OwnerGlyph key={selectedOwner?.login} owner={selectedOwner} />

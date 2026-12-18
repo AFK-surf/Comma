@@ -252,7 +252,9 @@ export function workflowCiChanged(paths) {
     (path) =>
       path.startsWith(".github/") ||
       path.startsWith("scripts/") ||
-      path.startsWith("clients/scripts/")
+      path.startsWith("clients/scripts/") ||
+      path === "clients/apps/electron/scripts/configure-macos-signing.sh" ||
+      path === "clients/apps/electron/scripts/test_configure_macos_signing.py"
   );
 }
 

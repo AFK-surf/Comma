@@ -87,7 +87,10 @@ static int drive_path(const wchar_t *p) {
 
 void *comma_canonical_downloads_dir(int64_t *out_len) {
   *out_len = -1;
-  const wchar_t *path = _wgetenv(L"MBUI_DOWNLOADS_DIR");
+  // (INVAR_DOWNLOADS_DIR; MBUI_DOWNLOADS_DIR is its old name, read only where the new one is not set at all, as Invar's
+  // invar_getenv does)
+  const wchar_t *path = _wgetenv(L"INVAR_DOWNLOADS_DIR");
+  if (!path) path = _wgetenv(L"MBUI_DOWNLOADS_DIR");
   PWSTR known = NULL;
   wchar_t *fallback = NULL;
   if (!path || !*path) {
@@ -139,7 +142,8 @@ void *comma_canonical_downloads_dir(int64_t *out_len) {
 
 void *comma_canonical_downloads_dir(int64_t *out_len) {
   *out_len = -1;
-  const char *path = getenv("MBUI_DOWNLOADS_DIR");
+  const char *path = getenv("INVAR_DOWNLOADS_DIR");  // (its old name where it is not set at all, as above)
+  if (!path) path = getenv("MBUI_DOWNLOADS_DIR");
   char *owned = NULL;
   if (!path || !*path) {
     const char *home = getenv("HOME");

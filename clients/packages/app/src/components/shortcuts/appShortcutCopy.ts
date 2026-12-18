@@ -42,10 +42,6 @@ const copyMessages: Record<AppShortcutId, { title: Message; description: Message
     title: messages.settings_new_task,
     description: messages.settings_new_task_description,
   },
-  "toggle-left-sidebar": {
-    title: messages.settings_toggle_left_sidebar,
-    description: messages.settings_toggle_left_sidebar_description,
-  },
   "history-back": {
     title: messages.settings_history_back,
     description: messages.settings_history_back_description,

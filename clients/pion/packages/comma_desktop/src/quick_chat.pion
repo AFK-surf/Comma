@@ -624,7 +624,7 @@ pub fn QuickChat::retry_global(self : QuickChat) -> Bool {
 }
 
 ///|
-/// Handles a global shortcut event on `mbui.hotkey`: returns true if it belonged to Quick Chat.
+/// Handles a global shortcut event on `invar.hotkey`: returns true if it belonged to Quick Chat.
 pub fn QuickChat::hotkey_said(self : QuickChat, json : String) -> Bool {
   if json.contains("\"" + quick_chat_hotkey + "\"") {
     if signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) }) {

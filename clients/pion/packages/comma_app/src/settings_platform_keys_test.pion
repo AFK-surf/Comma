@@ -57,11 +57,11 @@ test "Settings (P-42): General › Quick Chat says the platform's own trigger, a
   set_locale(comma_i18n::Locale::En)
 }
 
-test "Settings (P-42): Keyboard shortcuts shows Point to Ask's keys on the Mac only; Debug › Point to Ask says it is the Mac's" {
+test "Settings (P-42): Keyboard shortcuts shows Point to Ask's keys on the Mac only" {
   set_locale(comma_i18n::Locale::En)
   for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
     let mac = platform == comma_app_state::Platform::MacOS
-    let (m, t) = pk_settings(platform, comma_app_state::SettingsTab::KeyboardShortcuts)
+    let (_, t) = pk_settings(platform, comma_app_state::SettingsTab::KeyboardShortcuts)
     debug_assert(pk_words(t).contains(msg("settings_debug_point_to_ask_title")) == mac, "mac=\{mac}: Point to Ask's shortcut row on the Mac only")
     let tap = if mac { "Double-tap ⌘" } else { "Double-tap Ctrl" }
     debug_assert(pk_words(t).contains(msg("settings_quick_chat_description", args=[("trigger", tap)])), "mac=\{mac}: Quick Chat's keys")
@@ -70,13 +70,6 @@ test "Settings (P-42): Keyboard shortcuts shows Point to Ask's keys on the Mac o
         debug_assert(!w.contains("⌘") && !w.contains("⌥"), "Windows Keyboard shortcuts names no Mac key: \{w}")
       }
     }
-    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
-    t.run_for(500.0)
-    t.wheel(760.0, 480.0, 1200.0)
-    t.run_for(600.0)
-    let about = msg("settings_debug_point_to_ask_description")
-    debug_assert(pk_words(t).contains(about), "mac=\{mac}: Point to Ask's switch described: \{pk_words(t).join(" | ")}")
-    debug_assert(about.starts_with("On supported Macs"), "Point to Ask's ⌥⌘Space said to be the Mac's: \{about}")
     t.dispose()
   }
 }

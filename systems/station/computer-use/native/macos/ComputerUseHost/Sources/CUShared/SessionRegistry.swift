@@ -99,21 +99,51 @@ final class UserInterruptState: @unchecked Sendable {
     }
 }
 
+/// Process-wide (or test-isolated) single-owner mutex coordinating background sessions and `live.control`.
+public final class PhysicalScreenOwnerLock: @unchecked Sendable {
+    public static let shared = PhysicalScreenOwnerLock()
+
+    private enum Owner: Equatable { case none, liveControl(UUID), session(UUID) }
+    private let lock = NSLock()
+    private var owner: Owner = .none
+
+    public init() {}
+
+    public func acquireLiveControl(id: UUID = UUID()) -> UUID? { acquire(.liveControl(id)) ? id : nil }
+    public func releaseLiveControl(id: UUID) { release(.liveControl(id)) }
+    public func isLiveControlActive(id: UUID) -> Bool { lock.withLock { owner == .liveControl(id) } }
+    public var hasActiveLiveControl: Bool { lock.withLock { if case .liveControl = owner { return true }; return false } }
+    public func acquirePhysicalSession(id: UUID = UUID()) -> UUID? { acquire(.session(id)) ? id : nil }
+    public func releasePhysicalSession(id: UUID) { release(.session(id)) }
+
+    private func acquire(_ next: Owner) -> Bool {
+        lock.withLock {
+            guard owner == .none else { return false }
+            owner = next
+            return true
+        }
+    }
+
+    private func release(_ cur: Owner) {
+        lock.withLock {
+            if owner == cur { owner = .none }
+        }
+    }
+}
+
 /// Single-instance registry holding the active background session runtime with
 /// explicit `sessionId` ownership isolation so concurrent tasks cannot stomp
 /// on or stop each other's session.
 @MainActor
 public final class SessionRegistry {
-    public static let shared = SessionRegistry()
+    public static let shared = SessionRegistry(physicalOwnerLock: .shared)
 
     public typealias Factory = @MainActor () -> ModeRuntime
 
     private var backgroundFactory: Factory?
     private var backgroundHelp: String?
-    private enum PhysicalScreenOwner: Equatable { case none, liveControl(UUID), session(UUID) }
     private let interruptState = UserInterruptState()
-    private nonisolated static let liveControlLock = NSLock()
-    private nonisolated(unsafe) static var physicalOwner: PhysicalScreenOwner = .none
+    private let physicalOwnerLock: PhysicalScreenOwnerLock
     private var activePhysicalLeaseToken: UUID?
 
     public private(set) var active: ModeRuntime?
@@ -178,7 +208,6 @@ public final class SessionRegistry {
         }
     }
     private let monotonicNow: () -> TimeInterval
-    private let preferencesURL: URL
     private var lastActivityAt: TimeInterval?
     private var idleTimer: DispatchSourceTimer?
     private var inFlightDispatches: Int = 0
@@ -242,7 +271,7 @@ public final class SessionRegistry {
     init(
         now: (() -> Date)? = nil,
         idleTimeout: TimeInterval = SessionRegistry.defaultIdleTimeout,
-        preferencesURL: URL = ComputerUsePreferences.preferencesURL
+        physicalOwnerLock: PhysicalScreenOwnerLock = PhysicalScreenOwnerLock()
     ) {
         if let now {
             self.monotonicNow = { now().timeIntervalSinceReferenceDate }
@@ -250,27 +279,23 @@ public final class SessionRegistry {
             self.monotonicNow = { ProcessInfo.processInfo.systemUptime }
         }
         self.idleTimeout = idleTimeout
-        self.preferencesURL = preferencesURL
+        self.physicalOwnerLock = physicalOwnerLock
     }
 
     // MARK: - Registration
 
-    public nonisolated static func acquireLiveControl(id: UUID = UUID()) -> UUID? { acquireOwner(.liveControl(id)) ? id : nil }
-    public nonisolated static func releaseLiveControl(id: UUID) { releaseOwner(.liveControl(id)) }
-    public nonisolated static func isLiveControlActive(id: UUID) -> Bool { liveControlLock.withLock { physicalOwner == .liveControl(id) } }
-    public nonisolated static var hasActiveLiveControl: Bool { liveControlLock.withLock { if case .liveControl = physicalOwner { return true }; return false } }
-    public nonisolated static func acquirePhysicalSession(id: UUID = UUID()) -> UUID? { acquireOwner(.session(id)) ? id : nil }
-    public nonisolated static func releasePhysicalSession(id: UUID) { releaseOwner(.session(id)) }
-    private nonisolated static func acquireOwner(_ next: PhysicalScreenOwner) -> Bool {
-        liveControlLock.withLock { guard physicalOwner == .none else { return false }; physicalOwner = next; return true }
-    }
-    private nonisolated static func releaseOwner(_ cur: PhysicalScreenOwner) { liveControlLock.withLock { if physicalOwner == cur { physicalOwner = .none } } }
+    public nonisolated static func acquireLiveControl(id: UUID = UUID()) -> UUID? { PhysicalScreenOwnerLock.shared.acquireLiveControl(id: id) }
+    public nonisolated static func releaseLiveControl(id: UUID) { PhysicalScreenOwnerLock.shared.releaseLiveControl(id: id) }
+    public nonisolated static func isLiveControlActive(id: UUID) -> Bool { PhysicalScreenOwnerLock.shared.isLiveControlActive(id: id) }
+    public nonisolated static var hasActiveLiveControl: Bool { PhysicalScreenOwnerLock.shared.hasActiveLiveControl }
+    public nonisolated static func acquirePhysicalSession(id: UUID = UUID()) -> UUID? { PhysicalScreenOwnerLock.shared.acquirePhysicalSession(id: id) }
+    public nonisolated static func releasePhysicalSession(id: UUID) { PhysicalScreenOwnerLock.shared.releasePhysicalSession(id: id) }
     public func ensurePhysicalScreenLeaseForActiveSession(for runtime: ModeRuntime? = nil) -> Bool {
         if let runtime, active !== runtime, activatingRuntime !== runtime { return false }
         if activePhysicalLeaseToken != nil { return true }
-        guard let tok = Self.acquirePhysicalSession() else { return false }; activePhysicalLeaseToken = tok; return true
+        guard let tok = physicalOwnerLock.acquirePhysicalSession() else { return false }; activePhysicalLeaseToken = tok; return true
     }
-    private func releasePhysicalLease(token: UUID) { if activePhysicalLeaseToken == token { activePhysicalLeaseToken = nil }; Self.releasePhysicalSession(id: token) }
+    private func releasePhysicalLease(token: UUID) { if activePhysicalLeaseToken == token { activePhysicalLeaseToken = nil }; physicalOwnerLock.releasePhysicalSession(id: token) }
     private func releasePhysicalLeaseIfNeeded() { if let tok = activePhysicalLeaseToken { releasePhysicalLease(token: tok) } }
 
     public func registerBackground(factory: @escaping Factory, help: String? = nil) {
@@ -437,12 +462,9 @@ public final class SessionRegistry {
             )
         }
         let mode = control.mode ?? .background
-        let isPhysical = !(control.background?.virtualDesktop ?? ComputerUsePreferences.showInNotch(from: preferencesURL))
-        var ownPhysicalToken: UUID?
-        if isPhysical {
-            guard let tok = Self.acquirePhysicalSession() else { return .failure("Computer Use is busy with an active live.control session") }
-            ownPhysicalToken = tok; activePhysicalLeaseToken = tok
-        }
+        guard let tok = physicalOwnerLock.acquirePhysicalSession() else { return .failure("Computer Use is busy with an active live.control session") }
+        let ownPhysicalToken: UUID? = tok
+        activePhysicalLeaseToken = tok
         guard let factory = backgroundFactory else {
             if let tok = ownPhysicalToken { releasePhysicalLease(token: tok) }
             return .failure("mode \(mode.rawValue) has no runtime registered")

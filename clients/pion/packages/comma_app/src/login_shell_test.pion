@@ -127,28 +127,21 @@ test "Shell & WindowBar: search pill opens palette, Back/Forward reactivity, wor
   }
   t.run_for(200.0)
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SelectWorkspace("ws-design"))), "workspace switch effect emitted")
-  // Live locale switch updates LeftRail labels immediately
+  // Live locale switch updates LeftRail accessible labels immediately
   set_locale(comma_i18n::Locale::ZhCn)
   t.run_for(200.0)
   let zh_tasks = msg("nav_tasks")
-  let rail_zh = shows(t, zh_tasks)
+  let rail_zh = t.query(view::Role::Button, label=zh_tasks) is Some(_)
   set_locale(comma_i18n::Locale::En)
   t.run_for(200.0)
-  let rail_en = shows(t, msg("nav_tasks"))
+  let rail_en = t.query(view::Role::Button, label=msg("nav_tasks")) is Some(_)
   debug_assert(rail_zh && rail_en && zh_tasks != "Tasks", "LeftRail updates live across EN <-> ZH")
-  // Wide viewport: ToggleLeftRail toggles left_rail_open off and back on
-  m.act(comma_app_state::AppAction::ToggleLeftRail)
-  t.run_for(200.0)
-  debug_assert(!m.left_rail_open.get(), "ToggleLeftRail toggles left_rail_open off")
-  m.act(comma_app_state::AppAction::ToggleLeftRail)
-  t.run_for(200.0)
-  debug_assert(m.left_rail_open.get(), "ToggleLeftRail toggles left_rail_open back on")
-  // Narrow viewport on Home hides rail column (rail_shown = false) and folds deck
+  // Narrow viewport on Home keeps the fixed 44px rail and folds deck
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   m.act(comma_app_state::AppAction::Resized(480.0, 760.0, 100.0))
   t.resize(480.0, 760.0)
   t.run_for(250.0)
-  debug_assert(!m.rail_shown() && m.folds.get().tasks, "narrow viewport hides rail and folds deck")
+  debug_assert(t.query(view::Role::Button, label=msg("nav_home")) is Some(_) && m.folds.get().tasks, "narrow viewport keeps fixed rail and folds deck")
   t.dispose()
 }
 

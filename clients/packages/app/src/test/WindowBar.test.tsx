@@ -22,7 +22,6 @@ import {
   CommaWebClientSettingsProvider,
   commaClientSettingsStorageKey,
 } from "../components/commaClientSettings";
-import { CommaSidebarProvider } from "../components/sidebar/SidebarContext";
 import { CommaAppShortcutsProvider } from "../components/shortcuts/commaAppShortcuts";
 
 const mocks = vi.hoisted(() => ({
@@ -188,11 +187,9 @@ function renderWindowBar() {
   render(
     <CommaWebClientSettingsProvider>
       <CommaAppShortcutsProvider>
-        <CommaSidebarProvider>
-          <ChatSidebarProvider>
-            <RouterProvider router={router} />
-          </ChatSidebarProvider>
-        </CommaSidebarProvider>
+        <ChatSidebarProvider>
+          <RouterProvider router={router} />
+        </ChatSidebarProvider>
       </CommaAppShortcutsProvider>
     </CommaWebClientSettingsProvider>
   );

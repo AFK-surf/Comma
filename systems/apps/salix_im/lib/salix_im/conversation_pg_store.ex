@@ -13,7 +13,7 @@ defmodule SalixIM.ConversationPGStore do
     defstruct [:kind, :scope, :expected_revision, :previous, :record, :message, :participants]
   end
 
-  @columns ~w(agent_group_id conversation_id revision kind updated_at message_tail_seq message_head_seq log_start_seq provider_status_version membership_revision deleted_at message_count target_message_count participants participant_count messages)
+  @columns ~w(agent_group_id conversation_id revision kind updated_at message_tail_seq message_head_seq log_start_seq provider_status_version membership_revision deleted_at threads_indexed message_count target_message_count participants participant_count messages)
   @import_locator_rows 128
   @import_locator_bytes 1_048_576
 
@@ -45,12 +45,22 @@ defmodule SalixIM.ConversationPGStore do
         log_start_seq: record["log_start_seq"],
         provider_status_version: record["provider_status_version"] || 0,
         membership_revision: record["membership_revision"] || 0,
-        deleted_at: datetime(record["deleted_at"])
+        deleted_at: datetime(record["deleted_at"]),
+        threads_indexed: record["threads_indexed"] == true
       }
     )
   end
 
   def import_messages!(scope, facts) do
+    user_chat? =
+      case Repo.query!(
+             "SELECT kind FROM salix_conversations WHERE group_id = $1 AND conversation_id = $2",
+             [scope.group_id, scope.conversation_id]
+           ) do
+        %{rows: [["user_chat"]]} -> true
+        _ -> false
+      end
+
     rows =
       Enum.map(facts, fn fact ->
         record = fact.record
@@ -60,6 +70,7 @@ defmodule SalixIM.ConversationPGStore do
           conversation_id: scope.conversation_id,
           message_id: record["message_id"],
           seq: record["seq"],
+          thread_root_message_id: if(user_chat?, do: record["thread_root_message_id"]),
           request_identity: normalize_identity(record["request_identity"]),
           request_fingerprint: record["request_fingerprint"],
           revision: fact.revision,
@@ -288,7 +299,7 @@ defmodule SalixIM.ConversationPGStore do
     case query(
            """
            SELECT conversation_id, metadata, kind, updated_at, message_tail_seq, message_head_seq,
-                  log_start_seq, provider_status_version, membership_revision
+                  log_start_seq, provider_status_version, membership_revision, threads_indexed
            FROM salix_conversations
            WHERE group_id = $1 AND conversation_id = ANY($2) AND revision > 0
              AND deleted_at IS NULL
@@ -297,18 +308,38 @@ defmodule SalixIM.ConversationPGStore do
          ) do
       {:ok, %{rows: rows}} ->
         {:ok,
-         Map.new(rows, fn [id, payload, kind, updated, tail, head, start, status, membership] ->
+         Map.new(rows, fn [
+                            id,
+                            payload,
+                            kind,
+                            updated,
+                            tail,
+                            head,
+                            start,
+                            status,
+                            membership,
+                            threads_indexed
+                          ] ->
            {id,
-            decode_projection(group_id, id, payload, %{
-              "kind" => kind,
-              "updated_at" => updated,
-              "message_tail_seq" => tail,
-              "message_head_seq" => head,
-              "log_start_seq" => start,
-              "provider_status_version" => status,
-              "membership_revision" => membership,
-              "deleted_at" => nil
-            })}
+            decode_projection(
+              group_id,
+              id,
+              payload,
+              maybe_put_threads_indexed(
+                %{
+                  "kind" => kind,
+                  "updated_at" => updated,
+                  "message_tail_seq" => tail,
+                  "message_head_seq" => head,
+                  "log_start_seq" => start,
+                  "provider_status_version" => status,
+                  "membership_revision" => membership,
+                  "deleted_at" => nil
+                },
+                kind,
+                threads_indexed
+              )
+            )}
          end)}
 
       {:error, _} ->
@@ -401,6 +432,9 @@ defmodule SalixIM.ConversationPGStore do
       |> Map.put_new("membership_revision", 0)
       |> Map.put_new("last_final_message_id", nil)
       |> Map.put_new("last_final_message_seq", nil)
+      |> then(fn rec ->
+        if rec["kind"] == "user_chat", do: Map.put_new(rec, "threads_indexed", true), else: rec
+      end)
 
     %Pending{
       kind: :create,
@@ -549,6 +583,20 @@ defmodule SalixIM.ConversationPGStore do
   end
 
   def execute(%Pending{} = pending), do: transaction(fn -> apply_pending(pending) end)
+
+  def threads_backfill_work_page(after_key, limit) when limit in 1..100 do
+    query(
+      """
+      SELECT group_id, conversation_id
+      FROM salix_conversations
+      WHERE kind = 'user_chat' AND revision > 0 AND deleted_at IS NULL AND NOT threads_indexed
+        AND (group_id, conversation_id) > ($1, $2)
+      ORDER BY group_id, conversation_id
+      LIMIT $3
+      """,
+      (after_key || ["", ""]) ++ [limit]
+    )
+  end
 
   def archive_work_page(after_key, limit, idle_before, batch_size)
       when limit in 1..100 and batch_size in 1..1_000 do
@@ -778,6 +826,25 @@ defmodule SalixIM.ConversationPGStore do
         done: next_seq >= record["message_tail_seq"]
       }
 
+      hydrated_threads =
+        if record["kind"] == "user_chat" and changes != [] do
+          resolved = Enum.map(changes, &{&1, &1["thread_root_message_id"] || &1["message_id"]})
+
+          affected_roots =
+            resolved
+            |> Enum.filter(fn {m, r} -> m["message_id"] != r end)
+            |> Enum.map(&elem(&1, 1))
+            |> Enum.uniq()
+
+          SalixIM.ConversationThreads.load_hydrated_threads_outside_tx(
+            scope,
+            affected_roots,
+            resolved
+          )
+        else
+          %{}
+        end
+
       {:ok,
        %Pending{
          kind: :backfill,
@@ -785,12 +852,61 @@ defmodule SalixIM.ConversationPGStore do
          expected_revision: revision,
          previous: record,
          record: result,
-         message: changes
+         message: %{changes: changes, hydrated_threads: hydrated_threads}
        }}
     end
   end
 
   def prepare_backfill_message_threads(_, _), do: {:error, :invalid_message_sequence}
+
+  def prepare_backfill_thread_projection(scope, after_seq, batch_size \\ 100)
+
+  def prepare_backfill_thread_projection(scope, after_seq, batch_size)
+      when is_integer(after_seq) and after_seq >= 0 and is_integer(batch_size) and
+             batch_size in 1..500 do
+    with {:ok, record, revision} <- read(scope) do
+      if record["kind"] != "user_chat" or record["threads_indexed"] == true do
+        {:ok,
+         %Pending{
+           kind: :backfill_thread_projection,
+           scope: scope,
+           expected_revision: revision,
+           previous: record,
+           record: %{updated: 0, done: true, after_seq: after_seq},
+           message: %{
+             resolved: [],
+             hydrated_threads: %{},
+             has_more: false,
+             started_at_zero?: after_seq == 0
+           }
+         }}
+      else
+        with {:ok, batch} <-
+               SalixIM.ConversationThreads.prepare_backfill_batch(scope, after_seq, batch_size) do
+          {:ok,
+           %Pending{
+             kind: :backfill_thread_projection,
+             scope: scope,
+             expected_revision: revision,
+             previous: record,
+             record: %{
+               updated: batch.updated,
+               done: not batch.has_more,
+               after_seq: batch.after_seq
+             },
+             message: %{
+               resolved: batch.resolved,
+               hydrated_threads: batch.hydrated_threads,
+               has_more: batch.has_more,
+               started_at_zero?: after_seq == 0
+             }
+           }}
+        end
+      end
+    end
+  end
+
+  def prepare_backfill_thread_projection(_, _, _), do: {:error, :invalid_message_sequence}
 
   defp thread_roots(scope, rows) do
     Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, resolved} ->
@@ -980,28 +1096,112 @@ defmodule SalixIM.ConversationPGStore do
   end
 
   defp apply_pending(%Pending{kind: :backfill} = pending) do
-    {_record, revision} = locked(pending.scope)
+    {record, revision} = locked(pending.scope)
     expect_revision(revision, pending.expected_revision)
+    user_chat? = record["kind"] == "user_chat"
+    %{changes: changes, hydrated_threads: hydrated_threads} = pending.message
 
-    for message <- pending.message do
+    for message <- changes do
       Repo.query!(
-        "UPDATE salix_conversation_messages SET payload = $4, revision = revision + 1, archive_first_seq = NULL, body_updated_at=$5 WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3",
+        "UPDATE salix_conversation_messages SET payload = $4, revision = revision + 1, archive_first_seq = NULL, body_updated_at=$5, thread_root_message_id = $6 WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3",
         [
           pending.scope.group_id,
           pending.scope.conversation_id,
           message["message_id"],
           encode(message),
-          datetime(SystemsClock.system_time(:millisecond))
+          datetime(SystemsClock.system_time(:millisecond)),
+          if(user_chat?, do: message["thread_root_message_id"])
         ]
       )
     end
 
-    if pending.message != [] do
+    if user_chat? and map_size(hydrated_threads) > 0 do
+      SalixIM.ConversationThreads.rebuild_thread_rows_in_tx!(pending.scope, hydrated_threads)
+    end
+
+    if changes != [] do
       save(pending.scope, pending.previous, revision + 1)
       search_target!(pending.scope, pending.previous, :rebuild)
     end
 
     {:ok, pending.record}
+  end
+
+  defp apply_pending(%Pending{kind: :backfill_thread_projection} = pending) do
+    {record, revision} = locked(pending.scope)
+    expect_revision(revision, pending.expected_revision)
+
+    if record["kind"] != "user_chat" or record["threads_indexed"] == true do
+      {:ok, %{pending.record | done: true}}
+    else
+      %{
+        resolved: resolved,
+        hydrated_threads: hydrated_threads,
+        has_more: has_more,
+        started_at_zero?: started_at_zero?
+      } = pending.message
+
+      for {msg, root_id} <- resolved do
+        Repo.query!(
+          """
+          UPDATE salix_conversation_messages
+          SET thread_root_message_id = $4
+          WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3
+            AND thread_root_message_id IS NULL
+          """,
+          [pending.scope.group_id, pending.scope.conversation_id, msg["message_id"], root_id]
+        )
+      end
+
+      if map_size(hydrated_threads) > 0 do
+        SalixIM.ConversationThreads.rebuild_thread_rows_in_tx!(pending.scope, hydrated_threads)
+      end
+
+      remaining_after? =
+        if has_more do
+          true
+        else
+          %{rows: [[exists?]]} =
+            Repo.query!(
+              """
+              SELECT EXISTS(
+                SELECT 1 FROM salix_conversation_messages
+                WHERE group_id = $1 AND conversation_id = $2
+                  AND seq > $3 AND NOT tombstone AND thread_root_message_id IS NULL
+              )
+              """,
+              [pending.scope.group_id, pending.scope.conversation_id, pending.record.after_seq]
+            )
+
+          exists? == true
+        end
+
+      # Only mark threads_indexed when no rows remain after our cursor AND
+      # (we started from 0 OR no earlier unindexed rows exist).
+      done? =
+        not remaining_after? and
+          (started_at_zero? or
+             not match?(
+               %{rows: [[true]]},
+               Repo.query!(
+                 """
+                 SELECT EXISTS(
+                   SELECT 1 FROM salix_conversation_messages
+                   WHERE group_id = $1 AND conversation_id = $2
+                     AND seq IS NOT NULL AND NOT tombstone AND thread_root_message_id IS NULL
+                 )
+                 """,
+                 [pending.scope.group_id, pending.scope.conversation_id]
+               )
+             ))
+
+      if done? do
+        updated = Map.put(record, "threads_indexed", true)
+        save(pending.scope, updated, revision + 1)
+      end
+
+      {:ok, %{pending.record | done: done?}}
+    end
   end
 
   defp apply_pending(%Pending{kind: :create, scope: scope, record: record} = pending) do
@@ -1019,7 +1219,8 @@ defmodule SalixIM.ConversationPGStore do
   defp apply_pending(%Pending{kind: :create_with_message} = pending) do
     {:ok, :inserted, record, revision} = apply_pending(%{pending | kind: :create})
     bind_local_refs!(pending, pending.message)
-    publish_message(pending.scope, pending.message, nil)
+    publish_message(pending.scope, pending.message, nil, record["kind"] == "user_chat")
+    SalixIM.ConversationThreads.project_message!(pending.scope, record, pending.message)
     task_files!(pending.scope, nil, record, pending.message)
     SalixIM.TaskFeed.sync!(pending.scope, nil, record, pending.message)
     search_target!(pending.scope, record, :message, pending.message)
@@ -1122,8 +1323,8 @@ defmodule SalixIM.ConversationPGStore do
         INSERT INTO salix_conversations
           (group_id, conversation_id, revision, metadata, kind, updated_at,
            message_tail_seq, message_head_seq, log_start_seq, provider_status_version,
-           membership_revision, deleted_at, status, list_timestamp)
-        VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           membership_revision, deleted_at, status, list_timestamp, threads_indexed)
+        VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         ON CONFLICT (group_id, conversation_id) DO NOTHING RETURNING revision
         """,
         [scope.group_id, scope.conversation_id | metadata_values(record)]
@@ -1183,7 +1384,9 @@ defmodule SalixIM.ConversationPGStore do
         retry_frozen(pending)
 
       revision == pending.expected_revision + 1 ->
-        if Enum.all?(pending.message, fn expected ->
+        %{changes: changes} = pending.message
+
+        if Enum.all?(changes, fn expected ->
              case Repo.query!(
                     "SELECT payload, archive_first_seq FROM salix_conversation_messages WHERE group_id=$1 AND conversation_id=$2 AND message_id=$3 AND NOT tombstone",
                     [
@@ -1199,6 +1402,14 @@ defmodule SalixIM.ConversationPGStore do
 
       true ->
         {:error, :precondition_failed}
+    end
+  end
+
+  defp settle_observed(%Pending{kind: :backfill_thread_projection} = pending, _record, revision) do
+    cond do
+      revision == pending.expected_revision -> retry_frozen(pending)
+      revision == pending.expected_revision + 1 -> {:ok, pending.record}
+      true -> {:error, :precondition_failed}
     end
   end
 
@@ -1251,6 +1462,78 @@ defmodule SalixIM.ConversationPGStore do
 
   def message_by_id(%__MODULE__{} = scope, message_id),
     do: visible_message(message(scope, "message_id = $3", message_id))
+
+  @doc false
+  def message_with_thread_col_by_id(%__MODULE__{} = scope, message_id) do
+    result =
+      read_snapshot(fn ->
+        %{rows: rows} =
+          Repo.query!(
+            """
+            SELECT m.seq, m.message_id, m.request_identity, m.request_fingerprint,
+                   m.revision, m.payload, m.tombstone, m.archive_first_seq,
+                   a.last_seq, a.object_key, a.encoding, m.thread_root_message_id
+            FROM salix_conversation_messages m
+            JOIN salix_conversations c USING (group_id, conversation_id)
+            LEFT JOIN salix_conversation_archives a
+              ON a.group_id = m.group_id AND a.conversation_id = m.conversation_id
+                 AND a.first_seq = m.archive_first_seq
+            WHERE m.group_id = $1 AND m.conversation_id = $2
+              AND c.revision > 0 AND c.deleted_at IS NULL AND m.seq IS NOT NULL
+              AND m.message_id = $3
+            LIMIT 1
+            """,
+            [scope.group_id, scope.conversation_id, message_id]
+          )
+
+        case rows do
+          [
+            [
+              seq,
+              id,
+              identity,
+              fingerprint,
+              revision,
+              payload,
+              tombstone,
+              first,
+              last,
+              key,
+              enc,
+              col_root
+            ]
+          ] ->
+            {:ok,
+             {decode_message_snapshot([
+                seq,
+                id,
+                identity,
+                fingerprint,
+                revision,
+                payload,
+                tombstone,
+                first,
+                last,
+                key,
+                enc
+              ]), col_root}}
+
+          [] ->
+            {:error, :not_found}
+        end
+      end)
+
+    case result do
+      {:ok, {snapshot, col_root}} ->
+        case visible_message(message_from_snapshot(snapshot)) do
+          {:ok, msg} -> {:ok, msg, col_root}
+          error -> error
+        end
+
+      error ->
+        error
+    end
+  end
 
   def message_by_seq(%__MODULE__{} = scope, seq),
     do: visible_message(message(scope, "seq = $3", seq))
@@ -1311,6 +1594,212 @@ defmodule SalixIM.ConversationPGStore do
         ConversationArchive.hydrate_many(snapshots)
       end
     end
+  end
+
+  @main_timeline_predicate "m.thread_root_message_id IS NOT NULL AND m.thread_root_message_id = m.message_id AND NOT m.tombstone"
+
+  @doc """
+  Indexed main-timeline root-message page (`scope=main`), using
+  `salix_conversation_messages_main_timeline_idx` with `limit + 1` lookahead
+  for exact `has_older`/`has_newer` and transparent hot PG + S3 archive hydration.
+  """
+  def main_timeline_page(%__MODULE__{} = scope, position, limit)
+      when is_integer(limit) and limit in 1..1_000 do
+    with {:ok, %{snapshots: snapshots, has_older: has_older, has_newer: has_newer}} <-
+           read_snapshot(fn ->
+             load_indexed_message_page(scope, @main_timeline_predicate, [], position, limit)
+           end),
+         {:ok, messages} <- ConversationArchive.hydrate_many(snapshots) do
+      {:ok, %{messages: messages, has_older: has_older, has_newer: has_newer}}
+    end
+  end
+
+  @thread_messages_predicate "m.thread_root_message_id IS NOT NULL AND m.thread_root_message_id = $3 AND NOT m.tombstone"
+
+  @doc """
+  Indexed single-thread message page (`threads/:root_id/messages`), using
+  `salix_conversation_messages_thread_root_seq_idx` with `limit + 1` lookahead
+  and transparent hot PG + S3 archive hydration.
+  """
+  def thread_message_page(%__MODULE__{} = scope, root_message_id, position, limit)
+      when is_binary(root_message_id) and is_integer(limit) and limit in 1..1_000 do
+    with {:ok, %{snapshots: snapshots, has_older: has_older, has_newer: has_newer}} <-
+           read_snapshot(fn ->
+             load_indexed_message_page(
+               scope,
+               @thread_messages_predicate,
+               [root_message_id],
+               position,
+               limit
+             )
+           end),
+         {:ok, messages} <- ConversationArchive.hydrate_many(snapshots) do
+      {:ok, %{messages: messages, has_older: has_older, has_newer: has_newer}}
+    end
+  end
+
+  def thread_summaries_by_roots(%__MODULE__{} = scope, root_message_ids),
+    do: SalixIM.ConversationThreads.summaries_by_roots(scope, root_message_ids)
+
+  def thread_summary(%__MODULE__{} = scope, root_message_id),
+    do: SalixIM.ConversationThreads.get_summary(scope, root_message_id)
+
+  def list_threads(%__MODULE__{} = scope, opts \\ []),
+    do: SalixIM.ConversationThreads.list_active(scope, opts)
+
+  def count_unread_threads(
+        %__MODULE__{} = scope,
+        baseline_seq,
+        muted_ids \\ [],
+        marked_unread_ids \\ [],
+        read_overrides \\ []
+      ),
+      do:
+        SalixIM.ConversationThreads.count_unread(
+          scope,
+          baseline_seq,
+          muted_ids,
+          marked_unread_ids,
+          read_overrides
+        )
+
+  defp load_indexed_message_page(scope, base_predicate, base_params, position, limit) do
+    next_idx = length(base_params) + 3
+
+    case position do
+      :tail ->
+        {:ok, rows} =
+          load_message_snapshots(
+            scope,
+            "#{base_predicate} ORDER BY m.seq DESC LIMIT $#{next_idx}",
+            base_params ++ [limit + 1]
+          )
+
+        has_older = length(rows) > limit
+        snapshots = rows |> Enum.take(limit) |> Enum.reverse()
+        {:ok, %{snapshots: snapshots, has_older: has_older, has_newer: false}}
+
+      {:before, seq} ->
+        {:ok, rows} =
+          load_message_snapshots(
+            scope,
+            "#{base_predicate} AND m.seq < $#{next_idx} ORDER BY m.seq DESC LIMIT $#{next_idx + 1}",
+            base_params ++ [seq, limit + 1]
+          )
+
+        has_older = length(rows) > limit
+        snapshots = rows |> Enum.take(limit) |> Enum.reverse()
+
+        has_newer =
+          indexed_message_exists?(
+            scope,
+            "#{base_predicate} AND m.seq >= $#{next_idx}",
+            base_params ++ [seq]
+          )
+
+        {:ok, %{snapshots: snapshots, has_older: has_older, has_newer: has_newer}}
+
+      {after_kind, seq} when after_kind in [:after, :after_seq] ->
+        {:ok, rows} =
+          load_message_snapshots(
+            scope,
+            "#{base_predicate} AND m.seq > $#{next_idx} ORDER BY m.seq ASC LIMIT $#{next_idx + 1}",
+            base_params ++ [seq, limit + 1]
+          )
+
+        has_newer = length(rows) > limit
+        snapshots = Enum.take(rows, limit)
+
+        has_older =
+          seq > 0 and
+            indexed_message_exists?(
+              scope,
+              "#{base_predicate} AND m.seq <= $#{next_idx}",
+              base_params ++ [seq]
+            )
+
+        {:ok, %{snapshots: snapshots, has_older: has_older, has_newer: has_newer}}
+
+      {:around, seq} ->
+        before_limit = div(limit, 2) + 1
+        after_limit = limit - before_limit
+
+        {:ok, older_rows} =
+          load_message_snapshots(
+            scope,
+            "#{base_predicate} AND m.seq <= $#{next_idx} ORDER BY m.seq DESC LIMIT $#{next_idx + 1}",
+            base_params ++ [seq, before_limit + 1]
+          )
+
+        {:ok, newer_rows} =
+          load_message_snapshots(
+            scope,
+            "#{base_predicate} AND m.seq > $#{next_idx} ORDER BY m.seq ASC LIMIT $#{next_idx + 1}",
+            base_params ++ [seq, after_limit + 1]
+          )
+
+        has_older_raw = length(older_rows) > before_limit
+        has_newer_raw = length(newer_rows) > after_limit
+        older = older_rows |> Enum.take(before_limit) |> Enum.reverse()
+        newer = Enum.take(newer_rows, after_limit)
+
+        # If one side had fewer rows than budgeted, expand the other side up to `limit`.
+        {snapshots, has_older, has_newer} =
+          cond do
+            length(older) + length(newer) < limit and has_older_raw ->
+              need = limit - length(newer)
+
+              {:ok, extra_older} =
+                load_message_snapshots(
+                  scope,
+                  "#{base_predicate} AND m.seq <= $#{next_idx} ORDER BY m.seq DESC LIMIT $#{next_idx + 1}",
+                  base_params ++ [seq, need + 1]
+                )
+
+              {
+                (extra_older |> Enum.take(need) |> Enum.reverse()) ++ newer,
+                length(extra_older) > need,
+                has_newer_raw
+              }
+
+            length(older) + length(newer) < limit and has_newer_raw ->
+              need = limit - length(older)
+
+              {:ok, extra_newer} =
+                load_message_snapshots(
+                  scope,
+                  "#{base_predicate} AND m.seq > $#{next_idx} ORDER BY m.seq ASC LIMIT $#{next_idx + 1}",
+                  base_params ++ [seq, need + 1]
+                )
+
+              {
+                older ++ Enum.take(extra_newer, need),
+                has_older_raw,
+                length(extra_newer) > need
+              }
+
+            true ->
+              {older ++ newer, has_older_raw, has_newer_raw}
+          end
+
+        {:ok, %{snapshots: snapshots, has_older: has_older, has_newer: has_newer}}
+    end
+  end
+
+  defp indexed_message_exists?(scope, condition, values) do
+    %{rows: rows} =
+      Repo.query!(
+        """
+        SELECT 1
+        FROM salix_conversation_messages m
+        WHERE m.group_id = $1 AND m.conversation_id = $2
+          AND m.seq IS NOT NULL AND #{condition}
+        LIMIT 1
+        """,
+        [scope.group_id, scope.conversation_id | values]
+      )
+
+    rows != []
   end
 
   def message_from_snapshot(snapshot), do: ConversationArchive.hydrate(snapshot)
@@ -1440,7 +1929,8 @@ defmodule SalixIM.ConversationPGStore do
     next = revision + 1
 
     bind_local_refs!(pending, message)
-    publish_message(scope, message, reservation)
+    publish_message(scope, message, reservation, updated["kind"] == "user_chat")
+    SalixIM.ConversationThreads.project_message!(scope, updated, message)
     task_files!(scope, conversation, updated, message)
     SalixIM.TaskFeed.sync!(scope, conversation, updated, message)
 
@@ -1541,11 +2031,14 @@ defmodule SalixIM.ConversationPGStore do
     end
   end
 
-  defp publish_message(scope, message, reservation) do
+  defp publish_message(scope, message, reservation, user_chat?) do
+    thread_root = if user_chat?, do: message["thread_root_message_id"]
+
     if reservation do
       Repo.query!(
         """
-        UPDATE salix_conversation_messages SET seq = $4, payload = $5, body_updated_at=$6
+        UPDATE salix_conversation_messages
+        SET seq = $4, payload = $5, body_updated_at = $6, thread_root_message_id = $7
         WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3 AND seq IS NULL
         """,
         [
@@ -1554,26 +2047,28 @@ defmodule SalixIM.ConversationPGStore do
           message["message_id"],
           message["seq"],
           encode(message),
-          datetime(SystemsClock.system_time(:millisecond))
+          datetime(SystemsClock.system_time(:millisecond)),
+          thread_root
         ]
       )
     else
-      insert_message(scope, message)
+      insert_message(scope, message, thread_root)
     end
   end
 
-  defp insert_message(scope, message) do
+  defp insert_message(scope, message, thread_root) do
     Repo.query!(
       """
       INSERT INTO salix_conversation_messages
-        (group_id, conversation_id, seq, message_id, request_identity, request_fingerprint, revision, payload, body_updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
+        (group_id, conversation_id, seq, message_id, thread_root_message_id, request_identity, request_fingerprint, revision, payload, body_updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9)
       """,
       [
         scope.group_id,
         scope.conversation_id,
         message["seq"],
         message["message_id"],
+        thread_root,
         message["request_identity"],
         message["request_fingerprint"],
         encode(message),
@@ -1684,7 +2179,8 @@ defmodule SalixIM.ConversationPGStore do
     case query(
            """
            SELECT revision, metadata, kind, updated_at, message_tail_seq, message_head_seq,
-                  log_start_seq, provider_status_version, membership_revision, deleted_at
+                  log_start_seq, provider_status_version, membership_revision, deleted_at,
+                  threads_indexed
            FROM salix_conversations WHERE group_id = $1 AND conversation_id = $2
            """ <> if(published_only, do: " AND revision > 0", else: "") <> lock,
            [scope.group_id, scope.conversation_id]
@@ -1692,20 +2188,41 @@ defmodule SalixIM.ConversationPGStore do
       {:ok,
        %{
          rows: [
-           [revision, payload, kind, updated, tail, head, start, status, membership, deleted]
+           [
+             revision,
+             payload,
+             kind,
+             updated,
+             tail,
+             head,
+             start,
+             status,
+             membership,
+             deleted,
+             threads_indexed
+           ]
          ]
        }} ->
         record =
-          decode_projection(scope.group_id, scope.conversation_id, payload, %{
-            "kind" => kind,
-            "updated_at" => updated,
-            "message_tail_seq" => tail,
-            "message_head_seq" => head,
-            "log_start_seq" => start,
-            "provider_status_version" => status,
-            "membership_revision" => membership,
-            "deleted_at" => deleted
-          })
+          decode_projection(
+            scope.group_id,
+            scope.conversation_id,
+            payload,
+            maybe_put_threads_indexed(
+              %{
+                "kind" => kind,
+                "updated_at" => updated,
+                "message_tail_seq" => tail,
+                "message_head_seq" => head,
+                "log_start_seq" => start,
+                "provider_status_version" => status,
+                "membership_revision" => membership,
+                "deleted_at" => deleted
+              },
+              kind,
+              threads_indexed
+            )
+          )
 
         {:ok, record, revision}
 
@@ -1716,6 +2233,11 @@ defmodule SalixIM.ConversationPGStore do
         {:error, :unavailable}
     end
   end
+
+  defp maybe_put_threads_indexed(attrs, "user_chat", threads_indexed),
+    do: Map.put(attrs, "threads_indexed", threads_indexed == true)
+
+  defp maybe_put_threads_indexed(attrs, _kind, _threads_indexed), do: attrs
 
   defp locked(scope) do
     case load(scope, " FOR UPDATE") do
@@ -1734,7 +2256,7 @@ defmodule SalixIM.ConversationPGStore do
       SET revision = $3, metadata = $4, kind = $5, updated_at = $6,
           message_tail_seq = $7, message_head_seq = $8, log_start_seq = $9,
           provider_status_version = $10, membership_revision = $11, deleted_at = $12,
-          status = $13, list_timestamp = $14
+          status = $13, list_timestamp = $14, threads_indexed = $15
       WHERE group_id = $1 AND conversation_id = $2
       """,
       [scope.group_id, scope.conversation_id, revision | metadata_values(record)]
@@ -1798,7 +2320,8 @@ defmodule SalixIM.ConversationPGStore do
       record["membership_revision"],
       datetime(record["deleted_at"]),
       record["status"],
-      SalixIM.TaskArchive.list_timestamp(record)
+      SalixIM.TaskArchive.list_timestamp(record),
+      record["threads_indexed"] == true
     ]
   end
 

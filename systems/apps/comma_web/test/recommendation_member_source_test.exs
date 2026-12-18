@@ -937,6 +937,303 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert [%{"kind" => "github_pull_request", "merged" => true}] = strict
   end
 
+  test "ProactiveEvidence.linked/5 reads conversations.replies for top-level Slack posts, detects thread changes, and honors strict_channel_after",
+       ctx do
+    gh_source = Map.put(github_source(ctx), "enabled", true)
+    sl_source = Map.put(slack_source(ctx), "enabled", true)
+
+    matter = %{
+      "toolkit" => "slack",
+      "recipient" => "UOWNER",
+      "url" => "https://acme.slack.com/archives/C12345678/p1795000000000000",
+      "excerpt" => "Please review https://github.com/acme/app/pull/681"
+    }
+
+    reply_state = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      conn = Plug.Conn.fetch_query_params(conn)
+
+      cond do
+        conn.request_path == "/repos/acme/app/pulls/681" ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/pull/681",
+            "title" => "PR #681",
+            "state" => "open",
+            "merged" => false
+          })
+
+        conn.request_path == "/api/conversations.history" ->
+          Req.Test.json(conn, %{"ok" => true, "messages" => []})
+
+        conn.request_path == "/api/conversations.replies" ->
+          case :atomics.get(reply_state, 1) do
+            0 ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "messages" => [
+                  %{"ts" => "1795000000.000000", "user" => "UOTHER", "text" => "root"}
+                ]
+              })
+
+            1 ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "messages" => [
+                  %{"ts" => "1795000000.000000", "user" => "UOTHER", "text" => "root"},
+                  %{
+                    "ts" => "1795000120.000100",
+                    "user" => "UOWNER",
+                    "text" => "Handled in thread"
+                  }
+                ]
+              })
+
+            2 ->
+              Plug.Conn.send_resp(conn, 503, "unavailable")
+
+            3 ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "has_more" => true,
+                "messages" => [
+                  %{"ts" => "1795000000.000000", "user" => "UOTHER", "text" => "root"}
+                ]
+              })
+          end
+
+        true ->
+          Req.Test.json(conn, %{"ok" => true, "messages" => []})
+      end
+    end)
+
+    before_reply =
+      CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [gh_source, sl_source], matter,
+        web: false,
+        retry: false
+      )
+
+    assert Enum.any?(
+             before_reply,
+             &(&1["kind"] == "slack_channel_after" and &1["owner_replied"] == false and
+                 is_nil(&1["thread_replies"]))
+           )
+
+    :atomics.put(reply_state, 1, 1)
+
+    after_reply =
+      CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [gh_source, sl_source], matter,
+        web: false,
+        retry: false
+      )
+
+    slack_after = Enum.find(after_reply, &(&1["kind"] == "slack_channel_after"))
+    assert slack_after["owner_replied"] == true
+    assert slack_after["thread_replies"] == 1
+    assert [%{"text" => "Handled in thread"}] = slack_after["thread_latest"]
+
+    assert [%{"kind" => "slack_channel_after", "thread_replies" => 1}] =
+             CommaWeb.ProactiveEvidence.changed_entries(before_reply, after_reply)
+
+    # Truncated replies page without owner seen marks owner_replied unknown (nil) and keeps thread_truncated.
+    :atomics.put(reply_state, 1, 3)
+
+    truncated_replies =
+      CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [gh_source, sl_source], matter,
+        web: false,
+        retry: false
+      )
+
+    slack_trunc = Enum.find(truncated_replies, &(&1["kind"] == "slack_channel_after"))
+    assert slack_trunc["thread_truncated"] == true
+    assert is_nil(slack_trunc["owner_replied"])
+
+    # Under strict_channel_after, a transient conversations.replies failure skips the Slack target.
+    :atomics.put(reply_state, 1, 2)
+
+    strict =
+      CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [gh_source, sl_source], matter,
+        web: false,
+        retry: false,
+        strict_channel_after: true
+      )
+
+    assert [%{"kind" => "github_pull_request", "state" => "open"}] = strict
+
+    # Reply permalink with cid before thread_ts still queries conversations.replies at root thread_ts
+    # and evaluates owner_replied strictly after the reply's message timestamp.
+    reordered_reply = %{
+      "toolkit" => "slack",
+      "recipient" => "UOWNER",
+      "url" =>
+        "https://acme.slack.com/archives/C12345678/p1795000090000300?cid=C12345678&thread_ts=1795000000.000000",
+      "excerpt" => "Follow-up reply"
+    }
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      conn = Plug.Conn.fetch_query_params(conn)
+      assert conn.request_path == "/api/conversations.replies"
+      assert conn.query_params["channel"] == "C12345678"
+      assert conn.query_params["ts"] == "1795000000.000000"
+
+      Req.Test.json(conn, %{
+        "ok" => true,
+        "messages" => [
+          %{"ts" => "1795000000.000000", "user" => "UOTHER", "text" => "root"},
+          %{"ts" => "1795000050.000100", "user" => "UOWNER", "text" => "earlier owner note"},
+          %{"ts" => "1795000090.000300", "user" => "UOTHER", "text" => "follow-up question"}
+        ]
+      })
+    end)
+
+    assert [
+             %{
+               "kind" => "slack_thread",
+               "replies" => 2,
+               "owner_replied" => false,
+               "owner_in_thread" => true
+             }
+           ] =
+             CommaWeb.ProactiveEvidence.linked(
+               ctx.workspace,
+               "user",
+               [sl_source],
+               reordered_reply,
+               web: false,
+               retry: false
+             )
+  end
+
+  test "RecommendationSlackMemberSource preserves image/attachment-only messages and puts previous neighbors before next" do
+    now = ~U[2026-12-18 01:00:00Z]
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      query = URI.decode_query(uri.query || "")["query"] || ""
+
+      cond do
+        String.ends_with?(uri.path, "/auth.test") ->
+          {:ok, %{"ok" => true, "user_id" => "UOWNER", "team_id" => "T1"}}
+
+        String.starts_with?(query, "<@UOWNER>") ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [
+                 %{
+                   "text" => "<@UOWNER> please check this error",
+                   "ts" => "1795000010.000100",
+                   "user" => "UALICE",
+                   "username" => "alice",
+                   "permalink" => "https://acme.slack.com/archives/C12345678/p1795000010000100",
+                   "channel" => %{"id" => "C12345678", "name" => "ops"},
+                   "files" => [%{"filetype" => "png"}],
+                   "previous" => %{"text" => "earlier context", "ts" => "1795000005.000100"},
+                   "next" => %{"text" => "later chatter", "ts" => "1795000020.000100"}
+                 }
+               ]
+             }
+           }}
+
+        String.starts_with?(query, "to:me") ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [
+                 %{
+                   "text" => "",
+                   "ts" => "1795000030.000100",
+                   "user" => "UBOB",
+                   "username" => "bob",
+                   "permalink" => "https://acme.slack.com/archives/D12345678/p1795000030000100",
+                   "channel" => %{"id" => "D12345678", "is_im" => true},
+                   "files" => [%{"mimetype" => "image/jpeg"}]
+                 }
+               ]
+             }
+           }}
+
+        String.starts_with?(query, "is:thread") ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [
+                 %{
+                   "text" => nil,
+                   "ts" => "1795000040.000100",
+                   "user" => "UCAROL",
+                   "username" => "carol",
+                   "permalink" =>
+                     "https://acme.slack.com/archives/C12345678/p1795000040000100?thread_ts=1795000010.000100",
+                   "channel" => %{"id" => "C12345678", "name" => "ops"},
+                   "files" => [%{"mimetype" => "application/pdf"}]
+                 }
+               ]
+             }
+           }}
+
+        true ->
+          {:ok, %{"ok" => true, "messages" => %{"matches" => []}}}
+      end
+    end
+
+    assert {:ok, %{"messages" => %{"matches" => matches}}, _subject} =
+             CommaWeb.RecommendationSlackMemberSource.read(request, now)
+
+    by_url = Map.new(matches, &{&1["permalink"], &1})
+
+    mention = by_url["https://acme.slack.com/archives/C12345678/p1795000010000100"]
+    assert mention["text"] == "<@UOWNER> please check this error [shared image]"
+    ctx_text = mention["context"]["text"]
+    {prev_idx, _} = :binary.match(ctx_text, "previous:")
+    {next_idx, _} = :binary.match(ctx_text, "next:")
+    assert prev_idx < next_idx
+
+    img_dm = by_url["https://acme.slack.com/archives/D12345678/p1795000030000100"]
+    assert img_dm["text"] == "[shared image]"
+
+    pdf_reply =
+      by_url[
+        "https://acme.slack.com/archives/C12345678/p1795000040000100?thread_ts=1795000010.000100"
+      ]
+
+    assert pdf_reply["text"] == "[shared attachment]"
+
+    # Ensure RecommendationMemberSelection keeps image-only and attachment-only Slack matches.
+    candidates =
+      Comma.RecommendationMemberSelection.candidates(%{
+        prepared_at: now,
+        references: %{
+          "r1" => %{
+            "sourceId" => "s_slack",
+            "href" => "https://acme.slack.com/archives/D12345678/p1795000030000100"
+          },
+          "r2" => %{
+            "sourceId" => "s_slack",
+            "href" =>
+              "https://acme.slack.com/archives/C12345678/p1795000040000100?thread_ts=1795000010.000100"
+          }
+        },
+        sources: %{
+          "slack" => %{
+            "sourceId" => "s_slack",
+            "toolkit" => "slack",
+            "data" => %{"messages" => %{"matches" => matches}},
+            "quotes" => %{},
+            "contexts" => %{}
+          }
+        }
+      })
+
+    assert Enum.map(candidates, & &1["title"]) |> Enum.sort() == [
+             "[shared attachment]",
+             "[shared image]"
+           ]
+  end
+
   test "ProactiveEvidence.linked/5 skips expired deadlines and run_bounded_recheck detaches without killing slow work",
        ctx do
     source = Map.put(github_source(ctx), "enabled", true)
@@ -1243,6 +1540,9 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
         "/api/auth.test" ->
           Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
 
+        "/api/conversations.replies" ->
+          Req.Test.json(conn, %{"ok" => true, "messages" => []})
+
         "/api/conversations.history" ->
           assert %{
                    "channel" => "C1",
@@ -1293,6 +1593,9 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
       case conn.request_path do
         "/api/auth.test" ->
           Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/conversations.replies" ->
+          Req.Test.json(conn, %{"ok" => true, "messages" => []})
 
         "/api/conversations.history" ->
           Req.Test.json(conn, %{
@@ -1357,6 +1660,9 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
       case conn.request_path do
         "/api/auth.test" ->
           Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/conversations.replies" ->
+          Req.Test.json(conn, %{"ok" => true, "messages" => []})
 
         "/api/conversations.history" ->
           case {conn.query_params["oldest"], conn.query_params["latest"]} do
@@ -1436,6 +1742,9 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
       case conn.request_path do
         "/api/auth.test" ->
           Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/conversations.replies" ->
+          Req.Test.json(conn, %{"ok" => true, "messages" => []})
 
         "/api/conversations.history" ->
           case {conn.query_params["oldest"], conn.query_params["latest"]} do

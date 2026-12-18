@@ -140,6 +140,8 @@ export type PointToAskDeps = {
   readAppIcon?: ((bundleId: string) => Promise<string | undefined>) | undefined;
   /** Called when Point to Ask opens (e.g. to close Quick CUA overlay and avoid mic/Esc conflicts). */
   onOpen?: (() => void) | undefined;
+  /** Called before user-initiated picking to verify/prompt macOS permissions. Return false to abort opening. */
+  ensurePermissions?: ((pointer: ScreenPointerPlatform) => boolean) | undefined;
   dictationTicket?: (() => Promise<{ ticket: string; url: string } | null>) | undefined;
   transcribeDictation?: ((audio: Uint8Array) => Promise<string>) | undefined;
   initialShortcut?: GlobalShortcutBinding | undefined;
@@ -520,6 +522,9 @@ export class PointToAskController implements PointToAskProvider {
     const workspace = d.currentScope();
     const pointer = this.#pointer;
     if (!workspace || !pointer) return d.openMain();
+    if (openSource === "user" && d.ensurePermissions && !d.ensurePermissions(pointer)) {
+      return;
+    }
     if (openSource === "user") d.onOpen?.();
     // The window owns one selection. Closing it invalidates every async continuation.
     const current = () => this.#close === close;

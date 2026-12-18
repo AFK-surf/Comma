@@ -93,6 +93,8 @@ export const chatAssistantDraftSchema = z.object({
   sourceMessageIds: z.array(z.string().min(1)).min(1),
   status: z.enum(["streaming", "completed"]),
   text: z.string(),
+  /** The thread root this draft replies into, when streaming a Router thread reply. */
+  threadRootMessageId: z.string().min(1).optional(),
   /** The text as the core parsed it so far (`@comma/core/markdown`'s tree): blocks still open are `loading`. */
   markdown: z.array(z.json()).optional().meta({ "x-comma-native-omit": true }),
 });
@@ -665,6 +667,44 @@ export const chatTaskActivitySchema = lazySchema(() =>
   })
 );
 
+export const chatThreadScopeSchema = lazySchema(() => z.enum(["main", "all"]));
+export type ChatThreadScope = z.infer<typeof chatThreadScopeSchema>;
+
+export const chatThreadParticipantSchema = lazySchema(() =>
+  z.object({
+    actorType: z.string().min(1),
+    userId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+    authorName: z.string().min(1).optional(),
+    platformSource: z.string().min(1).optional(),
+  })
+);
+export type ChatThreadParticipant = z.infer<typeof chatThreadParticipantSchema>;
+
+export const chatThreadSummarySchema = lazySchema(() =>
+  z.object({
+    rootMessageId: z.string().min(1),
+    rootSeq: z.number().int().nonnegative(),
+    rootPreview: z.string().optional(),
+    rootActorType: z.string().optional(),
+    rootPlatformSource: z.string().optional(),
+    rootCreatedAt: z.number().optional(),
+    replyCount: z.number().int().nonnegative(),
+    lastReplySeq: z.number().int().nonnegative(),
+    lastReplyMessageId: z.string().min(1),
+    lastReplyAt: z.number(),
+    lastReplyPreview: z.string().optional(),
+    lastReplyActorType: z.string().optional(),
+    lastReplyPlatformSource: z.string().optional(),
+    participants: z.array(chatThreadParticipantSchema),
+    hasPendingCard: z.boolean(),
+    unread: z.boolean(),
+    muted: z.boolean(),
+    readSeq: z.number().int().nonnegative(),
+  })
+);
+export type ChatThreadSummary = z.infer<typeof chatThreadSummarySchema>;
+
 export const chatReplyPreviewSchema = lazySchema(() =>
   z
     .object({
@@ -810,6 +850,8 @@ export const chatMessageSchema = lazySchema(() =>
       voiceCallId: z.string().min(1).optional().meta({ "x-comma-native-omit": true }),
       replyToMessageId: z.string().optional(),
       threadRootMessageId: z.string().optional(),
+      /** Thread summary attached to a Router Chat root message with replies. */
+      threadSummary: chatThreadSummarySchema.optional(),
       /** Compact excerpt of an off-window reply target supplied by the server. */
       replyPreview: chatReplyPreviewSchema.optional(),
       parts: z.array(chatMessagePartSchema).optional(),
@@ -980,6 +1022,9 @@ export const conversationProjectionSchema = lazySchema(() =>
     serverMessages: z.array(chatMessageSchema),
     status: z.enum(["idle", "loading", "ready", "error"]),
     syncWarning: chatSyncWarningSchema.optional(),
+    unreadThreadCount: z.number().int().nonnegative().optional(),
+    threadsIndexed: z.boolean().optional(),
+    appliedScope: chatThreadScopeSchema.optional(),
     /**
      * A Task's Activity: its milestones by request or Loop run, read from the transcript the core holds and the history
      * before it that `chatView.readTaskActivity` reads.
@@ -1087,7 +1132,11 @@ export const chatLeasedTargetSchema = lazySchema(() =>
   chatTargetSchema.extend(chatLeaseSchema.shape)
 );
 
-export const chatRetainInputSchema = chatLeasedTargetSchema;
+export const chatRetainInputSchema = lazySchema(() =>
+  chatLeasedTargetSchema.extend({
+    scope: chatThreadScopeSchema.optional(),
+  })
+);
 
 /** The statuses a user can end an in-progress or in-review Task with by hand. */
 export const manualTaskStatusSchema = lazySchema(() =>

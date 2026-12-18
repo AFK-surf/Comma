@@ -2,7 +2,7 @@
 // State's DPAPI-sealed key, AES-GCM) under the Electron app's own SecureSessionStore (clients/apps/electron/src/main/
 // secure-store.ts), bundled with esbuild and run as Electron's main process. Made-up account only.
 //
-//   DRILL_MODE=write|verify DRILL_USER_DATA=<%APPDATA%\@comma-staging> DRILL_RESULT=<file.json> electron <bundle>.cjs
+//   DRILL_MODE=write|verify DRILL_USER_DATA=<%APPDATA%\@comma-staging or @comma> DRILL_RESULT=<file.json> [DRILL_AUDIENCE=<API>] electron <bundle>.cjs
 //
 // write: one signed-in account, then reads it back; and the person's own settings, none of them a default (dark theme,
 // Chinese, one in-app shortcut turned off, Tasks first in the rail, usage analytics off), written by the Electron app's
@@ -62,7 +62,8 @@ async function writeSettings(): Promise<boolean> {
 }
 
 export const DRILL_ACCOUNT = {
-  audience: "https://salix-staging.comma.surf",
+  // (the channel's API, twohop.ps1's DRILL_AUDIENCE; staging when not given)
+  audience: process.env.DRILL_AUDIENCE || "https://salix-staging.comma.surf",
   email: "lin@example.com",
   sessionId: "sess-drill-1",
   token: "tok-LEAKCANARY-drill-0001",

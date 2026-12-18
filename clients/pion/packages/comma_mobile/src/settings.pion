@@ -207,10 +207,10 @@ fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : Mobil
   }, at_start=false)
   let _ = page_shell(holder, fn() { comma_app::msg("nav_settings") }, fn(body : view::View) {
     let _ = body.padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
-    // Switch the whole grouped list by `(team, meeting_on, condensed_on)` so every visible row stays a direct child of
+    // Switch the whole grouped list by `(team, condensed_on)` so every visible row stays a direct child of
     // `SurfaceGroup` (preserving the 2 / pixel_scale hairline gap between adjacent rows with no extra wrapper box).
-    body.switch_by(fn() { (m.settings_feed.get().team, m.pref_on("personalMeetingBotEnabled", false), m.pref_on("condensedWorkspaceSettingsVisible", false)) }, fn(list : view::View, flags : (Bool, Bool, Bool)) -> Unit {
-      let (is_team, meeting_on, condensed_on) = flags
+    body.switch_by(fn() { (m.settings_feed.get().team, m.pref_on("condensedWorkspaceSettingsVisible", false)) }, fn(list : view::View, flags : (Bool, Bool)) -> Unit {
+      let (is_team, condensed_on) = flags
       let _ = list.gap(view::Live::Is(settings_gap))
       let _ = section(list, "", fn(g : view::View) {
         let _ = account_row(g, m, fn() { nav.push(SettingsPage::Profile) })
@@ -244,7 +244,7 @@ fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : Mobil
           let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Routines", "例行任务"), press=open(comma_app_state::SettingsTab::Briefing))
         }
         let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::msg("settings_channels"), press=open(comma_app_state::SettingsTab::Channels))
-        if !is_team && meeting_on {
+        if !is_team {
           let _ = row(g, comma_icons::outlined_calendar_days, comma_app::settings_tab_label(comma_app_state::SettingsTab::Meeting), press=open(comma_app_state::SettingsTab::Meeting))
         }
         let _ = row(g, comma_icons::outlined_tag, comma_app::msg("settings_labels_title"), press=open(comma_app_state::SettingsTab::Labels))

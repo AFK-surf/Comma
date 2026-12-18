@@ -40,6 +40,7 @@ object ProviderMarks {
 
     private val artwork = mapOf(
         "amap" to R.drawable.provider_amap,
+        "appstoreconnect" to R.drawable.provider_appstoreconnect,
         "baidumaps" to R.drawable.provider_baidumaps,
         "blender" to R.drawable.provider_blender,
         "canva" to R.drawable.provider_canva,

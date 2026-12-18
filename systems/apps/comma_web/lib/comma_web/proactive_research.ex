@@ -795,6 +795,8 @@ defmodule CommaWeb.ProactiveResearch do
 
         %{
           "app" => item.app || item.toolkit || "pool",
+          "toolkit" => item.toolkit,
+          "source_id" => item.source_id,
           "title" => item.title || "",
           "url" => item.url,
           "outcome" => get_in(item.attention || %{}, ["outcome"]),

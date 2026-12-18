@@ -111,7 +111,7 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
            ]
   end
 
-  test "read_for_batch passes project scope filter and drops person or credential-bearing legacy entries" do
+  test "read_for_batch keeps long multibyte entries and drops person, credential-bearing or over-limit entries" do
     parent = self()
 
     reader = fn project_id, opts ->
@@ -140,7 +140,7 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
            payload: %{
              "knowledge_scope" => "project",
              "subject" => "超长带限定条件的发布规范",
-             "value" => String.duplicate("a", 501) <> "（仅适用于内测环境）"
+             "value" => String.duplicate("发", 2_001)
            }
          },
          %{
@@ -150,11 +150,25 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
              "subject" => "发布流程",
              "value" => "每周一发布"
            }
+         },
+         # 300 characters, 900 bytes: within the 2,000-character write limit.
+         %{
+           kind: "decision",
+           payload: %{
+             "knowledge_scope" => "project",
+             "subject" => "发布规范",
+             "value" => String.duplicate("发布前先在内测群确认回滚方案。", 20)
+           }
          }
        ]}
     end
 
-    assert [%{"kind" => "project_fact", "subject" => "发布流程", "value" => "每周一发布"}] =
+    long_value = String.duplicate("发布前先在内测群确认回滚方案。", 20)
+
+    assert [
+             %{"kind" => "project_fact", "subject" => "发布流程", "value" => "每周一发布"},
+             %{"kind" => "decision", "subject" => "发布规范", "value" => ^long_value}
+           ] =
              Knowledge.read_for_batch(
                {:ok, %{project_id: "prj_1", agent_id: "agt_1"}},
                @batch,
@@ -164,6 +178,44 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
     assert_received {:reader_called, "prj_1", opts}
     assert opts[:kinds] == ["project_fact", "decision"]
     assert opts[:knowledge_scopes] == ["project"]
+  end
+
+  test "a value the write side accepts by its character count is read back whole" do
+    # 728 characters of 4 code points each: 8,008 bytes.
+    value = String.duplicate("👩‍💻", 728)
+
+    assert [%{"value" => ^value} = written] =
+             Knowledge.validate_candidates(
+               %{
+                 "context_candidates" => [
+                   %{
+                     "kind" => "project_fact",
+                     "subject" => "值班表情",
+                     "value" => value,
+                     "confidence" => "explicit",
+                     "source_message_ids" => ["11"]
+                   }
+                 ]
+               },
+               @batch
+             )
+
+    reader = fn _project_id, _opts ->
+      {:ok,
+       [
+         %{
+           kind: "project_fact",
+           payload: Map.put(written, "knowledge_scope", "project")
+         }
+       ]}
+    end
+
+    assert [%{"subject" => "值班表情", "value" => ^value}] =
+             Knowledge.read_for_batch(
+               {:ok, %{project_id: "prj_1", agent_id: "agt_1"}},
+               @batch,
+               context_reader: reader
+             )
   end
 
   test "the knowledge query includes the message a short reply quotes" do
@@ -195,5 +247,54 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
     assert_received {:knowledge_query, query}
     assert query =~ "充值以后余额没变"
     assert query =~ "同问"
+  end
+
+  test "omits message_ts when sent_at_ms is present without sent_at_verified: true" do
+    batch = %{
+      id: "ltb_unverified_ts",
+      provider: "feishu",
+      connect_id: "con_fs",
+      chat_id: "oc_1",
+      messages_json: [
+        %{
+          "message_id" => "om_missing_flag",
+          "sender_id" => "ou_1",
+          "sender_name" => "Lin",
+          "text" => "unverified",
+          "sent_at_ms" => 1_790_000_000_000
+        },
+        %{
+          "message_id" => "om_false_flag",
+          "sender_id" => "ou_1",
+          "sender_name" => "Lin",
+          "text" => "false",
+          "sent_at_ms" => 1_790_000_000_000,
+          "sent_at_verified" => false
+        }
+      ]
+    }
+
+    for msg_id <- ["om_missing_flag", "om_false_flag"] do
+      [cand] =
+        Knowledge.validate_candidates(
+          %{
+            "context_candidates" => [
+              %{
+                "kind" => "decision",
+                "subject" => "deploy",
+                "value" => "Friday",
+                "confidence" => "explicit",
+                "source_message_ids" => [msg_id]
+              }
+            ]
+          },
+          batch
+        )
+
+      assert [%{"source_ref" => "feishu://con_fs/oc_1/" <> ^msg_id} = attr] =
+               cand["source_attribution"]
+
+      refute Map.has_key?(attr, "message_ts")
+    end
   end
 end

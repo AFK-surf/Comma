@@ -53,10 +53,10 @@ export function useWorkspaceCapabilityInScope(
 }
 
 /**
- * Personal cloud meeting bot is gated behind the Debug feature flag (off by default).
+ * Personal cloud meeting bot is generally available for personal workspaces.
  */
 export function usePersonalMeetingBotEnabled(): boolean {
-  return useOptionalCommaClientSettings()?.personalMeetingBotEnabled ?? false;
+  return true;
 }
 
 /**

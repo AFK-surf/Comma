@@ -116,11 +116,10 @@ export function SidebarCallItem() {
   if (!active && (!workspaceId || !callable || !ready)) return null;
   const label = active ? m.voice_call_show() : m.voice_call_start();
   return (
-    <Tooltip content={label} placement="right" triggerRef={iconRef}>
+    <Tooltip content={label} delay={0} placement="right" triggerRef={iconRef}>
       <LeftRailItemControl
         item={{
           className: cx("comma-sidebar-link", active && "comma-sidebar-call-active"),
-          hideLabel: true,
           icon: active ? (
             <CallFilledIcon className="comma-sidebar-icon" />
           ) : (

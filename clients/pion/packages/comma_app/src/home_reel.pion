@@ -10,15 +10,21 @@ import "signals"
 import "ui"
 import "view"
 
-// Motion tokens (`home-reel.css:12-13,23-27,520-521,711-775`, `homeDeckMotion.ts:52-81`)
+// Motion tokens (`home-reel.css`, `homeDeckMotion.ts`)
 let reel_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
 let reel_ease_drawer : comma_tokens::Bezier = comma_tokens::ease_drawer
 let reel_scrim_color : Int64 = 0x08080ADBL // rgb(8 8 10 / 0.86) (`home-reel.css:17`)
-let reel_scrim_ms : Double = 150.0
-let reel_open_ms : Double = 240.0
-let reel_close_ms : Double = 150.0
-let reel_peer_open_delay_ms : Double = 120.0
-let reel_peer_open_ms : Double = 180.0
+let reel_scrim_ms : Double = 160.0
+let reel_open_ms : Double = 220.0
+let reel_close_ms : Double = 140.0
+let reel_peer_open_delay_ms : Double = 40.0
+let reel_peer_open_ms : Double = 200.0
+let reel_peer_close_ms : Double = 100.0
+let reel_enter_y_px : Double = 14.0
+let reel_exit_y_px : Double = 8.0
+let reel_peer_fan_px : Double = 24.0
+let reel_peer_enter_y_px : Double = 10.0
+let reel_peer_enter_scale : Double = 0.87
 let reel_step_ms : Double = 300.0
 let reel_lift_px : Double = 56.0
 let reel_lift_scale : Double = 0.92
@@ -262,6 +268,7 @@ fn reel_peer_card_node(
   card_h : () -> Double,
   offset_fn : () -> Int,
   opening_alpha : () -> Double,
+  fan_progress : () -> Double,
   on_press : () -> Unit,
 ) -> view::View {
   let step_x = fn() { offset_fn().to_double() * reel_step_distance(card_w()) }
@@ -326,8 +333,24 @@ fn reel_peer_card_node(
       .gap(view::Live::Is(comma_tokens::space_md))
       .clips(view::Live::Is(true))
       .points(view::Live::By(is_near))
-      .offset(view::Live::By(fn() { (x_eased.v.shown(card), 0.0) }))
-      .scale(view::Live::Is(reel_peer_scale))
+      .offset(view::Live::By(fn() {
+        let base_x = x_eased.v.shown(card)
+        if ui::reduced_motion() {
+          (base_x, 0.0)
+        } else {
+          let rem = 1.0 - fan_progress()
+          let o = offset_fn()
+          let dir = if o > 0 { 1.0 } else if o < 0 { -1.0 } else { 0.0 }
+          (base_x - dir * reel_peer_fan_px * rem, reel_peer_enter_y_px * rem)
+        }
+      }))
+      .scale(view::Live::By(fn() {
+        if ui::reduced_motion() {
+          reel_peer_scale
+        } else {
+          reel_peer_enter_scale + (reel_peer_scale - reel_peer_enter_scale) * fan_progress()
+        }
+      }))
       .alpha(view::Live::By(peer_k))
       comma_ui::face(card, fn() { reel_card_radius }, card_bg, shadow=fn() { reel_card_shadow })
       // Provenance row (32x32 circle glyph + source name)
@@ -358,7 +381,6 @@ pub fn home_reel_node(
   f : Frame,
   open : () -> Bool,
   close : () -> Unit,
-  origin : () -> Option[(Double, Double)],
   drafts : () -> DeckLocal,
   active_id~ : signals::Signal[String],
   celebrate~ : () -> Bool = fn() { false },
@@ -614,7 +636,7 @@ pub fn home_reel_node(
         step_by(if delta > 0.0 { 1 } else { -1 })
       })
 
-      let scrim_e = comma_ui::opening(s, open, reel_scrim_ms, reel_scrim_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
+      let scrim_e = comma_ui::opening(s, open, reel_scrim_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
       let col_e = comma_ui::opening(s, open, reel_open_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
       let peer_open_sig = signals::signal(false)
       let _ = ui::after(s, reel_peer_open_delay_ms, fn() {
@@ -622,9 +644,8 @@ pub fn home_reel_node(
           comma_ui::cause(fn() { peer_open_sig.set(true) })
         }
       })
-      // (the peers come in after the card (`reel_peer_open_delay_ms`, then `reel_peer_open_ms`) and leave with the scrim
-      // and the card (`reel_close_ms`), never after them)
-      let peer_e = comma_ui::opening(s, fn() { open() && peer_open_sig.get() }, reel_peer_open_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
+      // (the peers unfold 40ms behind the center card and finish fading before the scrim closes)
+      let peer_e = comma_ui::opening(s, fn() { open() && peer_open_sig.get() }, reel_peer_open_ms, reel_peer_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
 
       let _ = s
       .over(view::Live::Is(true))
@@ -646,20 +667,6 @@ pub fn home_reel_node(
       let win_size = s.memo_by(fn() { m.window.get() }, fn(a, b) { a == b })
       let card_w = fn() { reel_card_width(win_size().0) }
       let card_h = fn() { reel_card_height(win_size().1) }
-
-      // Origin delta from button center to window center (`HomeReel.tsx:143-149`)
-      let from_delta = fn() -> (Double, Double) {
-        if ui::reduced_motion() {
-          return (0.0, 0.0)
-        }
-        match origin() {
-          Some((ox, oy)) => {
-            let (ww, wh) = win_size()
-            ((ox - ww * 0.5) * 0.25, (oy - wh * 0.5) * 0.25)
-          }
-          None => (0.0, 0.0)
-        }
-      }
 
       // Stage: clips side cards at window edge
       let _ = s.box(fn(stage : view::View) -> Unit {
@@ -724,6 +731,13 @@ pub fn home_reel_node(
                 if b < v { b } else { v }
               },
               fn() {
+                if !signals::untracked(open) {
+                  1.0
+                } else {
+                  peer_e.shown(slot)
+                }
+              },
+              fn() {
                 let off = signals::untracked(off_fn)
                 if off != 0 {
                   step_by(if off > 0 { 1 } else { -1 })
@@ -742,19 +756,19 @@ pub fn home_reel_node(
           .alpha(view::Live::By(fn() {
             let k = col_e.shown(col)
             if signals::untracked(open) {
-              let fast = k / 0.4
+              let fast = k / 0.45
               if fast > 1.0 { 1.0 } else { fast }
             } else {
               k
             }
           }))
           .offset(view::Live::By(fn() {
-            if ui::reduced_motion() || !signals::untracked(open) {
+            if ui::reduced_motion() {
               (0.0, 0.0)
             } else {
               let k = 1.0 - col_e.shown(col)
-              let (fx, fy) = from_delta()
-              (fx * k, fy * k)
+              let dy = if signals::untracked(open) { reel_enter_y_px } else { reel_exit_y_px }
+              (0.0, dy * k)
             }
           }))
           .scale(view::Live::By(fn() {

@@ -105,6 +105,22 @@ defmodule CommaWeb.DictationSocketTest do
     end
   end
 
+  # A provider that emits final immediately after EOF, then blocks on WS teardown and returns an error.
+  defmodule SlowTeardownAsr do
+    def name, do: "slow_teardown"
+    def retryable?(_reason), do: true
+
+    def recognize(audio, emit, config) do
+      Enum.each(audio, fn _pcm -> :ok end)
+      emit.(%{text: "turn down volume", start_ms: 0, end_ms: 0, final: true})
+      send(config.test, {:teardown_waiting, self()})
+
+      receive do
+        :teardown -> {:error, :ws_teardown}
+      end
+    end
+  end
+
   setup do
     unless SystemsRuntime.Proc.whereis(CommaWeb.DictationRegistry),
       do: start_supervised!(DictationSocket)
@@ -670,6 +686,49 @@ defmodule CommaWeb.DictationSocketTest do
              Enum.find(frames2, &match?(%{"type" => "final", "utterance" => 2}, &1))
 
     assert %{"type" => "utterance_done", "utterance" => 2} = List.last(frames2)
+  end
+
+  test "utterances mode emits final and utterance_done before slow ASR teardown without retrying teardown error" do
+    user = "user-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, state} =
+      DictationSocket.init(%{
+        user_id: user,
+        provider: {SlowTeardownAsr, %{test: self()}},
+        transcribe: nil,
+        utterances?: true
+      })
+
+    state = send_pcm(state, speech(10))
+
+    {:ok, state} =
+      DictationSocket.handle_in({~s({"type":"cut","utterance":0}), opcode: :text}, state)
+
+    {frames, state} =
+      drain(state, [], fn frames ->
+        Enum.any?(frames, &match?(%{"type" => "utterance_done", "utterance" => 0}, &1))
+      end)
+
+    assert [
+             %{"type" => "final", "segment" => 0, "utterance" => 0, "text" => "turn down volume"},
+             %{"type" => "utterance_done", "utterance" => 0}
+           ] = frames
+
+    worker =
+      receive do
+        {:teardown_waiting, pid} -> pid
+      end
+
+    assert Process.alive?(worker)
+    send(worker, :teardown)
+
+    down =
+      receive do
+        {:DOWN, _ref, :process, _seg, _reason} = msg -> msg
+      end
+
+    assert {:ok, _state} = DictationSocket.handle_info(down, state)
+    refute_received {:teardown_waiting, _}
   end
 
   defp wait_done({:stop, _, _, _, _} = stop), do: stop

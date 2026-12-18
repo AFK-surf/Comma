@@ -29,8 +29,7 @@ public struct QuickCuaModel: Sendable {
     /// Handed to Main: true once Main answered it, until a status (which then counts it) arrives.
     public private(set) var sent: [String: Bool] = [:]
     public private(set) var stopping = false
-    /// The person stopped the run: once over, the overlay waits for what comes next instead of going. A new request
-    /// starts a run of its own.
+    /// Stop and Esc mark the run as stopped before the controller closes the overlay and turns off the microphone.
     public private(set) var stopped = false
     /// The overlay opened since it last closed: Main dialled ahead for it, and may have a request.
     public private(set) var open = false

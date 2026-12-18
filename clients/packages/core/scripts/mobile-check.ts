@@ -63,8 +63,13 @@ const execFileAsync = promisify(execFile);
  * and settings/audit core calls (`personal-im.ts`), which added ~5.1 KB (2,040,073 bytes).
  * Raised to 2_065_000 for Quick CUA `text_only` `session.start` framing and `textOnly` `lastEnd` suppression
  * in `voice-call.ts` (after recent main voice additions), which pushed the bundle to 2,050,519 bytes.
+ * Raised to 2_085_000 for the App Store Connect core module (`app-store-connect.ts`: its status, view, summary and
+ * screenshot topics and its calls), which pushed the bundle to 2,075,820 bytes.
+ * Raised to 2_135_000 for the shared Router Chat Thread engine (`router-threads.ts`), `ConversationChannel`
+ * `scope=main/all` and SSE `event: message` hot path, `api-schemas.ts` / `@comma/chat-contract` thread contracts,
+ * and `showThreadRepliesInMain` setting, which pushed the bundle to 2,123,454 bytes.
  */
-const MAX_BUNDLE_BYTES = 2_065_000;
+const MAX_BUNDLE_BYTES = 2_135_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

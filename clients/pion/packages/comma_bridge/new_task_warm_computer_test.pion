@@ -79,11 +79,11 @@ test "New task warm: the station the window opens on is asked for its runs befor
   debug_assert(warm_profiles_asked(r) == 1, "read again as it reopens")
   debug_assert(t.query(view::Role::Button, label="gpt-5") is Some(_) && t.query(view::Role::Button, label=comma_app::msg("station_task_model")) is None, "reopened: its run on the first frame, never Model")
   nt_type(t, "Run the tests")
-  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "Create waits for the runs said again")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("common_create")).disabled, "Create waits for the runs said again")
   h.mesh_done(h.mesh_asks[h.mesh_asks.length() - 1].0, comma_core::MeshResult::MeshAnswered(200, [], overview.to_bytes()))
   r.b.sync()
   t.run_shown(100.0)
-  debug_assert(!t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled && t.query(view::Role::Button, label="gpt-5") is Some(_), "said again: Create")
+  debug_assert(!t.get(view::Role::Button, label=comma_app::msg("common_create")).disabled && t.query(view::Role::Button, label="gpt-5") is Some(_), "said again: Create")
   t.dispose()
 }
 
@@ -290,7 +290,7 @@ test "B6 cold New Task shows the restored station and model before any response"
   debug_assert(warm_answer_list(r, warm_lab) && h.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "live machines")
   r.b.sync()
   t.run_shown(16.0)
-  debug_assert(t.query(view::Role::Button, label="gpt-6") is Some(_) && !t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "live model ready")
+  debug_assert(t.query(view::Role::Button, label="gpt-6") is Some(_) && !t.get(view::Role::Button, label=comma_app::msg("common_create")).disabled, "live model ready")
   t.dispose()
   h.cmd(comma_core::CoreCmd::SignOut)
   debug_assert(h.core.station_profiles("ws_demo", "st_lab") is None && !h.core.task_machines().known, "sign out forgets previews")

@@ -5,9 +5,14 @@ import {
   type ChatLeasedTarget,
   type ChatReleaseInput,
   type ChatRetainInput,
+  type ChatThreadScope,
 } from "@comma/chat-contract";
 import type { ChatEntries } from "./entries/ChatEntries";
-import { chatKey, type SurfaceProjectionState } from "./entries/chatEntry";
+import {
+  chatKey,
+  type ChatEntry,
+  type SurfaceProjectionState,
+} from "./entries/chatEntry";
 import type { ChatPublisher } from "./entries/ChatPublisher";
 import { isSameLiveBoundary } from "./entries/sessionBoundary";
 import type { ChatCoordinatorOptions } from "./hostContract";
@@ -42,13 +47,15 @@ export class SurfaceLeases {
   }
 
   retain(input: ChatRetainInput): ChatCommandReceipt {
-    const entry = this.#entries.ensure(input);
+    const entry = this.#entries.ensure(input, input.scope);
     entry.boundary.assertCurrent();
     if (entry.releaseTimer) {
       cancel(this.#env, entry.releaseTimer);
       entry.releaseTimer = undefined;
     }
     entry.subscribers.set(input.subscriberId, input.leaseId);
+    entry.subscriberScopes.set(input.subscriberId, input.scope);
+    this.#syncMessageScope(entry);
 
     const surfaceProjection = entry.surfaceProjections.get(input.subscriberId);
     if (surfaceProjection) {
@@ -84,6 +91,8 @@ export class SurfaceLeases {
     }
 
     entry.subscribers.delete(input.subscriberId);
+    entry.subscriberScopes.delete(input.subscriberId);
+    this.#syncMessageScope(entry);
     const sendIntent = entry.activeSendIntent;
     if (
       sendIntent?.leaseId === input.leaseId &&
@@ -167,5 +176,23 @@ export class SurfaceLeases {
     this.#entries.touch(entry);
     entry.boundary.assertCurrent();
     return this.#publisher.receipt();
+  }
+
+  #syncMessageScope(entry: ChatEntry): void {
+    if (entry.subscribers.size === 0) return;
+    let allMain = true;
+    let hasExplicitAll = false;
+    for (const subscriberId of entry.subscribers.keys()) {
+      const scope = entry.subscriberScopes.get(subscriberId);
+      if (scope === "main") continue;
+      allMain = false;
+      if (scope === "all") hasExplicitAll = true;
+    }
+    const nextScope: ChatThreadScope | undefined = allMain
+      ? "main"
+      : hasExplicitAll
+        ? "all"
+        : undefined;
+    entry.channel.setMessageScope(nextScope);
   }
 }

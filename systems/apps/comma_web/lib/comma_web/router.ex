@@ -6031,6 +6031,10 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  forward("/v1/comma/workspaces/:workspace_id/plugins/app-store-connect",
+    to: CommaWeb.AppStoreConnectRouter
+  )
+
   post "/v1/comma/groups/:group_id/files" do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
@@ -7542,7 +7546,8 @@ defmodule CommaWeb.Router do
           after: conn.query_params["after"],
           around: conn.query_params["around"],
           limit: conn.query_params["limit"],
-          view: conn.query_params["view"]
+          view: conn.query_params["view"],
+          scope: conn.query_params["scope"]
         ]
         |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
 
@@ -7568,7 +7573,12 @@ defmodule CommaWeb.Router do
       "has_newer" => page["has_newer"],
       "bounds" => sequence_span(page["bounds"], "head_seq", "tail_seq")
     }
+    |> maybe_put_page_field("threads_indexed", page["threads_indexed"])
+    |> maybe_put_page_field("applied_scope", page["applied_scope"])
   end
+
+  defp maybe_put_page_field(map, _key, nil), do: map
+  defp maybe_put_page_field(map, key, value), do: Map.put(map, key, value)
 
   defp sequence_span(nil, _first_key, _last_key), do: nil
 
@@ -7585,6 +7595,97 @@ defmodule CommaWeb.Router do
              message_id
            ) do
         {:ok, messages} -> send_json_with_etag(conn, 200, %{"data" => messages})
+        {:error, reason} -> conversation_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/groups/:group_id/conversations/:conversation_id/threads" do
+    with_user(conn, fn user, session ->
+      opts =
+        [
+          limit: conn.query_params["limit"],
+          cursor: conn.query_params["cursor"],
+          unread_only: conn.query_params["unread_only"],
+          platform: conn.query_params["platform"],
+          include_muted: conn.query_params["include_muted"]
+        ]
+        |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+
+      case Comma.RouterThreads.list_threads(user, session, group_id, conversation_id, opts) do
+        {:ok, body} -> send_json_with_etag(conn, 200, body)
+        {:error, reason} -> conversation_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/groups/:group_id/conversations/:conversation_id/threads/read-all" do
+    with_user(conn, fn user, session ->
+      case Comma.RouterThreads.mark_all_read(
+             user,
+             session,
+             group_id,
+             conversation_id,
+             conn.body_params || %{}
+           ) do
+        {:ok, body} -> send_json(conn, 200, body)
+        {:error, reason} -> conversation_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/groups/:group_id/conversations/:conversation_id/threads/:root_message_id/messages" do
+    with_user(conn, fn user, session ->
+      opts =
+        [
+          before: conn.query_params["before"],
+          after: conn.query_params["after"],
+          around: conn.query_params["around"],
+          limit: conn.query_params["limit"]
+        ]
+        |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+
+      case Comma.RouterThreads.thread_messages(
+             user,
+             session,
+             group_id,
+             conversation_id,
+             root_message_id,
+             opts
+           ) do
+        {:ok, body} -> send_json_with_etag(conn, 200, body)
+        {:error, reason} -> conversation_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/groups/:group_id/conversations/:conversation_id/threads/:root_message_id/read" do
+    with_user(conn, fn user, session ->
+      case Comma.RouterThreads.mark_read(
+             user,
+             session,
+             group_id,
+             conversation_id,
+             root_message_id,
+             conn.body_params || %{}
+           ) do
+        {:ok, body} -> send_json(conn, 200, body)
+        {:error, reason} -> conversation_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/groups/:group_id/conversations/:conversation_id/threads/:root_message_id/mute" do
+    with_user(conn, fn user, session ->
+      case Comma.RouterThreads.set_muted(
+             user,
+             session,
+             group_id,
+             conversation_id,
+             root_message_id,
+             conn.body_params || %{}
+           ) do
+        {:ok, body} -> send_json(conn, 200, body)
         {:error, reason} -> conversation_error(conn, reason)
       end
     end)
@@ -9111,6 +9212,19 @@ defmodule CommaWeb.Router do
               "around must be a positive integer",
               "at most one of before, after, around is allowed",
               "view must be activity",
+              "scope must be main or all",
+              "unsupported_for_kind",
+              "threads are only supported on user_chat conversations",
+              "invalid cursor",
+              "unsupported platform filter",
+              "invalid root_message_id",
+              "root_message_id is required",
+              "root_message_id must be a thread root",
+              "read_seq (non-negative integer) or unread: true is required",
+              "muted must be a boolean",
+              "up_to_seq must be a non-negative integer",
+              "unread_only must be true or false",
+              "include_muted must be true or false",
               "message is required",
               "a Task together is not shared publicly"
             ],
@@ -11689,13 +11803,14 @@ defmodule CommaWeb.Router do
           {:EXIT, _parent, :shutdown} = exit_message ->
             SalixWeb.EventStream.forward_shutdown(conn, exit_message)
 
-          {:conversation_message_created, _group_id, _salix_id, _message_id, _salix_seq} ->
+          {:conversation_message_created, _group_id, _salix_id, message_id, _salix_seq} ->
             chunk_conversation_invalidation(
               conn,
               deadline_ms,
               stream_context,
               draft_state,
-              heartbeat_at_ms
+              heartbeat_at_ms,
+              message_id
             )
 
           {:DOWN, owner_ref, :process, _owner_pid, _reason} ->
@@ -11813,7 +11928,8 @@ defmodule CommaWeb.Router do
          deadline_ms,
          stream_context,
          draft_state,
-         heartbeat_at_ms
+         heartbeat_at_ms,
+         message_id
        ) do
     event = %{
       "type" => "conversation_invalidated",
@@ -11826,7 +11942,18 @@ defmodule CommaWeb.Router do
         _legacy_or_missing_draft -> nil
       end
 
-    case chunk_event(conn, "conversation_invalidated", event) do
+    conn_result =
+      case Comma.Conversations.live_message_event(stream_context, message_id) do
+        %{} = message_event ->
+          with {:ok, conn} <- chunk_event(conn, "message", message_event) do
+            chunk_event(conn, "conversation_invalidated", event)
+          end
+
+        nil ->
+          chunk_event(conn, "conversation_invalidated", event)
+      end
+
+    case conn_result do
       {:ok, conn} ->
         # Conversation and Participant owners invalidate independently.
         # Preserve identified transient bookkeeping across a canonical refresh
@@ -11923,7 +12050,7 @@ defmodule CommaWeb.Router do
 
   defp chunk_participant_draft(conn, draft, stream_context, current)
        when is_map(draft) and is_map(current) do
-    case participant_draft_state(draft, stream_context) do
+    case participant_draft_state(draft, stream_context, current) do
       nil ->
         cancel_participant_draft(conn, stream_context, current)
 
@@ -11935,7 +12062,11 @@ defmodule CommaWeb.Router do
         end
 
       next ->
-        next = %{next | draft_id: current.draft_id}
+        next = %{
+          next
+          | draft_id: current.draft_id,
+            thread_root_message_id: current.thread_root_message_id
+        }
 
         cond do
           next.revision <= current.revision ->
@@ -12003,7 +12134,7 @@ defmodule CommaWeb.Router do
     end
   end
 
-  defp participant_draft_state(draft, stream_context) do
+  defp participant_draft_state(draft, stream_context, current \\ nil) do
     response_identity =
       Comma.Conversations.visible_reply_response_identity(draft["response_key"])
 
@@ -12017,12 +12148,27 @@ defmodule CommaWeb.Router do
     if is_binary(response_identity) and is_integer(revision) and revision > 0 and
          is_binary(text) and is_list(source_message_ids) and source_message_ids != [] and
          length(canonical_source_message_ids) == length(source_message_ids) do
+      # Resolve thread_root_message_id at most once when a draft starts (0 DB reads per delta).
+      thread_root_message_id =
+        case current do
+          %{response_identity: ^response_identity, thread_root_message_id: existing_root} ->
+            existing_root
+
+          _ ->
+            Comma.Conversations.resolve_draft_thread_root_message_id(
+              draft,
+              canonical_source_message_ids,
+              stream_context
+            )
+        end
+
       %{
         draft_id: "draft_" <> SystemsRuntime.Proc.uuid(),
         response_identity: response_identity,
         revision: revision,
         source_message_ids: canonical_source_message_ids,
-        text: text
+        text: text,
+        thread_root_message_id: thread_root_message_id
       }
     end
   end
@@ -12037,7 +12183,8 @@ defmodule CommaWeb.Router do
       "status" => status,
       "text" => draft_state[:text],
       "delta" => delta,
-      "source_message_ids" => draft_state[:source_message_ids]
+      "source_message_ids" => draft_state[:source_message_ids],
+      "thread_root_message_id" => draft_state[:thread_root_message_id]
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
@@ -12565,9 +12712,15 @@ defmodule CommaWeb.Router do
   end
 
   defp conversation_transcript_options(conn) do
-    case conn.query_params["message_limit"] do
-      nil -> []
-      value -> [message_limit: value |> parse_int(1_000) |> max(1) |> min(1_000)]
+    opts =
+      case conn.query_params["message_limit"] do
+        nil -> []
+        value -> [message_limit: value |> parse_int(1_000) |> max(1) |> min(1_000)]
+      end
+
+    case conn.query_params["scope"] do
+      scope when scope in ["main", "all"] -> Keyword.put(opts, :scope, scope)
+      _ -> opts
     end
   end
 

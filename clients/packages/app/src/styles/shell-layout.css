@@ -443,14 +443,8 @@ body[data-comma-window-role="browser-agent-control"] #root {
   initial-value: 300px;
 }
 
-/* The shell writes these on a sidebar toggle (below). Inherited, each toggle
+/* The shell writes this on a right-sidebar toggle (below). Inherited, each toggle
    restyled all of Home — every message of the transcript — in one frame. */
-@property --comma-home-greet-shell-clearance {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
 @property --comma-home-tasks-shell-clearance {
   syntax: "<length>";
   inherits: false;
@@ -471,7 +465,6 @@ body[data-comma-window-role="browser-agent-control"] #root {
   --comma-home-rail-fold-scale: var(--comma-rail-fold-scale);
   --comma-home-rail-handle-length: var(--spacing-3xl);
   --comma-home-rail-handle-hover-length: var(--spacing-6xl);
-  --comma-home-greet-shell-clearance: 0px;
   --comma-home-tasks-shell-clearance: 0px;
   /* The same beat a submenu waits before it opens, used here for the same
      reason: to tell an approach apart from a cursor passing through. */
@@ -500,7 +493,6 @@ body[data-comma-window-role="browser-agent-control"] #root {
         calc(
           100cqw - 425px - (var(--comma-home-greet-width) + var(--spacing-xl)) *
             (1 - var(--comma-home-greet-fold)) -
-            var(--comma-home-greet-shell-clearance) * var(--comma-home-greet-fold) -
             var(--comma-home-tasks-shell-clearance) * var(--comma-home-tasks-fold)
         )
       )
@@ -512,27 +504,19 @@ body[data-comma-window-role="browser-agent-control"] #root {
   justify-content: stretch;
   overflow: hidden;
   padding-block: 0;
-  padding-left: calc(
-    var(--spacing-xl) + var(--comma-home-greet-shell-clearance) *
-      var(--comma-home-greet-fold)
-  );
+  padding-left: var(--spacing-xl);
   padding-right: calc(
     var(--spacing-xl) + var(--comma-home-tasks-shell-clearance) *
       var(--comma-home-tasks-fold)
   );
 }
 
-/* The shell resize targets deliberately overhang their sidebars by 8px on
-   the left and 12px on the right. When a Home rail has a handle, move its
-   folded endpoint past that overhang and grow the matching route inset by
-   the same animated fold value. This keeps the two hit regions disjoint
-   without stealing any chat pixels while the rail is open. Auto-folded rails
-   render no handle, so they do not reserve this clearance. */
-.comma-window-frame:has(> .comma-sidebar-slot[data-collapsed="false"])
-  .comma-home-layout:has(> .comma-home-greet-rail-handle) {
-  --comma-home-greet-shell-clearance: var(--spacing-md);
-}
-
+/* The right sidebar's resize target deliberately overhangs by 12px. When the
+   Home Tasks rail has a handle, move its folded endpoint past that overhang
+   and grow the matching route inset by the same animated fold value. This
+   keeps the two hit regions disjoint without stealing any chat pixels while
+   the rail is open. Auto-folded rails render no handle, so they do not
+   reserve this clearance. */
 /* The open state is a data attribute the shell writes, not a `:has()` on the
    aside: a `:has()` anchored on the content panel re-resolved the panel's
    whole subtree on every sidebar toggle (~25ms of style recalc measured on a
@@ -699,7 +683,6 @@ body[data-comma-window-role="browser-agent-control"] #root {
 
 .comma-home-tasks-rail {
   --comma-home-tasks-preferred: inherit;
-  --comma-home-greet-shell-clearance: inherit;
   margin-inline-start: var(--spacing-xl);
   grid-column: 3;
 }
@@ -711,7 +694,6 @@ body[data-comma-window-role="browser-agent-control"] #root {
 
 .comma-home-tasks-rail .comma-home-rail-surface {
   --comma-home-tasks-preferred: inherit;
-  --comma-home-greet-shell-clearance: inherit;
   /* Resolve the resting width on its consumer. A fold must not invalidate
      unrelated content through an inherited geometry variable on Home. */
   width: clamp(
@@ -727,7 +709,7 @@ body[data-comma-window-role="browser-agent-control"] #root {
   > .comma-home-rail-surface {
   width: clamp(
     var(--comma-home-rail-min),
-    calc(100cqw - 425px - var(--comma-home-greet-shell-clearance) - var(--spacing-xl)),
+    calc(100cqw - 425px - var(--spacing-xl)),
     var(--comma-home-tasks-preferred, 300px)
   );
 }

@@ -73,7 +73,6 @@ import { useAppShortcutBinding } from "../shortcuts/commaAppShortcuts";
 import type { AppShortcutId } from "../shortcuts/appShortcutRegistry";
 import { useTaskReviewSeenMarks } from "../tasks/taskReviewAttention";
 import { teamCategoryIds } from "../team-settings/teamSettingsPrimitives";
-import { useCommaSidebar } from "./SidebarContext";
 import { reconcileSidebarNavOrder, type SidebarNavItemId } from "./sidebarNavOrder";
 import { useSidebarNavReorder } from "./useSidebarNavReorder";
 import { useHomeTabUnread } from "./CommaCenterStatusContext";
@@ -112,7 +111,6 @@ const sidebarItems: Record<SidebarNavItemId, SidebarItem> = {
  */
 export function SidebarChrome() {
   const messages = useCommaMessages();
-  const { collapsed } = useCommaSidebar();
   const { settings, update } = useCommaClientSettings();
   const inboxUnread = useInboxTabUnread();
   const { isGuest = false } = useCommaAuth();
@@ -146,7 +144,7 @@ export function SidebarChrome() {
   const { dragging, listRef, registerRow, rowProps } = useSidebarNavReorder({
     onOrderChange: commitOrder,
     order,
-    suspended: collapsed || isGuest,
+    suspended: isGuest,
   });
   // Creating a Team Workspace starts from the account menu's workspace list; a guest has none.
   const [creatingTeam, setCreatingTeam] = useState(false);
@@ -225,8 +223,8 @@ function WorkspaceAvatar({
   size,
 }: {
   workspace: WorkspaceSummary | null;
-  /** `compact`: in a menu row (20 px); `sm`: on the rail. */
-  size: "compact" | "sm";
+  /** `compact`: in a menu row (20 px); `xs`: on the rail (24 px). */
+  size: "compact" | "xs";
 }) {
   const auth = useCommaAuth();
   const avatarUrl = useProfileAvatarUrl(auth.avatarRevision);
@@ -382,12 +380,12 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
               "comma-sidebar-link",
               (open || menuOpen) && "comma-sidebar-link-active"
             ),
-            hideLabel: true,
             icon: (
               <span aria-hidden="true" className="flex">
-                <WorkspaceAvatar size="sm" workspace={current} />
+                <WorkspaceAvatar size="xs" workspace={current} />
               </span>
             ),
+            iconShape: "circle",
             id: "settings",
             label,
             onPrepare: prepareAccount,
@@ -776,6 +774,7 @@ function SidebarItemTooltip({
   return (
     <Tooltip
       content={label}
+      delay={0}
       isDisabled={isDisabled}
       placement="right"
       triggerRef={triggerRef}

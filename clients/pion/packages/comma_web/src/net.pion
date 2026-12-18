@@ -636,7 +636,7 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::VoiceCallOpen(id, _, _, _, _, _) => self.inputs.push(comma_core::Input::VoiceCallClosed(id, 0, "unsupported"))
     comma_core::Effect::VoiceCallSend(_, _) | comma_core::Effect::VoiceCallClose(_, _) => ()
     comma_core::Effect::LiveControlOpen(id, _, _, _, _) => self.inputs.push(comma_core::Input::LiveControlClosed(id, 0, "unsupported"))
-    comma_core::Effect::LiveControlSend(_, _) | comma_core::Effect::LiveControlClose(_) => ()
+    comma_core::Effect::LiveControlSend(_, _) | comma_core::Effect::LiveControlSendBinary(_, _) | comma_core::Effect::LiveControlClose(_) => ()
     comma_core::Effect::MeshOpen(id, key_hex, relays, policy) => {
       match self.mesh.open(id, key_hex, relays, policy) {
         Some(inp) => self.inputs.push(inp)

@@ -26,20 +26,22 @@ defmodule SalixIM.GroupTriage do
 
   The older Slack triage engine (`SalixIM.Triage.*`) is retired; all Slack
   tenants run on `SalixIM.GroupTriage.Slack`. Group triage reads active
-  `project`-scoped entries from `triage_context_entries` and authorized
-  `channel`-scoped entries from `triage_channel_context_entries`
-  (`SalixIM.GroupTriage.Knowledge`), with active channel entries shadowing
-  legacy `project` rows of the same `(kind, subject)` and failing closed on
-  external chats or disabled/resync-pending connects. Channel writes are gated
-  solely by strict `channel_context_table_v1` completion evidence checked under
-  `FOR SHARE` at transaction start (skipped without falling back to project
-  writes while closed/paused) and persisted only after batch lease ownership and live pre-commit
-  authority/audience checks pass. Under the channel's generation-scoped `subject_key`, `inferred`/`unattributed` return
-  `not_retained`, non-conflicting `explicit` facts activate automatically,
-  matching values reinforce idempotently, and conflicting `explicit` values
-  supersede only when both sides carry complete verified explicit timestamps
-  with a strictly newer incoming timestamp — all other conflicts return
-  `stale_ignored`.
+  `project`-scoped workspace entries from `triage_context_entries` across all
+  participating chats (with legacy `triage_channel_context_entries` entries only
+  filling missing `(kind, subject)` topics when the chat holds an active channel
+  grant), failing closed when the connect is disabled, resync-pending, or its
+  epoch rotates. `external_chat?/3` remains the guard for internal operational
+  context (`team_context`, `stillfail_session`), private investigation `/org`
+  access, and outbound `:triage` replies/drafts (`audience_changed`). Validated
+  `context_candidates` are persisted uniformly into workspace
+  `triage_context_entries` (`knowledge_scope: "project"`) after batch lease
+  ownership, `:triage` voice, non-operator group status, live `resolve_scope/2`,
+  and fresh S3 connect epoch checks pass. Under `subject_key`,
+  `inferred`/`unattributed` return `not_retained`, non-conflicting `explicit`
+  facts activate automatically, matching values reinforce idempotently, and
+  conflicting `explicit` values supersede only when both sides carry complete
+  verified explicit timestamps with a strictly newer incoming timestamp — all
+  other conflicts return `stale_ignored`.
 
   `process_batch/2` evaluates one claimed batch and applies the decision. A
   reaction, reply or escalation runs only while the source and chat are still
@@ -295,31 +297,33 @@ defmodule SalixIM.GroupTriage do
          recent_context = adapter.recent_context(batch, connect, opts),
          :ok <- triage_intake_gate(batch, connect, recent_context, opts),
          expression_context = adapter.expression_context(batch, connect, recent_context, opts),
-         # Only a chat known to have no outside members hears the team's
-         # description and project knowledge, through a reply or a delegated
-         # Task's prompt, or adds to it. Read once; the delegation reuses it.
+         # External audience still gates internal operational context (`team_context`,
+         # `stillfail_session`) and outbound reply/draft guards, while unified
+         # workspace knowledge is read and written across all chats.
          external? = adapter.external_chat?(batch, connect, opts),
          opts = Keyword.put(opts, :external_chat, external?),
          team_context = if(external?, do: nil, else: team_context(batch)),
-         # Re-fetch the live S3 connect right AFTER slow provider I/O
-         # (`external_chat?`), tight against snapshot capture and knowledge read.
-         # S3 (connect disable/resync_pending) and PG (chat authority) are two
-         # distinct stores; checking live S3 immediately before AND after read
-         # minimizes the cross-store race window without coupling S3 into PG tx.
-         live_connect = live_connect_for_read(external?, batch, opts),
-         :ok <- ensure_live_connect_active(external?, live_connect),
-         resync_pending? =
-           is_nil(live_connect) or not is_nil(live_connect["disabled_at"]) or
-             live_connect["knowledge_resync_pending"] == true,
+         live_connect = live_connect_for_read(batch, opts),
+         :ok <- ensure_live_connect_active(live_connect),
+         resync_pending? = not Knowledge.connect_active_for_knowledge?(live_connect),
+         connect_epoch =
+           if(resync_pending?,
+             do: nil,
+             else:
+               case Knowledge.normalize_connect_epoch(live_connect) do
+                 {:ok, epoch} -> epoch
+                 :error -> nil
+               end
+           ),
          scope =
-           if(external? or resync_pending?,
+           if(resync_pending? or is_nil(connect_epoch),
              do: :none,
              else: Knowledge.resolve_scope(batch, opts)
            ),
          channel_snapshot =
-           if(external? or resync_pending?,
+           if(resync_pending? or is_nil(connect_epoch),
              do: nil,
-             else: capture_channel_authority_snapshot(batch, live_connect, scope)
+             else: Knowledge.capture_channel_authority_snapshot(batch, live_connect, scope)
            ),
          read_opts =
            opts
@@ -330,16 +334,14 @@ defmodule SalixIM.GroupTriage do
          raw_team_knowledge = Knowledge.read_for_batch(scope, batch, read_opts),
          # Re-verify live S3 connect after reading PG knowledge and before
          # handing team_knowledge to the evaluator (same epoch, active, non-pending).
-         {team_knowledge, channel_snapshot} =
+         {team_knowledge, verified_epoch} =
            verify_post_read_connect(
-             external?,
              resync_pending?,
              batch,
+             connect_epoch,
              channel_snapshot,
              raw_team_knowledge
            ),
-         # Other work on the thread is the team's own state: a chat with
-         # outside members never hears of it.
          session = if(external?, do: nil, else: session),
          {:ok, decision} <-
            evaluate(
@@ -357,7 +359,7 @@ defmodule SalixIM.GroupTriage do
       adapter
       |> apply_decision(batch, connect, decision, opts)
       |> Map.put(:messages_json, batch.messages_json)
-      |> maybe_attach_context_write(scope, channel_snapshot, batch, decision)
+      |> maybe_attach_context_write(scope, verified_epoch, batch, decision)
     else
       other -> outcome(batch, other)
     end
@@ -625,22 +627,21 @@ defmodule SalixIM.GroupTriage do
   def persist_context(
         batch,
         %{
-          context_write: %{scope: scope, channel: %{} = channel_snapshot, candidates: candidates}
+          context_write: %{
+            scope: scope,
+            connect_resync_epoch: snap_epoch,
+            candidates: candidates
+          }
         },
         opts
       )
-      when is_list(candidates) and candidates != [] do
-    # Strictly require a valid channel snapshot matching this batch (never fall
-    # back to project-scoped writes). A Group that became an AI colleague's (or
-    # paused), an unreadable voice/Group, disabled/pending connect, or
-    # external/unknown chat drops the candidates. The settled batch is not run again.
-    with true <- channel_snapshot_matches_batch?(channel_snapshot, batch),
-         true <- voice(batch, opts) == {:ok, :triage},
+      when is_integer(snap_epoch) and snap_epoch >= 0 and is_list(candidates) and candidates != [] do
+    with true <- voice(batch, opts) == {:ok, :triage},
          {:ok, false, _} <-
            OperatorAudience.fetch_group_operator_status(batch.group_id, batch.tenant_id),
-         :ok <- pre_commit_live_check(batch, channel_snapshot, opts) do
-      persist_opts = Keyword.put(opts, :channel, channel_snapshot)
-      Knowledge.persist(scope, batch, candidates, persist_opts)
+         true <- Knowledge.resolve_scope(batch, opts) == scope,
+         :ok <- pre_commit_live_check(batch, snap_epoch) do
+      Knowledge.persist(scope, batch, candidates, Keyword.delete(opts, :channel))
     else
       _denied -> :ok
     end
@@ -648,55 +649,23 @@ defmodule SalixIM.GroupTriage do
 
   def persist_context(_batch, _outcome, _opts), do: :ok
 
-  defp channel_snapshot_matches_batch?(
-         %{
-           tenant_id: t,
-           provider: p,
-           connect_id: c,
-           chat_id: ch,
-           channel_key: ck,
-           authority_generation: gen
-         },
-         batch
-       )
-       when is_integer(gen) and gen > 0 do
-    t == batch.tenant_id and p == batch.provider and c == batch.connect_id and
-      ch == batch.chat_id and ck == "#{p}:#{ch}"
-  end
-
-  defp channel_snapshot_matches_batch?(_snap, _batch), do: false
-
-  # S3 (connect disable/resync_pending) and PG (chat authority) are separate
-  # stores. Run the slow external_chat? provider check first, then re-fetch the
-  # live S3 connect immediately before PG commit so an intervening S3 disable or
-  # resync epoch rotation fails closed right at the commit boundary.
-  defp pre_commit_live_check(batch, channel_snapshot, opts) do
-    with {:ok, initial_connect} <- connect(batch),
-         false <- Adapter.for(batch.provider).external_chat?(batch, initial_connect, opts),
-         true <- connect_still_fresh?(batch, channel_snapshot) do
-      :ok
-    else
-      _denied -> :denied
-    end
+  defp pre_commit_live_check(batch, snap_epoch) do
+    if Knowledge.connect_fresh_for_knowledge?(batch, snap_epoch), do: :ok, else: :denied
   rescue
     _exception -> :denied
   catch
     _kind, _reason -> :denied
   end
 
-  defp ensure_live_connect_active(true, _live_connect), do: :ok
-
-  defp ensure_live_connect_active(false, %{} = rec) do
+  defp ensure_live_connect_active(%{} = rec) do
     if is_nil(rec["disabled_at"]) and is_nil(rec["deleted_at"]),
       do: :ok,
       else: {:stale, "source_disabled"}
   end
 
-  defp ensure_live_connect_active(false, nil), do: {:stale, "source_disabled"}
+  defp ensure_live_connect_active(nil), do: {:stale, "source_disabled"}
 
-  defp live_connect_for_read(true, _batch, _opts), do: nil
-
-  defp live_connect_for_read(false, batch, opts) do
+  defp live_connect_for_read(batch, opts) do
     case reread_live_connect(batch) do
       %{} = rec ->
         maybe_converge_pending_connect(rec, batch, opts)
@@ -758,104 +727,31 @@ defmodule SalixIM.GroupTriage do
 
   defp maybe_converge_pending_connect(rec, _batch, _opts), do: rec
 
-  defp verify_post_read_connect(true, _resync_pending?, _batch, _channel_snapshot, _raw),
+  defp verify_post_read_connect(true, _batch, _connect_epoch, _channel_snapshot, _raw),
     do: {[], nil}
 
-  defp verify_post_read_connect(_external?, true, _batch, _channel_snapshot, _raw),
+  defp verify_post_read_connect(false, _batch, nil, _channel_snapshot, _raw),
     do: {[], nil}
 
-  defp verify_post_read_connect(false, false, batch, %{} = channel_snapshot, raw_team_knowledge) do
-    if connect_still_fresh?(batch, channel_snapshot) do
-      {raw_team_knowledge, channel_snapshot}
-    else
-      {[], nil}
-    end
-  end
-
-  defp verify_post_read_connect(false, false, batch, nil, raw_team_knowledge) do
-    case connect(batch) do
-      {:ok, live_connect} ->
-        if is_nil(live_connect["disabled_at"]) and
-             live_connect["knowledge_resync_pending"] != true do
-          {raw_team_knowledge, nil}
-        else
-          {[], nil}
-        end
-
-      _missing ->
-        {[], nil}
-    end
-  end
-
-  defp normalize_connect_epoch(%{} = connect) do
-    case Map.get(connect, "knowledge_resync_epoch") do
-      nil -> {:ok, 0}
-      n when is_integer(n) and n >= 0 -> {:ok, n}
-      _invalid -> :error
-    end
-  end
-
-  defp connect_still_fresh?(batch, %{connect_resync_epoch: snap_epoch} = channel_snapshot)
-       when is_integer(snap_epoch) and snap_epoch >= 0 do
-    with {:ok, live_connect} <- connect(batch),
-         {:ok, live_epoch} <- normalize_connect_epoch(live_connect) do
-      live_connect["tenant_id"] == channel_snapshot.tenant_id and
-        live_connect["provider"] == channel_snapshot.provider and
-        live_connect["connect_id"] == channel_snapshot.connect_id and
-        is_nil(live_connect["disabled_at"]) and
-        live_connect["knowledge_resync_pending"] != true and
-        live_epoch == snap_epoch
-    else
-      _denied ->
-        false
-    end
-  end
-
-  defp connect_still_fresh?(_batch, _channel_snapshot), do: false
-
-  defp capture_channel_authority_snapshot(
+  defp verify_post_read_connect(
+         false,
          batch,
-         connect,
-         {:ok, %{project_id: project_id}}
-       )
-       when is_map(connect) and is_binary(project_id) and project_id != "" do
-    with true <-
-           is_nil(connect["deleted_at"]) and is_nil(connect["disabled_at"]) and
-             connect["knowledge_resync_pending"] != true,
-         {:ok, normalized_epoch} <- normalize_connect_epoch(connect),
-         {:ok,
-          %{
-            source: %{router_agent_id: router, enabled: true, retired_at: nil},
-            chat: %{
-              enabled: true,
-              knowledge_project_id: ^project_id,
-              authority_generation: gen
-            }
-          }}
-         when router == batch.router_agent_id and is_integer(gen) and gen > 0 <-
-           store(batch.provider).active_source_for_chat(
-             batch.tenant_id,
-             batch.provider,
-             batch.connect_id,
-             batch.chat_id
-           ) do
-      %{
-        tenant_id: batch.tenant_id,
-        provider: batch.provider,
-        connect_id: batch.connect_id,
-        chat_id: batch.chat_id,
-        channel_key: "#{batch.provider}:#{batch.chat_id}",
-        project_id: project_id,
-        authority_generation: gen,
-        connect_resync_epoch: normalized_epoch
-      }
-    else
-      _unauthorized ->
-        nil
-    end
-  end
+         connect_epoch,
+         channel_snapshot,
+         raw_team_knowledge
+       ) do
+    fresh? =
+      case channel_snapshot do
+        %{} = snap ->
+          snap.connect_resync_epoch == connect_epoch and
+            Knowledge.connect_still_fresh?(batch, snap)
 
-  defp capture_channel_authority_snapshot(_batch, _connect, _scope), do: nil
+        nil ->
+          Knowledge.connect_fresh_for_knowledge?(batch, connect_epoch)
+      end
+
+    if fresh?, do: {raw_team_knowledge, connect_epoch}, else: {[], nil}
+  end
 
   # The private investigation of a `delegate` batch settled with a draft reply
   # (`SalixIM.GroupTriageTask`). It is not evaluated again: the draft is sent
@@ -969,6 +865,16 @@ defmodule SalixIM.GroupTriage do
              else: :ok
            ),
          :ok <- grant_handoff(batch, opts) do
+      enqueue_opts =
+        if operator? do
+          []
+        else
+          case Knowledge.human_batch_query(batch) do
+            "" -> []
+            query -> [knowledge_query: query]
+          end
+        end
+
       result =
         enqueue_router(
           adapter,
@@ -976,7 +882,7 @@ defmodule SalixIM.GroupTriage do
           connect,
           router_content(batch, adapter, operator?),
           opts,
-          []
+          enqueue_opts
         )
 
       base = %{
@@ -2020,32 +1926,23 @@ defmodule SalixIM.GroupTriage do
   defp maybe_attach_context_write(
          %{state: "applied"} = outcome,
          {:ok, %{project_id: _, agent_id: _}} = scope,
-         channel_snapshot,
+         connect_epoch,
          batch,
          %{kind: kind, context_candidates: [_ | _] = candidates}
-       ) do
-    cond do
-      not Knowledge.channel_context_writes_enabled?() ->
-        # Channel writes closed or paused: write zero channel rows.
-        outcome
-
-      is_nil(channel_snapshot) ->
-        # Never fall back to project-scoped writes when channel authority is missing.
-        outcome
-
-      kind != "silence" or active?(batch) ->
-        Map.put(outcome, :context_write, %{
-          scope: scope,
-          channel: channel_snapshot,
-          candidates: candidates
-        })
-
-      true ->
-        outcome
+       )
+       when is_integer(connect_epoch) and connect_epoch >= 0 do
+    if kind != "silence" or active?(batch) do
+      Map.put(outcome, :context_write, %{
+        scope: scope,
+        connect_resync_epoch: connect_epoch,
+        candidates: candidates
+      })
+    else
+      outcome
     end
   end
 
-  defp maybe_attach_context_write(outcome, _scope, _channel_snapshot, _batch, _decision),
+  defp maybe_attach_context_write(outcome, _scope, _connect_epoch, _batch, _decision),
     do: outcome
 
   defp apply_decision(_adapter, _batch, _connect, %{kind: "silence", reason_code: reason}, _opts),

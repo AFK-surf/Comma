@@ -876,9 +876,14 @@ fn devices_dialogs(f : Frame) -> Unit {
       _ => ("", false)
     }
   }
+  // (the device and the dialog shown, kept while it leaves: closed, it fades out as it was, a rename never turning into
+  // a removal)
+  let last = signals::signal(("", false))
+  let _ = f.layer.node().reacts(which, fn(w : (String, Bool)) -> Unit { if w.0 != "" { last.set(w) } })
+  let shown = fn() { last.get() }
   let open = signals::signal(false)
   let pending = fn() { m.devices.get().manage_busy != "" }
-  let row_of = fn() -> Option[comma_app_state::DeviceRow] { m.devices.get().row(which().0) }
+  let row_of = fn() -> Option[comma_app_state::DeviceRow] { m.devices.get().row(shown().0) }
   let named = fn() -> String { match row_of() { Some(r) => r.name; None => "" } }
   let kind = fn() -> String { match row_of() { Some(r) => r.kind; None => "" } }
   let _ = f.layer.node().reacts(fn() { which().0 != "" }, fn(on : Bool) -> Unit {
@@ -916,10 +921,10 @@ fn devices_dialogs(f : Frame) -> Unit {
     }
   }
   comma_ui::dialog_node(f.layer, open, fn() {
-    let (_, rename) = which()
+    let (_, rename) = shown()
     if rename { msg("settings_devices_rename") } else if kind() == "stillfail" { msg("plugins_station_disconnect_title", args=[("name", named())]) } else { msg("settings_devices_remove") }
   }, description=fn() {
-    let (_, rename) = which()
+    let (_, rename) = shown()
     if rename {
       ""
     } else if kind() == "comma" {
@@ -930,7 +935,7 @@ fn devices_dialogs(f : Frame) -> Unit {
       msg("settings_devices_remove_description", args=[("name", named())])
     }
   }, body=fn(b : view::View) {
-    b.show(fn() { which().1 }, fn(x : view::View) -> Unit {
+    b.show(fn() { shown().1 }, fn(x : view::View) -> Unit {
       let _ = comma_ui::input_node(x, name, label=msg("settings_devices_name"), disabled=pending, submitted=fn(_t : String) { save() })
     })
     b.show(fn() { m.devices.get().manage_error != "" }, fn(e : view::View) -> Unit {
@@ -939,7 +944,7 @@ fn devices_dialogs(f : Frame) -> Unit {
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { if !signals::untracked(pending) { open_dialog(m, comma_app_state::SettingsDialog::NoDialog) } }, disabled=pending)
-    a.switch_by(fn() { which().1 }, fn(x : view::View, rename : Bool) -> Unit {
+    a.switch_by(fn() { shown().1 }, fn(x : view::View, rename : Bool) -> Unit {
       let _ = comma_ui::dialog_action_node(x, fn() {
         if rename { msg("settings_profile_save") } else if kind() == "stillfail" { msg("plugins_station_disconnect") } else { msg("settings_devices_remove") }
       }, save, hierarchy=if rename { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::Destructive }, disabled=fn() { pending() || (rename && name.text().trim(" \t\r\n").to_string() == "") })

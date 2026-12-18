@@ -42,9 +42,8 @@ import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterC
 import { findActiveRouterComposerEditor } from "../router-floating/useSyncRouterCreatedTasks";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { AddComputerCommand } from "./AddComputerCommand";
-import { LinuxComputeCommand } from "./LinuxComputeCommand";
-import { AddCommaDeviceOption, AddDevice } from "./AddDevice";
-import { AddDeviceOptions } from "./AddDeviceOption";
+import { AddDevice } from "./AddDevice";
+import { AddComputerOptions } from "./AddComputerDialog";
 import { prefillDeviceDraft } from "./routerDeviceDraft";
 import { PluginBrandArtwork } from "../plugins/PluginBrandArtwork";
 
@@ -800,18 +799,13 @@ export function useDeviceSettingsCategory(
               addOptions={
                 shownWorkspace
                   ? (close) => (
-                      <AddDeviceOptions>
-                        <AddCommaDeviceOption
-                          onSetUp={() => {
-                            close();
-                            setSettingUp(true);
-                          }}
-                        />
-                        <LinuxComputeCommand
-                          key={shownWorkspace}
-                          workspace={shownWorkspace}
-                        />
-                      </AddDeviceOptions>
+                      <AddComputerOptions
+                        workspace={shownWorkspace}
+                        onSetUp={() => {
+                          close();
+                          setSettingUp(true);
+                        }}
+                      />
                     )
                   : undefined
               }

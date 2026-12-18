@@ -27,7 +27,7 @@ fn check_team_work_device(also_enrolled : Bool) -> Unit {
   debug_assert(r.b.model.workspace_team.get(), "team flag lost")
   debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("s")), "target changed")
   debug_assert(r.b.model.new_task_model_now().is_some(), "no catalog model")
-  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.click(view::Role::Button, label=comma_app::msg("common_create"))
   t.run_shown(300.0)
   let bodies = nt_bodies(r, "POST", team_path + "/tasks")
   t.dispose()

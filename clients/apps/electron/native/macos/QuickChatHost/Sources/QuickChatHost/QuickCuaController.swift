@@ -17,12 +17,10 @@ import QuickChatCore
 /// three; a click on a step opens its Task.
 ///
 /// While the Router runs a Task, the capsule shows its title in place of
-/// "Listening" (`QuickCuaPill`), the newest Main names. The button with
-/// something at Main stops it: the run ends, and the overlay listens again
-/// for what comes next, "Listening" back and nothing of the last words left;
-/// with nothing at Main, the button closes the overlay. Esc stops the run and
-/// closes it at once. It stays open, run over or nothing said, until the person
-/// or Main closes it. Each listening source is made anew once it is
+/// "Listening" (`QuickCuaPill`), the newest Main names. Stop and Esc both stop
+/// the run, turn off the microphone, and close the overlay. When a run finishes
+/// on its own, the overlay stays open until the person or Main closes it.
+/// Each listening source is made anew once it is
 /// `idleRotateLimit` old, before the server's socket limit: at once if nothing
 /// is being said, else once the words are done.
 /// While a computer-use daemon's own pointer shows on the person's screens
@@ -30,12 +28,15 @@ import QuickChatCore
 /// is gone. When the overlay goes by the button or Esc, Comma's pointer leaves
 /// along its arc; when something else closes it, at once. With Reduce Motion,
 /// all of it fades, and turning Reduce Motion on or off takes effect at once.
+///
+/// With `liveAudio`, each utterance goes to Main as it is heard, for Live Control's own socket, which transcribes it
+/// and runs its final words; the overlay waits for its words at most `transcriptLimit`.
 @MainActor
 final class QuickCuaController {
-    static let pauseLength: Double = 0.55
-    static let shortPauseLength: Double = 0.38
+    static let pauseLength: Double = 0.45
+    static let shortPauseLength: Double = 0.32
     static let shortSpeechLimit: Double = 1.1
-    static let prewarmLength: Double = 0.20
+    static let prewarmLength: Double = 0.15
     static let settleLimit: TimeInterval = 3.5
     /// With live words shown by the pause, wait up to this long for the server's final words before falling back to them.
     static let fastSettleLimit: TimeInterval = 2.0
@@ -43,6 +44,11 @@ final class QuickCuaController {
     static let textPause: TimeInterval = 2.5
     /// A listening source this old is made anew, well before the server ends its connection.
     static let idleRotateLimit: TimeInterval = 120
+    /// Live Control's words for an utterance that ended: past its own 15 s limit, none come.
+    static let transcriptLimit: TimeInterval = 20
+    /// Live Control's audio (16 kHz mono s16le) goes in 40 ms chunks, each utterance with the 320 ms heard before it.
+    static let chunkBytes = 1_280
+    static let prerollBytes = 10_240
     /// The capsule drawing in and Comma's pointer leaving.
     private static let closing: TimeInterval = max(QuickCuaPill.collapsing, QuickCuaPointer.leaving) + 0.04
     private static let gap: CGFloat = 8
@@ -82,8 +88,10 @@ final class QuickCuaController {
 
     private static let expiredOwner = "__expired__"
 
+    private let notifyDaemonStop: () -> Void
     private let emit: (HostEvent) -> Void
-    private let makeSource: (_ draft: String) -> TranscriptSource
+    /// `liveAudio`: a source for Live Control's own socket (`onPCM`).
+    private let makeSource: (_ draft: String, _ liveAudio: Bool) -> TranscriptSource
     private let schedule: Schedule
     private let now: () -> TimeInterval
     private let reduceMotion: () -> Bool
@@ -103,6 +111,12 @@ final class QuickCuaController {
     /// Each opening's number: what a closing left to do is not done for a later opening.
     private var opening = 0
     private var source: TranscriptSource?
+    /// The microphone goes to Main for Live Control (`summon`): the utterance under way, and audio not yet gone.
+    private var liveAudio = false
+    private var utterance: String?
+    private var audio = Data()
+    /// Utterances ended and waiting for Live Control's words, each with the cancel of its `transcriptLimit`.
+    private var awaiting: [String: () -> Void] = [:]
     /// All pieces heard from the current listening source, in order.
     private var pieces: [DictationPiece] = []
     /// Piece index → owning segment ID (or `expiredOwner` tombstone).
@@ -113,6 +127,9 @@ final class QuickCuaController {
     private var completedSlots: Set<Int> = []
     /// Speech began and has not paused yet.
     private var speechBegan = false
+    /// A prewarm came since speech began: until the pause, each newer open draft warms Main at once, once.
+    private var prewarmedOpen = false
+    private var openWarmedDraft: String?
     private var segments: [Segment] = []
     private var level: CGFloat = 0
     /// The listening source's age limit: it is made anew when this fires, at once if nothing is being said.
@@ -136,15 +153,21 @@ final class QuickCuaController {
 
     init(
         emit: @escaping (HostEvent) -> Void,
-        makeSource: @escaping (_ draft: String) -> TranscriptSource,
+        makeSource: @escaping (_ draft: String, _ liveAudio: Bool) -> TranscriptSource,
         panel: QuickCuaPanel = QuickCuaPanel(),
         schedule: @escaping Schedule = QuickCuaController.mainQueue,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
         isProcessAlive: @escaping (Int32) -> Bool = QuickCuaController.processAlive,
         watchProcessExit: @escaping ProcessExitWatch = QuickCuaController.watchExit,
+        notifyDaemonStop: @escaping () -> Void = {
+            DistributedNotificationCenter.default().postNotificationName(
+                Notification.Name("com.comma.cua.daemonStopRequested"), object: nil, userInfo: nil, deliverImmediately: true
+            )
+        },
         frontmostApp: @escaping @MainActor () -> String? = QuickCuaController.currentFrontmostApp
     ) {
+        self.notifyDaemonStop = notifyDaemonStop
         self.emit = emit
         self.makeSource = makeSource
         self.panel = panel
@@ -240,7 +263,7 @@ final class QuickCuaController {
     /// The shortcut or the menu-bar row: it opens, or goes on, listening, and Comma's pointer comes to the middle of
     /// the screen. Each time Main names a new listening (`epoch`): an open overlay goes on as that one, without
     /// closing, and so do words still settling.
-    func summon(epoch: Int) {
+    func summon(epoch: Int, liveAudio: Bool = false) {
         if epoch != self.epoch { model.relisten() }
         self.epoch = epoch
         if model.phase == .idle {
@@ -248,7 +271,33 @@ final class QuickCuaController {
             present()
         }
         bringPointer()
+        if source != nil, liveAudio != self.liveAudio {
+            dropSegments()
+            stopListening()
+            showRun()
+        }
+        self.liveAudio = liveAudio
         if source == nil { listen() }
+    }
+
+    /// Live Control's words for utterance `commandId` of listening `epoch`: final ones run there as its request.
+    func transcript(epoch: Int, commandId: String, isFinal: Bool) {
+        guard isFinal, model.phase != .idle, epoch == self.epoch, model.take(commandId) else { return }
+        awaiting.removeValue(forKey: commandId)?()
+        model.send(commandId)
+        showRun()
+    }
+
+    /// Live Control took no request from utterance `commandId`, ended or still being said (whose rest then goes
+    /// nowhere): nothing of it runs, and only a failure (not silence or a later utterance) shows.
+    func transcriptError(epoch: Int, commandId: String, code: String) {
+        guard model.phase != .idle, epoch == self.epoch else { return }
+        let saying = utterance == commandId
+        if saying { (utterance, audio) = (nil, Data()) }
+        guard model.take(commandId) || saying else { return }
+        awaiting.removeValue(forKey: commandId)?()
+        if code != "empty_transcript", code != "superseded" { model.fail(message: speechUnavailable) }
+        showRun()
     }
 
     /// Main's run, for the listening `epoch`: one for an earlier listening, or with the overlay closed, is not this one's.
@@ -304,23 +353,17 @@ final class QuickCuaController {
 
     // MARK: The person
 
-    /// The button. With something at Main: Main stops the run, and the overlay listens again for what comes next,
-    /// words still settling and words being said dropped. With nothing at Main, it closes, as Esc.
     func stopPressed() {
-        guard model.phase != .idle else { return }
-        // Nothing at Main, or a stop already on its way: the overlay only listens, and closes.
-        guard model.atMain, !model.stopping else { return escapePressed() }
-        if model.stop(stopped: strings.stopped) { emit(.cuaStop(epoch: epoch, keepListening: true)) }
-        dropSegments()
-        stopListening()
-        listen()
-        showRun()
+        escapePressed()
     }
 
     /// Esc: closes at once, stopping the run.
     func escapePressed() {
         guard model.phase != .idle else { return }
-        if model.stop(stopped: strings.stopped) { emit(.cuaStop(epoch: epoch)) }
+        _ = model.stop(stopped: strings.stopped)
+        // A warm session can still own the daemon cursor between commands.
+        emit(.cuaStop(epoch: epoch))
+        notifyDaemonStop()
         close(handing: .leaving)
     }
 
@@ -487,7 +530,7 @@ final class QuickCuaController {
     }
 
     private var openWords: String { words(of: pieces.compactMap { pieceOwner[$0.index] == nil ? $0.index : nil }) }
-    private var canRotate: Bool { source != nil && !speechBegan && segments.isEmpty && openWords.isEmpty }
+    private var canRotate: Bool { !liveAudio && source != nil && !speechBegan && segments.isEmpty && openWords.isEmpty }
 
     private func listen() {
         // A new microphone: what failed before may work now.
@@ -499,8 +542,14 @@ final class QuickCuaController {
         pieceOwner = [:]
         retiredSlots = []
         completedSlots = []
-        let source = makeSource("")
+        let source = makeSource("", liveAudio)
         // The source keeps these: they hold neither it nor the controller.
+        if liveAudio {
+            source.onPCM = { [weak self, weak source] pcm, edge in
+                guard let self, let source, self.source === source else { return }
+                heard(pcm, edge: edge)
+            }
+        }
         source.onPieces = { [weak self, weak source] pieces in
             guard let self, let source, self.source === source else { return }
             self.dictated(pieces)
@@ -511,10 +560,12 @@ final class QuickCuaController {
             self.settle()
         }
         source.onSpeech = { [weak self, weak source] edge in
-            guard let self, let source, self.source === source else { return }
+            guard let self, let source, self.source === source, !liveAudio else { return }
             switch edge {
             case .began:
                 speechBegan = true
+                prewarmedOpen = false
+                openWarmedDraft = nil
                 textQuiet?()
                 textQuiet = nil
                 segments.last?.closed = true
@@ -535,10 +586,12 @@ final class QuickCuaController {
         }
         source.onFailure = { [weak self, weak source] failure in
             guard let self, let source, self.source === source else { return }
+            let waited = !awaiting.isEmpty
             self.dropSegments()
             self.stopListening()
             self.speechFailure = failure
             self.layOutPill()
+            if waited { showRun() }
         }
         self.source = source
         source.start()
@@ -566,15 +619,49 @@ final class QuickCuaController {
         rotateWhenQuiet = false
         source?.stop()
         source = nil
+        if let open = utterance { emit(.cuaAudioCancel(epoch: epoch, commandId: open)) }
+        utterance = nil
+        audio = Data()
+        for (id, cancel) in awaiting {
+            cancel()
+            _ = model.take(id)
+        }
+        awaiting = [:]
         pieces = []
         pieceOwner = [:]
         retiredSlots = []
         completedSlots = []
         speechBegan = false
+        prewarmedOpen = false
+        openWarmedDraft = nil
         textQuiet?()
         textQuiet = nil
         level = 0
         pill.setLevel(0)
+    }
+
+    /// Live Control's audio: each utterance goes to Main as it is heard, from just before its speech began to its pause,
+    /// then waits for its words.
+    private func heard(_ pcm: Data, edge: SpeechEdge?) {
+        guard model.phase != .idle else { return }
+        if edge == .began, utterance == nil {
+            utterance = UUID().uuidString.lowercased()
+            emit(.cuaAudioBegin(epoch: epoch, commandId: utterance!))
+        }
+        audio.append(pcm)
+        guard let id = utterance else { return audio = Data(audio.suffix(Self.prerollBytes)) }
+        while audio.count >= Self.chunkBytes || (edge == .paused && !audio.isEmpty) {
+            emit(.cuaAudioChunk(epoch: epoch, pcm: audio.prefix(Self.chunkBytes).base64EncodedString()))
+            audio = Data(audio.dropFirst(Self.chunkBytes))
+        }
+        guard edge == .paused else { return }
+        utterance = nil
+        model.finish(id)
+        emit(.cuaAudioEnd(epoch: epoch, commandId: id))
+        awaiting[id] = schedule(Self.transcriptLimit) { [weak self] in
+            self?.awaiting[id] = nil
+            if self?.model.take(id) == true { self?.showRun() }
+        }
     }
 
     /// Pieces heard from the persistent source. Pieces carrying `slotId` route strictly to their matching
@@ -620,20 +707,31 @@ final class QuickCuaController {
                 head.lastWarmedDraft = draft
                 emit(.cuaWarm(epoch: epoch, draft: draft))
             }
+        } else if prewarmedOpen, !nowWords.isEmpty, nowWords != openWarmedDraft {
+            // Between a prewarm and the pause, newer words warm Main at once, not only at the pause.
+            openWarmedDraft = nowWords
+            emit(.cuaWarm(epoch: epoch, draft: nowWords))
         }
         maybeRotate()
     }
 
-    /// Short-silence prewarm: warms Main with the current unowned draft without sealing or splitting the utterance.
+    /// Short-silence prewarm: warms Main with the current unowned draft (once) without sealing or splitting the utterance.
     private func prewarm() {
         guard model.phase != .idle, source != nil else { return }
         let liveDraft = openWords
-        emit(.cuaWarm(epoch: epoch, draft: liveDraft.isEmpty ? nil : liveDraft))
+        let draft = liveDraft.isEmpty ? nil : liveDraft
+        if prewarmedOpen, draft != nil, draft == openWarmedDraft { return }
+        prewarmedOpen = true
+        openWarmedDraft = draft
+        emit(.cuaWarm(epoch: epoch, draft: draft))
     }
 
     /// A pause: seals the current utterance on the source and binds its unowned pieces to a FIFO segment.
     private func paused() {
         speechBegan = false
+        let warmed: String?? = prewarmedOpen ? .some(openWarmedDraft) : .none
+        prewarmedOpen = false
+        openWarmedDraft = nil
         textQuiet?()
         textQuiet = nil
         guard let source else { return }
@@ -649,8 +747,11 @@ final class QuickCuaController {
         settle()
         if segment.words == nil {
             let liveDraft = words(of: segment.keys)
-            segment.lastWarmedDraft = liveDraft.isEmpty ? nil : liveDraft
-            emit(.cuaWarm(epoch: epoch, draft: segment.lastWarmedDraft))
+            if segments.first(where: { $0.words == nil }) === segment {
+                let draft = liveDraft.isEmpty ? nil : liveDraft
+                segment.lastWarmedDraft = draft
+                if draft != warmed { emit(.cuaWarm(epoch: epoch, draft: draft)) }
+            }
             let fast = !liveDraft.isEmpty && !source.isClipFallbackActive
             let limit = fast ? Self.fastSettleLimit : Self.settleLimit
             segment.cancelLimit = schedule(limit) { [weak self, weak segment] in

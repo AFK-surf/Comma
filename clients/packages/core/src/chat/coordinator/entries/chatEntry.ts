@@ -3,6 +3,7 @@ import type { ChatEnv, TimerHandle } from "../../env";
 import type {
   ChatRuntimeSession,
   ChatTarget,
+  ChatThreadScope,
   ConversationProjection,
 } from "@comma/chat-contract";
 import type { CommaLocale } from "@comma/i18n";
@@ -42,6 +43,7 @@ export type ChatEntry = {
   releaseSubscription: () => void;
   revision: number;
   subscribers: Map<string, string>;
+  subscriberScopes: Map<string, ChatThreadScope | undefined>;
   surfaceProjections: Map<string, SurfaceProjectionState>;
   workspaceId: string;
 };
@@ -69,6 +71,7 @@ export type ChatChannelHost = {
   onCanonicalMessagesAppended: ChatCoordinatorOptions["onCanonicalMessagesAppended"];
   onInitialCanonicalSnapshot: ChatCoordinatorOptions["onInitialCanonicalSnapshot"];
   onLocalFilesCommitted: ChatCoordinatorOptions["onLocalFilesCommitted"];
+  onThreadEvent: ChatCoordinatorOptions["onThreadEvent"];
   transcodeAttachment: ChatCoordinatorOptions["transcodeAttachment"];
   store: ChatCoordinatorOptions["store"];
 };
@@ -82,15 +85,17 @@ export function createChatEntry(
   target: ChatTarget,
   boundary: ChatSessionBoundary,
   host: ChatChannelHost,
-  onChanged: (entry: ChatEntry) => void
+  onChanged: (entry: ChatEntry) => void,
+  initialScope?: ChatThreadScope
 ): ChatEntry {
-  const kept = host.store?.seed(target);
+  const kept = host.store?.seed(target, initialScope);
   const channel = new ConversationChannel({
     api: boundary.api,
     getClientDeviceId: () => host.getClientDeviceId?.(target.workspaceId),
     conversationId: target.conversationId,
     groupId: target.groupId,
     env: channelEnv(host.env, host.transcodeAttachment),
+    ...(initialScope ? { initialScope } : {}),
     ...(kept ? { initialState: kept.state } : {}),
     locale: host.locale,
     ...(host.onLocalFilesCommitted
@@ -106,6 +111,11 @@ export function createChatEntry(
       ? {
           onInitialCanonicalSnapshot: (input) =>
             host.onInitialCanonicalSnapshot?.({ ...input, target }),
+        }
+      : {}),
+    ...(host.onThreadEvent
+      ? {
+          onThreadEvent: (event) => host.onThreadEvent?.({ target, event }),
         }
       : {}),
     workspaceId: target.workspaceId,
@@ -131,6 +141,7 @@ export function createChatEntry(
     env: host.env,
     revision: 0,
     subscribers: new Map(),
+    subscriberScopes: new Map(),
     surfaceProjections: new Map(),
     workspaceId: target.workspaceId,
   };
@@ -139,7 +150,8 @@ export function createChatEntry(
       target,
       channel.getSnapshot(),
       channel.getCanonicalServerMessages(),
-      channel.hasReceivedCanonicalSnapshot()
+      channel.hasReceivedCanonicalSnapshot(),
+      channel.getMessageScope()
     );
     onChanged(entry);
   });

@@ -182,7 +182,7 @@ private func pcm(_ seconds: Double) -> Data {
 struct LiveDictationTests {
     @Test(.timeLimit(.minutes(1))) func liveWordsShowAsSaidAndASendWaitsForTheLastSegmentsFinalWords() async {
         let dictation = Dictation(draft: "Draft:")
-        // Heard before the socket opened: it goes up first, in 128 ms frames.
+        // Heard before the socket opened: it goes up first, in 40 ms frames.
         dictation.source.hear(pcm(0.5), through: 0.5, paused: false)
         await dictation.waitForSocket()
         dictation.source.hear(pcm(0.5), through: 1, paused: false)
@@ -390,7 +390,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel()
         )
         controller.summon(epoch: 1)
@@ -474,7 +474,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             frontmostApp: { box.app }
         )
@@ -526,7 +526,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             frontmostApp: { box.app }
         )
@@ -580,7 +580,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             schedule: { seconds, work in
                 harness.nextId += 1
@@ -642,7 +642,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             frontmostApp: { box.app }
         )
@@ -670,7 +670,8 @@ struct LiveDictationTests {
         // B completes BEFORE A: must wait in FIFO and bind strictly to Finder, while A binds to Mail.
         dictation.probe.reply(4.0..<7.0, "Open Finder")
         for _ in 0..<10 { await Task.yield() }
-        #expect(events == Array(repeating: HostEvent.cuaWarm(epoch: 1), count: 4))
+        // Each speech start warms, and so does A's pause; B's pause does not while A, before it, still settles.
+        #expect(events == Array(repeating: HostEvent.cuaWarm(epoch: 1), count: 3))
         dictation.probe.reply(0.5..<3.5, "Open Mail")
         for _ in 0..<20 { await Task.yield() }
         let pairs = events.compactMap { e -> (String, String?)? in
@@ -716,7 +717,7 @@ struct LiveDictationTests {
         )
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in box.dictation.source },
+            makeSource: { _, _ in box.dictation.source },
             panel: QuickCuaPanel()
         )
         controller.summon(epoch: 1)
@@ -760,7 +761,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             frontmostApp: { box.app }
         )
@@ -802,7 +803,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             frontmostApp: { box.app }
         )
@@ -841,7 +842,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             schedule: { seconds, work in
                 harness.nextId += 1
@@ -884,7 +885,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             frontmostApp: { box.app }
         )
@@ -922,7 +923,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel()
         )
         controller.summon(epoch: 1)
@@ -958,7 +959,7 @@ struct LiveDictationTests {
             var events: [HostEvent] = []
             let controller = QuickCuaController(
                 emit: { events.append($0) },
-                makeSource: { _ in dictation.source },
+                makeSource: { _, _ in dictation.source },
                 panel: QuickCuaPanel(),
                 frontmostApp: { box.app }
             )
@@ -1019,7 +1020,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             frontmostApp: { box.app }
         )
@@ -1065,7 +1066,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             schedule: { seconds, work in
                 harness.nextId += 1
@@ -1112,7 +1113,7 @@ struct LiveDictationTests {
         var events: [HostEvent] = []
         let controller = QuickCuaController(
             emit: { events.append($0) },
-            makeSource: { _ in dictation.source },
+            makeSource: { _, _ in dictation.source },
             panel: QuickCuaPanel(),
             schedule: { seconds, work in
                 harness.nextId += 1
@@ -1161,5 +1162,134 @@ struct LiveDictationTests {
         let afterLate = events.compactMap { if case let .cuaSubmit(_, text, _, _) = $0 { text } else { nil } }
         #expect(afterLate == ["Open"])
         controller.close()
+    }
+}
+
+/// A microphone that turns on only once released, logging each on and off from the audio queue.
+private final class GatedMicrophone: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    private let gate = DispatchSemaphore(value: 0)
+    private let entered = DispatchSemaphore(value: 0)
+    private let stopped = DispatchSemaphore(value: 0)
+    private(set) var queue: MicrophoneQueue!
+
+    init() {
+        queue = MicrophoneQueue(device: (
+            start: { [self] _ in
+                entered.signal()
+                gate.wait()
+                lock.withLock { entries.append("on") }
+            },
+            stop: { [self] in
+                lock.withLock { entries.append("off") }
+                stopped.signal()
+            }
+        ))
+    }
+
+    var log: [String] { lock.withLock { entries } }
+    func release() { gate.signal() }
+    func starting() async { await Self.wait(entered) }
+    func turnedOff() async { await Self.wait(stopped) }
+
+    private static func wait(_ semaphore: DispatchSemaphore) async {
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                semaphore.wait()
+                done.resume()
+            }
+        }
+    }
+}
+
+@MainActor
+struct MicrophoneQueueTests {
+    @Test(.timeLimit(.minutes(1))) func aStopWhileTheMicrophoneStartsTurnsItOffAndTheStartReportsNothing() async throws {
+        let microphone = GatedMicrophone()
+        let starting = Task { try await microphone.queue.start { _ in nil } }
+        await microphone.starting()
+        microphone.queue.stop()
+        microphone.release()
+        #expect(try await starting.value == false)
+        await microphone.turnedOff()
+        #expect(microphone.log == ["on", "off"])
+        // A route change after the stop leaves the microphone off.
+        #expect(try await microphone.queue.start({ _ in nil }, again: true) == false)
+        #expect(microphone.log == ["on", "off"])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func theTicketIsAskedWhileTheMicrophoneStartsAndACancelLeavesBothUnused() async {
+        @MainActor final class Asked {
+            var tickets = 0
+            var connects = 0
+        }
+        let microphone = GatedMicrophone()
+        let asked = Asked()
+        let source = LiveDictation(
+            draft: "",
+            ticket: {
+                asked.tickets += 1
+                return DictationTicket(url: "wss://comma.test/v1/comma/dictation", ticket: "t")
+            },
+            transcribe: { _, _ in nil },
+            connect: { _ in
+                asked.connects += 1
+                return nil
+            },
+            microphone: microphone.queue,
+            microphoneAllowed: { true }
+        )
+        var failures: [SpeechFailure] = []
+        source.onFailure = { failures.append($0) }
+        source.start()
+        await microphone.starting()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(asked.tickets == 1)
+        source.stop()
+        microphone.release()
+        await microphone.turnedOff()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(microphone.log == ["on", "off"])
+        #expect(asked.connects == 0)
+        #expect(failures.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func liveControlAudioAsksNoTicketAndNothingIsHeardOnceStopped() async {
+        @MainActor final class Heard {
+            var tickets = 0
+            var pcm: [(Int, SpeechEdge?)] = []
+        }
+        let microphone = GatedMicrophone()
+        let heard = Heard()
+        let source = LiveDictation(
+            draft: "",
+            ticket: {
+                heard.tickets += 1
+                return nil
+            },
+            transcribe: { _, _ in "words for silence" },
+            requireSpeechForClips: true,
+            microphone: microphone.queue,
+            microphoneAllowed: { true }
+        )
+        source.onPCM = { heard.pcm.append(($0.count, $1)) }
+        source.start()
+        await microphone.starting()
+        microphone.release()
+        for _ in 0..<20 { await Task.yield() }
+        source.hear(Data(count: 640), through: 0.02, paused: false, began: true)
+        source.hear(Data(count: 320), through: 0.03, paused: false)
+        source.hear(Data(count: 320), through: 0.04, paused: true)
+        #expect(heard.pcm.map(\.0) == [640, 320, 320])
+        #expect(heard.pcm.map(\.1) == [.began, nil, .paused])
+        // Neither live dictation nor its clips: no ticket, no fallback.
+        #expect(heard.tickets == 0)
+        #expect(!source.isClipFallbackActive)
+        source.stop()
+        source.hear(Data(count: 640), through: 0.06, paused: false, began: true)
+        #expect(heard.pcm.count == 3)
+        await microphone.turnedOff()
+        #expect(microphone.log == ["on", "off"])
     }
 }

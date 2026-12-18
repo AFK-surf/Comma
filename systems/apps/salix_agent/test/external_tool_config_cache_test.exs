@@ -679,6 +679,9 @@ defmodule SalixAgent.ExternalToolConfigCacheTest do
   end
 
   test "cache crash under :rest_for_one fails waiters without fan-out, kills orphan build, and recovers" do
+    SystemsClock.manual(drive: true)
+    on_exit(&SystemsClock.reset/0)
+
     control = %{tenant_id: "t_crash", group_id: "g_crash", purpose: nil}
     builds = :counters.new(1, [])
     test_pid = SystemsRuntime.Proc.self()
@@ -713,6 +716,16 @@ defmodule SalixAgent.ExternalToolConfigCacheTest do
 
     builder_mon = SystemsRuntime.Proc.monitor(builder_pid)
     sup_mon = SystemsRuntime.Proc.monitor(old_task_sup)
+
+    # Settle under the manual clock so all 5 waiters have entered in_flight on this
+    # cache_pid before killing it; otherwise a late waiter can hit the restarted cache
+    # and start a second blocking build.
+    SystemsClock.settle()
+
+    assert %{{"agt_crash_multi", "router"} => %{waiters: waiters}} =
+             :sys.get_state(cache_pid).in_flight
+
+    assert length(waiters) == 5
 
     Process.exit(cache_pid, :kill)
 

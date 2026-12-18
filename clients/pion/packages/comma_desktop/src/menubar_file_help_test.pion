@@ -154,7 +154,7 @@ test "P-59 View: application-menu.ts's commands in its order; a chord as Mod+…
   let view_at = json.index_of("\"title\":\"View\"")
   let view = json.slice(view_at, json.index_of("\"title\":\"Window\"")).to_string()
   debug_assert(view.starts_with("\"title\":\"View\",\"role\":\"actions\""), "the window's keys first: \{view}")
-  let ids = ["go-comma-assistant", "go-inbox", "go-drive", "go-tasks", "go-plugins", "go-routines", "go-search", "history-back", "history-forward", "toggle-left-sidebar", "toggle-right-sidebar", "toggle-comma-chat"]
+  let ids = ["go-comma-assistant", "go-inbox", "go-drive", "go-tasks", "go-plugins", "go-routines", "go-search", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat"]
   let want : Array[String] = []
   for i in ids {
     want.push(app_menu_action(i))
@@ -185,7 +185,7 @@ test "P-59 a View command chosen: run as its keys run it; Back only with somewhe
   let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
   let on = signals::untracked(fn() { app_menu_enabled(m) })
-  debug_assert(on.contains("go-inbox") && on.contains("toggle-left-sidebar") && on.contains("go-settings") && !on.contains("history-back"), "enabled now: " + on.join(","))
+  debug_assert(on.contains("go-inbox") && on.contains("toggle-right-sidebar") && on.contains("go-settings") && !on.contains("history-back"), "enabled now: " + on.join(","))
   m.act(comma_app_state::AppAction::AppMenu("go-inbox"))
   debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "Inbox")
   debug_assert(signals::untracked(fn() { app_menu_enabled(m) }).contains("history-back"), "Back once there is somewhere to go")
@@ -201,26 +201,23 @@ test "P-59 a View command chosen: run as its keys run it; Back only with somewhe
   debug_assert(signals::untracked(fn() { out.route.get() }) == comma_app_state::Route::Login, "never run greyed")
 }
 
-test "View: Show Left and Right Sidebar ticked as the sidebars are open, unticked as they are closed; no other item ticked" {
+test "View: Show Right Sidebar ticked as the Chat Sidebar is open, unticked as it is closed; no other item ticked" {
   comma_app::set_locale(comma_i18n::Locale::En)
   let tick = fn(json : String, id : String) -> String {
     let at = json.index_of(app_menu_action(id))
     let rest = json.slice(at, json.length()).to_string()
     rest.slice(0, rest.index_of("}")).to_string()
   }
-  let both = menus_json(true, false, checked=["toggle-left-sidebar", "toggle-right-sidebar"])
-  debug_assert(tick(both, "toggle-left-sidebar").contains("\"checked\":true") && tick(both, "toggle-right-sidebar").contains("\"checked\":true"), "both open: \{both}")
-  let left = menus_json(true, false, checked=["toggle-left-sidebar"])
-  debug_assert(tick(left, "toggle-left-sidebar").contains("\"checked\":true") && tick(left, "toggle-right-sidebar").contains("\"checked\":false"), "the right closed")
+  let open = menus_json(true, false, checked=["toggle-right-sidebar"])
+  debug_assert(tick(open, "toggle-right-sidebar").contains("\"checked\":true"), "right open: \{open}")
   let none = menus_json(true, false)
-  debug_assert(tick(none, "toggle-left-sidebar").contains("\"checked\":false") && tick(none, "toggle-right-sidebar").contains("\"checked\":false"), "both closed")
+  debug_assert(tick(none, "toggle-right-sidebar").contains("\"checked\":false"), "right closed")
   debug_assert(!tick(none, "toggle-comma-chat").contains("checked") && !tick(none, "new-task").contains("checked"), "no other item is a checkbox")
-  // (the model's sidebars, as they open and close)
+  // (the model's right sidebar, as it opens and closes)
   let m = comma_app_state::AppModel::new(tasks=[])
   let was = signals::untracked(fn() { app_menu_checked(m) })
-  debug_assert(was.contains("toggle-left-sidebar") && !was.contains("toggle-right-sidebar"), "as the app starts: \{was.join(",")}")
-  m.act(comma_app_state::AppAction::ToggleLeftRail)
+  debug_assert(!was.contains("toggle-right-sidebar"), "as the app starts: \{was.join(",")}")
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   let now = signals::untracked(fn() { app_menu_checked(m) })
-  debug_assert(!now.contains("toggle-left-sidebar") && now.contains("toggle-right-sidebar"), "toggled: \{now.join(",")}")
+  debug_assert(now.contains("toggle-right-sidebar"), "toggled: \{now.join(",")}")
 }

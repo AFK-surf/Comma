@@ -1782,6 +1782,25 @@ defmodule SalixIM.ConversationActor do
   end
 
   defp handle_command(
+         {:configure_proactive_scope_rule, owner_id, scope_key, mode, label, request_id, opts},
+         _from,
+         state
+       ) do
+    {reply, state} =
+      apply_configure_proactive_scope_rule(
+        state,
+        owner_id,
+        scope_key,
+        mode,
+        label,
+        request_id,
+        opts
+      )
+
+    {:reply, reply, state}
+  end
+
+  defp handle_command(
          {:mail_interaction, owner_id, _agent_id,
           %{
             :internal_question_dismiss => true,
@@ -1790,7 +1809,7 @@ defmodule SalixIM.ConversationActor do
             "question_message_id" => question_message_id,
             "dismiss_kind" => dismiss_kind,
             "request_id" => request_id
-          }},
+          } = command},
          _from,
          state
        ) do
@@ -1801,7 +1820,9 @@ defmodule SalixIM.ConversationActor do
         key,
         question_message_id,
         dismiss_kind,
-        request_id
+        request_id,
+        command["scope"],
+        command["locale"]
       )
 
     {:reply, reply, state}
@@ -2368,6 +2389,11 @@ defmodule SalixIM.ConversationActor do
 
   defp handle_command({:backfill_message_threads, after_seq}, _from, state) do
     {:reply, ConversationStore.backfill_message_threads(state.store_pid, after_seq), state}
+  end
+
+  defp handle_command({:backfill_thread_projection, after_seq, batch_size}, _from, state) do
+    {:reply, ConversationStore.backfill_thread_projection(state.store_pid, after_seq, batch_size),
+     state}
   end
 
   defp handle_command({:archive_messages, limit}, _from, state)
@@ -4123,7 +4149,9 @@ defmodule SalixIM.ConversationActor do
          key,
          question_message_id,
          dismiss_kind,
-         request_id
+         request_id,
+         scope_hint,
+         locale_hint
        ) do
     alias SalixIM.MailInteraction
 
@@ -4145,39 +4173,435 @@ defmodule SalixIM.ConversationActor do
          true <- is_integer(entry["generation"]) do
       pending_cmd = get_in(entry, ["pending", "command"])
 
-      cond do
-        # `MailInteraction.reserve/6` clears `home_message_id` and transitions to `handled`
-        # before the final commit, so interrupted dismiss replay checks `pending.command`
-        # rather than `entry["home_message_id"]`.
-        entry["state"] == "handled" and is_map(pending_cmd) and
-          pending_cmd["request_id"] == request_id and pending_cmd["key"] == key and
-          pending_cmd["action"] == "handled" and
-          get_in(pending_cmd, ["resolution", "dismissed"]) == true and
-            get_in(pending_cmd, ["resolution", "kind"]) == dismiss_kind ->
-          apply_mail_interaction(state, owner_id, group["router_agent_id"], pending_cmd)
+      resolved_scope =
+        SalixIM.ProactiveScope.compact(scope_hint) || SalixIM.ProactiveScope.from_entry(entry)
 
-        is_nil(entry["pending"]) and entry["state"] == "active" and
-            entry["home_message_id"] == question_message_id ->
-          command = %{
-            "action" => "handled",
-            "key" => key,
-            "request_id" => request_id,
-            "generation" => entry["generation"],
-            "resolution" => %{
-              "dismissed" => true,
-              "kind" => dismiss_kind
-            }
-          }
+      {reply, state} =
+        cond do
+          # `MailInteraction.reserve/6` clears `home_message_id` and transitions to `handled`
+          # before the final commit, so interrupted dismiss replay checks `pending.command`
+          # rather than `entry["home_message_id"]`.
+          entry["state"] == "handled" and is_map(pending_cmd) and
+            pending_cmd["request_id"] == request_id and pending_cmd["key"] == key and
+            pending_cmd["action"] == "handled" and
+            get_in(pending_cmd, ["resolution", "dismissed"]) == true and
+              get_in(pending_cmd, ["resolution", "kind"]) == dismiss_kind ->
+            apply_mail_interaction(state, owner_id, group["router_agent_id"], pending_cmd)
 
-          apply_mail_interaction(state, owner_id, group["router_agent_id"], command)
+          is_nil(entry["pending"]) and entry["state"] == "active" and
+              entry["home_message_id"] == question_message_id ->
+            command =
+              %{
+                "action" => "handled",
+                "key" => key,
+                "request_id" => request_id,
+                "generation" => entry["generation"],
+                "resolution" => %{
+                  "dismissed" => true,
+                  "kind" => dismiss_kind
+                }
+              }
+              |> then(fn cmd ->
+                if is_map(resolved_scope), do: Map.put(cmd, "scope", resolved_scope), else: cmd
+              end)
 
-        true ->
-          {{:ok, :noop}, state}
-      end
+            apply_mail_interaction(state, owner_id, group["router_agent_id"], command)
+
+          true ->
+            {{:ok, :noop}, state}
+        end
+
+      state =
+        case {reply, entry["automatic"]} do
+          {{:ok, value}, true} when is_map(value) ->
+            maybe_append_scope_mute_prompt(
+              state,
+              group,
+              owner_id,
+              question_message_id,
+              resolved_scope,
+              locale_hint
+            )
+
+          _ ->
+            state
+        end
+
+      {reply, state}
     else
       {:error, :not_found} -> {{:ok, :noop}, state}
       {:error, reason} -> {{:error, reason}, state}
       _ -> {{:ok, :noop}, state}
+    end
+  end
+
+  defp maybe_append_scope_mute_prompt(
+         state,
+         group,
+         owner_id,
+         question_message_id,
+         %{"key" => scope_key, "label" => label} = scope,
+         locale_hint
+       ) do
+    alias SalixIM.MailInteraction
+    now_ms = SystemsClock.system_time(:millisecond)
+    prompt_req_id = "sp:" <> question_message_id
+
+    with true <- is_binary(question_message_id),
+         true <- byte_size(prompt_req_id) in 1..96,
+         {:ok, current} when is_map(current) <- ConversationStore.load_raw(state.store_pid),
+         true <- MailInteraction.should_prompt_scope_mute?(current, owner_id, scope, now_ms),
+         router_agent_id when is_binary(router_agent_id) and router_agent_id != "" <-
+           group["router_agent_id"],
+         {:ok, _router_pid} <- unique_membership_id(state, {:agent, router_agent_id}),
+         {:ok, _previous, reserved} <-
+           ConversationStore.update_with_previous(state.store_pid, fn latest ->
+             case MailInteraction.reserve_scope_prompt(
+                    latest,
+                    owner_id,
+                    scope,
+                    prompt_req_id,
+                    now_ms,
+                    next_updated_at(latest)
+                  ) do
+               {:ok, next} -> next
+               {:error, reason} -> {:error, reason}
+             end
+           end),
+         effective_prompt_id when is_binary(effective_prompt_id) and effective_prompt_id != "" <-
+           get_in(MailInteraction.scope_rules(reserved, owner_id), [
+             scope_key,
+             "pending_prompt_id"
+           ]),
+         true <- byte_size("proactive-scope-prompt:" <> effective_prompt_id) <= 128 do
+      publish_conversation_status(state, reserved)
+
+      client_req_id = "proactive-scope-prompt:" <> effective_prompt_id
+      req_identity = "client_request:" <> client_req_id
+
+      case committed_scope_prompt_message(
+             state.store_pid,
+             req_identity,
+             owner_id,
+             scope_key,
+             effective_prompt_id
+           ) do
+        :committed ->
+          finalize_scope_prompt_state(state, owner_id, scope_key, effective_prompt_id, now_ms)
+
+        :not_found ->
+          zh? =
+            is_binary(locale_hint) and
+              String.starts_with?(String.downcase(String.trim(locale_hint)), "zh")
+
+          {prompt_text, question} = build_scope_mute_prompt_content(label, zh?)
+
+          attrs = %{
+            "kind" => "message",
+            "actor_type" => "agent",
+            "agent_id" => router_agent_id,
+            "content" => [%{"type" => "text", "text" => prompt_text}, question],
+            "client_request_id" => client_req_id,
+            "delivery_filter" => %{"participant_ids" => []},
+            "metadata" => %{
+              "proactive_scope_prompt" => true,
+              "proactive_owner" => owner_id,
+              "proactive_scope" => scope,
+              "proactive_scope_prompt_id" => effective_prompt_id,
+              "proactive_locale" => if(zh?, do: "zh-CN", else: "en")
+            }
+          }
+
+          {append_reply, state} = append_owned_message(state, attrs, router_agent_id)
+          {append_reply, state} = finish_owned_append(append_reply, state)
+
+          case append_reply do
+            {:ok, _} ->
+              finalize_scope_prompt_state(state, owner_id, scope_key, effective_prompt_id, now_ms)
+
+            _ ->
+              # Re-verify against committed storage before rolling back so neither
+              # `:error_after_commit` nor `:idempotency_conflict` can ever invalidate
+              # an already-visible prompt card; leave reservation intact on read errors.
+              case committed_scope_prompt_message(
+                     state.store_pid,
+                     req_identity,
+                     owner_id,
+                     scope_key,
+                     effective_prompt_id
+                   ) do
+                :committed ->
+                  finalize_scope_prompt_state(
+                    state,
+                    owner_id,
+                    scope_key,
+                    effective_prompt_id,
+                    now_ms
+                  )
+
+                :not_found ->
+                  abort_scope_prompt_state(state, owner_id, scope_key, effective_prompt_id)
+
+                :unknown ->
+                  state
+              end
+          end
+
+        :unknown ->
+          state
+      end
+    else
+      _ -> state
+    end
+  end
+
+  defp maybe_append_scope_mute_prompt(state, _group, _owner_id, _qid, _scope, _locale), do: state
+
+  defp committed_scope_prompt_message(store_pid, req_identity, owner_id, scope_key, prompt_id) do
+    case ConversationStore.message_by_request_identity(store_pid, req_identity) do
+      {:ok, %{"actor_type" => "agent", "metadata" => meta}} when is_map(meta) ->
+        if meta["proactive_scope_prompt"] == true and
+             meta["proactive_owner"] == owner_id and
+             get_in(meta, ["proactive_scope", "key"]) == scope_key and
+             meta["proactive_scope_prompt_id"] == prompt_id do
+          :committed
+        else
+          :unknown
+        end
+
+      {:ok, _other} ->
+        :unknown
+
+      {:error, :not_found} ->
+        :not_found
+
+      {:error, _reason} ->
+        :unknown
+    end
+  end
+
+  defp finalize_scope_prompt_state(state, owner_id, scope_key, effective_prompt_id, now_ms) do
+    case ConversationStore.update_with_previous(state.store_pid, fn latest ->
+           {:ok, next} =
+             SalixIM.MailInteraction.finalize_scope_prompt(
+               latest,
+               owner_id,
+               scope_key,
+               effective_prompt_id,
+               now_ms,
+               next_updated_at(latest)
+             )
+
+           next
+         end) do
+      {:ok, _prev, finalized} ->
+        publish_conversation_status(state, finalized)
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp abort_scope_prompt_state(state, owner_id, scope_key, effective_prompt_id) do
+    case ConversationStore.update_with_previous(state.store_pid, fn latest ->
+           {:ok, next} =
+             SalixIM.MailInteraction.abort_scope_prompt(
+               latest,
+               owner_id,
+               scope_key,
+               effective_prompt_id,
+               next_updated_at(latest)
+             )
+
+           next
+         end) do
+      {:ok, _prev, aborted} ->
+        publish_conversation_status(state, aborted)
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp build_scope_mute_prompt_content(label, true) do
+    text = "你最近两次划掉了来自 #{label} 的提醒，后面这类还要继续实时推吗？"
+
+    question = %{
+      "type" => "question",
+      "prompt" => "后续如何处理来自 #{label} 的提醒？",
+      "choices" => [
+        %{
+          "id" => "mute",
+          "label" => "以后不再提醒这类",
+          "description" => "静音 #{label}（登录验证码除外）",
+          "recommended" => true
+        },
+        %{
+          "id" => "brief_only",
+          "label" => "降频，只放每日晨报",
+          "description" => "不再实时打扰，汇总进每日晨报"
+        },
+        %{
+          "id" => "keep",
+          "label" => "只是这几条不用",
+          "action" => "close"
+        }
+      ],
+      "multi_select" => false,
+      "allow_other" => true,
+      "skip_behavior" => "dismiss",
+      "independent" => true
+    }
+
+    {text, question}
+  end
+
+  defp build_scope_mute_prompt_content(label, false) do
+    text =
+      "You've dismissed two reminders from #{label} recently. How should I handle similar ones going forward?"
+
+    question = %{
+      "type" => "question",
+      "prompt" => "How should I handle future alerts from #{label}?",
+      "choices" => [
+        %{
+          "id" => "mute",
+          "label" => "Stop reminding me about these",
+          "description" => "Mute #{label} (verification codes still come through)",
+          "recommended" => true
+        },
+        %{
+          "id" => "brief_only",
+          "label" => "Only include in daily brief",
+          "description" => "Skip live pings and roll into your daily brief"
+        },
+        %{
+          "id" => "keep",
+          "label" => "Just these ones",
+          "action" => "close"
+        }
+      ],
+      "multi_select" => false,
+      "allow_other" => true,
+      "skip_behavior" => "dismiss",
+      "independent" => true
+    }
+
+    {text, question}
+  end
+
+  defp apply_configure_proactive_scope_rule(
+         state,
+         owner_id,
+         scope_key,
+         mode,
+         label,
+         request_id,
+         opts
+       ) do
+    alias SalixIM.MailInteraction
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    with {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
+         {:ok, home} <- SalixIM.ConversationIds.group_router(group),
+         true <- home == state.conversation_id,
+         {:ok, _previous, updated} <-
+           ConversationStore.update_with_previous(state.store_pid, fn current ->
+             MailInteraction.configure_scope_rule(
+               current,
+               owner_id,
+               scope_key,
+               mode,
+               label,
+               request_id,
+               now_ms,
+               next_updated_at(current),
+               Keyword.take(opts, [:expected_prompt_id])
+             )
+           end) do
+      publish_conversation_status(state, updated)
+
+      saved_rule =
+        Map.get(MailInteraction.scope_rules(updated, owner_id), scope_key) || %{}
+
+      resolved_label = saved_rule["label"] || label || scope_key
+      applied_this_request? = saved_rule["request_id"] == request_id
+
+      state =
+        if applied_this_request? and Keyword.get(opts, :ack, false) == true and
+             mode in ~w(muted brief_only) do
+          append_scope_rule_ack(
+            state,
+            group,
+            owner_id,
+            scope_key,
+            mode,
+            resolved_label,
+            request_id,
+            Keyword.get(opts, :locale)
+          )
+        else
+          state
+        end
+
+      {{:ok,
+        %{
+          "scope_key" => scope_key,
+          "mode" =>
+            if(saved_rule["mode"] == "active", do: "clear", else: saved_rule["mode"] || mode),
+          "label" => resolved_label,
+          "scope_rules" => MailInteraction.active_scope_rules(updated, owner_id, now_ms)
+        }}, state}
+    else
+      false -> {{:error, :comma_home_required}, state}
+      {:error, reason} -> {{:error, reason}, state}
+    end
+  end
+
+  defp append_scope_rule_ack(state, group, owner_id, scope_key, mode, label, request_id, locale) do
+    with true <- is_binary(request_id) and byte_size("proactive-scope-ack:" <> request_id) <= 128,
+         router_agent_id when is_binary(router_agent_id) and router_agent_id != "" <-
+           group["router_agent_id"],
+         {:ok, _router_pid} <- unique_membership_id(state, {:agent, router_agent_id}) do
+      zh? = is_binary(locale) and String.starts_with?(String.downcase(String.trim(locale)), "zh")
+
+      text =
+        case {mode, zh?} do
+          {"muted", true} ->
+            "好的，已静音来自 #{label} 的主动提醒（登录验证码除外）。随时告诉我「恢复 #{label} 提醒」就可以重新打开。"
+
+          {"muted", false} ->
+            "Got it — I've muted live alerts from #{label} (verification codes still come through). Tell me anytime to unmute #{label}."
+
+          {"brief_only", true} ->
+            "好的，来自 #{label} 的提醒已降频，不再实时打扰，改为汇总进每日晨报。随时可以告诉我恢复实时提醒。"
+
+          {"brief_only", false} ->
+            "Got it — alerts from #{label} will skip live pings and go into your daily brief instead. Tell me anytime to change it back."
+        end
+
+      attrs = %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => router_agent_id,
+        "content" => [%{"type" => "text", "text" => text}],
+        "client_request_id" => "proactive-scope-ack:" <> request_id,
+        "delivery_filter" => %{"participant_ids" => []},
+        "metadata" => %{
+          "proactive_scope_ack" => true,
+          "proactive_owner" => owner_id,
+          "proactive_scope_key" => scope_key,
+          "proactive_scope_mode" => mode
+        }
+      }
+
+      {append_reply, state} = append_owned_message(state, attrs, router_agent_id)
+      {_append_reply, state} = finish_owned_append(append_reply, state)
+      state
+    else
+      _ -> state
     end
   end
 
@@ -10423,7 +10847,8 @@ defmodule SalixIM.ConversationActor do
     if Ids.valid_message_id?(qid) do
       case ConversationStore.message_by_id(store_pid, qid) do
         {:ok, question_message} ->
-          case SalixIM.MailInteraction.proactive_card_owner(question_message) do
+          case SalixIM.MailInteraction.proactive_card_owner(question_message) ||
+                 SalixIM.MailInteraction.proactive_scope_prompt_owner(question_message) do
             nil ->
               {:ok, {qid, question_message}}
 

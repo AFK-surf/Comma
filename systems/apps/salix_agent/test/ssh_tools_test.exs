@@ -1008,7 +1008,8 @@ defmodule SalixAgent.SSHToolsTest do
     # A server that admits only listed client keys never answers an
     # ephemeral key; the diagnostic says so.
     listed = tailcat_peer!("127.0.0.1:#{server.port}", "nodekey:" <> String.duplicate("ab", 32))
-    gateway!(listed.derp_map_url)
+    # The diagnostic needs only the dial timeout, so keep it short.
+    gateway!(listed.derp_map_url, dial_timeout_ms: 1_500)
 
     assert {:error, unreachable} =
              decode(
@@ -1121,9 +1122,14 @@ defmodule SalixAgent.SSHToolsTest do
   end
 
   # A gateway that trusts the peer's local relay map.
-  defp gateway!(derp_map_url) do
+  defp gateway!(derp_map_url, opts \\ []) do
     name = :"tailcat_gateway_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    start_supervised!({TailcatGateway, name: name, derp_map_url: derp_map_url}, id: name)
+
+    start_supervised!(
+      {TailcatGateway, [{:name, name}, {:derp_map_url, derp_map_url} | opts]},
+      id: name
+    )
+
     previous = SystemsRuntime.get_env(:salix_agent, :tailcat_gateway)
     SystemsRuntime.put_env(:salix_agent, :tailcat_gateway, name)
     on_exit(fn -> restore(:salix_agent, :tailcat_gateway, previous) end)

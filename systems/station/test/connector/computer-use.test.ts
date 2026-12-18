@@ -118,7 +118,7 @@ test("TestComputerUseStartRejectsRemovedForegroundMode", async () => {
 });
 
 for (const [action, args, payload] of [
-  ["get_app_state", { app: "Comma", window_title: "Settings" }, { app: "Comma", window_title: "Settings" }],
+  ["get_app_state", { app: "Notes", window_title: "Settings" }, { app: "Notes", window_title: "Settings" }],
   ["click", { snapshot_id: "s1", element_index: 7 }, { snapshot_id: "s1", element_index: 7 }],
   ["click", { snapshot_id: "s1", x: 10, y: 20 }, { snapshot_id: "s1", x: 10, y: 20 }],
   ["set_value", { snapshot_id: "s1", element_index: 3, value: "on" }, { snapshot_id: "s1", element_index: 3, value: "on" }],
@@ -2174,6 +2174,38 @@ test("TestComputerUseOwedHelpPreservesStartedPhysicalModeAcrossScriptRetry", mac
     assert.equal(scriptBg.auto_started, true);
     assert.match(String(scriptBg.help), /NEVER bring an app to the foreground/);
     assert.doesNotMatch(String(scriptBg.help), /Physical-screen mode \(virtual_desktop: false\)/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseRejectsCommaSelfTargetAcrossDirectAndScript", macOnly, async () => {
+  const socketPath = testSocketPath("self-target");
+  let daemonHits = 0;
+  const server = createServer((conn) => {
+    daemonHits++;
+    conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const c = computerUseConnector(socketPath);
+  try {
+    const direct = await run(
+      c.computerUse({ action: "get_app_state", args: { app: "Comma Staging" }, session_id: "s-self" }),
+    );
+    assert.equal(direct.ok, false);
+    assert.match(String(direct.error), /computer_use_self_target/);
+
+    const script = await run(
+      c.computerUse({
+        action: "script",
+        args: { code: `await cua.getAppState("Comma Staging"); return 1;` },
+        session_id: "s-self",
+      }),
+    );
+    assert.equal(script.ok, false);
+    assert.match(String(script.error), /computer_use_self_target/);
+    assert.equal(daemonHits, 0);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });

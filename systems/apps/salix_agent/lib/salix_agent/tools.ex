@@ -33,7 +33,7 @@ defmodule SalixAgent.Tools do
 
   @registry [
     {"help",
-     "Return tool manuals, schemas, and examples. Discover tool names on demand with tool=mcp_manager, plugin, calendar, inbound_api, ssh, tailnet, colab, browser, or im_api.internal.label; then request help for a returned name. Discover MCP server operations with mcp.list.",
+     "Return tool manuals, schemas, and examples. Discover tool names on demand with tool=mcp_manager, plugin, calendar, inbound_api, ssh, tailnet, colab, asc, browser, or im_api.internal.label; then request help for a returned name. Discover MCP server operations with mcp.list.",
      &__MODULE__.help/2, @normal_auto_wait_seconds},
     {"fs.write_file",
      "Create a visible file, or replace one whole. To change an existing file use fs.edit_file instead: rewriting a file you already read sends the whole file back through the model, which is slow, spends output tokens and trips rate limits.",
@@ -217,6 +217,13 @@ defmodule SalixAgent.Tools do
     cxo.read_im_context
     dreaming.list_proposals
     colab.status
+    asc.public_market
+    asc.status
+    asc.list_apps
+    asc.get_metadata
+    asc.list_reviews
+    asc.get_analytics
+    asc.list_iap
   )
 
   @typedoc """
@@ -296,7 +303,9 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.CxoTaskSearch.defs() ++
       SalixAgent.Tools.CxoDreaming.defs() ++
       SalixAgent.Tools.LiveActivity.defs() ++
-      SalixAgent.Tools.Colab.defs()
+      SalixAgent.Tools.Colab.defs() ++
+      SalixAgent.Tools.AppStoreConnect.defs() ++
+      SalixAgent.Tools.WorkspaceKnowledge.entries()
   end
 
   defp requiring_workspace(entries, capability) do
@@ -896,6 +905,9 @@ defmodule SalixAgent.Tools do
 
   defp call_tool_timeout_ms("colab." <> _ = name, args) when is_map(args),
     do: SalixAgent.Tools.Colab.dispatch_timeout_ms(name, args)
+
+  defp call_tool_timeout_ms("asc." <> _ = name, args) when is_map(args),
+    do: SalixAgent.Tools.AppStoreConnect.dispatch_timeout_ms(name, args)
 
   # A binary body arrives in chunks over up to two minutes (the connector's
   # `http_request_chunks` timeout), plus a Digest challenge round trip.

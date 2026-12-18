@@ -255,7 +255,7 @@ export function ModelPicker({
           isDisabled={disabled ?? false}
           data-slot="model-picker-trigger"
           className={cx(
-            "comma-settings-dropdown flex h-9 min-w-0 max-w-full cursor-pointer items-center gap-sm rounded-lg bg-primary px-md text-sm text-primary shadow-xs ring-1 ring-primary ring-inset outline-none",
+            "comma-settings-dropdown flex h-9 min-w-0 max-w-full cursor-pointer items-center gap-sm rounded-lg bg-primary ps-md pe-sm text-sm text-primary shadow-xs ring-1 ring-primary ring-inset outline-none",
             "hover:bg-primary_hover focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-60",
             width === "fixed" && "w-64"
           )}

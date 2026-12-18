@@ -266,13 +266,11 @@ pub fn AppModel::new_task_computer_run_shown(self : AppModel, station : String) 
 pub let work_device_prefix : String = "work-device:"
 
 ///|
-/// The Connector device a Team Workspace's Task on computer `id` is bound to (`computerDevice`): the device a
-/// `work-device:` place names, else the device of the computer whose station it is; none when not known.
+/// The Connector device a Team Workspace's Task on computer `id` is bound to (`computerDevice`), as the bridge said
+/// the computers online now (`NewTaskComputerDevices`: a station's id or a `work-device:` place, each with its
+/// device); none when it is not among them (offline, gone, or not read yet), whatever its id says, so Create makes no
+/// Task on a computer the Machine menu no longer offers. It is back once the computer is.
 pub fn AppModel::new_task_work_device(self : AppModel, id : String) -> Option[String] {
-  if id.starts_with(work_device_prefix) {
-    let d = id.slice(work_device_prefix.length(), id.length())
-    return if d == "" { None } else { Some(d) }
-  }
   for p in self.new_task_computer_devices.get() {
     if p.0 == id && p.1 != "" {
       return Some(p.1)

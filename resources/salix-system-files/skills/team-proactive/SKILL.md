@@ -50,3 +50,16 @@ A tool that you can call does not give you approval to use it. Do not give only 
 - Immediately before you send, check the current state again. If it changed, update or drop your message.
 - A change to production, a merge into the main branch, a message to a customer or other outside party, and sharing across permission boundaries always need the existing approval flow and a person's decision.
 - Do not go past the permissions of your current tools. If a tool refuses, report it. Do not find a way around it.
+
+## 5. Periodic reflection and self-managed read-only Loops
+
+Use `im_api.internal.task.create` (`own_work: true` with `loop`) to create and manage periodic reflection and lean `read_only: true` monitoring Loops.
+
+- Keep one lean Loop per Swarm when one covers the needed checks. Reuse `poll.c` or `poll_slack.c` with source watermarks instead of creating one Task per commitment or overlapping Loops on the same source.
+- Review active Loops on a schedule and retire any Loop whose item is done or brings no useful action.
+- Creating a Loop is not completion. On each wake, check the primary source first and pick one action:
+  1. Retire or update the watch if the matter is resolved.
+  2. If blocked, send the lightest useful internal draft or direct message to the original mentioned internal owner. Never post automatically to an external group or contact a customer without approval.
+  3. Set the next exact check time if it is still waiting on a valid window.
+- Before sending a reminder, check recent messages to avoid nudging the same person twice in the same day without new evidence or a passed deadline.
+- Never recreate, replace, or resume a Loop that a person paused.

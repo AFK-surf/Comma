@@ -134,6 +134,11 @@ test "decode_live_control_server_frame enforces strict schema, safe open_url hos
       == Some(LiveControlServerFrame::Step(5, "zoom", None, None, None, 50)),
     "step zoom with zoom_rect allows null receipt",
   )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"step\",\"step\":6,\"action_id\":\"a6\",\"action\":{\"type\":\"system\",\"action\":\"set_volume\",\"value\":50},\"receipt\":{\"action_id\":\"a6\",\"outcome\":\"posted\"},\"elapsed_ms\":30}")
+      == Some(LiveControlServerFrame::Step(6, "system", None, Some("posted"), None, 30)),
+    "step system decodes as a posted action, its own fields ignored",
+  )
 
   // Strict step rejections.
   debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":0,\"action\":{\"type\":\"wait\"},\"receipt\":null,\"elapsed_ms\":1}") == None, "step 0 rejected")
@@ -186,6 +191,7 @@ test "live_control_step_label formats all action types without leaking typed tex
   debug_assert(live_control_step_label("open_url", None) == "Opening link", "open_url fallback")
   debug_assert(live_control_step_label("wait", None) == "Waiting", "wait")
   debug_assert(live_control_step_label("zoom", None) == "Zooming in", "zoom")
+  debug_assert(live_control_step_label("system", None) == "System", "system")
 }
 
 test "live control step logs accept only typed metrics, safe IDs and known codes" {
@@ -207,4 +213,43 @@ test "live control step logs accept only typed metrics, safe IDs and known codes
   let fields = legacy.step_log.unwrap_or(json::Json::Null)
   debug_assert(legacy.command_id is None && fields.get_str("session_id") == Some(sid), "legacy command and session ID")
   debug_assert(fields.get("queue_ms") is None && fields.get("mac_act_ms") is None, "missing timings stay absent")
+}
+
+test "live control single-WS audio codecs and zero-PII transcript frames" {
+  let no_audio = match encode_live_control_start("dev-1") { Some(s) => s; None => panic("default start") }
+  debug_assert(!no_audio.contains("\"audio\""), "default session.start omits audio")
+  let with_audio = match encode_live_control_start("dev-1", audio=true) { Some(s) => s; None => panic("audio start") }
+  let ja = match json::parse(with_audio) { Ok(v) => v; Err(_) => panic("valid json") }
+  debug_assert(ja.get("audio").unwrap_or(json::Json::Null).get_str("format") == Some("pcm16_16k"), "pcm16_16k audio config")
+
+  let id128 = repeat_char("c", 128)
+  let id129 = repeat_char("c", 129)
+  let beg = match encode_live_control_audio_begin(id128) { Some(s) => s; None => panic("audio.begin 128B") }
+  let end = match encode_live_control_audio_end("cmd-1") { Some(s) => s; None => panic("audio.end") }
+  let can0 = match encode_live_control_audio_cancel() { Some(s) => s; None => panic("audio.cancel bare") }
+  let can1 = match encode_live_control_audio_cancel(cmd_id=Some("cmd-1")) { Some(s) => s; None => panic("audio.cancel id") }
+  debug_assert(beg.contains("\"audio.begin\"") && end.contains("\"audio.end\""), "audio begin/end encoded")
+  debug_assert(can0 == "{\"type\":\"audio.cancel\"}" && can1.contains("\"command_id\":\"cmd-1\""), "audio cancel encoded")
+  debug_assert(encode_live_control_audio_begin("") is None && encode_live_control_audio_begin(" ") is None && encode_live_control_audio_begin(id129) is None, "invalid begin rejected")
+  debug_assert(encode_live_control_audio_end("") is None && encode_live_control_audio_end(id129) is None, "invalid end rejected")
+  debug_assert(encode_live_control_audio_cancel(cmd_id=Some("")) is None && encode_live_control_audio_cancel(cmd_id=Some(id129)) is None, "invalid cancel rejected")
+
+  let p = match decode_live_control_message("{\"type\":\"transcript.partial\",\"command_id\":\"c1\",\"text\":\"  open mail  \"}", Some("s1")) { Some(m) => m; None => panic("partial") }
+  debug_assert(p.frame == LiveControlServerFrame::TranscriptPartial("c1", "open mail") && p.step_log is None, "partial decoded with zero step_log")
+  let f = match decode_live_control_message("{\"type\":\"transcript.final\",\"command_id\":\"c1\",\"text\":\"open mail now\"}", Some("s1")) { Some(m) => m; None => panic("final") }
+  debug_assert(f.frame == LiveControlServerFrame::TranscriptFinal("c1", "open mail now") && f.step_log is None, "final decoded with zero step_log")
+  let e = match decode_live_control_message("{\"type\":\"transcript.error\",\"command_id\":\"c1\",\"code\":\"empty_transcript\"}", Some("s1")) { Some(m) => m; None => panic("error") }
+  debug_assert(e.frame == LiveControlServerFrame::TranscriptError("c1", "empty_transcript") && e.step_log is None, "error decoded with zero step_log")
+
+  let over = repeat_char("a", 4097)
+  for bad in [
+    "{\"type\":\"transcript.partial\",\"command_id\":\"\",\"text\":\"hi\"}",
+    "{\"type\":\"transcript.partial\",\"command_id\":\"" + id129 + "\",\"text\":\"hi\"}",
+    "{\"type\":\"transcript.partial\",\"command_id\":\"c1\",\"text\":\"   \"}",
+    "{\"type\":\"transcript.final\",\"command_id\":\"c1\",\"text\":\"" + over + "\"}",
+    "{\"type\":\"transcript.error\",\"command_id\":\"\",\"code\":\"asr_failed\"}",
+    "{\"type\":\"transcript.error\",\"command_id\":\"c1\",\"code\":\" \"}",
+  ] {
+    debug_assert(decode_live_control_server_frame(bad) is None, "reject invalid transcript frame: " + bad)
+  }
 }

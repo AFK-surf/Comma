@@ -567,6 +567,8 @@ defmodule Salix.Control.Groups do
                   {:ok, _epoch} <-
                     SalixStore.CondensedWorkspaces.purge_group_standing_memories(id),
                   :ok <- SalixAgent.Colab.Account.retire_group_in_tx(group["tenant_id"], id),
+                  :ok <-
+                    SalixAgent.AppStoreConnect.Account.retire_group_in_tx(group["tenant_id"], id),
                   do: Store.delete_record(Keys.ctl_group(id))
            end) do
       _ = PluginCatalogCache.invalidate_group(id)

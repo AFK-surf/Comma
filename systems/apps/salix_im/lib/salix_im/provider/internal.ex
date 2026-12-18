@@ -6355,6 +6355,10 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
+  @doc false
+  def resolve_reply_target(scope, conversation, params),
+    do: message_reply_target(scope, conversation, params)
+
   defp message_reply_target(scope, conversation, params) do
     conversation_id = conversation["conversation_id"]
 
@@ -6364,10 +6368,32 @@ defmodule SalixIM.Provider.Internal do
 
       :error ->
         context = SalixIM.Provider.current_tool_context()
+        acting_source = SalixStore.ActingPerson.source_message_id(context)
+        sources = tool_context_source_message_ids(context)
 
-        source =
-          SalixStore.ActingPerson.source_message_id(context) ||
-            List.last(tool_context_source_message_ids(context))
+        same_conv_ids =
+          sources
+          |> Enum.flat_map(fn source_id ->
+            case SalixIM.ConversationSourceIdentity.message_id(source_id, conversation_id) do
+              {:ok, msg_id} -> [msg_id]
+              _ -> []
+            end
+          end)
+          |> Enum.uniq()
+
+        ambiguous_multi_thread? =
+          conversation["kind"] == "user_chat" and length(same_conv_ids) > 1 and
+            multi_thread_batch?(scope.group_id, conversation_id, same_conv_ids)
+
+        if ambiguous_multi_thread? do
+          :telemetry.execute(
+            [:salix_im, :router_reply_target_ambiguous_batch],
+            %{count: 1},
+            %{workload: :router, component: :salix_im, surface: :internal_provider}
+          )
+        end
+
+        source = acting_source || List.last(sources)
 
         target =
           case SalixIM.ConversationSourceIdentity.message_id(source, conversation_id) do
@@ -6380,6 +6406,23 @@ defmodule SalixIM.Provider.Internal do
           end
 
         {:default_reply_to_message_id, target}
+    end
+  end
+
+  defp multi_thread_batch?(group_id, conversation_id, message_ids) do
+    pg_scope = SalixIM.ConversationPGStore.new(group_id, conversation_id)
+
+    case SalixIM.ConversationPGStore.messages_by_ids(pg_scope, message_ids) do
+      {:ok, messages} when length(messages) > 1 ->
+        roots =
+          messages
+          |> Enum.map(fn msg -> msg["thread_root_message_id"] || msg["message_id"] end)
+          |> Enum.uniq()
+
+        length(roots) > 1
+
+      _ ->
+        false
     end
   end
 

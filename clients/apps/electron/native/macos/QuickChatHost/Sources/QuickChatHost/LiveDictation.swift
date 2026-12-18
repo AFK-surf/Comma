@@ -33,6 +33,9 @@ protocol TranscriptSource: AnyObject {
     var onLevel: ((CGFloat) -> Void)? { get set }
     /// Speech began, or the person paused after it (`SpeechPause`): once each.
     var onSpeech: ((SpeechEdge) -> Void)? { get set }
+    /// Each buffer as 16 kHz mono s16le, with the speech edge it ends on. A source given it before `start` only hears
+    /// for it, for Live Control's own socket: no dictation socket, ticket, clip or recording.
+    var onPCM: ((Data, SpeechEdge?) -> Void)? { get set }
     var onFailure: ((SpeechFailure) -> Void)? { get set }
     /// The text as shown.
     var text: String { get }
@@ -60,6 +63,7 @@ protocol TranscriptSource: AnyObject {
 extension TranscriptSource {
     var onPieces: (([DictationPiece]) -> Void)? { get { nil } set {} }
     var onUtteranceDone: ((Int) -> Void)? { get { nil } set {} }
+    var onPCM: ((Data, SpeechEdge?) -> Void)? { get { nil } set {} }
     var usesExplicitUtteranceCompletion: Bool { false }
     var isClipFallbackActive: Bool { false }
     func sealCurrentUtterance() -> Int? { nil }
@@ -93,10 +97,10 @@ final class LiveDictation: TranscriptSource {
 
     /// After Enter, the last segments' words are waited for this long.
     static let endLimit: Duration = .seconds(12)
-    /// PCM goes up in frames of 128 ms.
-    static let frameBytes = 4_096
+    /// PCM goes up in frames of 40 ms, the server segmenter's frame.
+    static let frameBytes = 1_280
     /// Until the socket opens, at most this much audio waits (about 8 s).
-    static let backlogFrames = 64
+    static let backlogFrames = 200
 
     var onText: ((String) -> Void)?
     var onPieces: (([DictationPiece]) -> Void)?
@@ -104,6 +108,7 @@ final class LiveDictation: TranscriptSource {
     var onLevel: ((CGFloat) -> Void)?
     var onSpeech: ((SpeechEdge) -> Void)?
     var onFailure: ((SpeechFailure) -> Void)?
+    var onPCM: ((Data, SpeechEdge?) -> Void)?
 
     let draft: String
     let audio: Data? = nil
@@ -162,12 +167,12 @@ final class LiveDictation: TranscriptSource {
     private var settled: [CheckedContinuation<Void, Never>] = []
     private var work: Task<Void, Never>?
     private var recording: Recording?
-    private let engine = AVAudioEngine()
-    var audioEngine: AVAudioEngine { engine }
+    private let microphone: MicrophoneQueue
+    var audioEngine: AVAudioEngine { microphone.engine }
     let pauseDetector: PauseDetector
-    private var tapInstalled = false
     private var configObserver: NSObjectProtocol?
     private let reconfigureMicrophone: (@MainActor () throws -> Void)?
+    private let microphoneAllowed: @MainActor () async -> Bool
     private let ticket: @MainActor () async -> DictationTicket?
     private let connect: @MainActor (DictationTicket) -> (any DictationConnection)?
     private let transcribe: @MainActor (Data, Bool) async -> String?
@@ -236,13 +241,17 @@ final class LiveDictation: TranscriptSource {
         shortSpeechLimit: Double = 1.1,
         fast: Bool = false,
         requireSpeechForClips: Bool = false,
-        reconfigureMicrophone: (@MainActor () throws -> Void)? = nil
+        reconfigureMicrophone: (@MainActor () throws -> Void)? = nil,
+        microphone: MicrophoneQueue = MicrophoneQueue(),
+        microphoneAllowed: @escaping @MainActor () async -> Bool = { await LiveDictation.microphoneAllowed() }
     ) {
         pauseDetector = PauseDetector(length: pauseLength, prewarmLength: prewarmLength,
                                       shortLength: shortPauseLength, shortSpeechLimit: shortSpeechLimit)
         self.fast = fast
         self.requireSpeechForClips = requireSpeechForClips
         self.reconfigureMicrophone = reconfigureMicrophone
+        self.microphoneAllowed = microphoneAllowed
+        self.microphone = microphone
         self.draft = draft
         base = draft
         self.ticket = ticket
@@ -254,6 +263,7 @@ final class LiveDictation: TranscriptSource {
 
     isolated deinit {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        microphone.stop()
     }
 
     /// The draft, then every segment's or clip's words so far, in order.
@@ -344,20 +354,26 @@ final class LiveDictation: TranscriptSource {
         if paused { speechStart = nil }
     }
 
+    /// The microphone starts off the main thread while the ticket is asked for: the first audio waits in the backlog.
     private func run() async {
         if listens {
-            guard await Self.microphoneAllowed() else { return fail(.microphoneDenied) }
+            guard await microphoneAllowed() else { return fail(.microphoneDenied) }
             guard !finished else { return }
-            do {
-                try startMicrophone()
-            } catch {
-                return fail(.unavailable)
-            }
         } else if reconfigureMicrophone != nil {
             observeConfigurationChange()
         }
-        let ticket = await ticket()
-        guard !cancelled, live == .waiting else { return }
+        let asking = Task { onPCM == nil ? await ticket() : nil }
+        if listens {
+            do {
+                guard try await startMicrophone() else { return asking.cancel() }
+            } catch {
+                asking.cancel()
+                if !finished { fail(.unavailable) }
+                return
+            }
+        }
+        let ticket = await asking.value
+        guard !cancelled, live == .waiting, onPCM == nil else { return }
         guard let ticket, let connection = connect(ticket) else { return fallBack() }
         self.connection = connection
         for item in backlog {
@@ -590,6 +606,7 @@ final class LiveDictation: TranscriptSource {
     /// it goes up to live dictation, or closes a clip at a pause or the length limit.
     func hear(_ pcm: Data, through seconds: Double, paused: Bool, began: Bool = false) {
         guard !finished else { return }
+        if let onPCM { return onPCM(pcm, began ? .began : paused ? .paused : nil) }
         if began, speechStart == nil {
             speechStart = max(lastSealedEnd, heardThrough - Self.speechRunUp)
         }
@@ -651,56 +668,56 @@ final class LiveDictation: TranscriptSource {
         for waiter in waiting { waiter.resume() }
     }
 
-    private func startMicrophone() throws {
-        try installMicrophoneTap()
+    /// False when this source stopped or finished before the microphone was on (it is then off again).
+    private func startMicrophone() async throws -> Bool {
+        guard try await microphone.start(tapMaker()), !finished else { return false }
         observeConfigurationChange()
+        return true
     }
 
-    private func installMicrophoneTap() throws {
-        let node = engine.inputNode
-        let natural = node.outputFormat(forBus: 0)
-        guard natural.sampleRate > 0, natural.channelCount > 0,
-              let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
-              let converter = AVAudioConverter(from: natural, to: format)
-        else { throw SpeechFailure.unavailable }
-        let recording = self.recording ?? Recording(format: format)
+    /// Makes, on the audio queue, the tap for the input's own format; audio goes on into the same recording.
+    private func tapMaker() -> MicrophoneQueue.TapMaker {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else { return { _ in nil } }
+        let recording = onPCM == nil ? self.recording ?? Recording(format: format) : nil
         self.recording = recording
-        if tapInstalled {
-            node.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        let tap = MicrophoneTap(
-            converter: converter, format: format, recording: recording,
-            pauseDetector: pauseDetector, initialFrames: recording.frameCount,
-            heard: { [weak self] level, pcm, time, edge in
-                Task { @MainActor in
-                    self?.onLevel?(level)
-                    self?.hear(pcm, through: time, paused: edge == .paused, began: edge == .began)
-                    if let edge { self?.onSpeech?(edge) }
-                }
+        let pauseDetector = pauseDetector
+        let heard: @Sendable (CGFloat, Data, Double, SpeechEdge?) -> Void = { [weak self] level, pcm, time, edge in
+            Task { @MainActor in
+                self?.onLevel?(level)
+                self?.hear(pcm, through: time, paused: edge == .paused, began: edge == .began)
+                if let edge { self?.onSpeech?(edge) }
             }
-        )
-        tap.install(on: node, format: natural)
-        tapInstalled = true
-        engine.prepare()
-        try engine.start()
+        }
+        return { natural in
+            guard let converter = MicrophoneTap.converter(from: natural, to: format) else { return nil }
+            return MicrophoneTap(converter: converter, format: format, recording: recording,
+                                 pauseDetector: pauseDetector, initialFrames: recording?.frameCount ?? 0, heard: heard)
+        }
     }
 
     private func observeConfigurationChange() {
         guard configObserver == nil else { return }
+        // Any engine's, as the microphone's engine is made anew when voice processing will not start.
         configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-        ) { [weak self] _ in
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
+        ) { [weak self, microphone] note in
+            guard note.object as AnyObject? === microphone.engine else { return }
             MainActor.assumeIsolated { self?.handleConfigurationChange() }
         }
     }
 
+    /// A route change: the tap is made anew for the new format on the audio queue, the socket kept.
     private func handleConfigurationChange() {
         guard !finished, !cancelled else { return }
-        do {
-            try reconfigureMicrophone?() ?? installMicrophoneTap()
-        } catch {
-            fail(.unavailable)
+        guard reconfigureMicrophone == nil else {
+            do { try reconfigureMicrophone?() } catch { fail(.unavailable) }
+            return
+        }
+        let makeTap = tapMaker()
+        Task { [weak self, microphone] in
+            do { _ = try await microphone.start(makeTap, again: true) } catch {
+                if let self, !finished, !cancelled { fail(.unavailable) }
+            }
         }
     }
 
@@ -709,11 +726,7 @@ final class LiveDictation: TranscriptSource {
             NotificationCenter.default.removeObserver(configObserver)
             self.configObserver = nil
         }
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        if engine.isRunning { engine.stop() }
+        microphone.stop()
     }
 
     private func fail(_ failure: SpeechFailure) {
@@ -721,7 +734,7 @@ final class LiveDictation: TranscriptSource {
         onFailure?(failure)
     }
 
-    private static func microphoneAllowed() async -> Bool {
+    static func microphoneAllowed() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: true
         case .notDetermined: await AVCaptureDevice.requestAccess(for: .audio)
@@ -756,7 +769,7 @@ final class PauseDetector: @unchecked Sendable {
 final class MicrophoneTap: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let format: AVAudioFormat
-    private let recording: Recording
+    private let recording: Recording?
     /// Loudness, the buffer as s16le, the seconds heard so far, and whether speech began or paused there.
     private let heard: @Sendable (CGFloat, Data, Double, SpeechEdge?) -> Void
     private let pauseDetector: PauseDetector
@@ -765,7 +778,7 @@ final class MicrophoneTap: @unchecked Sendable {
     init(
         converter: AVAudioConverter,
         format: AVAudioFormat,
-        recording: Recording,
+        recording: Recording?,
         pauseDetector: PauseDetector,
         initialFrames: Int64 = 0,
         heard: @escaping @Sendable (CGFloat, Data, Double, SpeechEdge?) -> Void
@@ -778,8 +791,16 @@ final class MicrophoneTap: @unchecked Sendable {
         self.heard = heard
     }
 
+    /// To 16 kHz mono. Voice processing's input of three or more discrete channels has the voice on channel 0 alone,
+    /// which the default mix would make silent.
+    static func converter(from natural: AVAudioFormat, to format: AVAudioFormat) -> AVAudioConverter? {
+        let converter = AVAudioConverter(from: natural, to: format)
+        if natural.channelCount > 2 { converter?.channelMap = [0] }
+        return converter
+    }
+
     func install(on node: AVAudioInputNode, format natural: AVAudioFormat) {
-        node.installTap(onBus: 0, bufferSize: 1024, format: natural) { buffer, _ in
+        node.installTap(onBus: 0, bufferSize: 512, format: natural) { buffer, _ in
             self.process(buffer)
         }
     }
@@ -805,7 +826,7 @@ final class MicrophoneTap: @unchecked Sendable {
             return buffer
         }
         guard status != .error, converted.frameLength > 0, let samples = converted.floatChannelData?[0] else { return }
-        recording.write(converted)
+        recording?.write(converted)
         frames += Int64(converted.frameLength)
         var pcm = Data(count: Int(converted.frameLength) * 2)
         pcm.withUnsafeMutableBytes { bytes in
@@ -825,6 +846,114 @@ final class MicrophoneTap: @unchecked Sendable {
         for index in 0..<Int(buffer.frameLength) { sum += samples[index] * samples[index] }
         let rms = (sum / Float(buffer.frameLength)).squareRoot()
         return Double(20 * log10(max(rms, 1e-7)))
+    }
+}
+
+/// The microphone's `AVAudioEngine`, started, reconfigured and stopped only on one serial `.userInteractive` queue, as
+/// CoreAudio can take 100s of ms to wake an input. A start still queued at `stop` does nothing; one under way is undone.
+final class MicrophoneQueue: @unchecked Sendable {
+    typealias TapMaker = @Sendable (AVAudioFormat) -> MicrophoneTap?
+    typealias Device = (start: @Sendable (TapMaker) throws -> Void, stop: @Sendable () -> Void)
+
+    private let queue = DispatchQueue(label: "surf.comma.QuickChatHost.microphone", qos: .userInteractive)
+    private let lock = NSLock()
+    private var made: AVAudioEngine?
+    private var tapInstalled = false
+    private var starts = 0
+    private var current: Int?
+    private let device: Device?
+    /// Off for good once the voice-processing graph would not start: the bare input is used.
+    private var voiceProcessing: Bool
+
+    /// `voiceProcessing`: the input's hardware AGC, noise suppression and echo cancellation; the bare input where it fails.
+    init(device: Device? = nil, voiceProcessing: Bool = false) {
+        self.device = device
+        self.voiceProcessing = voiceProcessing
+    }
+
+    var engine: AVAudioEngine {
+        lock.withLock {
+            if made == nil { made = AVAudioEngine() }
+            return made!
+        }
+    }
+
+    /// True once the microphone is on; false when stopped first. `again`: the tap made anew for the current start,
+    /// after a route change.
+    func start(_ makeTap: @escaping TapMaker, again: Bool = false) async throws -> Bool {
+        let current: Int? = lock.withLock {
+            if !again {
+                starts += 1
+                current = starts
+            }
+            return current
+        }
+        guard let start = current else { return false }
+        return try await withCheckedThrowingContinuation { (done: CheckedContinuation<Bool, Error>) in
+            queue.async { [self] in
+                guard isCurrent(start) else { return done.resume(returning: false) }
+                do {
+                    try turnOn(makeTap)
+                    done.resume(returning: isCurrent(start))
+                } catch {
+                    turnOff()
+                    done.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        lock.withLock { current = nil }
+        queue.async { [self] in turnOff() }
+    }
+
+    private func isCurrent(_ start: Int) -> Bool { lock.withLock { current == start } }
+
+    /// Taps the input in its own format (again after a route change) and starts the engine. A voice-processing graph
+    /// that will not start gives way, once, to a new engine with the bare input.
+    private func turnOn(_ makeTap: TapMaker) throws {
+        if let device { return try device.start(makeTap) }
+        do { try tapAndStart(makeTap) } catch where voiceProcessing {
+            turnOff()
+            voiceProcessing = false
+            lock.withLock { made = AVAudioEngine() }
+            try tapAndStart(makeTap)
+        }
+    }
+
+    private func tapAndStart(_ makeTap: TapMaker) throws {
+        let engine = engine
+        let node = engine.inputNode
+        if voiceProcessing, !node.isVoiceProcessingEnabled, (try? node.setVoiceProcessingEnabled(true)) != nil {
+            node.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+        }
+        if node.isVoiceProcessingEnabled {
+            // Voice processing gives input only while the graph renders: through a muted mixer, anew on a route change.
+            engine.disconnectNodeOutput(node)
+            engine.connect(node, to: engine.mainMixerNode, format: nil)
+            engine.mainMixerNode.outputVolume = 0
+        }
+        // After voice processing came on: its format is the one the converter takes.
+        let natural = node.outputFormat(forBus: 0)
+        guard natural.sampleRate > 0, natural.channelCount > 0, let tap = makeTap(natural) else {
+            throw SpeechFailure.unavailable
+        }
+        if tapInstalled { node.removeTap(onBus: 0) }
+        tap.install(on: node, format: natural)
+        tapInstalled = true
+        engine.prepare()
+        try engine.start()
+    }
+
+    private func turnOff() {
+        if let device { return device.stop() }
+        guard let engine = lock.withLock({ made }) else { return }
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if engine.isRunning { engine.stop() }
     }
 }
 

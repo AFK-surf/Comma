@@ -18,6 +18,7 @@ import {
   within,
 } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
+import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
 import { afterEach, expect, it, vi } from "vitest";
 import { CallAudio, type CallAudioStats } from "../components/voice/callAudio";
 import {
@@ -800,4 +801,16 @@ it("isolates textOnly QCC calls from sidebar phone UI and DesktopCall card, and 
     startSpy.mockRestore();
     stopSpy.mockRestore();
   }
+});
+
+it("opens the rail call button hover tooltip immediately", async () => {
+  open();
+  const user = userEvent.setup();
+  const button = await screen.findByRole("button", { name: "Call" });
+  setInteractionModality("pointer");
+
+  await user.hover(button);
+  const tooltip = screen.getByRole("tooltip");
+  expect(tooltip).toHaveAttribute("data-instant", "true");
+  expect(tooltip).toHaveTextContent("Call");
 });

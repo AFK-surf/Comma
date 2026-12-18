@@ -1,8 +1,11 @@
 import AppKit
 import ApplicationServices
+import AudioToolbox
+import CoreAudio
 import CUShared
 import Darwin
 import Foundation
+import IOKit.hidsystem
 public enum LiveControlPrivacyPolicy {
     private static let ownNames: Set<String> = ["comma", "quickchathost", "commacomputerusedaemon", "proactivefilecardhost",
                                                 "notchhost", "commamenubarhost", "comma quick chat", "comma computer use"]
@@ -66,10 +69,19 @@ public struct LiveControlSnappedAX: Sendable, Equatable {
 }
 public enum LiveControlAction: Sendable, Equatable {
     case click(x: Double, y: Double, button: MouseButton, clicks: Int)
+    case point(x: Double, y: Double)
     case drag(x: Double, y: Double, x2: Double, y2: Double)
     case scroll(x: Double, y: Double, dx: Int32, dy: Int32); case type(x: Double?, y: Double?, text: String, submit: Bool)
-    case key(String); case openApp(String); case openURL(String); case wait(ms: Int); case invalid(String)
-    var isWindowScoped: Bool { switch self { case .click, .drag, .scroll, .type, .key: true; default: false } }
+    case key(String); case openApp(String); case openURL(String); case system(action: String, value: Int?); case wait(ms: Int); case invalid(String)
+    var isWindowScoped: Bool { switch self { case .click, .point, .drag, .scroll, .type, .key: true; default: false } }
+    public static let validSystemActions: Set<String> = [
+        "volume_up", "volume_down", "mute", "unmute", "set_volume",
+        "brightness_up", "brightness_down", "play_pause", "next_track", "previous_track",
+    ]
+    public static func isValidSystem(_ action: String, value: Int?) -> Bool {
+        guard validSystemActions.contains(action) else { return false }
+        return action == "set_volume" ? (value.map { (0...100).contains($0) } ?? false) : value == nil
+    }
 }
 public struct LiveControlActionRequest: Sendable, Equatable {
     public let actionID: String, action: LiveControlAction, expectedFrameSeq: UInt64?, expectedGeomGen: Int?
@@ -84,7 +96,15 @@ public struct LiveControlActionRequest: Sendable, Equatable {
 public enum LiveControlOutcome: String, Sendable, Equatable { case posted, rejected, unknown }
 public struct LiveControlActionReceipt: Sendable, Equatable {
     public let actionID: String, outcome: LiveControlOutcome, reason: String?, snappedAX: LiveControlSnappedAX?
-    public let cursorPt: CGPoint?, postActionTsMs: Int64?, elapsedMs: Int64, nextFrame: LiveControlFrame?
+    public let cursorPt: CGPoint?, postActionTsMs: Int64?, elapsedMs: Int64, nextFrame: LiveControlFrame?, effectChanged: Bool?
+    public init(
+        actionID: String, outcome: LiveControlOutcome, reason: String?, snappedAX: LiveControlSnappedAX?,
+        cursorPt: CGPoint?, postActionTsMs: Int64?, elapsedMs: Int64, nextFrame: LiveControlFrame?, effectChanged: Bool? = nil
+    ) {
+        self.actionID = actionID; self.outcome = outcome; self.reason = reason; self.snappedAX = snappedAX
+        self.cursorPt = cursorPt; self.postActionTsMs = postActionTsMs; self.elapsedMs = elapsedMs
+        self.nextFrame = nextFrame; self.effectChanged = effectChanged
+    }
 }
 public struct LiveControlRejectedError: Error, Sendable { public let reason: String; public init(_ reason: String) { self.reason = reason } }
 public struct LiveControlPartialExecutionError: Error, Sendable { public let reason: String; public init(_ reason: String) { self.reason = reason } }
@@ -94,11 +114,17 @@ public protocol LiveControlFrameSource: Sendable {
     func warmUp(cropRect: CGRect, maxWidth: Int) async
     var latestFrameSeq: UInt64 { get }
     var captureClockMs: Int64? { get }
+    func sampleObservedPatch(around screenPt: CGPoint, size: Int) -> [UInt8]?
+    func compareObservedAndLatestPatch(observedPt: CGPoint, currentPt: CGPoint) -> Double?
+    func invalidateObservedPatch()
 }
 public extension LiveControlFrameSource {
     func warmUp(cropRect: CGRect, maxWidth: Int) async {}
     var latestFrameSeq: UInt64 { 0 }
     var captureClockMs: Int64? { nil }
+    func sampleObservedPatch(around screenPt: CGPoint, size: Int) -> [UInt8]? { nil }
+    func compareObservedAndLatestPatch(observedPt: CGPoint, currentPt: CGPoint) -> Double? { nil }
+    func invalidateObservedPatch() {}
 }
 public enum LiveControlWindowHit: Sendable, Equatable { case window(LiveControlWindowInfo), blockedVault, none }
 public protocol LiveControlWindowResolver: Sendable {
@@ -123,12 +149,23 @@ public protocol LiveControlInputSink: Sendable {
     func drag(window: LiveControlWindowInfo, from: CGPoint, to: CGPoint, shouldContinue: @escaping () -> String?) throws
     func scroll(window: LiveControlWindowInfo, point: CGPoint, dx: Int32, dy: Int32, shouldContinue: @escaping () -> String?) throws
     func typeText(window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool, shouldContinue: @escaping () -> String?) throws
+    func typeText(
+        window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool,
+        shouldContinue: @escaping () -> String?, verifyFocus: (() -> String?)?
+    ) throws
     func pressKey(window: LiveControlWindowInfo, combo: String, shouldContinue: @escaping () -> String?) throws
     func openApp(_ nameOrBundle: String) throws; func openURL(_ url: URL) throws
     func openApp(_ nameOrBundle: String, shouldContinue: @escaping () -> String?) throws
     func openURL(_ url: URL, shouldContinue: @escaping () -> String?) throws
+    func performSystemAction(action: String, value: Int?, shouldContinue: @escaping () -> String?) throws
 }
 public extension LiveControlInputSink {
+    func typeText(
+        window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool,
+        shouldContinue: @escaping () -> String?, verifyFocus: (() -> String?)?
+    ) throws {
+        try typeText(window: window, point: point, text: text, submit: submit, shouldContinue: shouldContinue)
+    }
     func openApp(_ nameOrBundle: String, shouldContinue: @escaping () -> String?) throws {
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
         try openApp(nameOrBundle)
@@ -136,6 +173,9 @@ public extension LiveControlInputSink {
     func openURL(_ url: URL, shouldContinue: @escaping () -> String?) throws {
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
         try openURL(url)
+    }
+    func performSystemAction(action: String, value: Int?, shouldContinue: @escaping () -> String?) throws {
+        throw LiveControlRejectedError("unsupported_action")
     }
 }
 public protocol LiveControlCursorSink: Sendable {
@@ -156,13 +196,33 @@ public protocol LiveControlClock: Sendable { func nowMs() -> Int64; func sleep(m
 public final class LiveControlExecutor: @unchecked Sendable {
     private struct ObservedFrame {
         let frameSeq: UInt64, geomGen: Int, resolverGeomGen: Int, displayID: UInt32
-        let activeWindow: LiveControlWindowInfo?, cropRect: CGRect, visibleWindows: [LiveControlWindowInfo]
+        let activeWindow: LiveControlWindowInfo?, cropRect: CGRect, visibleWindows: [LiveControlWindowInfo], ax: LiveControlAXPayload?
     }
     private struct GeomKey: Equatable {
         let resolverGen: Int, displayID: UInt32, x: Int, y: Int, w: Int, h: Int
         let winID: Int?, winPID: pid_t?, wx: Int, wy: Int, ww: Int, wh: Int
     }
     private static let idempotencyCapacity = 64, snapRadiusPt: CGFloat = 12, highResWidthPt: CGFloat = 1600, maxDrift: CGFloat = 0.25
+    private static let maxPatchDriftMAD: Double = 36.0, minEffectMAD: Double = 6.0, patchSize = 16
+    public static func patchMAD(_ a: [UInt8], _ b: [UInt8]) -> Double? {
+        guard !a.isEmpty, a.count == b.count else { return nil }
+        var sum = 0
+        for i in 0 ..< a.count { sum += abs(Int(a[i]) - Int(b[i])) }
+        return Double(sum) / Double(a.count)
+    }
+    private static func didAXChange(before: LiveControlAXPayload?, after: LiveControlAXPayload?) -> Bool? {
+        guard let after else { return nil }
+        switch after.mode {
+        case .unchanged: return false
+        case .delta: return !after.upsert.isEmpty || !after.remove.isEmpty
+        case .clear: return before.map { $0.mode != .clear } ?? true
+        case .full:
+            guard let before else { return nil }
+            if before.mode == .full { return before.upsert != after.upsert }
+            if before.mode == .clear { return !after.upsert.isEmpty }
+            return nil
+        }
+    }
     private let frameSource: LiveControlFrameSource, windowResolver: LiveControlWindowResolver, axSnapper: LiveControlAXSnapper
     private let inputSink: LiveControlInputSink, cursorSink: LiveControlCursorSink, clock: LiveControlClock
     private let isScreenLocked: @Sendable () -> Bool
@@ -173,7 +233,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
     private var _userTakenOver = false, _stopped = false, ring: [String] = [], ringHead = 0, ringSet: Set<String> = []
     private enum WarmUpState { case idle, warmed([LiveControlWindowInfo]), consumed }
     private var warmUpState: WarmUpState = .idle
-    private var lastObserved: ObservedFrame?, lastGeomKey: GeomKey?, effectiveGeomGen = 0
+    private var lastObserved: ObservedFrame?, lastGeomKey: GeomKey?, effectiveGeomGen = 0, observationGen: UInt64 = 0
     public init(
         frameSource: LiveControlFrameSource, windowResolver: LiveControlWindowResolver, axSnapper: LiveControlAXSnapper,
         inputSink: LiveControlInputSink, cursorSink: LiveControlCursorSink, clock: LiveControlClock = LiveControlMonotonicClock(),
@@ -190,6 +250,18 @@ public final class LiveControlExecutor: @unchecked Sendable {
     }
     public var isActing: Bool { stateLock.withLock { _acting } }
     public var isUserTakenOver: Bool { stateLock.withLock { _userTakenOver } }
+    public func invalidateObservation() {
+        stateLock.withLock { observationGen &+= 1; lastObserved = nil; if case .warmed = warmUpState { warmUpState = .consumed } }
+        frameSource.invalidateObservedPatch()
+    }
+    public func handleLocalPointerInput(isScroll: Bool) {
+        let takeover = stateLock.withLock { () -> Bool in
+            if _acting && !isScroll { _userTakenOver = true; warmUpState = .consumed; return true }
+            observationGen &+= 1; lastObserved = nil; if case .warmed = warmUpState { warmUpState = .consumed }; return false
+        }
+        if takeover { axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
+        else { frameSource.invalidateObservedPatch() }
+    }
     public func triggerUserTakeover() { stateLock.withLock { _userTakenOver = true; warmUpState = .consumed }; axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
     public func stop() { stateLock.withLock { _stopped = true; warmUpState = .consumed }; axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
     public static func computeCropRect(request: LiveControlFrameRequest, activeWindow: LiveControlWindowInfo?, displayBounds: CGRect) -> CGRect {
@@ -230,11 +302,11 @@ public final class LiveControlExecutor: @unchecked Sendable {
         }
         var (activeWin, cropRect, visibleWindows) = resolveWindows()
         // Even a failed capture can start the stream. Only the first request can use the warmup window list.
-        let needsFreshFrame = stateLock.withLock {
+        let (needsFreshFrame, startObsGen) = stateLock.withLock {
             let warmed: [LiveControlWindowInfo]?
             if case let .warmed(windows) = warmUpState { warmed = windows } else { warmed = nil }
             warmUpState = .consumed
-            return (lastObserved?.visibleWindows ?? warmed) != visibleWindows
+            return ((lastObserved?.visibleWindows ?? warmed) != visibleWindows, observationGen)
         }
         var minCaptureTsMs = request.minCaptureTsMs
         if needsFreshFrame, let now = frameSource.captureClockMs {
@@ -271,29 +343,38 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 return effectiveGeomGen
             }
             f.ax = axScan?.collect(waitUpToMs: 35, mode: axMode, geomGen: f.geomGen, zoomRect: request.zoomRect, frameSeq: f.frameSeq, axBaseSeq: request.axBaseSeq)
-            if axScan?.waitedForScan == true, let blocked = checkPreconditions() { axScan?.cancel(); axDiff?.reset(); return .rejected(reason: blocked) }
+            if axScan?.waitedForScan == true, let blocked = checkPreconditions() {
+                axScan?.cancel(); axDiff?.reset(); frameSource.invalidateObservedPatch(); return .rejected(reason: blocked)
+            }
             let observed = ObservedFrame(frameSeq: f.frameSeq, geomGen: f.geomGen, resolverGeomGen: rGen, displayID: f.displayID,
-                                         activeWindow: activeWin, cropRect: CGRect(origin: o, size: sz), visibleWindows: visibleWindows)
-            guard stateLock.withLock({
-                guard !_stopped && !_userTakenOver else { return false }
-                lastObserved = observed
-                return true
-            }) else { return .rejected(reason: "user_takeover") }
+                                         activeWindow: activeWin, cropRect: CGRect(origin: o, size: sz), visibleWindows: visibleWindows, ax: f.ax)
+            let commitState: (ok: Bool, matchedGen: Bool) = stateLock.withLock {
+                guard !_stopped && !_userTakenOver else { return (false, false) }
+                let matched = observationGen == startObsGen
+                if matched { lastObserved = observed }
+                return (true, matched)
+            }
+            guard commitState.ok else { frameSource.invalidateObservedPatch(); return .rejected(reason: "user_takeover") }
+            if !commitState.matchedGen { frameSource.invalidateObservedPatch() }
             f.activeWindow = activeWin; f.cursorPt = cursorSink.currentPoint(); return .frame(f)
-        } catch let rej as LiveControlRejectedError { axScan?.cancel(); return .rejected(reason: rej.reason) }
-        catch { axScan?.cancel(); return .rejected(reason: "capture_failed") }
+        } catch let rej as LiveControlRejectedError { axScan?.cancel(); frameSource.invalidateObservedPatch(); return .rejected(reason: rej.reason) }
+        catch { axScan?.cancel(); frameSource.invalidateObservedPatch(); return .rejected(reason: "capture_failed") }
     }
     public func execute(act: LiveControlActionRequest) async -> LiveControlActionReceipt {
         let startTs = clock.nowMs()
-        func finish(_ o: LiveControlOutcome, _ r: String? = nil, _ s: LiveControlSnappedAX? = nil, _ c: CGPoint? = nil, _ p: Int64? = nil, _ nf: LiveControlFrame? = nil) -> LiveControlActionReceipt {
+        func finish(
+            _ o: LiveControlOutcome, _ r: String? = nil, _ s: LiveControlSnappedAX? = nil, _ c: CGPoint? = nil,
+            _ p: Int64? = nil, _ nf: LiveControlFrame? = nil, _ ec: Bool? = nil, includePostTs: Bool = true
+        ) -> LiveControlActionReceipt {
             LiveControlActionReceipt(
                 actionID: act.actionID, outcome: o, reason: r, snappedAX: s, cursorPt: c ?? cursorSink.currentPoint(),
-                postActionTsMs: o == .posted ? (p ?? clock.nowMs()) : nil, elapsedMs: max(0, clock.nowMs() - startTs), nextFrame: nf
+                postActionTsMs: (o == .posted && includePostTs) ? (p ?? clock.nowMs()) : nil,
+                elapsedMs: max(0, clock.nowMs() - startTs), nextFrame: nf, effectChanged: ec
             )
         }
         if let blocked = checkPreconditions() { axDiff?.reset(); return finish(.rejected, blocked) }
         guard recordActionID(act.actionID) else { return finish(.rejected, "duplicate_action_id") }
-        let obs = stateLock.withLock { lastObserved }
+        let (obs, obsGen) = stateLock.withLock { (lastObserved, observationGen) }
         if act.action.isWindowScoped, act.expectedFrameSeq == nil { return finish(.rejected, "stale_target") }
         if let expSeq = act.expectedFrameSeq, obs?.frameSeq != expSeq { return finish(.rejected, "stale_target") }
         if act.action.isWindowScoped, act.expectedGeomGen == nil { return finish(.rejected, "geom_changed") }
@@ -310,7 +391,11 @@ public final class LiveControlExecutor: @unchecked Sendable {
             return (win, CGPoint(x: win.bounds.minX - orig.minX, y: win.bounds.minY - orig.minY))
         }
         func keyboardTarget() throws -> LiveControlWindowInfo {
-            guard let anchor = obs?.activeWindow else { throw LiveControlRejectedError("stale_target") }
+            guard let anchor = obs?.activeWindow,
+                  let live = windowResolver.activeWindow(),
+                  live.windowID == anchor.windowID, live.pid == anchor.pid else {
+                throw LiveControlRejectedError("stale_target")
+            }
             return try currentTarget(anchor, anchorBounds: act.anchorWindowBounds).0
         }
         let guardFn: () -> String? = { [weak self] in self?.checkPreconditions() }; var snapped: LiveControlSnappedAX?
@@ -324,7 +409,8 @@ public final class LiveControlExecutor: @unchecked Sendable {
             case .none: return true
             }
         }
-        func targetAt(_ raw: CGPoint, snap: Bool = false) throws -> (LiveControlWindowInfo, CGPoint) {
+        func targetAt(_ raw: CGPoint, snap: Bool = false) throws -> (LiveControlWindowInfo, CGPoint, CGPoint) {
+            guard raw.x.isFinite, raw.y.isFinite else { throw LiveControlRejectedError("unsupported_action") }
             if windowResolver.windowAt(point: raw) == .blockedVault { throw LiveControlRejectedError("permission_denied") }
             guard let obs, let seen = obs.visibleWindows.first(where: { $0.bounds.contains(raw) }) ?? obs.activeWindow else {
                 throw LiveControlRejectedError("stale_target")
@@ -342,43 +428,92 @@ public final class LiveControlExecutor: @unchecked Sendable {
             if snap, let candidate = resolveAXSnap(at: point, windowID: win.windowID), try (candidate.pt == point || canTarget(windowResolver.windowAt(point: candidate.pt), in: win)) {
                 try verify(candidate.pt, in: win)
                 snapped = candidate
-                return (win, candidate.pt)
+                return (win, candidate.pt, delta)
             }
-            return (win, point)
+            return (win, point, delta)
+        }
+        func checkPatchGuard(observedPt: CGPoint, currentPt: CGPoint) throws {
+            guard snapped == nil,
+                  let mad = frameSource.compareObservedAndLatestPatch(observedPt: observedPt, currentPt: currentPt),
+                  mad > Self.maxPatchDriftMAD else { return }
+            throw LiveControlRejectedError("stale_target")
         }
         var movedPt: CGPoint?
+        var effectProbe: (prePatch: [UInt8], postPt: CGPoint, winID: Int)?
+        let isPoint: Bool = if case .point = act.action { true } else { false }
         do {
-            stateLock.withLock { _acting = true }
-            defer { stateLock.withLock { _acting = false } }
+            if let reject = stateLock.withLock({ () -> String? in
+                if _stopped || _userTakenOver { return "user_takeover" }
+                if act.expectedFrameSeq != nil && observationGen != obsGen { return "stale_target" }
+                if !isPoint { _acting = true }
+                return nil
+            }) { return finish(.rejected, reject) }
+            defer { if !isPoint { stateLock.withLock { _acting = false } } }
             switch act.action {
             case let .click(x, y, button, clicks):
                 let raw = CGPoint(x: x, y: y)
-                let (win, checked) = try targetAt(raw, snap: true)
+                let (win, checked, delta) = try targetAt(raw, snap: true)
+                try checkPatchGuard(observedPt: raw, currentPt: checked)
+                if act.returnFrameAfterMs != nil,
+                   let pre = frameSource.sampleObservedPatch(around: CGPoint(x: checked.x - delta.x, y: checked.y - delta.y), size: Self.patchSize) {
+                    effectProbe = (pre, checked, win.windowID)
+                }
                 movedPt = checked
                 cursorSink.glide(to: checked, kind: .click(button: button, clicks: clicks), window: win)
                 try inputSink.click(window: win, point: checked, button: button, clicks: clicks, shouldContinue: guardFn)
+            case let .point(x, y):
+                let raw = CGPoint(x: x, y: y)
+                let (win, checked, _) = try targetAt(raw, snap: true)
+                try checkPatchGuard(observedPt: raw, currentPt: checked)
+                if let reject = stateLock.withLock({ () -> String? in
+                    if _stopped || _userTakenOver { return "user_takeover" }
+                    if act.expectedFrameSeq != nil && observationGen != obsGen { return "stale_target" }
+                    return nil
+                }) { return finish(.rejected, reject) }
+                cursorSink.glide(to: checked, kind: .hover, window: win)
+                return finish(.posted, nil, snapped, checked, nil, nil, nil, includePostTs: false)
             case let .drag(x, y, x2, y2):
-                let (win, from) = try targetAt(CGPoint(x: x, y: y))
+                let raw = CGPoint(x: x, y: y)
+                let (win, from, _) = try targetAt(raw)
                 let to = CGPoint(x: x2 + from.x - x, y: y2 + from.y - y)
                 if windowResolver.windowAt(point: to) == .blockedVault { return finish(.rejected, "permission_denied") }
+                try checkPatchGuard(observedPt: raw, currentPt: from)
+                if act.returnFrameAfterMs != nil, let pre = frameSource.sampleObservedPatch(around: raw, size: Self.patchSize) {
+                    effectProbe = (pre, from, win.windowID)
+                }
                 movedPt = to
                 cursorSink.drag(from: from, to: to, window: win)
                 try inputSink.drag(window: win, from: from, to: to, shouldContinue: guardFn)
             case let .scroll(x, y, dx, dy):
-                let (win, pt) = try targetAt(CGPoint(x: x, y: y))
+                let raw = CGPoint(x: x, y: y)
+                let (win, pt, _) = try targetAt(raw)
+                if act.returnFrameAfterMs != nil, let pre = frameSource.sampleObservedPatch(around: raw, size: Self.patchSize) {
+                    effectProbe = (pre, pt, win.windowID)
+                }
                 movedPt = pt
                 let dir = abs(dy) >= abs(dx) ? (dy < 0 ? "up" : "down") : (dx < 0 ? "left" : "right")
                 cursorSink.glide(to: pt, kind: .scroll(direction: dir), window: win)
                 try inputSink.scroll(window: win, point: pt, dx: dx, dy: dy, shouldContinue: guardFn)
             case let .type(x, y, text, submit):
                 let win: LiveControlWindowInfo
+                var verifyFocus: (() -> String?)?
                 if let x, let y {
-                    (win, movedPt) = try targetAt(CGPoint(x: x, y: y), snap: true)
-                    if let movedPt { cursorSink.glide(to: movedPt, kind: .click(button: .left, clicks: 1), window: win) }
+                    let (targetWin, pt, _) = try targetAt(CGPoint(x: x, y: y), snap: true)
+                    win = targetWin; movedPt = pt
+                    cursorSink.glide(to: pt, kind: .click(button: .left, clicks: 1), window: win)
+                    if win.windowLayer == 0 {
+                        let resolver = windowResolver, wasFrontmost = resolver.activeWindow()?.pid == win.pid
+                        verifyFocus = {
+                            if resolver.windowAt(point: pt) == .blockedVault { return "stale_target" }
+                            guard let liveWin = resolver.window(id: win.windowID), liveWin.pid == win.pid, !liveWin.isExcluded else { return "stale_target" }
+                            if wasFrontmost, let active = resolver.activeWindow(), active.pid != win.pid || active.isExcluded { return "stale_target" }
+                            return nil
+                        }
+                    }
                 } else {
                     win = try keyboardTarget()
                 }
-                try inputSink.typeText(window: win, point: movedPt, text: text, submit: submit, shouldContinue: guardFn)
+                try inputSink.typeText(window: win, point: movedPt, text: text, submit: submit, shouldContinue: guardFn, verifyFocus: verifyFocus)
             case let .key(combo):
                 let win = try keyboardTarget()
                 guard !combo.isEmpty else { return finish(.rejected, "unsupported_action") }
@@ -392,6 +527,9 @@ public final class LiveControlExecutor: @unchecked Sendable {
             case let .openURL(raw):
                 guard let u = URL(string: raw), let s = u.scheme?.lowercased(), (s == "http" || s == "https"), u.host?.isEmpty == false else { return finish(.rejected, "unsupported_action") }
                 try inputSink.openURL(u, shouldContinue: guardFn)
+            case let .system(action, value):
+                guard LiveControlAction.isValidSystem(action, value: value) else { return finish(.rejected, "unsupported_action") }
+                try inputSink.performSystemAction(action: action, value: value, shouldContinue: guardFn)
             case let .wait(ms): await clock.sleep(ms: min(2000, max(0, ms)))
             case let .invalid(reason): return finish(.rejected, reason)
             }
@@ -408,7 +546,16 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 waitTimeoutMs: max(220, delay + 140), axBaseSeq: act.axBaseSeq, idleGraceMs: delay
             )) { piggyback = frame }
         }
-        return finish(.posted, nil, snapped, movedPt, postTs, piggyback)
+        var effectChanged: Bool?
+        if let probe = effectProbe, let piggyback {
+            let madChanged = frameSource.sampleObservedPatch(around: probe.postPt, size: Self.patchSize)
+                .flatMap { Self.patchMAD(probe.prePatch, $0) }.map { $0 >= Self.minEffectMAD }
+            let axChanged = Self.didAXChange(before: obs?.ax, after: piggyback.ax)
+            if let madChanged { effectChanged = madChanged || (axChanged ?? false) }
+            else if let axChanged { effectChanged = axChanged }
+            else if piggyback.activeWindow?.windowID != probe.winID { effectChanged = true }
+        }
+        return finish(.posted, nil, snapped, movedPt, postTs, piggyback, effectChanged)
     }
     private func isStoppedOrTakenOver() -> Bool { stateLock.withLock { _userTakenOver || _stopped } }
     private func checkPreconditions() -> String? {
@@ -445,8 +592,19 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
     internal struct DisplayGeometry: Equatable, Sendable {
         let id: CGDirectDisplayID, bounds: CGRect, pixelWidth: Int, pixelHeight: Int
     }
+    internal struct CoreAudioOps: Sendable {
+        var defaultOutputDevice: @Sendable () -> AudioDeviceID?
+        var isSettable: @Sendable (AudioDeviceID, AudioObjectPropertySelector, AudioObjectPropertyElement) -> Bool
+        var getFloat: @Sendable (AudioDeviceID, AudioObjectPropertySelector, AudioObjectPropertyElement) -> Float?
+        var setFloat: @Sendable (AudioDeviceID, AudioObjectPropertySelector, AudioObjectPropertyElement, Float) -> Bool
+        var getUInt32: @Sendable (AudioDeviceID, AudioObjectPropertySelector, AudioObjectPropertyElement) -> UInt32?
+        var setUInt32: @Sendable (AudioDeviceID, AudioObjectPropertySelector, AudioObjectPropertyElement, UInt32) -> Bool
+    }
     private let geomLock = NSLock(); private var lastGeomFingerprint: Int?; private var geomGen = 1
     internal var displayProvider: @Sendable () -> [DisplayGeometry] = LiveControlMacAdapters.activeDisplays
+    internal var coreAudio: CoreAudioOps = LiveControlMacAdapters.liveCoreAudioOps
+    internal var systemEventPoster: @Sendable (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    internal var mouseEventSink: ((CGEvent) -> Void)?
     private let cursorOwnerID = UUID()
     private let cursorLock = NSLock(); private var cursorGeneration: UInt64 = 0; private var cursorStopped = false
     @MainActor internal var isVirtualDesktopCursorActive: (@MainActor () -> Bool)?
@@ -456,6 +614,7 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         var d = BackgroundMouseDispatcher(targetPID: w.pid, windowNumber: w.windowID, windowLayer: w.windowLayer, windowFrame: w.bounds, modifierFlags: [])
         d.skipPrimerWhenFrontmostFocused = true
         if w.windowLayer > 0 { d.isFrontmostFocused = { true } }
+        if let mouseEventSink { d.eventSink = mouseEventSink; d.isFrontmostFocused = { true } }
         d.onPost = { tracker.posted = true }
         d.interruption = { guard let r = shouldContinue() else { return nil }; return tracker.posted ? (LiveControlPartialExecutionError(r) as Error) : LiveControlRejectedError(r) }
         return d
@@ -475,9 +634,18 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         )
     }
     public func typeText(window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool, shouldContinue: @escaping () -> String?) throws {
+        try typeText(window: window, point: point, text: text, submit: submit, shouldContinue: shouldContinue, verifyFocus: nil)
+    }
+    public func typeText(
+        window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool,
+        shouldContinue: @escaping () -> String?, verifyFocus: (() -> String?)?
+    ) throws {
         let tr = CommitTracker(); func abort(_ r: String) -> Error { tr.posted ? LiveControlPartialExecutionError(r) : LiveControlRejectedError(r) }
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
-        if let point { try mouse(window, shouldContinue, tr).click(at: translatedWindowLocalPoint(screenPoint: point, windowFrame: window.bounds), button: .left, clicks: 1) }
+        if let point {
+            try mouse(window, shouldContinue, tr).click(at: translatedWindowLocalPoint(screenPoint: point, windowFrame: window.bounds), button: .left, clicks: 1)
+            if let r = verifyFocus?() { throw LiveControlPartialExecutionError(r) }
+        }
         let kb = BackgroundKeyboardDispatcher(targetPID: window.pid)
         for ch in text { if let r = shouldContinue() { throw abort(r) }; try kb.typeText(String(ch)); tr.posted = true }
         if submit {
@@ -496,11 +664,33 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         "计算器": "Calculator", "预览": "Preview", "提醒事项": "Reminders", "地图": "Maps", "活动监视器": "Activity Monitor",
         "vscode": "Visual Studio Code", "vs code": "Visual Studio Code", "系统设置": "System Settings", "设置": "System Settings",
     ]
+    static func normalizeAppKey(_ value: String) -> String {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stem = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
+        return String(stem.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) && $0 != "." && $0 != "-" && $0 != "_" })
+    }
+    static func matchAppCandidate<T>(_ query: String, in candidates: [T], names: (T) -> [String?]) -> T? {
+        let exact = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), norm = normalizeAppKey(query)
+        guard !exact.isEmpty else { return nil }
+        if let hit = candidates.first(where: { names($0).contains { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == exact } }) { return hit }
+        return norm.isEmpty ? nil : candidates.first { names($0).contains { $0.map(normalizeAppKey) == norm } }
+    }
+    static func findAppBundleURL(matching query: String, in roots: [URL], fileManager fm: FileManager = .default) -> URL? {
+        func ls(_ dir: URL, _ keys: [URLResourceKey]) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []).sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        let bundles = roots.flatMap { ls($0, [.isDirectoryKey]).flatMap { entry -> [URL] in
+            if entry.pathExtension.lowercased() == "app" { return [entry] }
+            guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return [] }
+            return ls(entry, []).filter { $0.pathExtension.lowercased() == "app" }
+        } }
+        return matchAppCandidate(query, in: bundles) { [$0.deletingPathExtension().lastPathComponent] }
+    }
     public func openApp(_ name: String) throws { try openApp(name, shouldContinue: { nil }) }
     public func openApp(_ name: String, shouldContinue: @escaping () -> String?) throws {
         let ws = NSWorkspace.shared, trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let basename = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
-        let canonical = Self.appAliases[basename.lowercased()] ?? basename
+        let canonical = Self.appAliases[basename.lowercased()] ?? Self.appAliases[Self.normalizeAppKey(basename)] ?? basename
         func checkVault(_ bundleID: String?, _ appName: String?) throws {
             if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: bundleID, appName: appName) { throw LiveControlRejectedError("permission_denied") }
         }
@@ -511,25 +701,140 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
             ws.openApplication(at: url, configuration: .init())
         }
         if let url = ws.urlForApplication(withBundleIdentifier: trimmed) { try open(url); return }
-        let key = canonical.lowercased()
-        if let app = ws.runningApplications.first(where: { $0.localizedName?.lowercased() == key || $0.bundleIdentifier?.lowercased() == key }) {
-            try checkVault(app.bundleIdentifier, app.localizedName)
+        if let app = Self.matchAppCandidate(canonical, in: ws.runningApplications, names: {
+            [$0.localizedName, $0.bundleIdentifier, $0.bundleURL?.deletingPathExtension().lastPathComponent]
+        }) {
+            try checkVault(app.bundleIdentifier, app.localizedName); try checkVault(app.bundleIdentifier, app.bundleURL?.deletingPathExtension().lastPathComponent)
             if let reason = shouldContinue() { throw LiveControlRejectedError(reason) }
             app.activate(options: []); return
         }
         let fm = FileManager.default
-        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path] {
-            if let file = (try? fm.contentsOfDirectory(atPath: dir))?.first(where: { $0.lowercased() == key + ".app" }) {
-                try open(URL(fileURLWithPath: dir).appendingPathComponent(file)); return
-            }
-        }
-        if key == "finder" { try open(URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")); return }
-        throw LiveControlRejectedError("stale_target")
+        let roots = ["/Applications", "/System/Applications", "/System/Applications/Utilities"].map(URL.init(fileURLWithPath:))
+            + [fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+        if let url = Self.findAppBundleURL(matching: canonical, in: roots, fileManager: fm) { try open(url); return }
+        if canonical.lowercased() == "finder" { try open(URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")); return }
+        throw LiveControlRejectedError("unsupported_action")
     }
     public func openURL(_ url: URL) throws { try openURL(url, shouldContinue: { nil }) }
     public func openURL(_ url: URL, shouldContinue: @escaping () -> String?) throws {
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
         guard NSWorkspace.shared.open(url) else { throw LiveControlRejectedError("unsupported_action") }
+    }
+    private static let hidSystemKeys: [String: Int32] = [
+        "brightness_up": NX_KEYTYPE_BRIGHTNESS_UP, "brightness_down": NX_KEYTYPE_BRIGHTNESS_DOWN,
+        "play_pause": NX_KEYTYPE_PLAY, "next_track": NX_KEYTYPE_NEXT, "previous_track": NX_KEYTYPE_PREVIOUS,
+    ]
+    private static func outputAddress(_ sel: AudioObjectPropertySelector, _ el: AudioObjectPropertyElement) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioDevicePropertyScopeOutput, mElement: el)
+    }
+    internal static let liveCoreAudioOps = CoreAudioOps(
+        defaultOutputDevice: {
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var dev = AudioDeviceID(kAudioObjectUnknown), size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr, dev != kAudioObjectUnknown else { return nil }
+            return dev
+        },
+        isSettable: { dev, sel, el in
+            var addr = outputAddress(sel, el), settable: DarwinBoolean = false
+            return AudioObjectHasProperty(dev, &addr) && AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr && settable.boolValue
+        },
+        getFloat: { dev, sel, el in
+            var addr = outputAddress(sel, el), val: Float32 = 0, size = UInt32(MemoryLayout<Float32>.size)
+            return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &val) == noErr ? Float(val) : nil
+        },
+        setFloat: { dev, sel, el, val in
+            var addr = outputAddress(sel, el), v = Float32(val)
+            return AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &v) == noErr
+        },
+        getUInt32: { dev, sel, el in
+            var addr = outputAddress(sel, el), val: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size)
+            return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &val) == noErr ? val : nil
+        },
+        setUInt32: { dev, sel, el, val in
+            var addr = outputAddress(sel, el), v = val
+            return AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &v) == noErr
+        }
+    )
+    internal static func makeSystemDefinedEvent(keyType: Int32, isDown: Bool) -> CGEvent? {
+        let build: @Sendable () -> CGEvent? = {
+            let flag = Int(isDown ? NX_KEYDOWN : NX_KEYUP)
+            return NSEvent.otherEvent(
+                with: .systemDefined, location: .zero, modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(flag << 8)),
+                timestamp: 0, windowNumber: 0, context: nil, subtype: Int16(NX_SUBTYPE_AUX_CONTROL_BUTTONS),
+                data1: (Int(keyType) << 16) | (flag << 8), data2: -1
+            )?.cgEvent
+        }
+        return Thread.isMainThread ? build() : DispatchQueue.main.sync(execute: build)
+    }
+    public func performSystemAction(action: String, value: Int?, shouldContinue: @escaping () -> String?) throws {
+        if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+        guard LiveControlAction.isValidSystem(action, value: value) else { throw LiveControlRejectedError("unsupported_action") }
+        if let keyType = Self.hidSystemKeys[action] {
+            guard let down = Self.makeSystemDefinedEvent(keyType: keyType, isDown: true),
+                  let up = Self.makeSystemDefinedEvent(keyType: keyType, isDown: false) else {
+                throw LiveControlRejectedError("unsupported_action")
+            }
+            if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+            systemEventPoster(down)
+            defer { systemEventPoster(up) }
+            if let r = shouldContinue() { throw LiveControlPartialExecutionError(r) }
+            return
+        }
+        guard let dev = coreAudio.defaultOutputDevice() else { throw LiveControlRejectedError("unsupported_action") }
+        let main = AudioObjectPropertyElement(kAudioObjectPropertyElementMain)
+        let virtualVol = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+        let scalarVol = kAudioDevicePropertyVolumeScalar, muteProp = kAudioDevicePropertyMute
+        func volTargets() -> [(AudioObjectPropertySelector, AudioObjectPropertyElement)] {
+            if coreAudio.isSettable(dev, virtualVol, main) { return [(virtualVol, main)] }
+            if coreAudio.isSettable(dev, scalarVol, 0) { return [(scalarVol, 0)] }
+            return [UInt32(1), UInt32(2)].filter { coreAudio.isSettable(dev, scalarVol, $0) }.map { (scalarVol, $0) }
+        }
+        func muteTargets() -> [AudioObjectPropertyElement] {
+            if coreAudio.isSettable(dev, muteProp, main) { return [main] }
+            return [UInt32(1), UInt32(2)].filter { coreAudio.isSettable(dev, muteProp, $0) }
+        }
+        func readVolume() -> Float? {
+            let vals = volTargets().compactMap { coreAudio.getFloat(dev, $0.0, $0.1) }
+            return vals.isEmpty ? nil : vals.reduce(0, +) / Float(vals.count)
+        }
+        func writeAll<T>(_ items: [T], alreadyMutated: Bool = false, _ write: (T) -> Bool) throws {
+            guard !items.isEmpty else { if !alreadyMutated { throw LiveControlRejectedError("unsupported_action") }; return }
+            var wrote = alreadyMutated
+            for item in items {
+                guard write(item) else {
+                    throw wrote ? (LiveControlPartialExecutionError("audio_partial_write") as Error) : LiveControlRejectedError("unsupported_action")
+                }
+                wrote = true
+            }
+        }
+        func writeVolume(_ level: Float) throws {
+            let clamped = min(1.0, max(0.0, level))
+            try writeAll(volTargets()) { coreAudio.setFloat(dev, $0.0, $0.1, clamped) }
+        }
+        func writeMute(_ muted: Bool, alreadyMutated: Bool = false) throws {
+            let flag: UInt32 = muted ? 1 : 0
+            try writeAll(muteTargets(), alreadyMutated: alreadyMutated) { coreAudio.setUInt32(dev, muteProp, $0, flag) }
+        }
+        func unmuteIfMuted() throws {
+            if muteTargets().contains(where: { (coreAudio.getUInt32(dev, muteProp, $0) ?? 0) != 0 }) {
+                try writeMute(false, alreadyMutated: true)
+            }
+        }
+        switch action {
+        case "volume_up":
+            guard let cur = readVolume() else { throw LiveControlRejectedError("unsupported_action") }
+            try writeVolume(cur + 0.125); try unmuteIfMuted()
+        case "volume_down":
+            guard let cur = readVolume() else { throw LiveControlRejectedError("unsupported_action") }
+            try writeVolume(cur - 0.125)
+        case "set_volume":
+            guard let v = value else { throw LiveControlRejectedError("unsupported_action") }
+            try writeVolume(Float(v) / 100.0)
+            if v > 0 { try unmuteIfMuted() }
+        case "mute": try writeMute(true)
+        case "unmute": try writeMute(false)
+        default: throw LiveControlRejectedError("unsupported_action")
+        }
     }
     public static func isSessionLocked(_ session: [String: Any]?) -> Bool {
         guard let session else { return true }

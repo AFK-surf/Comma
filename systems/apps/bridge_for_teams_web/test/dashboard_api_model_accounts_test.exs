@@ -92,23 +92,18 @@ defmodule BridgeForTeamsWeb.DashboardAPIModelAccountsTest do
   end
 
   setup_all do
-    dir =
-      Path.join(
-        System.tmp_dir!(),
-        "bft-subscriptions-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-      )
+    binary = Path.join(:code.priv_dir(:salix_agent), "subscription_worker")
+    source = Path.expand("../../../account-proxy", __DIR__)
+    key = {__MODULE__, :subscription_worker_built, binary}
 
-    File.mkdir_p!(dir)
-    binary = Path.join(dir, "worker")
+    unless SystemsRuntime.PersistentTerm.get(key, false) and File.exists?(binary) do
+      {output, status} =
+        System.cmd("make", ["-s", "-C", source, "OUT=" <> binary], stderr_to_stdout: true)
 
-    {output, status} =
-      System.cmd("go", ["build", "-o", binary, "./cmd/salix-account-proxy"],
-        cd: Path.expand("../../../account-proxy", __DIR__),
-        stderr_to_stdout: true
-      )
+      assert status == 0, output
+      SystemsRuntime.PersistentTerm.put(key, true)
+    end
 
-    assert status == 0, output
-    on_exit(fn -> File.rm_rf!(dir) end)
     {:ok, binary: binary}
   end
 

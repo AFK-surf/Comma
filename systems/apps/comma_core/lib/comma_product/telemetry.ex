@@ -82,28 +82,6 @@ defmodule CommaProduct.Telemetry do
   @client_session_variants ~w(pion electron other unknown)
   @client_session_platforms ~w(windows macos linux ios android watchos other)
   @client_session_kinds ~w(session activity other)
-  @proactive_v2_outcomes ~w(
-    entry_no_sources
-    enqueue_disabled
-    enqueue_skipped
-    enqueued
-    coalesced
-    enqueue_failed
-    skipped_gate
-    wake_started
-    wake_skipped_idle
-    wake_skipped_policy
-    wake_committed_empty
-    wake_committed_all_rejected
-    wake_committed_accepted
-    wake_failed
-    dream_started
-    dream_skipped
-    dream_committed
-    dream_failed
-    discarded
-    other
-  )
 
   def metrics do
     operation_options = [
@@ -260,15 +238,6 @@ defmodule CommaProduct.Telemetry do
         event_name: [:comma_product, :proactive_tr, :outcome],
         tags: [:lane, :outcome],
         tag_values: &proactive_tr_outcome_tags/1
-      ),
-      counter("comma.product.proactive_v2.outcomes.total",
-        event_name: [:comma_product, :proactive_v2, :outcome],
-        tags: [:outcome],
-        tag_values: &proactive_v2_outcome_tags/1,
-        reporter_options: [
-          zero_series:
-            for(outcome <- @proactive_v2_outcomes, outcome != "other", do: %{outcome: outcome})
-        ]
       )
     ]
   end
@@ -332,20 +301,6 @@ defmodule CommaProduct.Telemetry do
       lane: finite(metadata[:lane], @proactive_tr_lanes),
       outcome: finite(metadata[:outcome], @proactive_tr_outcomes)
     }
-  end
-
-  def emit_proactive_v2_outcome(outcome) do
-    SystemsRuntime.Telemetry.execute(
-      [:comma_product, :proactive_v2, :outcome],
-      %{count: 1},
-      proactive_v2_outcome_tags(%{outcome: outcome})
-    )
-  catch
-    _, _ -> :ok
-  end
-
-  defp proactive_v2_outcome_tags(metadata) do
-    %{outcome: finite(metadata[:outcome], @proactive_v2_outcomes)}
   end
 
   def emit_im_guest_entry(outcome) do

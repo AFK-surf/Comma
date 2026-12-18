@@ -99,6 +99,15 @@ import CommaCore
         XCTAssertTrue(h.core.calls("voice.setPreferences").isEmpty)
     }
 
+    func testVoiceOptionFormatsNewPresetsAndAccentedNames() {
+        let locale = Locale(identifier: "en_US")
+        let bailin = PhoneVoiceOption.preset("bailin", locale: locale)
+        XCTAssertEqual(bailin.title, "Bailin")
+        XCTAssertFalse(bailin.detail.isEmpty)
+        XCTAssertEqual(PhoneVoiceOption.preset("compas", locale: locale).title, "Compás")
+        XCTAssertEqual(PhoneVoiceOption.preset("luciernaga", locale: locale).title, "Luciérnaga")
+    }
+
     func testSwarmRequestRefusalsAreWordsNotTheServersCode() {
         let whitelist = PhoneSendRequestView.swarmRefusal(CoreError(code: "inbound_whitelist_denied", message: "inbound_whitelist_denied", status: 403))
         XCTAssertEqual(whitelist, String(localized: "cft_swarm_request_whitelist_denied"))

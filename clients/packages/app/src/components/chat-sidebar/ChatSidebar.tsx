@@ -100,6 +100,7 @@ import {
   openDocumentWindow,
 } from "./documentWindow";
 import type { ConversationFileSource } from "../../runtime-files/fileSources";
+import type { AscViewName } from "@comma/core/contract";
 import { CodingChangesPanel } from "../chat/tasks/CodingChangesPanel";
 import { DrivePreviewPanel } from "../drive/DrivePreviewPanel";
 import {
@@ -119,6 +120,14 @@ import {
   isStillfailChatLink,
   parseSystemFileLink,
 } from "../links/useLinkPreview";
+import { AscPanel, type AscTaskTarget } from "../app-store-connect/AscPanel";
+import { AscHandOffContext } from "../app-store-connect/AscKit";
+import {
+  AscNewTabSection,
+  useAscWorkspace,
+} from "../app-store-connect/AscNewTabSection";
+import { ascViewEntry } from "../app-store-connect/ascViews";
+import { ScrollArea } from "@comma/ui/components/scroll-area";
 
 const nativeBrowserUnavailable =
   "The embedded browser is unavailable here. Open the link in your browser instead.";
@@ -137,6 +146,8 @@ const agentBrowserTabPrefix = "agent-browser:";
 const stillfailTabId = (previewId: string) => `${stillfailTabPrefix}${previewId}`;
 const mailTabPrefix = "mail:";
 const mailTabId = (previewId: string) => `${mailTabPrefix}${previewId}`;
+const ascTabPrefix = "asc:";
+const ascTabId = (pageId: string) => `${ascTabPrefix}${pageId}`;
 const historyTabId = (pageId: string) => `${historyTabPrefix}${pageId}`;
 const changesTabPrefix = "changes:";
 const changesTabId = (pageId: string) => `${changesTabPrefix}${pageId}`;
@@ -248,6 +259,7 @@ export function ChatSidebarSurface({
     closeStillfailPreview,
     closeMailPreview,
     closeAgentBrowser,
+    closeAscPage,
     duplicateBrowserPage,
     getNativeBrowserCapacityBlockedEpoch,
     isOpen,
@@ -259,6 +271,7 @@ export function ChatSidebarSurface({
     openDrivePreview,
     openStillfailPreview,
     openMailPreview,
+    openAscPage,
     recordNativeBrowserState,
     selectBrowserPage,
     selectChat,
@@ -270,6 +283,7 @@ export function ChatSidebarSurface({
     selectStillfailPreview,
     selectMailPreview,
     selectAgentBrowser,
+    selectAscPage,
     setTabPinned,
     trailingRef,
     updateBrowserPage,
@@ -442,6 +456,33 @@ export function ChatSidebarSurface({
     [conversationHost, registry]
   );
 
+  // App Store Connect work handed to the agent goes into the composer of the chat beside the sidebar; the person
+  // reads it and sends it. Beside no chat (the global browser), there is nowhere to hand it, and no button offers it.
+  const ascChat =
+    conversationHost &&
+    conversationHost.workspaceId !== "__global__" &&
+    conversationHost.conversationId !== "__global_browser__"
+      ? conversationHost
+      : undefined;
+  const ascHandOff = useMemo(
+    () =>
+      ascChat
+        ? async (text: string) => {
+            const attempt = registry.beginAttempt();
+            try {
+              await attempt.run(() =>
+                attempt
+                  .retain(ascChat.workspaceId, ascChat.groupId, ascChat.conversationId)
+                  .channel.prefillDraft(text)
+              );
+            } finally {
+              attempt.release();
+            }
+          }
+        : undefined,
+    [ascChat, registry]
+  );
+
   const chats = displayedSession?.chats ?? [];
   const browserPages = displayedSession?.browserPages ?? [];
   const drivePreviews = displayedSession?.drivePreviews ?? [];
@@ -483,6 +524,10 @@ export function ChatSidebarSurface({
   const activeAgentBrowser =
     agentBrowsers.find((page) => page.id === displayedSession?.activeAgentBrowserId) ??
     agentBrowsers[0];
+  const ascPages = displayedSession?.ascPages ?? [];
+  const activeAscPage =
+    ascPages.find((page) => page.id === displayedSession?.activeAscPageId) ??
+    ascPages[0];
   const activeBrowserPageId = displayedSession?.activeBrowserPageId;
   const activeBrowserPage =
     browserPages.find((page) => page.id === activeBrowserPageId) ?? browserPages[0];
@@ -505,6 +550,7 @@ export function ChatSidebarSurface({
     stillfail: stillfailPreviews.length > 0,
     mail: mailPreviews.length > 0,
     agentBrowser: agentBrowsers.length > 0,
+    asc: ascPages.length > 0,
   };
   const activeSurface = availableSurfaces[requestedSurface]
     ? requestedSurface
@@ -514,6 +560,7 @@ export function ChatSidebarSurface({
           "agentBrowser",
           "stillfail",
           "mail",
+          "asc",
           "app",
           "browser",
           "drive",
@@ -536,17 +583,19 @@ export function ChatSidebarSurface({
             ? stillfailTabId(activeStillfailPreview?.id ?? "")
             : activeSurface === "mail"
               ? mailTabId(activeMailPreview?.id ?? "")
-              : activeSurface === "app"
-                ? `${appTabPrefix}${activeAppPage?.id ?? ""}`
-                : activeSurface === "screen"
-                  ? `${screenTabPrefix}${activeScreenPage?.id ?? ""}`
-                  : activeSurface === "history"
-                    ? historyTabId(activeHistoryPage?.id ?? "")
-                    : activeSurface === "changes"
-                      ? changesTabId(activeChangesPage?.id ?? "")
-                      : activeSurface === "drive"
-                        ? driveTabId(activeDrivePreview?.id ?? "")
-                        : (activeBrowserPage?.id ?? browserPages[0]?.id ?? "");
+              : activeSurface === "asc"
+                ? ascTabId(activeAscPage?.id ?? "")
+                : activeSurface === "app"
+                  ? `${appTabPrefix}${activeAppPage?.id ?? ""}`
+                  : activeSurface === "screen"
+                    ? `${screenTabPrefix}${activeScreenPage?.id ?? ""}`
+                    : activeSurface === "history"
+                      ? historyTabId(activeHistoryPage?.id ?? "")
+                      : activeSurface === "changes"
+                        ? changesTabId(activeChangesPage?.id ?? "")
+                        : activeSurface === "drive"
+                          ? driveTabId(activeDrivePreview?.id ?? "")
+                          : (activeBrowserPage?.id ?? browserPages[0]?.id ?? "");
 
   const expandChat = () => {
     if (!activeChat) return;
@@ -670,6 +719,16 @@ export function ChatSidebarSurface({
         panelId: `chat-sidebar-mail-panel-${preview.id}`,
       };
     }),
+    ...ascPages.map((page) => {
+      const entry = ascViewEntry(page.view);
+      return {
+        closable: true,
+        icon: <entry.Icon className="size-5" />,
+        id: ascTabId(page.id),
+        label: entry.title(messages),
+        panelId: `chat-sidebar-asc-panel-${page.id}`,
+      };
+    }),
     ...browserPages.map((page) => ({
       closable: true,
       duplicable: page.kind !== "terminal" && Boolean(page.url),
@@ -680,7 +739,10 @@ export function ChatSidebarSurface({
           <BrowserPageIcon favicon={page.favicon} />
         ),
       id: page.id,
-      label: browserPageLabel(page),
+      label:
+        page.url || page.title?.trim()
+          ? browserPageLabel(page)
+          : messages.chat_browser_new_tab(),
       panelId: `chat-sidebar-browser-panel-${page.id}`,
     })),
   ];
@@ -726,6 +788,10 @@ export function ChatSidebarSurface({
     }
     if (tabId.startsWith(mailTabPrefix)) {
       selectMailPreview(displayedHost, tabId.slice(mailTabPrefix.length));
+      return;
+    }
+    if (tabId.startsWith(ascTabPrefix)) {
+      selectAscPage(displayedHost, tabId.slice(ascTabPrefix.length));
       return;
     }
     if (tabId.startsWith(chatTabPrefix)) {
@@ -777,6 +843,10 @@ export function ChatSidebarSurface({
       closeMailPreview(displayedHost, tabId.slice(mailTabPrefix.length));
       return;
     }
+    if (tabId.startsWith(ascTabPrefix)) {
+      closeAscPage(displayedHost, tabId.slice(ascTabPrefix.length));
+      return;
+    }
     if (tabId.startsWith(chatTabPrefix)) {
       closeChat(displayedHost, tabId.slice(chatTabPrefix.length));
       return;
@@ -821,364 +891,412 @@ export function ChatSidebarSurface({
     })),
   ]);
   return (
-    <RightSidebar
-      activeTab={activeTab}
-      ariaLabel="Chat sidebar"
-      data-testid="chat-sidebar"
-      onAddTab={
-        displayedHost
-          ? () => {
-              addBrowserTab(displayedHost);
-            }
-          : undefined
-      }
-      hostClampsRenderedWidth={hostClampsRenderedWidth}
-      maxWidth={resolvedMaxWidth}
-      minWidth={minWidth}
-      resizeEdge={resizeEdge}
-      resizeHandleAppearance={resizeHandleAppearance}
-      resizeWidthMultiplier={resizeWidthMultiplier}
-      onWidthPreview={onWidthPreview}
-      onExitComplete={clearExitedContent}
-      onTabChange={handleTabChange}
-      onTabClose={handleTabClose}
-      onTabDuplicate={(tabId) => {
-        if (displayedHost) duplicateBrowserPage(displayedHost, tabId);
-      }}
-      onTabPinnedChange={(tabId, pinned) => {
-        if (displayedHost) setTabPinned(displayedHost, tabId, pinned);
-      }}
-      onWidthChange={handleWidthChange}
-      open={open}
-      ref={trailingRef}
-      style={style}
-      tabs={sidebarTabs}
-      width={width}
-    >
-      {displayedHost && displayedSession ? (
-        <>
-          {browserPages.map((page) =>
-            page.url ? (
-              <BrowserSidebarPanel
-                key={page.id}
-                nativeCapacityBlockedAtEpoch={getNativeBrowserCapacityBlockedEpoch(
-                  chatSidebarBrowserPageSessionId(hostKey, page.id)
-                )}
-                nativeCapacityEpoch={nativeBrowserCapacityEpoch}
-                nativeState={nativeBrowserStates.get(
-                  chatSidebarBrowserPageSessionId(hostKey, page.id)
-                )}
-                onNativeStateChanged={recordNativeBrowserState}
-                onAgentControlReturned={({ tabId, url }) => {
-                  if (agentControlReturnConversation?.channel) {
-                    const safeUrl = sanitizeAgentControlReturnUrl(url);
-                    const text = locale.startsWith("zh")
-                      ? `我已将浏览器标签页（${tabId}${safeUrl ? `，当前页面：${safeUrl}` : ""}）的控制权交还给你，请先重新 snapshot 确认最新页面状态再继续。`
-                      : `I've returned control of the browser tab (${tabId}${safeUrl ? `, current URL: ${safeUrl}` : ""}). Take a fresh snapshot before continuing.`;
-                    agentControlReturnConversation.send(text, { consumeDraft: false });
-                  } else {
-                    toast.info(
-                      locale.startsWith("zh")
-                        ? "已释放标签页控制权；请回到对应任务会话通知 Agent 继续。"
-                        : "Released tab control. Reply in the task chat if the agent needs to resume."
-                    );
-                  }
-                }}
-                onInspectElement={
-                  canSendBrowserInspection ? handleBrowserInspection : undefined
-                }
-                onPageMetadataChange={(patch) => {
-                  updateBrowserPageMetadata(displayedHost, page.id, patch);
-                }}
-                page={page}
-                sessionId={chatSidebarBrowserPageSessionId(hostKey, page.id)}
-                suppressed={nativeSurfaceSuppressed || suppressNativeSurface}
-                visible={
-                  open &&
-                  activeSurface === "browser" &&
-                  activeBrowserPage?.id === page.id
-                }
-              />
-            ) : activeSurface === "browser" && activeBrowserPage?.id === page.id ? (
-              <BrowserNewTabPanel
-                key={page.id}
-                onSubmitUrl={(url) => {
-                  updateBrowserPage(displayedHost, page.id, { url });
-                }}
-                page={page}
-              />
-            ) : null
-          )}
-          {open && activeSurface === "file" && activeFilePreview ? (
-            <FilePreviewPanel
-              key={activeFilePreview.id}
-              annotationContext={
-                canSendBrowserInspection && inspectionChannel
-                  ? {
-                      scope: JSON.stringify(displayedHost),
-                      onSend: (text, files) => {
-                        if (files) {
-                          sendInspection(text, { consumeDraft: false, files });
-                        } else if (text.length <= 16000) {
-                          sendInspection(text, { consumeDraft: false });
-                        } else {
-                          const bytes = new TextEncoder().encode(text);
-                          sendInspection(
-                            "Please read the attached artifact annotations.",
-                            {
-                              consumeDraft: false,
-                              files: [
-                                {
-                                  bytes,
-                                  name: "artifact-annotations.txt",
-                                  size: bytes.byteLength,
-                                },
-                              ],
-                            }
-                          );
-                        }
-                      },
-                    }
-                  : undefined
+    <AscHandOffContext.Provider value={ascHandOff}>
+      <RightSidebar
+        activeTab={activeTab}
+        ariaLabel="Chat sidebar"
+        data-testid="chat-sidebar"
+        onAddTab={
+          displayedHost
+            ? () => {
+                addBrowserTab(displayedHost);
               }
-              source={activeFilePreview.source}
-              versions={documentVersions}
-              pictures={documentPictures}
-              onSelectVersion={selectDocumentVersion}
-              inWindow={
-                getNativeBridge().platform === "electron" &&
-                displayedHost.workspaceId !== "__global__"
-                  ? {
-                      windowId: shownDocumentWindow
-                        ? appWindows.get(shownDocumentWindow)
-                        : undefined,
-                      onOpen: (from) =>
-                        void openDocumentWindow(
-                          documentWindowOf(
-                            displayedHost.workspaceId,
-                            activeFilePreview.source
+            : undefined
+        }
+        hostClampsRenderedWidth={hostClampsRenderedWidth}
+        maxWidth={resolvedMaxWidth}
+        minWidth={minWidth}
+        resizeEdge={resizeEdge}
+        resizeHandleAppearance={resizeHandleAppearance}
+        resizeWidthMultiplier={resizeWidthMultiplier}
+        onWidthPreview={onWidthPreview}
+        onExitComplete={clearExitedContent}
+        onTabChange={handleTabChange}
+        onTabClose={handleTabClose}
+        onTabDuplicate={(tabId) => {
+          if (displayedHost) duplicateBrowserPage(displayedHost, tabId);
+        }}
+        onTabPinnedChange={(tabId, pinned) => {
+          if (displayedHost) setTabPinned(displayedHost, tabId, pinned);
+        }}
+        onWidthChange={handleWidthChange}
+        open={open}
+        ref={trailingRef}
+        style={style}
+        tabs={sidebarTabs}
+        width={width}
+      >
+        {displayedHost && displayedSession ? (
+          <>
+            {browserPages.map((page) =>
+              page.url ? (
+                <BrowserSidebarPanel
+                  key={page.id}
+                  nativeCapacityBlockedAtEpoch={getNativeBrowserCapacityBlockedEpoch(
+                    chatSidebarBrowserPageSessionId(hostKey, page.id)
+                  )}
+                  nativeCapacityEpoch={nativeBrowserCapacityEpoch}
+                  nativeState={nativeBrowserStates.get(
+                    chatSidebarBrowserPageSessionId(hostKey, page.id)
+                  )}
+                  onNativeStateChanged={recordNativeBrowserState}
+                  onAgentControlReturned={({ tabId, url }) => {
+                    if (agentControlReturnConversation?.channel) {
+                      const safeUrl = sanitizeAgentControlReturnUrl(url);
+                      const text = locale.startsWith("zh")
+                        ? `我已将浏览器标签页（${tabId}${safeUrl ? `，当前页面：${safeUrl}` : ""}）的控制权交还给你，请先重新 snapshot 确认最新页面状态再继续。`
+                        : `I've returned control of the browser tab (${tabId}${safeUrl ? `, current URL: ${safeUrl}` : ""}). Take a fresh snapshot before continuing.`;
+                      agentControlReturnConversation.send(text, {
+                        consumeDraft: false,
+                      });
+                    } else {
+                      toast.info(
+                        locale.startsWith("zh")
+                          ? "已释放标签页控制权；请回到对应任务会话通知 Agent 继续。"
+                          : "Released tab control. Reply in the task chat if the agent needs to resume."
+                      );
+                    }
+                  }}
+                  onInspectElement={
+                    canSendBrowserInspection ? handleBrowserInspection : undefined
+                  }
+                  onPageMetadataChange={(patch) => {
+                    updateBrowserPageMetadata(displayedHost, page.id, patch);
+                  }}
+                  page={page}
+                  sessionId={chatSidebarBrowserPageSessionId(hostKey, page.id)}
+                  suppressed={nativeSurfaceSuppressed || suppressNativeSurface}
+                  visible={
+                    open &&
+                    activeSurface === "browser" &&
+                    activeBrowserPage?.id === page.id
+                  }
+                />
+              ) : activeSurface === "browser" && activeBrowserPage?.id === page.id ? (
+                <BrowserNewTabPanel
+                  key={page.id}
+                  onOpenAsc={(view, workspaceId) => {
+                    openAscPage(displayedHost, { view, workspaceId }, page.id);
+                  }}
+                  onOpenAscTask={(task, workspaceId) =>
+                    openChat(displayedHost, {
+                      ...task,
+                      kind: "agent_task",
+                      workspaceId,
+                    })
+                  }
+                  onSubmitUrl={(url) => {
+                    updateBrowserPage(displayedHost, page.id, { url });
+                  }}
+                  page={page}
+                  workspace={
+                    displayedHost.workspaceId === "__global__"
+                      ? ""
+                      : displayedHost.workspaceId
+                  }
+                />
+              ) : null
+            )}
+            {open && activeSurface === "file" && activeFilePreview ? (
+              <FilePreviewPanel
+                key={activeFilePreview.id}
+                annotationContext={
+                  canSendBrowserInspection && inspectionChannel
+                    ? {
+                        scope: JSON.stringify(displayedHost),
+                        onSend: (text, files) => {
+                          if (files) {
+                            sendInspection(text, { consumeDraft: false, files });
+                          } else if (text.length <= 16000) {
+                            sendInspection(text, { consumeDraft: false });
+                          } else {
+                            const bytes = new TextEncoder().encode(text);
+                            sendInspection(
+                              "Please read the attached artifact annotations.",
+                              {
+                                consumeDraft: false,
+                                files: [
+                                  {
+                                    bytes,
+                                    name: "artifact-annotations.txt",
+                                    size: bytes.byteLength,
+                                  },
+                                ],
+                              }
+                            );
+                          }
+                        },
+                      }
+                    : undefined
+                }
+                source={activeFilePreview.source}
+                versions={documentVersions}
+                pictures={documentPictures}
+                onSelectVersion={selectDocumentVersion}
+                inWindow={
+                  getNativeBridge().platform === "electron" &&
+                  displayedHost.workspaceId !== "__global__"
+                    ? {
+                        windowId: shownDocumentWindow
+                          ? appWindows.get(shownDocumentWindow)
+                          : undefined,
+                        onOpen: (from) =>
+                          void openDocumentWindow(
+                            documentWindowOf(
+                              displayedHost.workspaceId,
+                              activeFilePreview.source
+                            ),
+                            from
                           ),
-                          from
-                        ),
-                    }
-                  : undefined
-              }
-              editConversationId={inspectedConversationId}
-              shareable={
-                inspectionConversation.state.conversation?.kind === "agent_task" &&
-                !inspectionConversation.state.unsupported?.includes("share")
-              }
-              writer={
-                activeFilePreview.writer
-                  ? { name: activeFilePreview.writer, active: documentWriterActive }
-                  : undefined
-              }
-              panelId="chat-sidebar-file-panel"
-              onAttachFiles={attachPreviewImage}
-              onAttachConversationFiles={attachPreviewConversationFiles}
-              onOpenBrowser={(url) => openBrowser(displayedHost, { url })}
-            />
-          ) : null}
-          {open && activeSurface === "drive" && activeDrivePreview ? (
-            <DrivePreviewPanel
-              onAttachFiles={attachPreviewImage}
-              onOpenBrowser={(url) => openBrowser(displayedHost, { url })}
-              fileId={activeDrivePreview.id}
-              key={activeDrivePreview.id}
-              panelId={`chat-sidebar-drive-panel-${activeDrivePreview.id}`}
-            />
-          ) : null}
-          {appPages.map((page) => {
-            const shown = activeSurface === "app" && activeAppPage?.id === page.id;
-            return (
-              <section
-                key={page.id}
-                role="tabpanel"
-                id={`chat-sidebar-app-panel-${page.id}`}
-                aria-label={page.name}
-                hidden={!shown}
-                style={{ display: shown ? "flex" : "none" }}
-                className="min-h-0 min-w-0 flex-1 flex-col"
-              >
-                <SidebarMiniApp
-                  host={displayedHost}
-                  page={page}
-                  windowId={appWindows.get(miniAppWindowRoute(page))}
-                />
-              </section>
-            );
-          })}
-          {screenPages.map((page) => {
-            const shown =
-              activeSurface === "screen" && activeScreenPage?.id === page.id;
-            return (
-              <section
-                key={page.id}
-                role="tabpanel"
-                id={`chat-sidebar-screen-panel-${page.id}`}
-                aria-label={messages.remote_screen_tab()}
-                hidden={!shown}
-                style={{ display: shown ? "flex" : "none" }}
-                className="min-h-0 min-w-0 flex-1 flex-col"
-              >
-                <DeviceScreenPanel active={open && shown} page={page} />
-              </section>
-            );
-          })}
-          {historyPages.map((page) => (
-            <section
-              key={page.id}
-              role="tabpanel"
-              id={`chat-sidebar-history-panel-${page.id}`}
-              aria-label={messages.session_history_title()}
-              hidden={activeSurface !== "history" || activeHistoryPage?.id !== page.id}
-              style={{
-                display:
-                  activeSurface === "history" && activeHistoryPage?.id === page.id
-                    ? "flex"
-                    : "none",
-              }}
-              className="min-h-0 min-w-0 flex-1 flex-col"
-            >
-              <SessionHistoryPage
-                groupId={page.groupId}
-                participant={page.participant}
-                active={
-                  open &&
-                  activeSurface === "history" &&
-                  activeHistoryPage?.id === page.id
+                      }
+                    : undefined
                 }
+                editConversationId={inspectedConversationId}
+                shareable={
+                  inspectionConversation.state.conversation?.kind === "agent_task" &&
+                  !inspectionConversation.state.unsupported?.includes("share")
+                }
+                writer={
+                  activeFilePreview.writer
+                    ? { name: activeFilePreview.writer, active: documentWriterActive }
+                    : undefined
+                }
+                panelId="chat-sidebar-file-panel"
+                onAttachFiles={attachPreviewImage}
+                onAttachConversationFiles={attachPreviewConversationFiles}
+                onOpenBrowser={(url) => openBrowser(displayedHost, { url })}
               />
-            </section>
-          ))}
-          {changesPages.map((page) => {
-            const shown =
-              activeSurface === "changes" && activeChangesPage?.id === page.id;
-            return (
+            ) : null}
+            {open && activeSurface === "drive" && activeDrivePreview ? (
+              <DrivePreviewPanel
+                onAttachFiles={attachPreviewImage}
+                onOpenBrowser={(url) => openBrowser(displayedHost, { url })}
+                fileId={activeDrivePreview.id}
+                key={activeDrivePreview.id}
+                panelId={`chat-sidebar-drive-panel-${activeDrivePreview.id}`}
+              />
+            ) : null}
+            {ascPages.map((page) => {
+              const shown = activeSurface === "asc" && activeAscPage?.id === page.id;
+              return (
+                <section
+                  key={page.id}
+                  role="tabpanel"
+                  id={`chat-sidebar-asc-panel-${page.id}`}
+                  aria-label={ascViewEntry(page.view).title(messages)}
+                  hidden={!shown}
+                  style={{ display: shown ? "flex" : "none" }}
+                  className="min-h-0 min-w-0 flex-1 flex-col"
+                >
+                  <AscPanel
+                    active={open && shown}
+                    onOpenTask={(task) =>
+                      openChat(displayedHost, {
+                        ...task,
+                        kind: "agent_task",
+                        workspaceId: page.workspaceId,
+                      })
+                    }
+                    view={page.view}
+                    workspace={page.workspaceId}
+                  />
+                </section>
+              );
+            })}
+            {appPages.map((page) => {
+              const shown = activeSurface === "app" && activeAppPage?.id === page.id;
+              return (
+                <section
+                  key={page.id}
+                  role="tabpanel"
+                  id={`chat-sidebar-app-panel-${page.id}`}
+                  aria-label={page.name}
+                  hidden={!shown}
+                  style={{ display: shown ? "flex" : "none" }}
+                  className="min-h-0 min-w-0 flex-1 flex-col"
+                >
+                  <SidebarMiniApp
+                    host={displayedHost}
+                    page={page}
+                    windowId={appWindows.get(miniAppWindowRoute(page))}
+                  />
+                </section>
+              );
+            })}
+            {screenPages.map((page) => {
+              const shown =
+                activeSurface === "screen" && activeScreenPage?.id === page.id;
+              return (
+                <section
+                  key={page.id}
+                  role="tabpanel"
+                  id={`chat-sidebar-screen-panel-${page.id}`}
+                  aria-label={messages.remote_screen_tab()}
+                  hidden={!shown}
+                  style={{ display: shown ? "flex" : "none" }}
+                  className="min-h-0 min-w-0 flex-1 flex-col"
+                >
+                  <DeviceScreenPanel active={open && shown} page={page} />
+                </section>
+              );
+            })}
+            {historyPages.map((page) => (
               <section
                 key={page.id}
                 role="tabpanel"
-                id={`chat-sidebar-changes-panel-${page.id}`}
-                aria-label={messages.coding_changes()}
-                hidden={!shown}
-                style={{ display: shown ? "flex" : "none" }}
+                id={`chat-sidebar-history-panel-${page.id}`}
+                aria-label={messages.session_history_title()}
+                hidden={
+                  activeSurface !== "history" || activeHistoryPage?.id !== page.id
+                }
+                style={{
+                  display:
+                    activeSurface === "history" && activeHistoryPage?.id === page.id
+                      ? "flex"
+                      : "none",
+                }}
                 className="min-h-0 min-w-0 flex-1 flex-col"
               >
-                <CodingChangesPanel active={open && shown} page={page} />
-              </section>
-            );
-          })}
-          {stillfailPreviews.map((preview) => {
-            const shown =
-              activeSurface === "stillfail" &&
-              activeStillfailPreview?.id === preview.id;
-            return (
-              <section
-                key={preview.id}
-                role="tabpanel"
-                id={`chat-sidebar-stillfail-panel-${preview.id}`}
-                aria-label={preview.title ?? "still.fail"}
-                hidden={!shown}
-                style={{ display: shown ? "flex" : "none" }}
-                className="min-h-0 min-w-0 flex-1 flex-col"
-              >
-                <StillfailPreviewPanel
-                  active={open && shown}
-                  onTitleChange={(nextTitle) =>
-                    updateStillfailPreviewTitle(displayedHost, preview.id, nextTitle)
+                <SessionHistoryPage
+                  groupId={page.groupId}
+                  participant={page.participant}
+                  active={
+                    open &&
+                    activeSurface === "history" &&
+                    activeHistoryPage?.id === page.id
                   }
-                  preview={preview}
                 />
               </section>
-            );
-          })}
-          {agentBrowsers.map((page) => {
-            const shown =
-              activeSurface === "agentBrowser" && activeAgentBrowser?.id === page.id;
-            // Only the tab shown streams its browser.
-            return shown && open ? (
-              <section
-                key={page.id}
-                role="tabpanel"
-                id={`chat-sidebar-agent-browser-panel-${page.id}`}
-                aria-label={messages.chat_browser_panel()}
-                className="flex min-h-0 min-w-0 flex-1 flex-col"
-              >
-                <DockedAgentBrowser
-                  page={page}
-                  onClose={() => closeAgentBrowser(displayedHost, page.id)}
-                />
-              </section>
-            ) : null;
-          })}
-          {mailPreviews.map((preview) => {
-            const shown =
-              activeSurface === "mail" && activeMailPreview?.id === preview.id;
-            return (
-              <section
-                key={preview.id}
-                role="tabpanel"
-                id={`chat-sidebar-mail-panel-${preview.id}`}
-                aria-label={preview.title ?? "Mail"}
-                hidden={!shown}
-                style={{ display: shown ? "flex" : "none" }}
-                className="min-h-0 min-w-0 flex-1 flex-col"
-              >
-                <MailPreviewPanel
-                  active={open && shown}
-                  onTitleChange={(nextTitle) =>
-                    updateMailPreviewTitle(displayedHost, preview.id, nextTitle)
+            ))}
+            {changesPages.map((page) => {
+              const shown =
+                activeSurface === "changes" && activeChangesPage?.id === page.id;
+              return (
+                <section
+                  key={page.id}
+                  role="tabpanel"
+                  id={`chat-sidebar-changes-panel-${page.id}`}
+                  aria-label={messages.coding_changes()}
+                  hidden={!shown}
+                  style={{ display: shown ? "flex" : "none" }}
+                  className="min-h-0 min-w-0 flex-1 flex-col"
+                >
+                  <CodingChangesPanel active={open && shown} page={page} />
+                </section>
+              );
+            })}
+            {stillfailPreviews.map((preview) => {
+              const shown =
+                activeSurface === "stillfail" &&
+                activeStillfailPreview?.id === preview.id;
+              return (
+                <section
+                  key={preview.id}
+                  role="tabpanel"
+                  id={`chat-sidebar-stillfail-panel-${preview.id}`}
+                  aria-label={preview.title ?? "still.fail"}
+                  hidden={!shown}
+                  style={{ display: shown ? "flex" : "none" }}
+                  className="min-h-0 min-w-0 flex-1 flex-col"
+                >
+                  <StillfailPreviewPanel
+                    active={open && shown}
+                    onTitleChange={(nextTitle) =>
+                      updateStillfailPreviewTitle(displayedHost, preview.id, nextTitle)
+                    }
+                    preview={preview}
+                  />
+                </section>
+              );
+            })}
+            {agentBrowsers.map((page) => {
+              const shown =
+                activeSurface === "agentBrowser" && activeAgentBrowser?.id === page.id;
+              // Only the tab shown streams its browser.
+              return shown && open ? (
+                <section
+                  key={page.id}
+                  role="tabpanel"
+                  id={`chat-sidebar-agent-browser-panel-${page.id}`}
+                  aria-label={messages.chat_browser_panel()}
+                  className="flex min-h-0 min-w-0 flex-1 flex-col"
+                >
+                  <DockedAgentBrowser
+                    page={page}
+                    onClose={() => closeAgentBrowser(displayedHost, page.id)}
+                  />
+                </section>
+              ) : null;
+            })}
+            {mailPreviews.map((preview) => {
+              const shown =
+                activeSurface === "mail" && activeMailPreview?.id === preview.id;
+              return (
+                <section
+                  key={preview.id}
+                  role="tabpanel"
+                  id={`chat-sidebar-mail-panel-${preview.id}`}
+                  aria-label={preview.title ?? "Mail"}
+                  hidden={!shown}
+                  style={{ display: shown ? "flex" : "none" }}
+                  className="min-h-0 min-w-0 flex-1 flex-col"
+                >
+                  <MailPreviewPanel
+                    active={open && shown}
+                    onTitleChange={(nextTitle) =>
+                      updateMailPreviewTitle(displayedHost, preview.id, nextTitle)
+                    }
+                    preview={preview}
+                  />
+                </section>
+              );
+            })}
+            {activeSurface === "chat" && activeChat ? (
+              <ChatSidebarConversation
+                key={chatSidebarHostKey(activeChat)}
+                onOpenPage={expandChat}
+                onOpenBrowser={(url) => {
+                  const systemFile = parseSystemFileLink(url);
+                  if (systemFile) {
+                    openDrivePreview(displayedHost, {
+                      id: systemFile.driveFileId,
+                      name: systemFile.name,
+                    });
+                    return;
                   }
-                  preview={preview}
-                />
-              </section>
-            );
-          })}
-          {activeSurface === "chat" && activeChat ? (
-            <ChatSidebarConversation
-              key={chatSidebarHostKey(activeChat)}
-              onOpenPage={expandChat}
-              onOpenBrowser={(url) => {
-                const systemFile = parseSystemFileLink(url);
-                if (systemFile) {
-                  openDrivePreview(displayedHost, {
-                    id: systemFile.driveFileId,
-                    name: systemFile.name,
-                  });
-                  return;
-                }
-                if (isStillfailChatLink(url)) {
-                  openStillfailPreview(displayedHost, {
-                    id: url.trim(),
-                    href: url.trim(),
-                    workspaceId: (conversationHost ?? displayedHost).workspaceId,
-                  });
-                  return;
-                }
-                if (isMailPreviewLink(url)) {
-                  openMailPreview(displayedHost, {
-                    id: url.trim(),
-                    href: url.trim(),
-                    workspaceId: (conversationHost ?? displayedHost).workspaceId,
-                  });
-                  return;
-                }
-                openBrowser(displayedHost, { url });
-              }}
-              onOpenConversationRef={openChildChat}
-              onOpenTasksFilter={onOpenTasksFilter}
-              surfaceActive={open}
-              target={activeChat}
-            />
-          ) : null}
-          {sidebarTabs.length === 0 ? (
-            <ChatSidebarEmptyState
-              onCreateBrowserTab={() => addBrowserTab(displayedHost)}
-            />
-          ) : null}
-        </>
-      ) : null}
-    </RightSidebar>
+                  if (isStillfailChatLink(url)) {
+                    openStillfailPreview(displayedHost, {
+                      id: url.trim(),
+                      href: url.trim(),
+                      workspaceId: (conversationHost ?? displayedHost).workspaceId,
+                    });
+                    return;
+                  }
+                  if (isMailPreviewLink(url)) {
+                    openMailPreview(displayedHost, {
+                      id: url.trim(),
+                      href: url.trim(),
+                      workspaceId: (conversationHost ?? displayedHost).workspaceId,
+                    });
+                    return;
+                  }
+                  openBrowser(displayedHost, { url });
+                }}
+                onOpenConversationRef={openChildChat}
+                onOpenTasksFilter={onOpenTasksFilter}
+                surfaceActive={open}
+                target={activeChat}
+              />
+            ) : null}
+            {sidebarTabs.length === 0 ? (
+              <ChatSidebarEmptyState
+                onCreateBrowserTab={() => addBrowserTab(displayedHost)}
+              />
+            ) : null}
+          </>
+        ) : null}
+      </RightSidebar>
+    </AscHandOffContext.Provider>
   );
 }
 
@@ -1383,15 +1501,25 @@ function useBrowserErrorToast(error: string | undefined) {
 }
 
 function BrowserNewTabPanel({
+  onOpenAsc,
+  onOpenAscTask,
   onSubmitUrl,
   page,
+  workspace,
 }: {
+  onOpenAsc: (view: AscViewName, workspaceId: string) => void;
+  /** Shows the Task an App Store Connect sign-in runs in. */
+  onOpenAscTask: (task: AscTaskTarget, workspaceId: string) => void;
   onSubmitUrl: (url: string) => void;
   page: ChatSidebarBrowserPage;
+  /** The sidebar's workspace, for what the page offers from its plugins; empty where it has none. */
+  workspace: string;
 }) {
   const [address, setAddress] = useState(page.url);
   const [addressError, setAddressError] = useState<string | undefined>();
   useBrowserErrorToast(addressError);
+  const ascWorkspace = useAscWorkspace(workspace);
+  const messages = useCommaMessages();
 
   const submitAddress = () => {
     const url = normalizeBrowserAddress(address);
@@ -1414,6 +1542,7 @@ function BrowserNewTabPanel({
       <RightSidebarBrowserToolbar
         address={address}
         addressInvalid={Boolean(addressError)}
+        addressPlaceholder={messages.asc_shell_browser_address()}
         canGoBack={false}
         canGoForward={false}
         disabled={false}
@@ -1424,9 +1553,22 @@ function BrowserNewTabPanel({
         onForward={() => undefined}
         onReload={() => undefined}
       />
-      <div className="comma-chat-sidebar-browser-unavailable">
-        <p>Search or enter a URL to open a page.</p>
-      </div>
+      {ascWorkspace ? (
+        <ScrollArea className="comma-asc-canvas min-h-0 flex-1">
+          <div className="mx-auto flex w-full max-w-[640px] flex-col gap-2xl px-lg pb-4xl pt-lg">
+            <AscNewTabSection
+              installedIn={ascWorkspace}
+              onOpen={onOpenAsc}
+              onOpenTask={(task) => onOpenAscTask(task, ascWorkspace)}
+              query={address}
+            />
+          </div>
+        </ScrollArea>
+      ) : (
+        <div className="comma-chat-sidebar-browser-unavailable">
+          <p>{messages.asc_shell_browser_empty()}</p>
+        </div>
+      )}
     </section>
   );
 }

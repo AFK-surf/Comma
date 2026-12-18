@@ -560,6 +560,48 @@ defmodule Salix.Control.Plugins do
       }
     },
     %{
+      "plugin_id" => "app-store-connect",
+      "name" => "App Store Connect",
+      "summary" => "Your iOS app's App Store Connect work, in a Task",
+      "description" =>
+        "Comma improves your App Store page after each release, follows ratings and reviews, and checks TestFlight, App Review, sales and Xcode Cloud for you. When it needs your App Store Connect account, it asks you to sign in once, right in the Task. There are no keys to copy, and nothing changes in App Store Connect until you approve it.",
+      "ui" => %{
+        "brand" => "app-store-connect",
+        "category" => "Developer"
+      },
+      "default_enabled" => false,
+      "refs" => %{
+        "tool_refs" => [
+          "asc.connect_from_browser",
+          "asc.list_apps",
+          "asc.get_metadata",
+          "asc.list_reviews",
+          "asc.list_iap",
+          "asc.get_analytics",
+          "asc.update_draft_metadata",
+          "asc.reply_review",
+          "asc.upload_screenshot",
+          "asc.list_builds",
+          "asc.list_beta_groups",
+          "asc.list_beta_testers",
+          "asc.manage_testflight_build",
+          "asc.manage_beta_group",
+          "asc.manage_beta_testers",
+          "asc.enable_analytics",
+          "asc.list_review_submissions",
+          "asc.manage_review_submission",
+          "asc.get_sales_report",
+          "asc.list_ci_workflows",
+          "asc.get_ci_build_details",
+          "asc.manage_ci_build",
+          "asc.get_app_info",
+          "asc.list_app_clips",
+          "asc.update_app_clip"
+        ],
+        "skill_refs" => ["ios-aso"]
+      }
+    },
+    %{
       "plugin_id" => "linear",
       "name" => "Linear",
       "description" => "Linear issues and projects through the official MCP or direct APIs.",

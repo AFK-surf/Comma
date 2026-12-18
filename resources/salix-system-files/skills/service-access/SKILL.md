@@ -232,11 +232,11 @@ Use it for sites that block the cloud browser or need the user's own device.
    commands above cannot do the step.
 8. When the page shows a login form, log in with the credentials that the
    user gives you, or ask the user to log in inside the Comma browser tab.
+   Never fall back to `env.computer_use` to operate a website, a browser, or Comma itself.
 9. When the task is done, close each tab you opened with `close-tab`
    (`{"tabId":"..."}`). Do not close tabs that the user opened.
 
-If Comma reports that permission is required, ask the user to turn on Allow
-operations in Settings > Devices.
+If Comma reports that permission is required or the in-app browser is unavailable, ask the user to turn on Allow operations in Settings > Devices instead of falling back to `env.computer_use`.
 
 ## Orders, bookings, and payments
 

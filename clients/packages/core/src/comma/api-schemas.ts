@@ -207,12 +207,51 @@ export const salixReplyPreviewSchema = lazySchema(() =>
     .passthrough()
 );
 
+export const salixThreadParticipantSchema = lazySchema(() =>
+  z
+    .object({
+      actor_type: z.string().min(1),
+      user_id: z.string().min(1).nullish(),
+      agent_id: z.string().min(1).nullish(),
+      author_name: z.string().nullish(),
+      name: z.string().nullish(),
+      platform_source: z.string().nullish(),
+    })
+    .passthrough()
+);
+
+export const salixThreadSummarySchema = lazySchema(() =>
+  z
+    .object({
+      root_message_id: z.string().min(1),
+      root_seq: z.number().int().nonnegative(),
+      root_preview: z.string().nullish(),
+      root_actor_type: z.string().nullish(),
+      root_platform_source: z.string().nullish(),
+      root_created_at: z.number().nullish(),
+      reply_count: z.number().int().nonnegative(),
+      last_reply_seq: z.number().int().nonnegative(),
+      last_reply_message_id: z.string().min(1),
+      last_reply_at: z.number(),
+      last_reply_preview: z.string().nullish(),
+      last_reply_actor_type: z.string().nullish(),
+      last_reply_platform_source: z.string().nullish(),
+      participants: z.array(salixThreadParticipantSchema).default([]),
+      has_pending_card: z.boolean().default(false),
+      unread: z.boolean().default(false),
+      muted: z.boolean().default(false),
+      read_seq: z.number().int().nonnegative().default(0),
+    })
+    .passthrough()
+);
+
 export const salixMessageSchema = lazySchema(() =>
   z
     .object({
       message_id: z.string().min(1),
       reply_to_message_id: z.string().min(1).optional(),
       thread_root_message_id: z.string().min(1).optional(),
+      thread_summary: salixThreadSummarySchema.optional().catch(undefined),
       reply_preview: salixReplyPreviewSchema.optional().catch(undefined),
       kind: z.string().min(1),
       actor_type: z.string().min(1),
@@ -614,6 +653,7 @@ export const commaConversationEventSchema = lazySchema(() =>
           revision: z.number().int().nonnegative(),
           source_message_ids: z.array(z.string().min(1)).min(1),
           text: z.string(),
+          thread_root_message_id: z.string().min(1).optional(),
         })
         .nullish()
         .catch(undefined),
@@ -651,6 +691,12 @@ export const commaConversationEventSchema = lazySchema(() =>
       state: z.enum(["active", "error", "stopped"]).optional(),
       tool_name: z.string().optional(),
       updated_at: z.number().optional(),
+      message: z.union([salixMessageSchema, z.string()]).optional().catch(undefined),
+      thread_summary: salixThreadSummarySchema.optional().catch(undefined),
+      unread_thread_count: z.number().int().nonnegative().optional(),
+      threads_indexed: z.boolean().optional(),
+      applied_scope: z.enum(["main", "all"]).optional(),
+      thread_root_message_id: z.string().min(1).optional(),
       messages: z.array(salixMessageSchema).optional(),
       /** A snapshot of only the messages after this seq: the one its stream was asked after. */
       after_seq: z.number().int().nonnegative().optional(),
@@ -899,6 +945,55 @@ export const commaMessagePageSchema = lazySchema(() =>
       covered: commaSeqRangeSchema.nullable().optional(),
       bounds: commaSeqRangeSchema.nullable().optional(),
       has_older: z.boolean().optional(),
+      threads_indexed: z.boolean().optional(),
+      applied_scope: z.enum(["main", "all"]).optional(),
+    })
+    .passthrough()
+);
+
+export const commaThreadsPageSchema = lazySchema(() =>
+  z
+    .object({
+      data: z.array(salixThreadSummarySchema),
+      next_cursor: z.string().nullable().optional(),
+      has_more: z.boolean().default(false),
+      unread_thread_count: z.number().int().nonnegative().default(0),
+      threads_read_all_seq: z.number().int().nonnegative().default(0),
+      threads_indexed: z.boolean().optional(),
+    })
+    .passthrough()
+);
+
+export const commaThreadMessagesPageSchema = lazySchema(() =>
+  z
+    .object({
+      root: salixMessageSchema,
+      thread_summary: salixThreadSummarySchema.nullable().optional(),
+      data: z.array(salixMessageSchema),
+      covered: commaSeqRangeSchema.nullable().optional(),
+      has_older: z.boolean().default(false),
+      has_newer: z.boolean().default(false),
+    })
+    .passthrough()
+);
+
+export const commaThreadStateMutationSchema = lazySchema(() =>
+  z
+    .object({
+      root_message_id: z.string().min(1),
+      read_seq: z.number().int().nonnegative(),
+      unread: z.boolean(),
+      muted: z.boolean(),
+      unread_thread_count: z.number().int().nonnegative(),
+    })
+    .passthrough()
+);
+
+export const commaThreadsReadAllSchema = lazySchema(() =>
+  z
+    .object({
+      threads_read_all_seq: z.number().int().nonnegative(),
+      unread_thread_count: z.number().int().nonnegative(),
     })
     .passthrough()
 );
@@ -923,6 +1018,12 @@ export type CommaSkillDetail = z.output<typeof commaSkillDetailSchema>;
 export type CommaSkillFile = z.output<typeof commaSkillFileSchema>;
 export type CommaGroupFile = z.output<typeof commaGroupFileSchema>;
 export type SalixMessage = z.output<typeof salixMessageSchema>;
+export type SalixThreadParticipant = z.output<typeof salixThreadParticipantSchema>;
+export type SalixThreadSummary = z.output<typeof salixThreadSummarySchema>;
+export type CommaThreadsPage = z.output<typeof commaThreadsPageSchema>;
+export type CommaThreadMessagesPage = z.output<typeof commaThreadMessagesPageSchema>;
+export type CommaThreadStateMutation = z.output<typeof commaThreadStateMutationSchema>;
+export type CommaThreadsReadAll = z.output<typeof commaThreadsReadAllSchema>;
 export type CommaChatSuggestion = z.output<typeof commaChatSuggestionSchema>;
 export type CommaConversationKind = z.output<typeof commaConversationKindSchema>;
 export type CommaConversation = z.output<typeof commaConversationSchema>;

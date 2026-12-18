@@ -7,9 +7,11 @@ defmodule Mix.Tasks.Systems.ClockCalls do
 
       mix systems.clock_calls
       mix systems.clock_calls --update-baseline
+      mix systems.clock_calls --no-compile
 
   `--update-baseline` rewrites the baseline to the current calls. Use it after
   removing calls, so they cannot come back. Do not use it to admit a new call.
+  `--no-compile` checks the build as it is, for a caller that compiled it.
   """
   use Mix.Task
 
@@ -19,7 +21,7 @@ defmodule Mix.Tasks.Systems.ClockCalls do
 
   @impl true
   def run(args) do
-    Mix.Task.run("compile")
+    if "--no-compile" not in args, do: Mix.Task.run("compile")
 
     report =
       Mix.Project.apps_paths()

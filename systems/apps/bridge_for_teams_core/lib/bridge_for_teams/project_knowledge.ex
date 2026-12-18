@@ -5,13 +5,11 @@ defmodule BridgeForTeams.ProjectKnowledge do
   Users, projects, and active project memberships remain authoritative in their
   existing product tables. Memberships are projected directly into Knowledge;
   this context only owns project-scoped aliases and append-only facts/decisions.
-  Active Triage context is included through its canonical Salix read interface;
-  `triage_context_entries` remains the lifecycle authority and is never copied
-  into the append-only assertion table.
+  The project read model lists active Triage context through its canonical
+  Salix read interface; `triage_context_entries` remains the lifecycle
+  authority and is never copied into the append-only assertion table.
   Resolution fails closed: unknown, ambiguous, or incomplete alias scans never
-  expose an assertion to an Agent. Retained Triage context follows the same
-  rule: the Agent provider adds it only to a `:resolved` alias result, never to
-  an `:unknown` one.
+  expose an assertion to an Agent.
   """
 
   import Ecto.Query
@@ -163,76 +161,6 @@ defmodule BridgeForTeams.ProjectKnowledge do
       ground(agent.project_id, question, opts)
     end
   end
-
-  @doc "Retrieve relevant active Triage context through its canonical project interface."
-  def ground_retained_for_agent(agent_id, question, opts \\ []) when is_binary(question) do
-    limit = min_bounded(opts[:limit], 20, 20)
-
-    with {:ok, agent} <- fetch_active_agent(agent_id),
-         {:ok, project} <- fetch_active_project(agent.project_id),
-         {:ok, %{} = result} <-
-           Client.impl().triage_knowledge_context(project.id, project.salix_group_id, agent.id,
-             limit: limit,
-             query: String.slice(question, 0, 512)
-           ),
-         {:ok, %{items: retained}} <- normalize_retained_context({:ok, result}) do
-      retained = Enum.take(retained, limit)
-
-      facts =
-        Enum.map(retained, fn item ->
-          attribution =
-            item.source_attribution
-            |> Enum.map(&Map.take(&1, ["actor_id", "message_ts"]))
-            |> Jason.encode!()
-
-          %{
-            id: item.id,
-            kind: :fact,
-            content:
-              "#{item.name}: #{item.content}\nRecorded context (#{item.source_kind}, #{item.confidence}), scope #{item.knowledge_scope || "unknown"}, updated at #{item.updated_at_ms}. " <>
-                "Source attribution: #{attribution}.",
-            source_refs: [item.source],
-            about: [retained_subject(item, project)]
-          }
-        end)
-
-      if facts == [] do
-        {:ok, empty_result(:unknown)}
-      else
-        {:ok,
-         %{
-           status: :resolved,
-           entities:
-             retained
-             |> Enum.map(fn item ->
-               {kind, id} = retained_subject(item, project)
-
-               %{
-                 kind: kind,
-                 id: id,
-                 matched_alias: if(kind == :project, do: project.name, else: id)
-               }
-             end)
-             |> Enum.uniq_by(&{&1.kind, &1.id}),
-           facts: facts
-         }}
-      end
-    else
-      _unavailable -> :none
-    end
-  rescue
-    _exception -> :none
-  catch
-    :exit, _reason -> :none
-  end
-
-  defp retained_subject(
-         %{knowledge_scope: "person", scope_owner: %{"kind" => "person", "id" => id}},
-         _project
-       )
-       when is_binary(id) and id != "", do: {:person, id}
-
-  defp retained_subject(_item, project), do: {:project, project.id}
 
   @doc "Resolve and retrieve project knowledge inside one exact active project."
   @spec ground(Ecto.UUID.t(), String.t(), keyword()) ::

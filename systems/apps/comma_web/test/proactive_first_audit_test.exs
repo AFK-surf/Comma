@@ -1,0 +1,564 @@
+defmodule CommaWeb.ProactiveFirstAuditTest do
+  use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma"]
+
+  import Comma.WorkspaceTestSupport
+  import Ecto.Query
+
+  alias Comma.{Accounts, Recommendations, Repo}
+  alias Comma.Data.{MemberSourceItem, MemberSourceState}
+  alias CommaWeb.{HomeMail, ProactiveFirstAudit}
+  alias SalixIM.{Conversations, MailInteraction}
+
+  setup_all do
+    unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
+    Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :manual)
+    :ok
+  end
+
+  setup do
+    comma_owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
+    billing_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
+
+    on_exit(fn ->
+      CommaWeb.TestRepoSandbox.stop_owner(comma_owner)
+      Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner)
+    end)
+
+    :ok
+  end
+
+  describe "ProactiveFirstAudit" do
+    test "delivers one concise Home-only Day-1 audit (max 3 verified items, no junk/OTP, idempotent once per source)" do
+      {_owner, workspace, profile, _ctx, home} = setup_owner_with_source("gmail", "src_gmail_1")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      parent = SystemsRuntime.Proc.self()
+
+      good_1 =
+        insert_item!(profile.id, "src_gmail_1", "gmail", "Gmail", "k1", %{
+          url: "https://mail.google.com/mail/u/0/#inbox/msg_1",
+          title: "Sign Q4 vendor contract before Friday",
+          excerpt: "Can you approve and sign the final PDF by EOD?",
+          relationship: "awaiting_your_reply",
+          facts: %{"from" => "Alice <alice@acme.com>"},
+          changed_at: DateTime.add(now, -3_600, :second)
+        })
+
+      good_2 =
+        insert_item!(profile.id, "src_gmail_1", "gmail", "Gmail", "k2", %{
+          url: "https://mail.google.com/mail/u/0/#inbox/msg_2",
+          title: "Re: Staging deploy blocker https://evil.invalid/in-title",
+          excerpt: "Need your sign-off on the DB index rollback.",
+          relationship: "awaiting_your_reply",
+          facts: %{"from" => "Bob <bob@acme.com>"},
+          changed_at: DateTime.add(now, -7_200, :second)
+        })
+
+      junk =
+        insert_item!(profile.id, "src_gmail_1", "gmail", "Gmail", "k_junk", %{
+          url: "https://mail.google.com/mail/u/0/#spam/msg_junk",
+          title: "Claim your prize now",
+          excerpt: "Urgent reply needed",
+          relationship: "in_your_junk_folder",
+          facts: %{"from" => "spam@bad.example"},
+          changed_at: DateTime.add(now, -1_800, :second)
+        })
+
+      otp =
+        insert_item!(profile.id, "src_gmail_1", "gmail", "Gmail", "k_otp", %{
+          url: "https://mail.google.com/mail/u/0/#inbox/msg_otp",
+          title: "Your verification code is 123-456",
+          excerpt: "Enter 123-456 to sign in",
+          relationship: "awaiting_your_reply",
+          facts: %{
+            "from" => "security@service.com",
+            "messageTimestamp" => DateTime.to_iso8601(DateTime.add(now, -660, :second))
+          },
+          changed_at: DateTime.add(now, -660, :second)
+        })
+
+      assessment_junk =
+        insert_item!(profile.id, "src_gmail_1", "gmail", "Gmail", "k_ajunk", %{
+          url: "https://mail.google.com/mail/u/0/#inbox/msg_ajunk",
+          title: "Promotional offer requiring action",
+          excerpt: "Reply now to claim",
+          relationship: "awaiting_your_reply",
+          facts: %{"from" => "promo@example.com"},
+          attention: %{"outcome" => "quiet", "assessment" => %{"junk" => true}},
+          changed_at: DateTime.add(now, -900, :second)
+        })
+
+      insert_state!(
+        profile.id,
+        "src_gmail_1",
+        "gmail",
+        "Gmail",
+        ~w(k1 k2 k_junk k_otp k_ajunk),
+        now
+      )
+
+      llm_fn = fn messages, _opts ->
+        SystemsRuntime.Proc.send(parent, {:audit_llm, messages})
+
+        # Model attempts to pick 2 valid items + 1 invented ID + injects an unverified URL into summary
+        {:ok,
+         %{
+           "items" => [
+             %{
+               "id" => good_1.id,
+               "summary" => "Alice 需要你在周五前审批并签署 Q4 合同 https://unverified.invalid/x",
+               "nextStep" => "回复确认是否直接盖章"
+             },
+             %{
+               "id" => good_2.id,
+               "summary" => "Bob 等你拍板 Staging 索引回滚",
+               "nextStep" => "确认回滚窗口"
+             },
+             %{
+               "id" => "nonexistent-id",
+               "summary" => "Invented item"
+             }
+           ]
+         }}
+      end
+
+      assert {:ok, {:delivered, 2}} =
+               ProactiveFirstAudit.run(profile.id, "src_gmail_1", now: now, llm_fn: llm_fn)
+
+      assert_received {:audit_llm, [_sys, %{content: payload_json}]}
+      payload = Jason.decode!(payload_json)
+      cand_ids = Enum.map(payload["candidates"], & &1["id"])
+      assert good_1.id in cand_ids
+      assert good_2.id in cand_ids
+      refute junk.id in cand_ids
+      refute otp.id in cand_ids
+      refute assessment_junk.id in cand_ids
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      audit_msgs =
+        Enum.filter(msgs, &(get_in(&1, ["metadata", "proactive_first_audit"]) == true))
+
+      assert length(audit_msgs) == 1
+      [audit_msg] = audit_msgs
+      assert audit_msg["delivery_filter"] == %{"participant_ids" => []}
+      text = Enum.find(audit_msg["content"], &(&1["type"] == "text"))["text"]
+      assert text =~ "https://mail.google.com/mail/u/0/#inbox/msg_1"
+      assert text =~ "https://mail.google.com/mail/u/0/#inbox/msg_2"
+      refute text =~ "unverified.invalid"
+      refute text =~ "evil.invalid"
+      assert String.length(text) <= 900
+
+      # Structured no_wake router context app_event was persisted for follow-up continuity.
+      ctx_event =
+        Enum.find(
+          msgs,
+          &(get_in(&1, ["metadata", "event_type"]) == "proactive_first_audit_posted")
+        )
+
+      assert is_map(ctx_event)
+      assert get_in(ctx_event, ["metadata", "context_only"]) == true
+
+      # Zero MailInteraction.entries pollution: audit uses dedicated client_request_id idempotency.
+      {:ok, home_conv} = Conversations.get_group_conversation_record(group_id, home)
+      assert %{} == MailInteraction.entries(home_conv)
+
+      # Idempotency: a second run for the same source stays silent with ZERO LLM calls.
+      assert {:ok, :already_delivered} =
+               ProactiveFirstAudit.run(profile.id, "src_gmail_1", now: now, llm_fn: llm_fn)
+
+      refute_received {:audit_llm, _}
+    end
+
+    test "MemberSourceIngest atomically rolls back first baseline if Oban enqueue fails, then commits both on retry" do
+      {_owner, _workspace, profile, _ctx, _home} =
+        setup_owner_with_source("gmail", "src_ingest_1")
+
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      collection = %{
+        collected: %{
+          "src_ingest_1" => %{
+            "toolkit" => "gmail",
+            "app" => "Gmail",
+            "subject" => %{},
+            "bound" => %{},
+            "items" => [
+              %{
+                "item_key" => "k_tx_1",
+                "toolkit" => "gmail",
+                "app" => "Gmail",
+                "url" => "https://mail.google.com/mail/u/0/#inbox/tx_1",
+                "title" => "Approve Q4 budget",
+                "excerpt" => "Need your go-ahead",
+                "relationship" => "awaiting_your_reply",
+                "facts" => %{"messageTimestamp" => DateTime.to_iso8601(now)},
+                "provider_ids" => %{}
+              }
+            ]
+          }
+        },
+        failed: %{},
+        collected_at_ms: now_ms
+      }
+
+      # Simulated Oban insert failure rolls back the baseline state atomically.
+      assert {:error, {:first_audit_enqueue_failed, :oban_down}} =
+               CommaWeb.MemberSourceIngest.record_in_tx(
+                 profile.id,
+                 collection,
+                 ["src_ingest_1"],
+                 profile.proactive_reset_generation,
+                 proactive: true,
+                 subject_valid_fn: fn _, _ -> true end,
+                 first_audit_enqueue_fn: fn _, _, _ -> {:error, :oban_down} end
+               )
+
+      assert [] == Comma.MemberSourceItems.states(profile.id)
+
+      # Retry succeeds: both baseline state and exactly 1 Oban job commit atomically.
+      assert {:ok, %{new: 0, changed: 0}} =
+               CommaWeb.MemberSourceIngest.record_in_tx(
+                 profile.id,
+                 collection,
+                 ["src_ingest_1"],
+                 profile.proactive_reset_generation,
+                 proactive: true,
+                 subject_valid_fn: fn _, _ -> true end
+               )
+
+      assert [%{baseline_at: %DateTime{}}] = Comma.MemberSourceItems.states(profile.id)
+
+      assert 1 ==
+               Repo.aggregate(
+                 from(j in Oban.Job,
+                   where:
+                     j.worker == "CommaWeb.ProactiveFirstAudit" and
+                       fragment("?->>'profile_id' = ?", j.args, ^profile.id)
+                 ),
+                 :count
+               )
+
+      # Subsequent poll sees baseline_at already set -> zero additional jobs.
+      assert {:ok, _} =
+               CommaWeb.MemberSourceIngest.record_in_tx(
+                 profile.id,
+                 collection,
+                 ["src_ingest_1"],
+                 profile.proactive_reset_generation,
+                 proactive: true,
+                 subject_valid_fn: fn _, _ -> true end
+               )
+
+      assert 1 ==
+               Repo.aggregate(
+                 from(j in Oban.Job,
+                   where:
+                     j.worker == "CommaWeb.ProactiveFirstAudit" and
+                       fragment("?->>'profile_id' = ?", j.args, ^profile.id)
+                 ),
+                 :count
+               )
+    end
+
+    test "repairs missing router_context on retry after Home commit without re-calling LLM or duplicating Home message, and cancels on BYOK provider quota exhaustion" do
+      {_owner, workspace, profile, _ctx, home} = setup_owner_with_source("gmail", "src_repair_1")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      parent = SystemsRuntime.Proc.self()
+
+      good =
+        insert_item!(profile.id, "src_repair_1", "gmail", "Gmail", "kr1", %{
+          url: "https://mail.google.com/mail/u/0/#inbox/msg_repair",
+          title: "Approve launch notes",
+          excerpt: "Ready for your sign-off",
+          relationship: "awaiting_your_reply",
+          facts: %{"from" => "Dana <dana@acme.com>"},
+          changed_at: now
+        })
+
+      insert_state!(profile.id, "src_repair_1", "gmail", "Gmail", ["kr1"], now)
+
+      # Permanent BYOK provider quota error cancels cleanly without retry.
+      assert {:cancel, {:provider_unavailable, "provider_quota_exhausted", nil}} =
+               ProactiveFirstAudit.run(profile.id, "src_repair_1",
+                 now: now,
+                 llm_fn: fn _, _ ->
+                   {:error, {:provider_unavailable, "provider_quota_exhausted", nil}}
+                 end
+               )
+
+      llm_fn = fn _, _ ->
+        SystemsRuntime.Proc.send(parent, :repair_llm_called)
+
+        {:ok,
+         %{
+           "items" => [
+             %{"id" => good.id, "summary" => "Dana 等你确认发布说明", "nextStep" => "回复确认"}
+           ]
+         }}
+      end
+
+      # Attempt 1: Home commits, router_context fails -> returns retryable error.
+      assert {:error, {:router_context_failed, :unavailable}} =
+               ProactiveFirstAudit.run(profile.id, "src_repair_1",
+                 now: now,
+                 llm_fn: llm_fn,
+                 ctx_fn: fn _, _, _, _ -> {:error, :unavailable} end
+               )
+
+      assert_received :repair_llm_called
+
+      # Attempt 2: heals missing router_context from committed Home message with ZERO LLM calls.
+      assert {:ok, :already_delivered} =
+               ProactiveFirstAudit.run(profile.id, "src_repair_1",
+                 now: now,
+                 llm_fn: llm_fn
+               )
+
+      refute_received :repair_llm_called
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      assert 1 ==
+               Enum.count(msgs, &(get_in(&1, ["metadata", "proactive_first_audit"]) == true))
+
+      assert 1 ==
+               Enum.count(
+                 msgs,
+                 &(get_in(&1, ["metadata", "event_type"]) == "proactive_first_audit_posted")
+               )
+    end
+
+    test "stays completely silent when model selects zero actionable items, skips non-core sources, skips when automatic is off, and cancels on billing denial" do
+      {owner, workspace, profile, _ctx, home} = setup_owner_with_source("slack", "src_slack_1")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+
+      insert_item!(profile.id, "src_slack_1", "slack", "Slack", "s1", %{
+        url: "https://acme.slack.com/archives/C01234567/p1795000001000100",
+        title: "Automated weekly newsletter",
+        excerpt: "FYI recap",
+        relationship: "in_watched_channel",
+        facts: %{"channelName" => "general"},
+        changed_at: DateTime.add(now, -1_000, :second)
+      })
+
+      insert_state!(profile.id, "src_slack_1", "slack", "Slack", ["s1"], now)
+
+      # Empty model selection -> silent, zero Home messages posted.
+      assert {:ok, :empty} =
+               ProactiveFirstAudit.run(profile.id, "src_slack_1",
+                 now: now,
+                 llm_fn: fn _, _ -> {:ok, %{"items" => []}} end
+               )
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+      refute Enum.any?(msgs, &(get_in(&1, ["metadata", "proactive_first_audit"]) == true))
+
+      # Billing refusal cancels cleanly without retry.
+      assert {:cancel, :insufficient_credits} =
+               ProactiveFirstAudit.run(profile.id, "src_slack_1",
+                 now: now,
+                 llm_fn: fn _, _ -> {:error, :insufficient_credits} end
+               )
+
+      # Automatic messages OFF -> skipped with zero LLM calls.
+      {:ok, _} =
+        SalixIM.ConversationServer.configure_proactive(
+          group_id,
+          home,
+          owner["id"],
+          false,
+          "req-off-audit"
+        )
+
+      parent = SystemsRuntime.Proc.self()
+
+      assert {:ok, :skipped} =
+               ProactiveFirstAudit.run(profile.id, "src_slack_1",
+                 now: now,
+                 llm_fn: fn _, _ ->
+                   SystemsRuntime.Proc.send(parent, :unexpected_llm)
+                   {:ok, %{"items" => []}}
+                 end
+               )
+
+      refute_received :unexpected_llm
+
+      # Non-core toolkit (github) is never audited.
+      {_owner2, _ws2, profile2, _ctx2, _home2} = setup_owner_with_source("github", "src_gh_1")
+
+      insert_item!(profile2.id, "src_gh_1", "github", "GitHub", "g1", %{
+        url: "https://github.com/AFK-surf/Cue/pull/1",
+        title: "Open PR",
+        excerpt: "Please review",
+        relationship: "review_requested_from_you",
+        facts: %{},
+        changed_at: now
+      })
+
+      insert_state!(profile2.id, "src_gh_1", "github", "GitHub", ["g1"], now)
+
+      assert {:ok, :skipped} =
+               ProactiveFirstAudit.run(profile2.id, "src_gh_1",
+                 now: now,
+                 llm_fn: fn _, _ ->
+                   SystemsRuntime.Proc.send(parent, :unexpected_gh_llm)
+                   {:ok, %{"items" => []}}
+                 end
+               )
+
+      refute_received :unexpected_gh_llm
+    end
+
+    test "verify_rendered_text accepts verified Slack permalinks while rejecting markdown-label URL smuggling and raw Slack IDs" do
+      allowed =
+        MapSet.new([
+          "https://mail.google.com/mail/u/0/#inbox/msg_1",
+          "https://acme.slack.com/archives/C01234567/p1795000001000100"
+        ])
+
+      assert :ok ==
+               ProactiveFirstAudit.verify_rendered_text(
+                 "1. [Release check](https://acme.slack.com/archives/C01234567/p1795000001000100) — Approve deploy",
+                 allowed
+               )
+
+      assert :ok ==
+               ProactiveFirstAudit.verify_rendered_text(
+                 "1. [Contract](https://mail.google.com/mail/u/0/#inbox/msg_1) — Sign today",
+                 allowed
+               )
+
+      assert {:error, :unverified_audit_url} ==
+               ProactiveFirstAudit.verify_rendered_text(
+                 "1. [https://evil.invalid/phish](https://mail.google.com/mail/u/0/#inbox/msg_1)",
+                 allowed
+               )
+
+      assert {:error, :unverified_audit_url} ==
+               ProactiveFirstAudit.verify_rendered_text(
+                 "1. [详情](/other \"详情\")",
+                 allowed
+               )
+
+      assert {:error, :invalid_audit_message} ==
+               ProactiveFirstAudit.verify_rendered_text(
+                 "Check U01234567 in [Contract](https://mail.google.com/mail/u/0/#inbox/msg_1)",
+                 allowed
+               )
+
+      assert {:error, :invalid_audit_message} ==
+               ProactiveFirstAudit.verify_rendered_text(
+                 "Check #CABCDEFGH in [Contract](https://mail.google.com/mail/u/0/#inbox/msg_1)",
+                 allowed
+               )
+    end
+
+    test "build_candidates excludes digitless mail OTP subjects while keeping non-mail items and stripping Slack angle-bracket links" do
+      now = ~U[2026-12-18 01:00:00Z]
+
+      rows = [
+        %MemberSourceItem{
+          id: "00000000-0000-0000-0000-000000000001",
+          source_id: "src_gmail",
+          toolkit: "gmail",
+          item_key: "otp_html_only",
+          url: "https://mail.google.com/mail/u/0/#inbox/popvpn1",
+          app: "Gmail",
+          title: "Your PopVPN Verification Code",
+          excerpt: "This message requires an HTML-capable email client.",
+          relationship: "awaiting_your_reply",
+          facts: %{},
+          context: %{"text" => "This message requires an HTML-capable email client."},
+          changed_at: now
+        },
+        %MemberSourceItem{
+          id: "00000000-0000-0000-0000-000000000002",
+          source_id: "src_slack",
+          toolkit: "slack",
+          item_key: "sl_pr",
+          url: "https://afk-ai.slack.com/archives/C01234567/p1797500001000100",
+          app: "Slack",
+          title: "已合入：<https://github.com/AFK-surf/Cue/pull/8094> \uE005",
+          excerpt: "Ready to test",
+          relationship: "posted_where_your_work_is",
+          facts: %{},
+          context: %{},
+          changed_at: now
+        }
+      ]
+
+      cands = ProactiveFirstAudit.build_candidates(rows)
+      assert length(cands) == 1
+      [kept] = cands
+      assert kept["toolkit"] == "slack"
+      refute kept["title"] =~ "<>"
+      refute kept["title"] =~ "\uE005"
+    end
+  end
+
+  defp setup_owner_with_source(toolkit, source_id) do
+    {:ok, owner} =
+      Accounts.create_user(%{
+        "email" => "first-audit-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_ready_workspace!(owner, %{"name" => "First Audit Test"})
+    {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+
+    {:ok, profile} =
+      profile
+      |> Ecto.Changeset.change(%{
+        sources: [
+          %{
+            "connectionId" => source_id,
+            "toolkit" => toolkit,
+            "appId" => toolkit,
+            "enabled" => true
+          }
+        ]
+      })
+      |> Repo.update()
+
+    {:ok, workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
+    {owner, workspace, profile, ctx, home}
+  end
+
+  defp insert_item!(profile_id, source_id, toolkit, app, key, attrs) do
+    Repo.insert!(%MemberSourceItem{
+      profile_id: profile_id,
+      source_id: source_id,
+      toolkit: toolkit,
+      item_key: key,
+      url: attrs.url,
+      app: app,
+      title: attrs.title,
+      excerpt: attrs.excerpt,
+      relationship: attrs.relationship,
+      facts: attrs.facts,
+      attention: Map.get(attrs, :attention),
+      fingerprint: "v3:" <> key,
+      baseline: true,
+      first_seen_at: attrs.changed_at,
+      last_seen_at: attrs.changed_at,
+      changed_at: attrs.changed_at
+    })
+  end
+
+  defp insert_state!(profile_id, source_id, toolkit, app, keys, now) do
+    Repo.insert!(%MemberSourceState{
+      profile_id: profile_id,
+      source_id: source_id,
+      toolkit: toolkit,
+      app: app,
+      current_keys: keys,
+      collected_at: now,
+      baseline_at: now,
+      attempted_at: now
+    })
+  end
+end

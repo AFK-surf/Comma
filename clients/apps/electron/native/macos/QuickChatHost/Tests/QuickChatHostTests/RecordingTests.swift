@@ -47,3 +47,31 @@ import Testing
     }
     #expect(actual == original)
 }
+
+/// Voice processing's input on a Mac's microphone array: discrete channels, the voice on channel 0 alone.
+@Test(arguments: [3, 4, 9] as [UInt32])
+func voiceOnChannelZeroOfManyDiscreteChannelsIsHeard(channels: UInt32) throws {
+    let layout = try #require(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels))
+    let natural = AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: layout)
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: natural, frameCapacity: 4_800))
+    buffer.frameLength = 4_800
+    let data = try #require(buffer.floatChannelData)
+    for channel in 0..<Int(channels) { data[channel].initialize(repeating: 0, count: 4_800) }
+    for frame in 0..<4_800 { data[0][frame] = 0.5 * sin(Float(frame) * 2 * .pi * 440 / 48_000) }
+    let heard = HeardPCM()
+    let tap = MicrophoneTap(
+        converter: try #require(MicrophoneTap.converter(from: natural, to: format)), format: format, recording: nil,
+        pauseDetector: PauseDetector(length: 0.6), heard: { _, pcm, _, _ in heard.append(pcm) }
+    )
+    tap.process(buffer)
+    let peak = heard.pcm.withUnsafeBytes { $0.bindMemory(to: Int16.self).map { abs(Int($0)) }.max() ?? 0 }
+    #expect(peak > 8_000)
+}
+
+private final class HeardPCM: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    var pcm: Data { lock.withLock { data } }
+    func append(_ pcm: Data) { lock.withLock { data.append(pcm) } }
+}

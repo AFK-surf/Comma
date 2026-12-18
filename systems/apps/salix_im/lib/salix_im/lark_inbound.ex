@@ -1022,6 +1022,8 @@ defmodule SalixIM.LarkInbound do
       source_id,
       trusted_source_text: body,
       command_text: command,
+      channel_mention_query:
+        command && SalixIM.Provider.LarkSuite.Message.mention_query(connect, message),
       attachments: attachments(connect, message, message_id),
       assigned: assigned?
     )

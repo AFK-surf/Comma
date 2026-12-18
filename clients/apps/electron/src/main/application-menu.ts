@@ -77,7 +77,6 @@ export function installApplicationMenu(options: Options) {
     "New Task": "新建 Task",
     Back: "后退",
     Forward: "前进",
-    "Show Left Sidebar": "显示左侧栏",
     "Show Right Sidebar": "显示右侧栏",
     "Open Comma": "打开 Comma",
     "Show Comma": "显示 Comma",
@@ -133,7 +132,7 @@ export function installApplicationMenu(options: Options) {
               ),
             }
           : {}),
-        ...(id === "toggle-left-sidebar" || id === "toggle-right-sidebar"
+        ...(id === "toggle-right-sidebar"
           ? { type: "checkbox", checked: state?.checked ?? false }
           : {}),
         ...(state?.accelerator
@@ -209,7 +208,6 @@ export function installApplicationMenu(options: Options) {
           command("history-back", "Back"),
           command("history-forward", "Forward"),
           separator,
-          command("toggle-left-sidebar", "Show Left Sidebar"),
           command("toggle-right-sidebar", "Show Right Sidebar"),
           command("toggle-comma-chat", "Open Comma"),
           separator,

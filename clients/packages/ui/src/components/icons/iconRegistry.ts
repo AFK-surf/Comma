@@ -630,6 +630,12 @@ export const iconRegistry = [
     source: "central",
   },
   {
+    exportName: "BubblesIcon",
+    centralName: "IconBubbles",
+    variant: outlined,
+    source: "central",
+  },
+  {
     exportName: "ChatBubbleIcon",
     centralName: "IconChatBubble7",
     variant: outlined,
@@ -772,6 +778,12 @@ export const iconRegistry = [
     // Shared task); unlike InviteIcon, which marks Requests.
     source: "central",
     figmaSource: "Comma App / People / Shared task / invite by email (email-plus)",
+  },
+  {
+    exportName: "NoteTextIcon",
+    centralName: "IconNoteText",
+    variant: outlined,
+    source: "central",
   },
   {
     exportName: "InviteIcon",
@@ -1038,6 +1050,12 @@ export const iconRegistry = [
     variant: filled,
     source: "central",
     figmaSource: "Inbox row badge (bubble-alert, filled)",
+  },
+  {
+    exportName: "NoteTextFilledIcon",
+    centralName: "IconNoteText",
+    variant: filled,
+    source: "central",
   },
   {
     exportName: "InviteFilledIcon",

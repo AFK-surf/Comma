@@ -228,7 +228,7 @@ let ls_app_key_codes : Array[String] = [
 // (`commaClientAppShortcutIds`)
 let ls_app_shortcut_ids : Array[String] = [
   "go-settings", "go-comma-assistant", "go-search", "go-inbox", "go-drive", "go-tasks", "go-plugins", "new-task",
-  "toggle-left-sidebar", "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat",
+  "history-back", "history-forward", "toggle-right-sidebar", "toggle-comma-chat",
 ]
 
 // (`globalShortcutSchema.key`)
@@ -440,7 +440,7 @@ fn ls_client_settings(c : json::Json) -> Bool {
 fn ls_app_preferences(p : json::Json) -> Bool {
   let allowed = [
     "airDropName", "clientSettings", "keepAwakeWhenLidClosed", "launchAtLogin", "notchSideWidth", "notificationSound",
-    "notifyRouterMessages", "showInAirDrop", "showInDock", "showInMenuBar", "showComputerUseInNotch", "showInNotch",
+    "notifyRouterMessages", "showInAirDrop", "showInDock", "showInMenuBar", "showInNotch",
     "quickChatEnabled", "systemNotifications", "openCommaShortcutStatus", "pointToAskShortcutStatus", "quickChatShortcutStatus", "quickChatSupported",
     "computerMeshAtLaunch", "launchAtLoginStatus", "keepAwakeWhenLidClosedStatus", "revision",
     "systemNotificationsStatus", "systemLocationStatus", "systemMicrophoneStatus",
@@ -457,7 +457,6 @@ fn ls_app_preferences(p : json::Json) -> Bool {
   ls_bool(p.get("notificationSound")) &&
   ls_bool(p.get("notifyRouterMessages")) &&
   ls_bool(p.get("showInAirDrop")) &&
-  ls_bool(p.get("showComputerUseInNotch")) &&
   ls_bool(p.get("showInNotch")) &&
   ls_bool(p.get("quickChatEnabled")) &&
   ls_bool(p.get("systemNotifications")) &&
@@ -500,7 +499,7 @@ fn ls_without(v : json::Json, drop : Array[String]) -> json::Json {
 
 // (`withoutRetiredAppPreferences`, with `withoutRetiredCommaClientSettings` inside, and `defaultsRevision` taken out)
 fn ls_without_retired(p : json::Json) -> json::Json {
-  let top = ls_without(p, ["sideChatEnabled", "stationsEnabled", "defaultsRevision"])
+  let top = ls_without(p, ["sideChatEnabled", "stationsEnabled", "showComputerUseInNotch", "defaultsRevision"])
   match top.get("clientSettings") {
     Some(c) if ls_obj(c) => {
       let mut cs = ls_without(c, ["sideChatAppearance", "sideChatShortcut"])
@@ -509,7 +508,7 @@ fn ls_without_retired(p : json::Json) -> json::Json {
           let kept : Array[(String, json::Json)] = []
           for k in ls_keys(cs) {
             match cs.get(k) {
-              Some(x) => kept.push((k, if k == "appShortcutOverrides" { ls_without(o, ["go-stations"]) } else { x }))
+              Some(x) => kept.push((k, if k == "appShortcutOverrides" { ls_without(o, ["go-stations", "toggle-left-sidebar"]) } else { x }))
               None => ()
             }
           }
@@ -638,7 +637,7 @@ pub fn legacy_settings(text : String) -> LegacySettings {
   put_bool(p.get("notificationSound"), "notificationSound")
   put_bool(p.get("quickChatEnabled"), "quickChatEnabled")
   put_bool(p.get("showInDock"), "showInDock")
-  for k in ["showInMenuBar", "keepAwakeWhenLidClosed", "showInAirDrop", "showInNotch", "showComputerUseInNotch"] {
+  for k in ["showInMenuBar", "keepAwakeWhenLidClosed", "showInAirDrop", "showInNotch"] {
     match p.get(k) {
       Some(json::Json::Bool(b)) => desk.push((k, json::Json::Bool(b)))
       _ => ()
@@ -900,7 +899,7 @@ fn ls_short_strings(v : Option[json::Json], items : Int, chars : Int) -> Bool {
 /// Whether `v` is a patch of the global settings an agent may change (`globalSettingsPatchSchema`: strict, at least one
 /// key; `systemNotifications` stays the person's, it needs a grant only they give).
 pub fn global_settings_patch_ok(v : json::Json) -> Bool {
-  let bools = ["keepAwakeWhenLidClosed", "launchAtLogin", "notificationSound", "notifyRouterMessages", "quickChatEnabled", "showInAirDrop", "showInDock", "showInMenuBar", "showComputerUseInNotch", "showInNotch"]
+  let bools = ["keepAwakeWhenLidClosed", "launchAtLogin", "notificationSound", "notifyRouterMessages", "quickChatEnabled", "showInAirDrop", "showInDock", "showInMenuBar", "showInNotch"]
   let allowed = ["airDropName", "notchSideWidth"]
   for k in bools {
     allowed.push(k)

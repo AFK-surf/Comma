@@ -2,7 +2,7 @@ import { useContext } from "react";
 import { Button, CloseButton } from "../Button";
 import { OverlayTriggerStateContext } from "react-aria-components";
 import { LoadingCircleIcon } from "../icons";
-import { definedProps } from "../utils";
+import { cx, definedProps } from "../utils";
 import { DialogShortcutIcon } from "./DialogShortcutIcon";
 import {
   dialogActionButton,
@@ -21,15 +21,25 @@ export const resolveShortcut = (action: DialogAction): DialogShortcut | undefine
   if (action.shortcut) return action.shortcut;
 
   if (action.hierarchy === "secondary-gray") return "esc";
-  if (action.hierarchy === "primary" || action.hierarchy === "destructive")
+  if (
+    action.hierarchy === "primary" ||
+    action.hierarchy === "primary-gray" ||
+    action.hierarchy === "destructive"
+  )
     return "enter";
   return undefined;
 };
 
 /** Brand-filled buttons carry the white keycap; disabled primary buttons switch to the muted tone. */
 const resolveShortcutTone = (action: DialogAction): DialogShortcutTone => {
-  if (action.disabled && action.hierarchy === "primary") return "disabled";
-  return action.hierarchy === "primary" || action.hierarchy === "destructive"
+  if (
+    action.disabled &&
+    (action.hierarchy === "primary" || action.hierarchy === "primary-gray")
+  )
+    return "disabled";
+  return action.hierarchy === "primary" ||
+    action.hierarchy === "primary-gray" ||
+    action.hierarchy === "destructive"
     ? "onPrimary"
     : "default";
 };
@@ -63,9 +73,13 @@ const DialogActionButton = ({ action }: { action: DialogAction }) => {
       {...definedProps({
         disabled: action.disabled,
         onPress: handlePress,
-        adornmentTrailing: shortcut ? (
-          <DialogShortcutIcon shortcut={shortcut} tone={resolveShortcutTone(action)} />
-        ) : undefined,
+        adornmentTrailing:
+          shortcut && action.keycap !== false ? (
+            <DialogShortcutIcon
+              shortcut={shortcut}
+              tone={resolveShortcutTone(action)}
+            />
+          ) : undefined,
       })}
     >
       {action.label}
@@ -74,9 +88,11 @@ const DialogActionButton = ({ action }: { action: DialogAction }) => {
 };
 
 export const DialogCloseButton = ({
+  className,
   compact = false,
   onPress,
 }: {
+  className?: string;
   /** Kept for compatibility; default and compose dialogs share the 28px lg close tier. */
   compact?: boolean;
   onPress?: () => void;
@@ -84,7 +100,7 @@ export const DialogCloseButton = ({
   <CloseButton
     {...definedProps({ onPress })}
     aria-label="Close dialog"
-    className={compact ? dialogComposeCloseButton : dialogCloseButton}
+    className={cx(compact ? dialogComposeCloseButton : dialogCloseButton, className)}
     size="lg"
     style={dialogCloseButtonStyle}
   />

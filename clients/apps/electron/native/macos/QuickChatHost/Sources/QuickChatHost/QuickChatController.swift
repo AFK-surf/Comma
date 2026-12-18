@@ -138,7 +138,7 @@ final class QuickChatController {
             tickets.receive(requestId: requestId, ticket: ticket)
         case .listen:
             summon()
-        case .listenCua, .cuaStatus, .cuaClose:
+        case .listenCua, .cuaStatus, .cuaClose, .cuaTranscript, .cuaTranscriptError:
             // Quick Control Computer's (QuickCuaController).
             break
         }

@@ -19,7 +19,7 @@ import {
 import { CoreError, Priority } from "@comma/core-kernel";
 import { Effect, Result, type Fiber } from "effect";
 import { z } from "zod";
-import type { ChatTarget } from "@comma/chat-contract";
+import type { ChatTarget, ChatThreadScope } from "@comma/chat-contract";
 import type { Account } from "../account.ts";
 import { route } from "../api.ts";
 import {
@@ -64,6 +64,8 @@ type Kept = {
   etag?: string;
   /** Set once `serverMessages` keeps canonical server rows instead of display-projected rows. */
   canonical?: true;
+  /** Effective message scope (`"main"` | `"all"`) under which `serverMessages` and `ranges` were persisted. */
+  scope?: ChatThreadScope;
 };
 
 /**
@@ -208,6 +210,7 @@ export class ChatStore implements ChatConversationStore {
       state: ConversationChannelState;
       canonicalServerMessages: ChatMessage[];
       receivedCanonicalSnapshot: boolean;
+      scope: ChatThreadScope | undefined;
     }
   >();
   #timer: TimerHandle | undefined;
@@ -245,7 +248,8 @@ export class ChatStore implements ChatConversationStore {
   }
 
   seed(
-    target: ChatTarget
+    target: ChatTarget,
+    scope?: ChatThreadScope
   ): { state: ConversationChannelState; resend: string[] } | undefined {
     const account = this.#ctx.session.current();
     if (!account) return undefined;
@@ -255,9 +259,11 @@ export class ChatStore implements ChatConversationStore {
     if (!kept && !keptPending && keptDraft === undefined) return undefined;
     const unupgraded = isUnupgradedCache(kept);
     const staleQuestions = unupgraded && hasQuestionCard(kept);
+    const scopeMatches = (kept?.scope ?? "all") === (scope ?? "all");
     const rawPending = keptPending ?? kept?.pending ?? [];
-    const serverMessages = staleQuestions ? [] : (kept?.serverMessages ?? []);
-    const ranges = unupgraded ? undefined : kept?.ranges;
+    const serverMessages =
+      staleQuestions || !scopeMatches ? [] : (kept?.serverMessages ?? []);
+    const ranges = unupgraded || !scopeMatches ? undefined : kept?.ranges;
     // What an earlier core kept is checked as it comes back in, once: a conversation the chat contract no longer
     // takes is not shown, and is read from the server as one never kept.
     if (
@@ -267,7 +273,8 @@ export class ChatStore implements ChatConversationStore {
       return undefined;
     const draft = keptDraft ?? kept?.draft ?? "";
     const pending = reconcilePending(rawPending, serverMessages);
-    if (staleQuestions && pending.length === 0 && draft === "") return undefined;
+    if ((staleQuestions || !scopeMatches) && pending.length === 0 && draft === "")
+      return undefined;
     const conversation = staleQuestions ? undefined : kept?.conversation;
     this.#remember(account, target);
     return {
@@ -293,7 +300,8 @@ export class ChatStore implements ChatConversationStore {
     target: ChatTarget,
     state: ConversationChannelState,
     canonicalServerMessages: ChatMessage[],
-    receivedCanonicalSnapshot: boolean
+    receivedCanonicalSnapshot: boolean,
+    scope?: ChatThreadScope
   ): void {
     // A conversation the server refused (gone, forbidden) is not kept.
     if (state.errorKind && state.errorKind !== "network") return;
@@ -306,6 +314,7 @@ export class ChatStore implements ChatConversationStore {
       state,
       canonicalServerMessages,
       receivedCanonicalSnapshot,
+      scope,
     });
     // An unsent send is written at once, alone: a device that stops right after sends it again (same request id), and
     // a send that ended is not sent again. The rest waits to rest like any change.
@@ -337,6 +346,7 @@ export class ChatStore implements ChatConversationStore {
       state,
       canonicalServerMessages,
       receivedCanonicalSnapshot,
+      scope,
     } of dirty) {
       const next: KeptSource = { state, canonicalServerMessages };
       const wrote = this.#written.get(docName(target));
@@ -387,6 +397,7 @@ export class ChatStore implements ChatConversationStore {
           : was?.conversation,
         ...keptHistory(canonicalServerMessages, state.history?.ranges),
         canonical: true,
+        ...(scope ? { scope } : {}),
         ...(was?.canonical === true && was.etag ? { etag: was.etag } : {}),
       });
     }

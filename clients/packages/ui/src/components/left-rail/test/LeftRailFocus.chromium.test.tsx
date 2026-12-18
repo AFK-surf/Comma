@@ -3,7 +3,7 @@ import { cleanup, render } from "@comma/test-utils/render";
 import { afterEach, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { Menu, MenuItem, MenuPopover, MenuTrigger, SubmenuTrigger } from "../../menu";
-import { LeftRailItemControl } from "../LeftRail";
+import { LEFT_RAIL_WIDTH, LeftRailItemControl } from "../LeftRail";
 
 afterEach(cleanup);
 
@@ -38,11 +38,10 @@ function settledShadow(element: HTMLElement) {
 // The rail's account item: a menu whose submenu switches the workspace, as the product's sidebar foot has it.
 function AccountRail() {
   return (
-    <div style={{ height: 480, width: 68 }}>
+    <div style={{ height: 480, width: LEFT_RAIL_WIDTH }}>
       <MenuTrigger>
         <LeftRailItemControl
           item={{
-            hideLabel: true,
             icon: <span>SD</span>,
             id: "settings",
             label: "Account",

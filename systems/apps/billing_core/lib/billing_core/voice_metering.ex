@@ -41,7 +41,7 @@ defmodule BillingCore.VoiceMetering do
              mode: :enforce,
              estimated_credits: 1,
              provider: "openai",
-             sku: attrs[:sku] || "gpt-live-1",
+             sku: attrs[:sku] || "gpt-live-1.2",
              source: "voice_admission",
              source_key: "voice:#{attrs[:group_id]}:admission",
              row_context:

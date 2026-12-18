@@ -2,14 +2,20 @@ import { useCommaMessages } from "@comma/i18n/react";
 import { Button, CloseButton } from "@comma/ui/components/Button";
 import { cx } from "@comma/ui/components/utils";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   useCommaClientSettings,
   useCommaClientSettingsPending,
 } from "../commaClientSettings";
 import { commaDesktopDownloadUrl } from "../DesktopAppPrompt";
 import { OnboardingSwap } from "../onboarding/OnboardingCard";
-import { useCommaSidebar } from "../sidebar/SidebarContext";
+import { commaSidebarRailWidth } from "../shellGeometry";
 import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
 import { WebIntroMotion, layerPosition, type WebIntroScene } from "./WebIntroMotion";
 
@@ -57,7 +63,6 @@ const tips: readonly WebIntroTip[] = [
 export function WebIntroCard({ userId }: { userId: string }) {
   const m = useCommaMessages();
   const navigate = useNavigate();
-  const { collapsed: sidebarCollapsed } = useCommaSidebar();
   const { settings, update } = useCommaClientSettings();
   const settingsPending = useCommaClientSettingsPending();
   const [index, setIndex] = useState(0);
@@ -143,9 +148,7 @@ export function WebIntroCard({ userId }: { userId: string }) {
       aria-label={m.web_intro_label()}
       className={cx(
         "fixed bottom-3xl z-40",
-        sidebarCollapsed
-          ? "left-3xl max-w-[calc(100vw-var(--spacing-3xl)*2)]"
-          : "left-[calc(68px+var(--spacing-2xl))] max-w-[calc(100vw-68px-var(--spacing-2xl)*2)]",
+        "left-[calc(var(--comma-web-intro-rail-width)+var(--spacing-2xl))] max-w-[calc(100vw-var(--comma-web-intro-rail-width)-var(--spacing-2xl)*2)]",
         "flex w-[var(--container-xxs)] flex-col gap-lg",
         "comma-web-intro-card rounded-2xl bg-popup-secondary p-md"
       )}
@@ -153,6 +156,11 @@ export function WebIntroCard({ userId }: { userId: string }) {
       data-testid="web-intro-card"
       inert={leaving || undefined}
       ref={attachCard}
+      style={
+        {
+          "--comma-web-intro-rail-width": `${commaSidebarRailWidth}px`,
+        } as CSSProperties
+      }
     >
       <WebIntroMotion scene={tip.id} />
       <div className="flex flex-col gap-lg px-md pb-md">

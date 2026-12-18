@@ -21,12 +21,17 @@ import type {
   ChatRuntimeSnapshot,
   ChatSkill,
   ChatTarget,
+  ChatThreadSummary,
   ChatWorkspaceResolution,
   ChatWorkspaceSkillsInput,
 } from "@comma/chat-contract";
 import type { Effect } from "effect";
-import type { CommaGroupFile } from "../../comma/api-schemas";
-import type { AttachmentUploadInput } from "../model/conversationChannel";
+import type { CommaConversationKind, CommaGroupFile } from "../../comma/api-schemas";
+import type {
+  AttachmentUploadInput,
+  ChatAssistantDraft,
+} from "../model/conversationChannel";
+import { chatKey } from "./entries/chatEntry";
 import { ConversationCommands } from "./ConversationCommands";
 import { DraftEditor } from "./DraftEditor";
 import { ChatEntries } from "./entries/ChatEntries";
@@ -287,6 +292,41 @@ export class ChatCoordinator implements ChatProvider {
 
   refresh(input: ChatLeasedTarget): ChatCommandReceipt {
     return this.#commands.refresh(input);
+  }
+
+  applyThreadSummaryPatch(
+    target: ChatTarget,
+    rootMessageId: string,
+    patch: Partial<ChatThreadSummary>,
+    unreadThreadCount?: number
+  ): void {
+    this.#entries
+      .get(chatKey(target))
+      ?.channel.applyThreadSummaryPatch(rootMessageId, patch, unreadThreadCount);
+  }
+
+  markAllThreadsReadLocal(
+    target: ChatTarget,
+    threadsReadAllSeq: number,
+    unreadThreadCount: number
+  ): void {
+    this.#entries
+      .get(chatKey(target))
+      ?.channel.markAllThreadsReadLocal(threadsReadAllSeq, unreadThreadCount);
+  }
+
+  activeDraft(target: ChatTarget): ChatAssistantDraft | undefined {
+    return this.#entries.get(chatKey(target))?.channel.getSnapshot().assistantDraft;
+  }
+
+  conversationKind(target: ChatTarget): CommaConversationKind | undefined {
+    return this.#entries.get(chatKey(target))?.channel.getSnapshot().conversation?.kind;
+  }
+
+  isLive(target: ChatTarget): boolean {
+    return (
+      this.#entries.get(chatKey(target))?.channel.getSnapshot().connection === "live"
+    );
   }
 
   reset() {

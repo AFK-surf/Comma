@@ -69,17 +69,31 @@ internal data class VoiceOption(val id: String, val title: String?, val detail: 
     companion object {
         fun preset(name: String): VoiceOption {
             val info = PRESETS[name]
-            return VoiceOption(name, name.replaceFirstChar { it.uppercase() }, null, info?.first, info?.second)
+            val title = PRESET_LABELS[name] ?: name.replaceFirstChar { it.uppercase() }
+            return VoiceOption(name, title, null, info?.first, info?.second)
         }
 
+        private val PRESET_LABELS: Map<String, String> = mapOf(
+            "compas" to "Compás",
+            "luciernaga" to "Luciérnaga",
+        )
+
         private val PRESETS: Map<String, Pair<String, Boolean>> = mapOf(
-            "quartz" to ("en-AU" to true), "ripple" to ("en-AU" to false), "vesper" to ("en-GB" to false),
+            "yomna" to ("ar-EG" to true), "nader" to ("ar-EG" to false),
+            "pearl" to ("en-AU" to true), "quartz" to ("en-AU" to true), "ripple" to ("en-AU" to false),
+            "halo" to ("en-GB" to true), "vesper" to ("en-GB" to false), "aabha" to ("en-IN" to true),
             "willow" to ("en-IE" to true), "stone" to ("en-IE" to false), "gleam" to ("en-US" to true),
             "meridian" to ("en-US" to false), "bossa" to ("pt-BR" to true), "tempo" to ("pt-BR" to false),
             "beacon" to ("en-PH" to false), "delta" to ("en-US" to true), "cinder" to ("en-US" to false),
-            "nuri" to ("de" to true), "juni" to ("de" to true), "flitz" to ("de" to false), "brise" to ("fr" to true),
-            "sillage" to ("fr" to false), "nira" to ("hi" to true), "harema" to ("ja" to true),
-            "shida" to ("ja" to false), "noeul" to ("ko" to true),
+            "calandria" to ("es-AR" to true), "compas" to ("es-AR" to false), "hornero" to ("es-AR" to false),
+            "luciernaga" to ("es-MX" to true), "destello" to ("es-MX" to false),
+            "senda" to ("es-ES" to true), "lino" to ("es-ES" to false),
+            "nuri" to ("de" to true), "juni" to ("de" to true), "flitz" to ("de" to false),
+            "brise" to ("fr" to true), "sillage" to ("fr" to false), "nira" to ("hi" to true),
+            "harema" to ("ja" to true), "shida" to ("ja" to false),
+            "noeul" to ("ko" to true), "sandeul" to ("ko" to false),
+            "bailin" to ("zh" to true), "tanyang" to ("zh" to false),
+            "yaz" to ("tr" to true), "orkun" to ("tr" to false),
         )
     }
 }

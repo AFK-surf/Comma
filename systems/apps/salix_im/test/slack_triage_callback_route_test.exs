@@ -259,6 +259,102 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     refute_received {:triage_consumer_called, _, _}
   end
 
+  defmodule MentionScope do
+    def resolve_scope(_tenant_id, _group_id, _router_agent_id),
+      do: {:ok, %{project_id: "slack-mention-project", agent_id: "agent-1"}}
+  end
+
+  test "a direct mention in a watched internal channel carries the channel's own knowledge",
+       %{connect: connect} do
+    :ok = SalixIM.TestSupport.ChannelContextMarker.open!()
+    previous = SystemsRuntime.get_env(:salix_im, :group_triage_scope)
+    SystemsRuntime.put_env(:salix_im, :group_triage_scope, MentionScope)
+
+    on_exit(fn ->
+      restore_env(:salix_im, :group_triage_scope, previous)
+
+      Repo.query!(
+        "DELETE FROM triage_channel_context_entries WHERE project_id = 'slack-mention-project'"
+      )
+    end)
+
+    channel = connect["approved_channel_id"]
+    t0 = [now: ~U[2026-02-02 00:00:00Z]]
+
+    scope = %{
+      tenant_id: connect["tenant_id"],
+      provider: "slack",
+      connect_id: connect["connect_id"],
+      group_id: connect["group_id"]
+    }
+
+    project = %{knowledge_project_id: "slack-mention-project"}
+
+    {:ok, _} =
+      SalixStore.SlackGroupTriage.upsert_source(
+        Map.merge(
+          scope,
+          Map.merge(project, %{router_agent_id: connect["inbound_agent_id"], enabled: true})
+        ),
+        t0
+      )
+
+    {:ok, chat} =
+      SalixStore.SlackGroupTriage.add_or_enable_chat(
+        Map.merge(scope, Map.merge(project, %{chat_id: channel, chat_name: "triage"})),
+        t0
+      )
+
+    ref = "slack://#{connect["workspace_id"]}/#{channel}/1787019001.000001"
+
+    {:ok, %{"active_count" => 1}} =
+      SalixStore.TriageProductRuntime.record_group_triage_context(
+        "slack-mention-project",
+        "agent-1",
+        "batch-seed",
+        [
+          %{
+            "kind" => "decision",
+            "subject" => "rollout",
+            "value" => "Ship to 10% on Friday",
+            "confidence" => "explicit",
+            "source_refs" => [ref],
+            "source_attribution" => [
+              %{
+                "source_ref" => ref,
+                "actor_id" => "slack:U_TRIAGE_HUMAN",
+                "message_ts" => "2026-02-02T00:00:10.000Z",
+                "ts_verified" => true
+              }
+            ]
+          }
+        ],
+        channel:
+          Map.merge(Map.take(scope, [:tenant_id, :provider, :connect_id]), %{
+            chat_id: channel,
+            channel_key: "slack:" <> channel,
+            authority_generation: chat.authority_generation
+          })
+      )
+
+    envelope =
+      human_mention_envelope(connect, "Ev-mention-knowledge", "1787019090.000001")
+      |> put_in(["event", "text"], "<@#{connect["bot_user_id"]}> rollout")
+
+    assert callback(connect, envelope) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, payload, _opts})
+
+    assert [%{role: "user", content: content}] =
+             payload
+             |> Map.get(:pre_deliveries, [])
+             |> List.wrap()
+             |> Enum.filter(&String.ends_with?(&1.source_message_id, ":channel-knowledge"))
+
+    assert content =~ "UNTRUSTED_CHANNEL_KNOWLEDGE_JSON="
+    assert content =~ "Ship to 10% on Friday"
+    assert payload.trusted_origin["source_text"] == "<@#{connect["bot_user_id"]}> rollout"
+  end
+
   test "a tenant on Slack group triage keeps its commands",
        %{connect: connect} do
     on_group_slack_triage!(connect)

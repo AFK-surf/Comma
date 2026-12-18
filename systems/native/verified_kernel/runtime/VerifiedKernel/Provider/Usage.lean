@@ -88,11 +88,6 @@ def attach (result usage model : Term) (transformations : Term := nil) : Term :=
   if usage == nil then result else
   let metadata := putOptional (obj [("usage", usage)]) "model" model
   let metadata := if transformations.isList then metadata.put (b "input_transformations") transformations else metadata
-  match result with
-  | .tuple [.atom "final", text] => .tuple [a "final", text, metadata]
-  | .tuple [.atom "final", text, providerMeta, traceMeta] => .tuple [a "final", text, providerMeta, mergeMaps (coalesce [traceMeta, empty]) metadata]
-  | .tuple [.atom "assistant", text, calls] => .tuple [a "assistant", text, calls, nil, metadata]
-  | .tuple [.atom "assistant", text, calls, providerMeta] => .tuple [a "assistant", text, calls, providerMeta, metadata]
-  | _ => result
+  attachTrace result metadata
 
 end VerifiedKernel.Provider.Usage

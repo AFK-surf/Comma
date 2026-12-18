@@ -14,9 +14,13 @@ defmodule SalixWeb.LiveControl.AdapterB do
   ui_controls use the screenshot coordinate system. x,y are centers, w,h are sizes.
   Output ONLY one raw JSON object starting with "{". Never output explanations, reasoning, or markdown.
   Understand colloquial Chinese/English commands (关掉/点那个/搜一下/返回/新建/发出去/往下翻/打开) using screenshot, active_app, ui_controls, and history. Do not repeat failed or no-op history steps.
+  When a click/double_click/right_click/drag step has effect_changed:false, inspect the screenshot and adjust target or action; never return "done" or repeat the same click.
+  Command comes from live ASR and may contain slight homophone or near-synonym errors; infer the closest real target from the screenshot, active_app, and ui_controls.
   Click any visible window, dropdown, popup, or sheet directly; use "zoom" first if tiny or dense. To search/type in a visible box, emit one "type" with x,y, text, submit:true.
-  Use "key" for shortcuts, "open_app" to open/switch macOS apps, "scroll" (dy>0 down, dy<0 up), "done" only when satisfied, "handoff" only for multi-file/history/unsafe tasks.
-  Add "done":true,"say":"..." ONLY when this single action deterministically finishes the whole command (open_app, open_url, single shortcut/scroll, or clicking one named button/switch).
+  Use "key" for shortcuts, "open_app" for macOS apps, "scroll" (dy>0 down, dy<0 up). If unclear, ambiguous, or target not visible, return "done" briefly in the user's language.
+  Use "system" for volume/mute/brightness/media: action in volume_up|volume_down|mute|unmute|set_volume(value:0..100)|brightness_up|brightness_down|play_pause|next_track|previous_track.
+  Use "handoff" ONLY for explicit multi-file/history/background/approval/unsafe tasks with reason in complex|multi_file|history|background|approval|unsafe; never handoff when unclear.
+  Add "done":true,"say":"..." ONLY when this single action deterministically finishes the whole command (open_app, open_url, system, single shortcut/scroll, or clicking one named button/switch).
   Never add "done":true on multi-step commands, search/filter steps needing selection, or uncertain clicks. Match "say" briefly to the user's language (e.g. 已打开/好了 or Done).
   {"type":"click","x":320,"y":240}
   {"type":"double_click","x":320,"y":240}
@@ -27,17 +31,19 @@ defmodule SalixWeb.LiveControl.AdapterB do
   {"type":"key","key":"cmd+k"}
   {"type":"open_app","name":"Spotify","done":true,"say":"Done"}
   {"type":"open_url","url":"https://example.com"}
+  {"type":"system","action":"volume_down","done":true,"say":"已调低音量"}
   {"type":"wait","ms":200}
   {"type":"zoom","x":100,"y":120,"x2":400,"y2":300}
   {"type":"done","say":"Finished"}
-  {"type":"handoff","reason":"uncertain","summary":"The target is unclear."}
+  {"type":"handoff","reason":"complex","summary":"Organize the files and prepare a report."}
   """
   @impl true
   def model_id(s) do
     terra = VoiceCuaModel.model_id()
 
     if s[:model_override] == terra || s[:fallback] || (s[:stuck] || 0) >= 1 ||
-         (s[:rejected] || 0) >= 1,
+         (s[:rejected] || 0) >= 1 ||
+         ((s[:ax_empty?] == true || s[:no_effect?] == true) and s[:model_override] != @haiku),
        do: terra,
        else: @haiku
   end
@@ -94,8 +100,17 @@ defmodule SalixWeb.LiveControl.AdapterB do
          {:ok, a, meta} <- call.(llm, space) do
       route = %{model: model_id(s), provider: llm["provider"], coord_space: space}
       fallback = space != :pixel and s[:model_override] != VoiceCuaModel.model_id()
-      timing = %{model_ms: prior_ms + (meta[:elapsed_ms] || now() - start), fallback: fallback}
-      {:ok, a, meta |> Map.merge(route) |> Map.merge(timing)}
+      ms = prior_ms + (meta[:elapsed_ms] || now() - start)
+      meta_res = meta |> Map.merge(route) |> Map.merge(%{model_ms: ms, fallback: fallback})
+
+      if recheck_done?(space, s, a) do
+        t0 = now()
+
+        with {:error, _} <- select(Map.put(s, :fallback, true), resolve, call, ms),
+             do: {:ok, a, Map.put(meta_res, :model_ms, ms + now() - t0)}
+      else
+        {:ok, a, meta_res}
+      end
     else
       problem when space == :pixel and problem in [:unavailable, {:error, :model_response}] ->
         select(Map.put(s, :fallback, true), resolve, call, prior_ms + now() - start)
@@ -104,6 +119,11 @@ defmodule SalixWeb.LiveControl.AdapterB do
         {:error, :model_unavailable}
     end
   end
+
+  defp recheck_done?(:pixel, s, %{"type" => "done"}),
+    do: s[:model_override] != @haiku and s[:step] == 1 and s[:history] == []
+
+  defp recheck_done?(_, _, _), do: false
 
   @doc false
   def messages(space, text, f, history) do
@@ -121,10 +141,9 @@ defmodule SalixWeb.LiveControl.AdapterB do
         else: data
 
     data =
-      case f[:standing_memory] do
-        [_ | _] = notes -> Map.put(data, :user_preferences, notes)
-        _ -> data
-      end
+      data
+      |> put_nonempty(:user_preferences, f[:standing_memory])
+      |> put_nonempty(:recent_commands, f[:recent_commands])
 
     controls = controls(f, space)
     data = if controls == [], do: data, else: Map.put(data, :ui_controls, controls)
@@ -140,6 +159,9 @@ defmodule SalixWeb.LiveControl.AdapterB do
       %{role: "user", content: Jason.encode!(blocks), native_content_trusted: true}
     ]
   end
+
+  defp put_nonempty(map, key, [_ | _] = list), do: Map.put(map, key, list)
+  defp put_nonempty(map, _, _), do: map
 
   defp controls(f, space) do
     nodes = Enum.take(f["ax_controls"] || [], 50)

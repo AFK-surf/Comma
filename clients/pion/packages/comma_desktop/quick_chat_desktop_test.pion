@@ -3328,7 +3328,7 @@ test "Quick CUA carries two cuts through admission, drops only unsettled audio t
     }
     debug_assert(pauses == 2 && m.closes == 1, "two pauses and one close")
     if scenario == "live" || scenario == "waiting" {
-      debug_assert(cuts == [(0, (30 + 19) * 640), (1, (90 + 19) * 640)] && clips.is_empty(), "tails before each cut")
+      debug_assert(cuts == [(0, (30 + 16) * 640), (1, (90 + 16) * 640)] && clips.is_empty(), "tails before each cut")
     } else if scenario == "clips" {
       debug_assert(cuts.is_empty() && clips == [(0, false), (1, false)], "offline")
     } else if scenario == "done" || scenario == "retired" {
@@ -3547,7 +3547,7 @@ test "Quick CUA: a route change mid-speech keeps the socket and the pause state"
   debug_assert(bytes <= 105 * 640 && bytes > 0, "only the sound read was sent")
 }
 
-test "Quick CUA 200ms prewarm emits QcDictEv::Prewarm without seal/cut and routes via on_prewarm" {
+test "Quick CUA 150ms prewarm emits QcDictEv::Prewarm without seal/cut and routes via on_prewarm" {
   let g = qc_gate(true, true)
   let d = g.dict
   let sid = quick_cua_sid_base + 1
@@ -3557,10 +3557,10 @@ test "Quick CUA 200ms prewarm emits QcDictEv::Prewarm without seal/cut and route
   let run = qc_worker_of(d)
   let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
   let mut i = 0
-  // 20ms buffers: 10 hum -> 20 speech -> 18 mid-sentence quiet (360ms) -> 15 speech -> 32 quiet (640ms)
+  // 20ms buffers: 10 hum -> 20 speech -> 14 mid-sentence quiet (280ms) -> 15 speech -> 36 quiet (720ms)
   let events = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
     if i >= 95 { ctl.store(3); return 0 }
-    let v = if (i >= 10 && i < 30) || (i >= 48 && i < 63) { 32 } else { 1 }
+    let v = if (i >= 10 && i < 30) || (i >= 44 && i < 59) { 32 } else { 1 }
     i += 1
     for j in 0..<320 {
       ptr_write_u8(buf, (j * 2).to_int64(), 0)
@@ -3580,12 +3580,100 @@ test "Quick CUA 200ms prewarm emits QcDictEv::Prewarm without seal/cut and route
       _ => ()
     }
   }
-  debug_assert(cuts == [0], "one cut at the 380ms pause after two prewarm edges")
+  debug_assert(cuts == [0], "one cut at the 320ms pause after two prewarm edges")
   debug_assert(timeline == ["began 0", "prewarm 0", "prewarm 0", "paused 0"], "exact edge timeline")
   let prewarmed : Array[(Int, Int)] = []
   d.set_on_prewarm(fn(s, u) { prewarmed.push((s, u)) })
   d.handle_ev(QcDictEv::Prewarm(sid, d.active_gen, 0))
   d.handle_ev(QcDictEv::Prewarm(sid, d.active_gen - 1, 0))
   debug_assert(prewarmed == [(sid, 0)], "handle_ev dispatches active Prewarm and drops stale gen")
+  d.shutdown()
+}
+
+test "live_control Quick CUA direct audio skips dictation tickets/socket/clips and streams 320ms preroll + 40ms PCM" {
+  let (app, _b, d) = qc_clip_rig()
+  let sid = quick_cua_sid_base + 5
+  let tickets_before = app.host.sent.length()
+  d.start(sid, direct_audio=true)
+  debug_assert(d.in_direct_audio && d.live_connects == 0 && d.clip_fallbacks == 0, "direct audio mode active without WS/clips")
+  let mut ticket_reqs = 0
+  for i in tickets_before..<app.host.sent.length() {
+    if app.host.sent[i].req.path.contains("/dictation/tickets") { ticket_reqs += 1 }
+  }
+  debug_assert(ticket_reqs == 0, "zero /v1/comma/me/dictation/tickets requests in direct audio mode")
+
+  // Drive qc_run_dictation directly in direct_audio mode: 25 hum (500ms > 320ms preroll) -> 20 speech (400ms) -> 20 quiet (400ms >= 320ms short pause).
+  let ctl = d.active_ctl.unwrap_or(AtomicInt::new(0))
+  let tq = d.active_ticket_q.unwrap_or(ui::EventQueue::new())
+  let wsq = d.active_ws_out_q.unwrap_or(ui::EventQueue::new())
+  let queued = d.active_ws_queued.unwrap_or(AtomicInt::new(0))
+  let conn = d.active_ws_connected.unwrap_or(AtomicInt::new(0))
+  let done = d.active_ws_done.unwrap_or(AtomicInt::new(0))
+  let dead = d.active_ws_dead.unwrap_or(AtomicInt::new(0))
+  let intr = d.active_intr.unwrap_or(comma_tls::Interrupt::new())
+  let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
+  let mut idx = 0
+  let evs : Array[QcDictEv] = []
+  qc_run_dictation(
+    QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
+      if idx >= 68 { ctl.store(3); return 0 }
+      // Inject a 2-read route change (0 frames) mid-speech at idx 35..36.
+      if idx == 35 || idx == 36 { idx += 1; return 0 }
+      let v = if idx >= 25 && idx < 47 { 32 } else { 1 }
+      idx += 1
+      for j in 0..<320 {
+        ptr_write_u8(buf, (j * 2).to_int64(), 0)
+        ptr_write_u8(buf, (j * 2 + 1).to_int64(), v)
+      }
+      320
+    } },
+    sid, d.active_gen, "", 0, ctl, tq, wsq, queued, conn, done, dead, intr,
+    fn(e : QcDictEv) { evs.push(e) },
+    direct_audio=true,
+  )
+  let mut begins = 0
+  let mut preroll_len = -1
+  let mut pcm_chunks = 0
+  let mut pcm_bytes = 0
+  let mut ends = 0
+  let mut legacy_clips = 0
+  for e in evs {
+    match e {
+      QcDictEv::DirectAudioBegin(_, _, u, pre) => { debug_assert(u == 0, "slot 0"); begins += 1; preroll_len = pre.length() }
+      QcDictEv::DirectAudioPcm(_, _, u, pcm) => {
+        debug_assert(u == 0 && pcm.length() == QC_WS_FRAME_BYTES, "exact 40ms (1280B) PCM chunk")
+        pcm_chunks += 1; pcm_bytes += pcm.length()
+      }
+      QcDictEv::DirectAudioEnd(_, _, u) => { debug_assert(u == 0, "slot 0 end"); ends += 1 }
+      QcDictEv::ModeClips(_, _) | QcDictEv::CuaClip(_, _, _, _, _, _) | QcDictEv::ClipReady(_, _, _, _, _) => legacy_clips += 1
+      _ => ()
+    }
+  }
+  debug_assert(begins == 1 && preroll_len == QC_DIRECT_PREROLL_BYTES, "exact 320ms (10240B) preroll on onset")
+  debug_assert(pcm_chunks == 18 && pcm_bytes == 18 * QC_WS_FRAME_BYTES && ends == 1, "exact 18*1280B 40ms PCM chunks (20 speech + 16 quiet = 36*640B) and single pause end across route change (got " + pcm_chunks.to_string() + " chunks, " + pcm_bytes.to_string() + " B)")
+  debug_assert(legacy_clips == 0, "zero offline clips emitted in direct audio mode")
+
+  // Verify handle_ev routes active gen direct-audio events and drops stale gen.
+  let seen : Array[String] = []
+  d.on_audio_begin = fn(s, u, pre) { seen.push("b:" + s.to_string() + ":" + u.to_string() + ":" + pre.length().to_string()) }
+  d.on_audio_pcm = fn(s, u, pcm) { seen.push("p:" + s.to_string() + ":" + u.to_string() + ":" + pcm.length().to_string()) }
+  d.on_audio_end = fn(s, u) { seen.push("e:" + s.to_string() + ":" + u.to_string()) }
+  let g0 = d.active_gen
+  d.handle_ev(QcDictEv::DirectAudioBegin(sid, g0 - 1, 0, Bytes::new(64).to_imm()))
+  d.handle_ev(QcDictEv::DirectAudioBegin(sid, g0, 0, Bytes::new(1280).to_imm()))
+  d.handle_ev(QcDictEv::DirectAudioPcm(sid, g0, 0, Bytes::new(1280).to_imm()))
+  d.handle_ev(QcDictEv::DirectAudioEnd(sid, g0, 0))
+  debug_assert(seen == ["b:" + sid.to_string() + ":0:1280", "p:" + sid.to_string() + ":0:1280", "e:" + sid.to_string() + ":0"], "active direct-audio callbacks dispatched, stale dropped")
+
+  // B3 fallback transition: stop() + start(..., direct_audio=false) leaves direct-audio mode and mints a dictation ticket.
+  let sent_before_fb = app.host.sent.length()
+  d.stop()
+  d.start(sid + 1, direct_audio=false)
+  debug_assert(!d.in_direct_audio, "direct_audio cleared on text fallback restart")
+  let mut fb_tickets = 0
+  for i in sent_before_fb..<app.host.sent.length() {
+    if app.host.sent[i].req.path.contains("/dictation/tickets") { fb_tickets += 1 }
+  }
+  debug_assert(fb_tickets == 1, "text fallback restart requests dictation ticket")
   d.shutdown()
 }

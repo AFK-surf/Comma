@@ -922,7 +922,8 @@ defmodule CommaWeb.SalixClient do
       SalixWeb.CodingSandboxes.retire_group(tenant_id, group_id,
         binding_version: workspace["binding_version"]
       ),
-      SalixAgent.Colab.Account.retire_tenant(tenant_id)
+      SalixAgent.Colab.Account.retire_tenant(tenant_id),
+      SalixAgent.AppStoreConnect.Account.retire_tenant(tenant_id)
     ]
     |> Enum.find(:ok, &(&1 != :ok))
   end
@@ -2329,6 +2330,79 @@ defmodule CommaWeb.SalixClient do
         workspace["default_group_id"],
         conversation_id,
         opts
+      )
+    end)
+  end
+
+  @impl true
+  def list_group_conversation_threads(workspace, conversation_id, opts)
+      when is_map(workspace) and is_list(opts) do
+    observe_salix(:salix_boundary, fn ->
+      SalixIM.Conversations.list_group_conversation_threads(
+        workspace["default_group_id"],
+        conversation_id,
+        opts
+      )
+    end)
+  end
+
+  @impl true
+  def get_group_conversation_thread_messages(workspace, conversation_id, root_message_id, opts)
+      when is_map(workspace) and is_binary(root_message_id) and is_list(opts) do
+    observe_salix(:salix_boundary, fn ->
+      SalixIM.Conversations.get_group_conversation_thread_messages(
+        workspace["default_group_id"],
+        conversation_id,
+        root_message_id,
+        opts
+      )
+    end)
+  end
+
+  @impl true
+  def get_group_conversation_thread_summaries(workspace, conversation_id, root_message_ids)
+      when is_map(workspace) and is_list(root_message_ids) do
+    observe_salix(:salix_boundary, fn ->
+      SalixIM.Conversations.get_group_conversation_thread_summaries(
+        workspace["default_group_id"],
+        conversation_id,
+        root_message_ids
+      )
+    end)
+  end
+
+  @impl true
+  def count_group_conversation_unread_threads(
+        workspace,
+        conversation_id,
+        baseline_seq,
+        muted_ids,
+        marked_unread_ids,
+        read_overrides
+      )
+      when is_map(workspace) and is_integer(baseline_seq) and is_list(muted_ids) and
+             is_list(marked_unread_ids) and is_list(read_overrides) do
+    observe_salix(:salix_boundary, fn ->
+      SalixIM.Conversations.count_group_conversation_unread_threads(
+        workspace["default_group_id"],
+        conversation_id,
+        baseline_seq,
+        muted_ids,
+        marked_unread_ids,
+        read_overrides
+      )
+    end)
+  end
+
+  @impl true
+  def get_group_conversation_message_with_previews(workspace, conversation_id, message_id)
+      when is_map(workspace) and is_binary(message_id) do
+    observe_salix(:salix_boundary, fn ->
+      SalixIM.Conversations.get_group_conversation_message(
+        workspace["default_group_id"],
+        conversation_id,
+        message_id,
+        reply_previews: true
       )
     end)
   end

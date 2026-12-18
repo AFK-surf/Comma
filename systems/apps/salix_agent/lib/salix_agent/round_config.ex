@@ -160,7 +160,7 @@ defmodule SalixAgent.RoundConfig do
                      group_id: runtime[:group_id]
                    })
                  end,
-                 fn -> group_search_fingerprint(runtime) end
+                 fn -> group_search_fingerprint(runtime, record["role"], agent_id) end
                ]),
              {:ok, llm_opts} <- llm,
              {:ok, plugin_projection} <- plugin,
@@ -241,6 +241,7 @@ defmodule SalixAgent.RoundConfig do
   defp refresh_inputs(snapshot, session_context) do
     inputs = %{
       provider_record: snapshot[:provider_record],
+      role: snapshot[:role],
       runtime_config: snapshot.runtime_config,
       plugin_projection: snapshot.plugin_projection,
       skill_projection_revision: snapshot.session_config.skill_projection_revision,
@@ -317,7 +318,7 @@ defmodule SalixAgent.RoundConfig do
                  plugin_projection_revision: plugins && plugins["revision"]
                })
              end,
-             fn -> group_search_fingerprint(runtime) end,
+             fn -> group_search_fingerprint(runtime, inputs.role, agent_id) end,
              fn -> current_sandbox_runtimes(runtime, inputs.sandbox) end
            ]),
          {:ok, skills} <- skills_res do
@@ -372,13 +373,19 @@ defmodule SalixAgent.RoundConfig do
   # `search_group_ids` and its targets' names, the `cxo.*` tools its
   # `cxo_global_read`, and `swarm.slack_lead_briefing` its `operator` mark (set
   # after the Group exists), which no agent record or catalog revision covers.
-  defp group_search_fingerprint(runtime),
+  defp group_search_fingerprint(runtime, role, agent_id),
     do:
       {SalixAgent.Tools.GroupSearch.disclosure_fingerprint(
          runtime[:tenant_id],
          runtime[:group_id]
        ), SalixAgent.Tools.CxoTaskSearch.enabled?(runtime[:tenant_id], runtime[:group_id]),
-       SalixAgent.Tools.OperatorLeadBriefing.offered_in?(runtime[:tenant_id], runtime[:group_id])}
+       SalixAgent.Tools.OperatorLeadBriefing.offered_in?(runtime[:tenant_id], runtime[:group_id]),
+       SalixAgent.Tools.WorkspaceKnowledge.disclosure_fingerprint(
+         role,
+         runtime[:tenant_id],
+         runtime[:group_id],
+         agent_id
+       )}
 
   @doc false
   def materialize_round_snapshot(agent_id, snapshot, session_context) do

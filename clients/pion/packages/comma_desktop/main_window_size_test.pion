@@ -1,0 +1,167 @@
+// The main window's size kept across restarts (src/main_window_size.pion; the Electron app's main-window-size.ts,
+// #8136 and #8144): the file read and written, and what of the window's changes is written when. Times are given.
+
+fn mws(w : Int, h : Int, max : Bool) -> MainWindowSize {
+  MainWindowSize::{ width: w, height: h, maximized: max }
+}
+
+test "main window size: the file's text read, each side rounded and kept within the least size and the largest" {
+  debug_assert(parse_main_window_size("{\"width\":1440,\"height\":900}") == Some(mws(1440, 900, false)), "plain")
+  debug_assert(parse_main_window_size("{\"width\":1440,\"height\":900,\"maximized\":true}") == Some(mws(1440, 900, true)), "maximized")
+  debug_assert(parse_main_window_size("{\"width\":1440,\"height\":900,\"maximized\":false}") == Some(mws(1440, 900, false)), "maximized false")
+  debug_assert(parse_main_window_size("{\"width\":1440,\"height\":900,\"maximized\":\"true\"}") == Some(mws(1440, 900, false)), "maximized only as true")
+  debug_assert(parse_main_window_size("{\"width\":1440.4,\"height\":899.6}") == Some(mws(1440, 900, false)), "rounded")
+  debug_assert(parse_main_window_size("{\"width\":100,\"height\":50}") == Some(mws(720, 520, false)), "below the least: the least")
+  debug_assert(parse_main_window_size("{\"width\":99999,\"height\":1e9}") == Some(mws(16384, 16384, false)), "past the largest: the largest")
+  debug_assert(parse_main_window_size("{\"height\":900,\"width\":1300,\"other\":1}") == Some(mws(1300, 900, false)), "any order, other keys")
+}
+
+test "main window size: text that says no size reads as none" {
+  for raw in [
+    "", "not json", "[]", "1440", "null", "{}", "{\"width\":1440}", "{\"height\":900}", "{\"width\":0,\"height\":900}",
+    "{\"width\":-5,\"height\":900}", "{\"width\":1440,\"height\":-1}", "{\"width\":0.4,\"height\":900}",
+    "{\"width\":\"1440\",\"height\":900}", "{\"width\":null,\"height\":900}", "{\"width\":true,\"height\":900}",
+    "{\"width\":1440,\"height\":900", "{\"width\":[1440],\"height\":900}",
+  ] {
+    debug_assert(parse_main_window_size(raw) == None, "none: " + raw)
+  }
+}
+
+test "main window size: written as the Electron app writes it, and read back the same" {
+  debug_assert(serialize_main_window_size(mws(1440, 900, false)) == "{\"width\":1440,\"height\":900}", "plain")
+  debug_assert(serialize_main_window_size(mws(1440, 900, true)) == "{\"width\":1440,\"height\":900,\"maximized\":true}", "maximized")
+  for s in [mws(720, 520, false), mws(1280, 820, true), mws(3000, 2000, false)] {
+    debug_assert(parse_main_window_size(serialize_main_window_size(s)) == Some(s), "back the same")
+  }
+}
+
+test "main window size: the system's first layout is never written, nothing kept or the size kept (#8144)" {
+  // (nothing kept: the first size seen, then the same again)
+  let t = MainWindowSizeTracker::new(None, 1280, 820)
+  debug_assert(t.observe(1280.0, 820.0, false, false, false, 0L) == None, "first: not written")
+  debug_assert(!t.has_pending(), "first: nothing waits")
+  debug_assert(t.observe(1280.0, 820.0, false, false, false, 10L) == None && !t.has_pending(), "the same again: nothing")
+  debug_assert(t.poll(1000L) == None && t.flush() == None, "nothing to write later either")
+  // (the system lays it out other than asked: that is no size a person chose)
+  let t2 = MainWindowSizeTracker::new(None, 1280, 820)
+  debug_assert(t2.observe(1200.0, 800.0, false, false, false, 0L) == None, "laid out: not written")
+  debug_assert(t2.observe(1200.0, 800.0, false, false, false, 5L) == None && !t2.has_pending(), "as laid out again: nothing")
+  debug_assert(t2.flush() == None, "nothing at the end")
+  // (a size kept, the window made at it)
+  let t3 = MainWindowSizeTracker::new(Some(mws(1440, 900, false)), 1280, 820)
+  debug_assert(t3.observe(1440.0, 900.0, false, false, false, 0L) == None, "kept size: not written")
+  debug_assert(t3.observe(1440.0, 900.0, false, false, false, 5L) == None && t3.flush() == None, "nothing again")
+}
+
+test "main window size: kept on a larger screen, clamped at start on a smaller one: not written over till a person resizes" {
+  let t = MainWindowSizeTracker::new(Some(mws(1440, 900, false)), 1280, 820)
+  debug_assert(t.observe(1280.0, 760.0, false, false, false, 0L) == None, "clamped at start: not written")
+  debug_assert(t.observe(1280.0, 760.0, false, false, false, 10L) == None && !t.has_pending(), "seen again as clamped: nothing waits")
+  debug_assert(t.observe(1280.0, 760.0, false, false, false, 20L) == None && !t.has_pending(), "and again")
+  debug_assert(t.poll(1000L) == None && t.flush() == None, "the size kept is not written over")
+  debug_assert(t.observe(1100.0, 700.0, false, false, false, 2000L) == None && t.has_pending(), "a person's resize waits")
+  debug_assert(t.poll(2249L) == None, "249 ms: still waits")
+  debug_assert(t.poll(2250L) == Some("{\"width\":1100,\"height\":700}"), "250 ms: written")
+  // (once written, the clamped size is a size like any other)
+  debug_assert(t.observe(1280.0, 760.0, false, false, false, 3000L) == None && t.has_pending(), "back to the clamped size: waits")
+  debug_assert(t.poll(3250L) == Some("{\"width\":1280,\"height\":760}"), "written")
+}
+
+test "main window size: resizes wait 250 ms from the last, then the last is written once" {
+  let t = MainWindowSizeTracker::new(None, 1280, 820)
+  debug_assert(t.observe(1280.0, 820.0, false, false, false, 0L) == None, "first")
+  debug_assert(t.observe(1300.0, 830.0, false, false, false, 1000L) == None && t.has_pending(), "a resize waits")
+  debug_assert(t.observe(1350.4, 860.6, false, false, false, 1100L) == None, "another: waits again")
+  debug_assert(t.poll(1300L) == None, "200 ms after the last: still waits")
+  debug_assert(t.poll(1349L) == None, "249 ms: still waits")
+  debug_assert(t.poll(1350L) == Some("{\"width\":1350,\"height\":861}"), "250 ms: the last, rounded")
+  debug_assert(t.poll(2000L) == None && !t.has_pending(), "once")
+  // (back to what is written: nothing waits)
+  debug_assert(t.observe(1400.0, 900.0, false, false, false, 3000L) == None && t.has_pending(), "a resize")
+  debug_assert(t.observe(1350.0, 861.0, false, false, false, 3100L) == None && !t.has_pending(), "back as written: nothing waits")
+  debug_assert(t.poll(4000L) == None, "nothing written")
+  // (back to the first layout, nothing written yet: nothing waits either)
+  let t2 = MainWindowSizeTracker::new(None, 1280, 820)
+  let _ = t2.observe(1280.0, 820.0, false, false, false, 0L)
+  let _ = t2.observe(1500.0, 900.0, false, false, false, 10L)
+  debug_assert(t2.observe(1280.0, 820.0, false, false, false, 20L) == None && !t2.has_pending(), "back as first laid out")
+  // (smaller than the least: the least)
+  let t3 = MainWindowSizeTracker::new(None, 1280, 820)
+  let _ = t3.observe(1280.0, 820.0, false, false, false, 0L)
+  let _ = t3.observe(300.0, 200.0, false, false, false, 10L)
+  debug_assert(t3.poll(260L) == Some("{\"width\":720,\"height\":520}"), "the least")
+}
+
+test "main window size: a maximize is written at once with the normal size before it; its undoing at once without" {
+  let t = MainWindowSizeTracker::new(Some(mws(1440, 900, false)), 1280, 820)
+  let _ = t.observe(1440.0, 900.0, false, false, false, 0L)
+  debug_assert(t.observe(2560.0, 1400.0, true, false, false, 100L) == Some("{\"width\":1440,\"height\":900,\"maximized\":true}"), "maximized: the normal size, at once")
+  debug_assert(!t.has_pending(), "nothing waits")
+  debug_assert(t.observe(2560.0, 1410.0, true, false, false, 200L) == None && !t.has_pending(), "maximized, the screen's size changing: nothing")
+  debug_assert(t.observe(1440.0, 900.0, false, false, false, 300L) == Some("{\"width\":1440,\"height\":900}"), "back: at once, not maximized")
+  // (a resize waiting as the window is maximized: the maximize written, the wait over)
+  let _ = t.observe(1500.0, 950.0, false, false, false, 400L)
+  debug_assert(t.has_pending(), "a resize waits")
+  debug_assert(t.observe(2560.0, 1400.0, true, false, false, 450L) == Some("{\"width\":1500,\"height\":950,\"maximized\":true}"), "maximized from the resized size")
+  debug_assert(!t.has_pending() && t.poll(1000L) == None, "the resize's wait over")
+}
+
+test "main window size: kept maximized, the window made normal then maximized again writes nothing" {
+  let t = MainWindowSizeTracker::new(Some(mws(1440, 900, true)), 1280, 820)
+  debug_assert(t.observe(1440.0, 900.0, false, false, false, 0L) == None, "made at the normal size: not written")
+  debug_assert(t.observe(2560.0, 1400.0, true, false, false, 50L) == None, "maximized again as kept: nothing")
+  debug_assert(t.observe(1440.0, 900.0, false, false, false, 100L) == Some("{\"width\":1440,\"height\":900}"), "a person's restore: at once")
+}
+
+test "main window size: full screen, minimized and no size say nothing, and leave the normal size kept" {
+  let t = MainWindowSizeTracker::new(Some(mws(1440, 900, false)), 1280, 820)
+  let _ = t.observe(1440.0, 900.0, false, false, false, 0L)
+  debug_assert(t.observe(2560.0, 1440.0, false, true, false, 10L) == None && !t.has_pending(), "full screen: nothing")
+  debug_assert(t.observe(0.0, 0.0, false, false, true, 20L) == None && !t.has_pending(), "minimized: nothing")
+  debug_assert(t.observe(1600.0, 1000.0, false, false, true, 30L) == None && !t.has_pending(), "minimized, any size: nothing")
+  debug_assert(t.observe(0.0, 900.0, false, false, false, 40L) == None && t.observe(1440.0, -1.0, false, false, false, 41L) == None, "no size: nothing")
+  debug_assert(!t.has_pending(), "nothing waits")
+  // (back from full screen as it was: nothing; then maximized: the normal size kept through it)
+  debug_assert(t.observe(1440.0, 900.0, false, false, false, 50L) == None && !t.has_pending(), "back: nothing")
+  debug_assert(t.observe(2560.0, 1400.0, true, false, false, 60L) == Some("{\"width\":1440,\"height\":900,\"maximized\":true}"), "maximized: the normal size")
+  // (full screen from maximized and back: still maximized, nothing written)
+  debug_assert(t.observe(2560.0, 1440.0, true, true, false, 70L) == None, "full screen: nothing")
+  debug_assert(t.observe(2560.0, 1400.0, true, false, false, 80L) == None && !t.has_pending(), "back maximized: nothing")
+}
+
+test "main window size: put away or ending, the resize waiting is written at once, and only once" {
+  let t = MainWindowSizeTracker::new(None, 1280, 820)
+  let _ = t.observe(1280.0, 820.0, false, false, false, 0L)
+  debug_assert(t.flush() == None, "nothing waits: nothing")
+  let _ = t.observe(1300.0, 850.0, false, false, false, 100L)
+  debug_assert(t.flush() == Some("{\"width\":1300,\"height\":850}"), "the resize, at once")
+  debug_assert(t.flush() == None && t.poll(1000L) == None, "once")
+  // (a resize back to what is written, waiting: none was left to write)
+  let _ = t.observe(1400.0, 850.0, false, false, false, 200L)
+  let _ = t.observe(1300.0, 850.0, false, false, false, 300L)
+  debug_assert(t.flush() == None, "back as written: nothing")
+}
+
+test "main window size: written whole into the data directory, read back; none where there is no file or directory" (w : World) {
+  let dir = comma_store::temp_dir() + "/comma-main-window-size-test"
+  let path = dir + "/" + MAIN_WINDOW_SIZE_FILE
+  let _ = fs_remove(w, path)
+  let _ = fs_remove(w, path + ".tmp")
+  debug_assert(load_main_window_size(w, dir) == None, "no file: none")
+  debug_assert(load_main_window_size(w, "") == None, "no directory: none")
+  debug_assert(!save_main_window_size_atomic(w, "", "{\"width\":1440,\"height\":900}"), "no directory: nothing written")
+  debug_assert(save_main_window_size_atomic(w, dir, "{\"width\":1440,\"height\":900,\"maximized\":true}"), "written")
+  debug_assert(load_main_window_size(w, dir) == Some(mws(1440, 900, true)), "read back")
+  debug_assert(!fs_exists(w, path + ".tmp"), "no .tmp left")
+  debug_assert(save_main_window_size_atomic(w, dir, "{\"width\":1500,\"height\":1000}"), "written over")
+  debug_assert(load_main_window_size(w, dir) == Some(mws(1500, 1000, false)), "the new one read back")
+  // (the file not a size: none)
+  debug_assert(save_main_window_size_atomic(w, dir, "garbage"), "written")
+  debug_assert(load_main_window_size(w, dir) == None, "not a size: none")
+  // (a directory that cannot be made, a file in its place: nothing written, nothing left beside it)
+  let under_file = path + "/inner"
+  debug_assert(!save_main_window_size_atomic(w, under_file, "{\"width\":1440,\"height\":900}"), "not written")
+  debug_assert(!fs_exists(w, under_file + "/" + MAIN_WINDOW_SIZE_FILE + ".tmp") && load_main_window_size(w, under_file) == None, "nothing there")
+  debug_assert(fs_read(w, path) is Ok(_), "the file in its place kept")
+  let _ = fs_remove(w, path)
+}

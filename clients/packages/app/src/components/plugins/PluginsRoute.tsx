@@ -14,6 +14,7 @@ import {
 import { toast } from "@comma/ui/components/toast";
 import { useNavigate } from "@tanstack/react-router";
 import { useCall, useTopic, type Plugin } from "@comma/core-client";
+import type { CommaSkill } from "@comma/core/api-schemas";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   MacAppsDetail,
@@ -314,12 +315,15 @@ export function PluginsRoute() {
         ...(options?.accountId ? { accountId: options.accountId } : {}),
       });
     };
-    const plugin = withMcpGrants(definitionById.get(selectedPlugin.id)!, {
-      onReauthorize: reauthorize,
-      personalSources,
-      pluginName: selectedPlugin.name,
-      reauthorizingConnectionId,
-    });
+    const plugin = withMcpGrants(
+      withSkillSummaries(definitionById.get(selectedPlugin.id)!, skills),
+      {
+        onReauthorize: reauthorize,
+        personalSources,
+        pluginName: selectedPlugin.name,
+        reauthorizingConnectionId,
+      }
+    );
     // (a line shown for the member to copy, still.fail's, is no credential of theirs)
     if (
       selectedPlugin.credentialSetup &&
@@ -522,6 +526,25 @@ function PluginsRouteStatus({
       {children}
     </section>
   );
+}
+
+/**
+ * A plugin's skills with what each does, from the workspace's skill catalog: the plugin
+ * names a skill only by its id, which says little to someone who has not read it.
+ */
+function withSkillSummaries(
+  plugin: PluginDefinition,
+  skills: readonly CommaSkill[]
+): PluginDefinition {
+  if (!plugin.skills?.length || !skills.length) return plugin;
+  const byId = new Map(skills.map((skill) => [skill.skill_id, skill]));
+  return {
+    ...plugin,
+    skills: plugin.skills.map((resource) => {
+      const skill = byId.get(resource.id);
+      return skill?.description ? { ...resource, detail: skill.description } : resource;
+    }),
+  };
 }
 
 function toPluginDefinition(plugin: Plugin): PluginDefinition {

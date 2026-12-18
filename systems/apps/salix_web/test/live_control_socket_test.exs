@@ -1,6 +1,6 @@
 defmodule SalixWeb.LiveControl.SocketTest do
   use SystemsClock.Case, async: false
-  use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixWeb"]
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixWeb", "Elixir.SalixMeetNative"]
   alias Salix.Control.{GroupApiKeys, Groups, Tenants}
   alias SalixAgent.AccountPool
   alias SalixWeb.LiveControl.{AdapterB, DeviceAdapter, Socket}
@@ -455,6 +455,13 @@ defmodule SalixWeb.LiveControl.SocketTest do
       assert Enum.any?(String.split(system.content, "\n"), fn json ->
                match?(
                  {:ok, %{"type" => "scroll", "dx" => 0, "dy" => 400}},
+                 SalixVoice.LiveControl.Protocol.action(json)
+               )
+             end)
+
+      assert Enum.any?(String.split(system.content, "\n"), fn json ->
+               match?(
+                 {:ok, %{"type" => "system", "action" => "volume_down", "done" => true}},
                  SalixVoice.LiveControl.Protocol.action(json)
                )
              end)
@@ -1185,5 +1192,1028 @@ defmodule SalixWeb.LiveControl.SocketTest do
     settle_receive({:event, ^pid, %{type: "done"}})
     Session.stop(pid)
     settle_receive({:event, ^pid, %{state: "stopped"}})
+  end
+
+  test "ax_empty? routes directly to Terra unless explicit Haiku override, and Step-1 Haiku done re-checks Terra once (fail-open)" do
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Example"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Example"}, tenant)
+    platform = AccountPool.platform_tenant()
+
+    {:ok, key} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openai",
+        "api_key" => "sk-test-live-control-15b"
+      })
+
+    on_exit(fn -> AccountPool.delete(platform, key["id"], key["version"]) end)
+    scope = %{tenant_id: tenant, group_id: group}
+
+    resolve = fn
+      %{"model" => "claude-haiku-5-5"}, ^tenant ->
+        {:ok, %{"provider" => "anthropic", "protocol" => "anthropic"}}
+
+      %{"model" => "gpt-6.1-terra"}, ^tenant ->
+        {:ok, %{"provider" => "openai", "protocol" => "responses"}}
+    end
+
+    # 1) ax_empty?: true -> Terra (:normalized_1000, fallback: true); explicit Haiku override stays on Haiku.
+    assert AdapterB.model_id(%{ax_empty?: true}) == "gpt-6.1-terra"
+    assert AdapterB.coord_space(%{ax_empty?: true}) == :normalized_1000
+
+    assert AdapterB.model_id(%{ax_empty?: true, model_override: "claude-haiku-5-5"}) ==
+             "claude-haiku-5-5"
+
+    assert AdapterB.model_id(%{ax_empty?: false}) == "claude-haiku-5-5"
+
+    call_click = fn _, space ->
+      {:ok, %{"type" => "click", "x" => 10, "y" => 10}, %{elapsed_ms: 8}}
+    end
+
+    assert {:ok, %{"type" => "click"},
+            %{model: "gpt-6.1-terra", coord_space: :normalized_1000, fallback: true}} =
+             AdapterB.select(Map.put(scope, :ax_empty?, true), resolve, call_click)
+
+    assert {:ok, %{"type" => "click"},
+            %{model: "claude-haiku-5-5", coord_space: :pixel, fallback: false}} =
+             AdapterB.select(
+               Map.merge(scope, %{ax_empty?: true, model_override: "claude-haiku-5-5"}),
+               resolve,
+               call_click
+             )
+
+    assert {:ok, %{"type" => "click"},
+            %{model: "gpt-6.1-terra", coord_space: :normalized_1000, fallback: false}} =
+             AdapterB.select(
+               Map.merge(scope, %{ax_empty?: true, model_override: "gpt-6.1-terra"}),
+               resolve,
+               call_click
+             )
+
+    # 2) Step-1 zero-action Haiku `done` re-checks Terra once and honestly accumulates prior_ms into model_ms.
+    done = %{"type" => "done", "say" => "Not found"}
+    terra_click = %{"type" => "click", "x" => 500, "y" => 500}
+
+    recheck_call = fn
+      _, :pixel ->
+        Proc.send(Proc.self(), {:recheck, :pixel})
+        {:ok, done, %{elapsed_ms: 9}}
+
+      _, :normalized_1000 ->
+        Proc.send(Proc.self(), {:recheck, :normalized_1000})
+        {:ok, terra_click, %{elapsed_ms: 14}}
+    end
+
+    step1 = Map.merge(scope, %{step: 1, history: []})
+
+    assert {:ok, ^terra_click,
+            %{model: "gpt-6.1-terra", coord_space: :normalized_1000, fallback: true, model_ms: 23}} =
+             AdapterB.select(step1, resolve, recheck_call)
+
+    assert_received {:recheck, :pixel}
+    assert_received {:recheck, :normalized_1000}
+    refute_received {:recheck, _}
+
+    # 3) Fail-open: when Terra fails (:unavailable, :model_response, billing refusal),
+    # preserve Haiku's done response while honestly including failed re-check ms in model_ms.
+    terra_down = fn
+      %{"model" => "claude-haiku-5-5"}, ^tenant ->
+        {:ok, %{"provider" => "anthropic", "protocol" => "anthropic"}}
+
+      _, ^tenant ->
+        SystemsClock.advance(21)
+        {:error, :unavailable}
+    end
+
+    assert {:ok, ^done,
+            %{model: "claude-haiku-5-5", coord_space: :pixel, fallback: false, model_ms: 30}} =
+             AdapterB.select(step1, terra_down, recheck_call)
+
+    assert_received {:recheck, :pixel}
+    refute_received {:recheck, :normalized_1000}
+
+    for terra_err <- [
+          {:error, :model_response},
+          {:error, :billing_owner_missing},
+          {:error, {:billing_unavailable, %{}}}
+        ] do
+      failing_terra = fn
+        _, :pixel ->
+          Proc.send(Proc.self(), {:recheck, :pixel})
+          {:ok, done, %{elapsed_ms: 9}}
+
+        _, :normalized_1000 ->
+          Proc.send(Proc.self(), {:recheck, :normalized_1000})
+          SystemsClock.advance(21)
+          terra_err
+      end
+
+      assert {:ok, ^done,
+              %{model: "claude-haiku-5-5", coord_space: :pixel, fallback: false, model_ms: 30}} =
+               AdapterB.select(step1, resolve, failing_terra)
+
+      assert_received {:recheck, :pixel}
+      assert_received {:recheck, :normalized_1000}
+    end
+
+    # 4) No re-check when model_override == haiku, step > 1, history non-empty, or Haiku returns a real action.
+    for no_recheck <- [
+          Map.put(step1, :model_override, "claude-haiku-5-5"),
+          Map.put(step1, :step, 2),
+          Map.put(step1, :history, [%{action: "click", outcome: "posted"}])
+        ] do
+      assert {:ok, ^done, %{model: "claude-haiku-5-5", coord_space: :pixel, fallback: false}} =
+               AdapterB.select(no_recheck, resolve, recheck_call)
+
+      assert_received {:recheck, :pixel}
+      refute_received {:recheck, :normalized_1000}
+    end
+
+    assert {:ok, %{"type" => "click"}, %{model: "claude-haiku-5-5", fallback: false}} =
+             AdapterB.select(step1, resolve, call_click)
+  end
+
+  test "AdapterB.messages includes recent_commands only when non-empty and never in system prompt" do
+    base = %{"image_width" => 1280, "image_height" => 720, "jpeg_base64" => "ZnJhbWU="}
+
+    recent = [
+      %{actions: [%{action: "scroll", dx: 0, dy: 400, outcome: "posted"}], outcome: "done"}
+    ]
+
+    [sys_empty, user_empty] =
+      AdapterB.messages(:pixel, "Click it", Map.put(base, :recent_commands, []), [])
+
+    [%{"text" => t_empty}, _] = Jason.decode!(user_empty.content)
+    data_empty = t_empty |> String.split("\n") |> List.last() |> Jason.decode!()
+    refute Map.has_key?(data_empty, "recent_commands")
+    refute sys_empty.content =~ "recent_commands"
+
+    [sys, user] =
+      AdapterB.messages(:pixel, "Scroll more", Map.put(base, :recent_commands, recent), [])
+
+    refute sys.content =~ "recent_commands"
+    [%{"text" => text}, _] = Jason.decode!(user.content)
+    data = text |> String.split("\n") |> List.last() |> Jason.decode!()
+
+    assert data["recent_commands"] == [
+             %{
+               "actions" => [
+                 %{"action" => "scroll", "dx" => 0, "dy" => 400, "outcome" => "posted"}
+               ],
+               "outcome" => "done"
+             }
+           ]
+  end
+
+  defmodule FakeLiveAsr do
+    def name, do: "fake_live"
+    def retryable?(_), do: false
+
+    def recognize(audio, emit, %{test: test} = cfg) do
+      send(test, {:asr_started, self()})
+
+      case cfg[:mode] do
+        :fail_on_audio ->
+          Enum.take(audio, 1)
+          emit.(%{text: "half spoken", start_ms: 0, end_ms: 0, final: false})
+          {:error, :refused}
+
+        :fail_after_seal ->
+          Enum.each(audio, fn _ ->
+            emit.(%{text: "partial before fail", start_ms: 0, end_ms: 0, final: false})
+          end)
+
+          {:error, :refused}
+
+        :silent ->
+          Enum.each(audio, fn _ -> :ok end)
+          :ok
+
+        :empty_final ->
+          Enum.each(audio, fn _ ->
+            emit.(%{text: "partial before empty", start_ms: 0, end_ms: 0, final: false})
+          end)
+
+          emit.(%{text: "   ", start_ms: 0, end_ms: 0, final: true})
+          :ok
+
+        :hang_after_seal ->
+          Enum.each(audio, fn _ ->
+            emit.(%{text: "partial before hang", start_ms: 0, end_ms: 0, final: false})
+          end)
+
+          receive do
+            :never -> :ok
+          end
+
+        _ ->
+          bytes =
+            Enum.reduce(audio, 0, fn pcm, acc ->
+              acc = acc + byte_size(pcm)
+              emit.(%{text: "open #{acc}", start_ms: 0, end_ms: 0, final: false})
+              emit.(%{text: "open #{acc}", start_ms: 0, end_ms: 0, final: false})
+              acc
+            end)
+
+          emit.(%{text: "  Open Settings #{bytes}  ", start_ms: 0, end_ms: 0, final: true})
+          :ok
+      end
+    end
+  end
+
+  defp open_scope_with_key(created_by, extra \\ %{}) do
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Test"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Test"}, tenant)
+    attrs = %{"group_id" => group, "name" => "Router", "role" => "router"}
+    {:ok, %{"agent_id" => agent}} = SalixAgent.Control.create(attrs, tenant)
+    {:ok, _} = Groups.update(group, %{"router_agent_id" => agent})
+    {:ok, key} = GroupApiKeys.create(group, tenant, %{"name" => "Test"}, created_by, "voice")
+    on_exit(fn -> GroupApiKeys.delete(group, tenant, key["key_id"], "voice") end)
+
+    scope =
+      Map.merge(
+        %{
+          tenant_id: tenant,
+          group_id: group,
+          key_id: key["key_id"],
+          device: Screen,
+          model: Screen,
+          test: Proc.self()
+        },
+        extra
+      )
+
+    {:ok, s} = Socket.init(scope)
+    s
+  end
+
+  defp start_audio_json,
+    do:
+      Jason.encode!(%{
+        type: "session.start",
+        device_id: "test",
+        environment: "desktop",
+        audio: %{format: "pcm16_16k"}
+      })
+
+  defp start_text_json,
+    do: Jason.encode!(%{type: "session.start", device_id: "test", environment: "desktop"})
+
+  test "single-WS audio enforces member key, ASR availability, text fallback, and 2-socket per-member limit" do
+    # 1) Non-member key cannot enable audio, leaves pid nil, and can fall back to text-only session.start.
+    for creator <- ["tenant_api", "salix_admin"] do
+      s = open_scope_with_key(creator, %{asr_provider: {FakeLiveAsr, %{test: Proc.self()}}})
+
+      assert {:push, {:text, err}, %{pid: nil} = s} =
+               Socket.handle_in({start_audio_json(), [opcode: :text]}, s)
+
+      assert Jason.decode!(err)["code"] == "audio_unavailable"
+      refute_received {:asr_started, _}
+
+      assert {:ok, %{pid: pid, audio: nil} = started} =
+               Socket.handle_in({start_text_json(), [opcode: :text]}, s)
+
+      settle_receive({:event, ^pid, %{type: "session.started"}})
+      assert {:stop, :normal, 1003, _} = Socket.handle_in({<<0, 0>>, [opcode: :binary]}, started)
+
+      assert {:push, {:text, err2}, _} =
+               Socket.handle_in(
+                 {~s({"type":"audio.begin","command_id":"c1"}), [opcode: :text]},
+                 started
+               )
+
+      assert Jason.decode!(err2)["code"] == "audio_unavailable"
+      Socket.terminate(:normal, started)
+    end
+
+    # 2) Unavailable ASR provider rejects audio opt-in cleanly.
+    uid = "comma_user:audio-member-#{Proc.unique_integer([:positive])}"
+    s_no_asr = open_scope_with_key(uid, %{asr_provider: nil})
+
+    assert {:push, {:text, err}, %{pid: nil}} =
+             Socket.handle_in({start_audio_json(), [opcode: :text]}, s_no_asr)
+
+    assert Jason.decode!(err)["code"] == "audio_unavailable"
+
+    # 3) Per-member concurrent limit is 2 audio sockets; 3rd returns audio_limit until one terminates.
+    provider = {FakeLiveAsr, %{test: Proc.self()}}
+    s1 = open_scope_with_key(uid, %{asr_provider: provider})
+    s2 = open_scope_with_key(uid, %{asr_provider: provider})
+    s3 = open_scope_with_key(uid, %{asr_provider: provider})
+
+    assert {:ok, %{pid: p1} = a1} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s1)
+    settle_receive({:event, ^p1, %{type: "session.started"}})
+    settle_receive({:asr_started, _})
+
+    assert {:ok, %{pid: p2} = a2} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s2)
+    settle_receive({:event, ^p2, %{type: "session.started"}})
+    settle_receive({:asr_started, _})
+
+    assert {:push, {:text, lim}, %{pid: nil}} =
+             Socket.handle_in({start_audio_json(), [opcode: :text]}, s3)
+
+    assert Jason.decode!(lim)["code"] == "audio_limit"
+
+    Socket.terminate(:normal, a1)
+    assert {:ok, %{pid: p3} = a3} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s3)
+    settle_receive({:event, ^p3, %{type: "session.started"}})
+    settle_receive({:asr_started, _})
+
+    Socket.terminate(:normal, a2)
+    Socket.terminate(:normal, a3)
+  end
+
+  test "single-WS audio streams partials to prefetch, seals final directly to Session.command, rotates standby, and logs zero PII" do
+    uid = "comma_user:stream-#{Proc.unique_integer([:positive])}"
+    s0 = open_scope_with_key(uid, %{asr_provider: {FakeLiveAsr, %{test: Proc.self()}}})
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :debug], fn ->
+        assert {:ok, %{pid: pid} = s} =
+                 Socket.handle_in({start_audio_json(), [opcode: :text]}, s0)
+
+        settle_receive({:event, ^pid, %{type: "session.started"}})
+        settle_receive({:event, ^pid, %{state: "idle"}})
+        settle_receive({:asr_started, _})
+        first_standby = s.audio.standby.seg
+
+        # Idle standby rotates at 10_000 ms.
+        ref = s.audio.standby.timer
+        settle_after(10_000)
+        assert_received {:timeout, ^ref, {:rotate_standby, ^first_standby}}
+        assert {:ok, s} = Socket.handle_info({:timeout, ref, {:rotate_standby, first_standby}}, s)
+        refute s.audio.standby.seg == first_standby
+        settle_receive({:asr_started, _})
+
+        # Binary PCM outside audio.begin is ignored; odd-length or >16384 B closes with 1003.
+        assert {:ok, s} = Socket.handle_in({<<0, 0, 0, 0>>, [opcode: :binary]}, s)
+        assert {:stop, :normal, 1003, _} = Socket.handle_in({<<1, 2, 3>>, [opcode: :binary]}, s)
+
+        assert {:stop, :normal, 1003, _} =
+                 Socket.handle_in({:binary.copy(<<0>>, 16_386), [opcode: :binary]}, s)
+
+        # audio.begin binds standby segment; quiet/zero PCM passes directly (no Segmenter 180 gate).
+        assert {:ok, s} =
+                 Socket.handle_in(
+                   {~s({"type":"audio.begin","command_id":"cmd-1"}), [opcode: :text]},
+                   s
+                 )
+
+        active_seg = s.audio.active.seg
+        pcm = :binary.copy(<<0, 0>>, 320)
+        assert {:ok, s} = Socket.handle_in({pcm, [opcode: :binary]}, s)
+
+        # Unsealed {:final, ...} before audio.end MUST be ignored and never execute.
+        assert {:ok, s} = Socket.handle_info({:final, active_seg, %{text: "unsealed"}}, s)
+        refute_received {:prompt, _}
+
+        # Deduplicated partial reaches client and feeds Session.prefetch in-process.
+        settle_receive({:interim, ^active_seg, %{text: "open 640"} = r1})
+        assert {:push, {:text, p_json}, s} = Socket.handle_info({:interim, active_seg, r1}, s)
+
+        assert Jason.decode!(p_json) == %{
+                 "type" => "transcript.partial",
+                 "command_id" => "cmd-1",
+                 "text" => "open 640"
+               }
+
+        settle_receive({:interim, ^active_seg, %{text: "open 640"} = r2})
+        assert {:ok, s} = Socket.handle_info({:interim, active_seg, r2}, s)
+        settle_receive({:prompt, [_, %{content: pref_content}]})
+        assert pref_content =~ "open 640"
+        settle_receive({:prompt, _})
+
+        # audio.end seals active segment and pre-warms next standby.
+        assert {:ok, s} =
+                 Socket.handle_in(
+                   {~s({"type":"audio.end","command_id":"cmd-1"}), [opcode: :text]},
+                   s
+                 )
+
+        assert s.audio.standby != nil
+        settle_receive({:asr_started, _})
+
+        # Final delivers transcript.final and invokes Session.command directly (0ms).
+        settle_receive({:final, ^active_seg, %{text: _} = fin})
+        assert {:push, {:text, f_json}, s} = Socket.handle_info({:final, active_seg, fin}, s)
+
+        assert Jason.decode!(f_json) == %{
+                 "type" => "transcript.final",
+                 "command_id" => "cmd-1",
+                 "text" => "Open Settings 640"
+               }
+
+        settle_receive({:prompt, [_, %{content: cmd_content}]})
+        assert cmd_content =~ "Open Settings 640"
+        settle_receive({:prompt, _})
+        settle_receive({:event, ^pid, %{type: "done", command_id: "cmd-1"}})
+        Socket.terminate(:normal, s)
+      end)
+
+    refute log =~ ~r/open 640|Open Settings 640/i
+  end
+
+  test "single-WS audio never executes failed, empty, timed-out, cancelled, or superseded partials and enforces total byte cap" do
+    uid = "comma_user:safety-#{Proc.unique_integer([:positive])}"
+    pcm = :binary.copy(<<1, 0>>, 64)
+
+    # 1) ASR failure during active, failure after seal, silent exit, empty final, and seal timeout.
+    for {mode, expected_code} <- [
+          {:fail_on_audio, "asr_failed"},
+          {:fail_after_seal, "asr_failed"},
+          {:silent, "empty_transcript"},
+          {:empty_final, "empty_transcript"},
+          {:hang_after_seal, "asr_failed"}
+        ] do
+      s0 =
+        open_scope_with_key(uid, %{asr_provider: {FakeLiveAsr, %{test: Proc.self(), mode: mode}}})
+
+      assert {:ok, %{pid: pid} = s} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s0)
+      settle_receive({:event, ^pid, %{type: "session.started"}})
+      settle_receive({:asr_started, _})
+
+      assert {:ok, s} =
+               Socket.handle_in(
+                 {~s({"type":"audio.begin","command_id":"c-#{mode}"}), [opcode: :text]},
+                 s
+               )
+
+      seg = s.audio.active.seg
+      assert {:ok, s} = Socket.handle_in({pcm, [opcode: :binary]}, s)
+
+      s =
+        if mode == :fail_on_audio do
+          settle_receive({:DOWN, _, :process, ^seg, reason})
+
+          assert {:push, {:text, err}, s} =
+                   Socket.handle_info({:DOWN, nil, :process, seg, reason}, s)
+
+          assert Jason.decode!(err) == %{
+                   "type" => "transcript.error",
+                   "command_id" => "c-#{mode}",
+                   "code" => expected_code
+                 }
+
+          assert s.audio.standby != nil
+          settle_receive({:asr_started, _})
+          s
+        else
+          assert {:ok, s} =
+                   Socket.handle_in(
+                     {~s({"type":"audio.end","command_id":"c-#{mode}"}), [opcode: :text]},
+                     s
+                   )
+
+          settle_receive({:asr_started, _})
+
+          case mode do
+            :hang_after_seal ->
+              ref = s.audio.sealed.timer
+              settle_after(15_000)
+              assert_received {:timeout, ^ref, {:seal_timeout, ^seg}}
+
+              assert {:push, {:text, err}, s} =
+                       Socket.handle_info({:timeout, ref, {:seal_timeout, seg}}, s)
+
+              assert Jason.decode!(err)["code"] == expected_code
+              s
+
+            :empty_final ->
+              settle_receive({:final, ^seg, fin})
+              assert {:push, {:text, err}, s} = Socket.handle_info({:final, seg, fin}, s)
+              assert Jason.decode!(err)["code"] == expected_code
+              s
+
+            _ ->
+              settle_receive({:DOWN, _, :process, ^seg, reason})
+
+              assert {:push, {:text, err}, s} =
+                       Socket.handle_info({:DOWN, nil, :process, seg, reason}, s)
+
+              assert Jason.decode!(err)["code"] == expected_code
+              s
+          end
+        end
+
+      # Session stays alive and never executed any partial as a command.
+      assert Proc.alive?(pid)
+      refute_received {:event, ^pid, %{type: "done"}}
+      Socket.terminate(:normal, s)
+    end
+
+    # 2) Un-ended audio.begin superseded by new audio.begin + audio.cancel never execute; byte cap closes 4009.
+    s0 = open_scope_with_key(uid, %{asr_provider: {FakeLiveAsr, %{test: Proc.self()}}})
+    assert {:ok, %{pid: pid} = s} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s0)
+    settle_receive({:event, ^pid, %{type: "session.started"}})
+    settle_receive({:asr_started, _})
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.begin","command_id":"old"}), [opcode: :text]}, s)
+
+    old_seg = s.audio.active.seg
+    assert {:ok, s} = Socket.handle_in({pcm, [opcode: :binary]}, s)
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.begin","command_id":"new"}), [opcode: :text]}, s)
+
+    settle()
+    refute Proc.alive?(old_seg)
+    new_seg = s.audio.active.seg
+
+    assert {:ok, s} =
+             Socket.handle_in(
+               {~s({"type":"audio.cancel","command_id":"new"}), [opcode: :text]},
+               s
+             )
+
+    settle()
+    refute Proc.alive?(new_seg)
+    assert s.audio.standby != nil
+    refute_received {:event, ^pid, %{type: "done"}}
+
+    # Total audio byte cap (10 min = 19_200_000 B) emits transcript.error audio_limit and closes 4009.
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.begin","command_id":"cap"}), [opcode: :text]}, s)
+
+    s_near_cap = put_in(s.audio.bytes, 10 * 60 * 32_000 - 4)
+
+    assert {:stop, :normal, 4009, [{:text, cap_err}], %{audio: nil} = s_stopped} =
+             Socket.handle_in({<<0, 0, 0, 0, 0, 0>>, [opcode: :binary]}, s_near_cap)
+
+    assert Jason.decode!(cap_err) == %{
+             "type" => "transcript.error",
+             "command_id" => "cap",
+             "code" => "audio_limit"
+           }
+
+    Socket.terminate(:normal, s_stopped)
+  end
+
+  test "user.cancel drops sealed audio so late finals never execute, standby stops rotating at 30s idle, and superseded/oversized transcripts fail closed" do
+    uid = "comma_user:nb-hardening-#{Proc.unique_integer([:positive])}"
+    pcm = :binary.copy(<<1, 0>>, 64)
+
+    # 1) audio.end -> user.cancel -> late {:final} never triggers Session.command, and standby stays ready.
+    s0 =
+      open_scope_with_key(uid, %{
+        asr_provider: {FakeLiveAsr, %{test: Proc.self(), mode: :hang_after_seal}}
+      })
+
+    assert {:ok, %{pid: pid} = s} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s0)
+    settle_receive({:event, ^pid, %{type: "session.started"}})
+    settle_receive({:asr_started, _})
+
+    assert {:ok, s} =
+             Socket.handle_in(
+               {~s({"type":"audio.begin","command_id":"c-cancel"}), [opcode: :text]},
+               s
+             )
+
+    sealed_seg = s.audio.active.seg
+    assert {:ok, s} = Socket.handle_in({pcm, [opcode: :binary]}, s)
+
+    assert {:ok, s} =
+             Socket.handle_in(
+               {~s({"type":"audio.end","command_id":"c-cancel"}), [opcode: :text]},
+               s
+             )
+
+    settle_receive({:asr_started, _})
+    assert {:ok, s} = Socket.handle_in({~s({"type":"user.cancel"}), [opcode: :text]}, s)
+    assert s.audio.sealed == nil and s.audio.active == nil and s.audio.standby != nil
+    assert {:ok, s} = Socket.handle_info({:final, sealed_seg, %{text: "Late command"}}, s)
+    settle()
+    refute_received {:event, ^pid, %{type: "done"}}
+
+    # 2) Superseded sealed utterance emits `superseded` (not `asr_failed`); >4096 B interim/final are rejected.
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.begin","command_id":"s1"}), [opcode: :text]}, s)
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.end","command_id":"s1"}), [opcode: :text]}, s)
+
+    settle_receive({:asr_started, _})
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.begin","command_id":"s2"}), [opcode: :text]}, s)
+
+    s2_seg = s.audio.active.seg
+    oversized = String.duplicate("a", 4097)
+    assert {:ok, s} = Socket.handle_info({:interim, s2_seg, %{text: oversized}}, s)
+
+    assert {:push, {:text, sup_json}, s} =
+             Socket.handle_in({~s({"type":"audio.end","command_id":"s2"}), [opcode: :text]}, s)
+
+    assert Jason.decode!(sup_json) == %{
+             "type" => "transcript.error",
+             "command_id" => "s1",
+             "code" => "superseded"
+           }
+
+    settle_receive({:asr_started, _})
+
+    assert {:push, {:text, too_long}, s} =
+             Socket.handle_info({:final, s2_seg, %{text: oversized}}, s)
+
+    assert Jason.decode!(too_long) == %{
+             "type" => "transcript.error",
+             "command_id" => "s2",
+             "code" => "asr_failed"
+           }
+
+    settle()
+    refute_received {:event, ^pid, %{type: "done"}}
+    Socket.terminate(:normal, s)
+
+    # 3) Standby rotates at 10s and 20s, drops at 30s idle, and a subsequent audio.begin cold-starts cleanly.
+    s1 = open_scope_with_key(uid, %{asr_provider: {FakeLiveAsr, %{test: Proc.self()}}})
+    assert {:ok, %{pid: pid2} = s} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s1)
+    settle_receive({:event, ^pid2, %{type: "session.started"}})
+    settle_receive({:asr_started, _})
+
+    s =
+      Enum.reduce(1..2, s, fn _, s ->
+        %{seg: seg, timer: ref} = s.audio.standby
+        settle_after(10_000)
+        assert_received {:timeout, ^ref, {:rotate_standby, ^seg}}
+        assert {:ok, s} = Socket.handle_info({:timeout, ref, {:rotate_standby, seg}}, s)
+        assert s.audio.standby != nil
+        settle_receive({:asr_started, _})
+        s
+      end)
+
+    %{seg: seg3, timer: ref3} = s.audio.standby
+    settle_after(10_000)
+    assert_received {:timeout, ^ref3, {:rotate_standby, ^seg3}}
+    assert {:ok, s} = Socket.handle_info({:timeout, ref3, {:rotate_standby, seg3}}, s)
+    assert s.audio.standby == nil
+
+    # Cold-start on audio.begin works and delivers final -> Session.command.
+    assert {:ok, s} =
+             Socket.handle_in(
+               {~s({"type":"audio.begin","command_id":"cold-1"}), [opcode: :text]},
+               s
+             )
+
+    cold_seg = s.audio.active.seg
+    assert s.audio.standby_rotations == 0
+    assert {:ok, s} = Socket.handle_in({pcm, [opcode: :binary]}, s)
+
+    assert {:ok, s} =
+             Socket.handle_in(
+               {~s({"type":"audio.end","command_id":"cold-1"}), [opcode: :text]},
+               s
+             )
+
+    settle_receive({:final, ^cold_seg, fin})
+    assert {:push, {:text, fin_json}, s} = Socket.handle_info({:final, cold_seg, fin}, s)
+    assert Jason.decode!(fin_json)["type"] == "transcript.final"
+    settle_receive({:event, ^pid2, %{type: "done", command_id: "cold-1"}})
+    Socket.terminate(:normal, s)
+  end
+
+  test "effect_changed: false on non-scroll pointers escalates to Terra, respects Haiku override, skips scroll, and resets after effect_changed: true" do
+    alias SalixVoice.LiveControl.{Session, Supervisor}
+    alias SystemsRuntime.Atomics
+
+    defmodule EffectDevice do
+      @behaviour SalixVoice.LiveControl.DevicePort
+      @impl true
+      def open(s, _), do: {:ok, s}
+      @impl true
+      def close(_), do: :ok
+      @impl true
+      def heartbeat(_), do: :ok
+
+      @impl true
+      def frame_req(s, _opts) do
+        idx = Atomics.add_get(s.counter, 1, 1) - 1
+        {:ok, Enum.at(s.frames, idx, List.last(s.frames))}
+      end
+
+      @impl true
+      def act(s, payload) do
+        idx = Atomics.add_get(s.counter, 3, 1) - 1
+        r = Enum.at(s.receipts, idx)
+        {:ok, Map.put(r, "action_id", payload.action_id)}
+      end
+    end
+
+    defmodule EffectModel do
+      @behaviour SalixVoice.LiveControl.ModelAdapter
+      defdelegate model_id(s), to: AdapterB
+      defdelegate coord_space(s), to: AdapterB
+
+      @impl true
+      def next_action(s, _text, _f, history) do
+        space = coord_space(s)
+        model = model_id(s)
+        fallback = space != :pixel and s[:model_override] != "gpt-6.1-terra"
+        Proc.send(s.test, {:eff_step, model, space, s[:no_effect?], List.last(history)})
+        idx = Atomics.add_get(s.counter, 2, 1) - 1
+        {:ok, Enum.at(s.actions, idx), %{model: model, coord_space: space, fallback: fallback}}
+      end
+    end
+
+    # Direct AdapterB routing contract for no_effect? + model_override.
+    assert AdapterB.model_id(%{no_effect?: true}) == "gpt-6.1-terra"
+    assert AdapterB.coord_space(%{no_effect?: true}) == :normalized_1000
+
+    assert AdapterB.model_id(%{no_effect?: true, model_override: "claude-haiku-5-5"}) ==
+             "claude-haiku-5-5"
+
+    assert AdapterB.model_id(%{no_effect?: false}) == "claude-haiku-5-5"
+
+    base = %{
+      "capture_ts_ms" => 100,
+      "geom_gen" => 1,
+      "active_window" => %{"window_id" => 7, "app_name" => "Safari"},
+      "crop_origin_pt" => %{"x" => 0, "y" => 0},
+      "crop_size_pt" => %{"width" => 100, "height" => 100},
+      "image_width" => 100,
+      "image_height" => 100,
+      "secure_input" => false
+    }
+
+    frames =
+      for {seq, tag} <- [{1, "e1"}, {2, "e2"}, {3, "e3"}] do
+        Map.merge(base, %{"frame_seq" => seq, "jpeg_base64" => Base.encode64(tag)})
+      end
+
+    posted = fn eff ->
+      %{"outcome" => "posted", "post_action_ts_ms" => 10, "effect_changed" => eff}
+    end
+
+    click = %{"type" => "click", "x" => 50, "y" => 50}
+    scroll = %{"type" => "scroll", "x" => 50, "y" => 50, "dx" => 0, "dy" => 200}
+    done = %{"type" => "done", "say" => "Done"}
+
+    run = fn opts ->
+      {:ok, pid} =
+        Supervisor.start(
+          Map.merge(
+            %{
+              test: Proc.self(),
+              owner: Proc.self(),
+              crop: "active_window",
+              device: EffectDevice,
+              model: EffectModel,
+              frames: frames,
+              counter: Atomics.new(3, [])
+            },
+            opts
+          )
+        )
+
+      settle_receive({:event, ^pid, %{type: "session.started"}})
+      settle_receive({:event, ^pid, %{state: "idle"}})
+      Session.command(pid, "cmd-eff", "Click target")
+      pid
+    end
+
+    # 1) Default route: click with effect_changed: false -> Step 2 escalates to Terra; effect_changed: true -> Step 3 resets no_effect? while continuing on Terra per RFD §5.1.
+    p1 = run.(%{actions: [click, click, done], receipts: [posted.(false), posted.(true)]})
+    settle_receive({:eff_step, "claude-haiku-5-5", :pixel, false, nil})
+    settle_receive({:eff_step, "gpt-6.1-terra", :normalized_1000, true, %{effect_changed: false}})
+    settle_receive({:eff_step, "gpt-6.1-terra", :normalized_1000, false, %{effect_changed: true}})
+    settle_receive({:event, ^p1, %{type: "done"}})
+    Session.stop(p1)
+    settle_receive({:event, ^p1, %{state: "stopped"}})
+
+    # 2) Explicit Haiku override: stays on Haiku even when click returns effect_changed: false.
+    p2 =
+      run.(%{
+        model_override: "claude-haiku-5-5",
+        actions: [click, done],
+        receipts: [posted.(false)]
+      })
+
+    settle_receive({:eff_step, "claude-haiku-5-5", :pixel, false, nil})
+    settle_receive({:eff_step, "claude-haiku-5-5", :pixel, true, %{effect_changed: false}})
+    settle_receive({:event, ^p2, %{type: "done"}})
+    Session.stop(p2)
+    settle_receive({:event, ^p2, %{state: "stopped"}})
+
+    # 3) Scroll returning effect_changed: false records history without escalating to Terra.
+    p3 = run.(%{actions: [scroll, done], receipts: [posted.(false)]})
+    settle_receive({:eff_step, "claude-haiku-5-5", :pixel, false, nil})
+
+    settle_receive(
+      {:eff_step, "claude-haiku-5-5", :pixel, false, %{action: "scroll", effect_changed: false}}
+    )
+
+    settle_receive({:event, ^p3, %{type: "done"}})
+    Session.stop(p3)
+    settle_receive({:event, ^p3, %{state: "stopped"}})
+  end
+
+  test "live_control.asr logs zero-PII latency, standby hit, and match telemetry across all outcomes" do
+    uid = "comma_user:pii-user-#{Proc.unique_integer([:positive])}"
+
+    s0 =
+      open_scope_with_key(uid, %{
+        asr_provider: {FakeLiveAsr, %{test: Proc.self(), mode: :hang_after_seal}}
+      })
+
+    begin_cmd = fn s, cid ->
+      {:ok, s} =
+        Socket.handle_in(
+          {Jason.encode!(%{type: "audio.begin", command_id: cid}), [opcode: :text]},
+          s
+        )
+
+      s
+    end
+
+    end_cmd = fn s, cid ->
+      {:ok, s} =
+        Socket.handle_in(
+          {Jason.encode!(%{type: "audio.end", command_id: cid}), [opcode: :text]},
+          s
+        )
+
+      settle_receive({:asr_started, _})
+      s
+    end
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :info], fn ->
+        assert {:ok, %{pid: pid} = s} =
+                 Socket.handle_in({start_audio_json(), [opcode: :text]}, s0)
+
+        settle_receive({:event, ^pid, %{type: "session.started"}})
+        settle_receive({:asr_started, _})
+
+        # 1) final with standby_hit=true, deduped interims, punctuation/case diff -> exact=false, norm=true.
+        s = begin_cmd.(s, "pii-cmd-norm")
+        seg1 = s.audio.active.seg
+        SystemsClock.advance(45)
+        assert {:push, _, s} = Socket.handle_info({:interim, seg1, %{text: "Open Tab"}}, s)
+        SystemsClock.advance(30)
+        assert {:ok, s} = Socket.handle_info({:interim, seg1, %{text: "Open Tab"}}, s)
+        SystemsClock.advance(25)
+        assert {:push, _, s} = Socket.handle_info({:interim, seg1, %{text: "打开 设置"}}, s)
+        s = end_cmd.(s, "pii-cmd-norm")
+        SystemsClock.advance(80)
+        assert {:push, _, s} = Socket.handle_info({:final, seg1, %{text: "打开设置！"}}, s)
+        settle_receive({:event, ^pid, %{type: "done", command_id: "pii-cmd-norm"}})
+
+        # 2) final with exact_match=true, norm_match=true.
+        s = begin_cmd.(s, "pii-cmd-exact")
+        seg2 = s.audio.active.seg
+        SystemsClock.advance(12)
+        assert {:push, _, s} = Socket.handle_info({:interim, seg2, %{text: "Click Save"}}, s)
+        s = end_cmd.(s, "pii-cmd-exact")
+        SystemsClock.advance(18)
+        assert {:push, _, s} = Socket.handle_info({:final, seg2, %{text: "Click Save"}}, s)
+        settle_receive({:event, ^pid, %{type: "done", command_id: "pii-cmd-exact"}})
+
+        # 3) final with 3rd-pass rewrite -> exact_match=false, norm_match=false.
+        s = begin_cmd.(s, "pii-cmd-rewrite")
+        seg3 = s.audio.active.seg
+        SystemsClock.advance(20)
+        assert {:push, _, s} = Socket.handle_info({:interim, seg3, %{text: "open mail"}}, s)
+        s = end_cmd.(s, "pii-cmd-rewrite")
+        SystemsClock.advance(55)
+        assert {:push, _, s} = Socket.handle_info({:final, seg3, %{text: "open calendar"}}, s)
+        settle_receive({:event, ^pid, %{type: "done", command_id: "pii-cmd-rewrite"}})
+
+        # 4) standby DOWN logs nothing and never auto-restarts (no storm); next audio.begin cold-starts (standby_hit=false) with no interims.
+        standby_seg = s.audio.standby.seg
+        assert {:ok, s} = Socket.handle_info({:DOWN, nil, :process, standby_seg, :killed}, s)
+        assert s.audio.standby == nil
+        settle()
+        refute_received {:asr_started, _}
+        s = begin_cmd.(s, "pii-cmd-cold")
+        settle_receive({:asr_started, _})
+        seg4 = s.audio.active.seg
+        s = end_cmd.(s, "pii-cmd-cold")
+        SystemsClock.advance(33)
+        assert {:push, _, s} = Socket.handle_info({:final, seg4, %{text: "scroll down"}}, s)
+        settle_receive({:event, ^pid, %{type: "done", command_id: "pii-cmd-cold"}})
+
+        # 5) empty_transcript (blank final) and too_long (>4096 B final).
+        s = begin_cmd.(s, "pii-cmd-empty")
+        seg5 = s.audio.active.seg
+        s = end_cmd.(s, "pii-cmd-empty")
+        SystemsClock.advance(11)
+        assert {:push, _, s} = Socket.handle_info({:final, seg5, %{text: "   "}}, s)
+
+        s = begin_cmd.(s, "pii-cmd-long")
+        seg6 = s.audio.active.seg
+        s = end_cmd.(s, "pii-cmd-long")
+        SystemsClock.advance(14)
+
+        assert {:push, _, s} =
+                 Socket.handle_info({:final, seg6, %{text: String.duplicate("x", 4097)}}, s)
+
+        # 6) asr_failed on active DOWN (seal_to_final_ms=nil) auto-recovers standby so next utterance hits standby_hit=true; empty_transcript on sealed normal DOWN.
+        s = begin_cmd.(s, "pii-cmd-down-active")
+        seg7 = s.audio.active.seg
+        assert s.audio.standby == nil
+        SystemsClock.advance(25)
+        assert {:push, _, s} = Socket.handle_info({:interim, seg7, %{text: "halfway"}}, s)
+        assert {:push, _, s} = Socket.handle_info({:DOWN, nil, :process, seg7, :crashed}, s)
+        assert s.audio.standby != nil
+        assert s.audio.standby_rotations == 0
+        settle_receive({:asr_started, _})
+
+        s = begin_cmd.(s, "pii-cmd-down-sealed")
+        seg8 = s.audio.active.seg
+        s = end_cmd.(s, "pii-cmd-down-sealed")
+        SystemsClock.advance(19)
+        assert {:push, _, s} = Socket.handle_info({:DOWN, nil, :process, seg8, :normal}, s)
+
+        # 7) seal_timeout after 15_000 ms.
+        s = begin_cmd.(s, "pii-cmd-timeout")
+        seg9 = s.audio.active.seg
+        s = end_cmd.(s, "pii-cmd-timeout")
+        ref = s.audio.sealed.timer
+        settle_after(15_000)
+        assert_received {:timeout, ^ref, {:seal_timeout, ^seg9}}
+        assert {:push, _, s} = Socket.handle_info({:timeout, ref, {:seal_timeout, seg9}}, s)
+
+        # 8) punctuation-only draft & final never falsely report norm_match=true (nil == nil).
+        s = begin_cmd.(s, "pii-cmd-punct")
+        seg10 = s.audio.active.seg
+        SystemsClock.advance(10)
+        assert {:push, _, s} = Socket.handle_info({:interim, seg10, %{text: "..."}}, s)
+        s = end_cmd.(s, "pii-cmd-punct")
+        SystemsClock.advance(22)
+        assert {:push, _, s} = Socket.handle_info({:final, seg10, %{text: "???"}}, s)
+        settle_receive({:event, ^pid, %{type: "done", command_id: "pii-cmd-punct"}})
+
+        # 9) superseded sealed utterance logs outcome=superseded; audio.cancel emits no live_control.asr.
+        s = begin_cmd.(s, "pii-cmd-sup-old")
+        s = end_cmd.(s, "pii-cmd-sup-old")
+        SystemsClock.advance(40)
+        s = begin_cmd.(s, "pii-cmd-sup-new")
+
+        assert {:push, {:text, sup_ev}, s} =
+                 Socket.handle_in(
+                   {~s({"type":"audio.end","command_id":"pii-cmd-sup-new"}), [opcode: :text]},
+                   s
+                 )
+
+        assert Jason.decode!(sup_ev)["code"] == "superseded"
+        settle_receive({:asr_started, _})
+
+        assert {:ok, s} =
+                 Socket.handle_in(
+                   {~s({"type":"audio.cancel","command_id":"pii-cmd-sup-new"}), [opcode: :text]},
+                   s
+                 )
+
+        Socket.terminate(:normal, s)
+      end)
+
+    asr_lines =
+      log
+      |> String.split("\n")
+      |> Enum.filter(&String.contains?(&1, "live_control.asr"))
+
+    assert length(asr_lines) == 11
+
+    assert Enum.at(asr_lines, 0) =~
+             "live_control.asr outcome=final standby_hit=true first_interim_ms=45 seal_to_final_ms=80 interim_count=2 exact_match=false norm_match=true"
+
+    assert Enum.at(asr_lines, 1) =~
+             "live_control.asr outcome=final standby_hit=true first_interim_ms=12 seal_to_final_ms=18 interim_count=1 exact_match=true norm_match=true"
+
+    assert Enum.at(asr_lines, 2) =~
+             "live_control.asr outcome=final standby_hit=true first_interim_ms=20 seal_to_final_ms=55 interim_count=1 exact_match=false norm_match=false"
+
+    assert Enum.at(asr_lines, 3) =~
+             "live_control.asr outcome=final standby_hit=false first_interim_ms=nil seal_to_final_ms=33 interim_count=0 exact_match=nil norm_match=nil"
+
+    assert Enum.at(asr_lines, 4) =~
+             "live_control.asr outcome=empty_transcript standby_hit=true first_interim_ms=nil seal_to_final_ms=11 interim_count=0 exact_match=nil norm_match=nil"
+
+    assert Enum.at(asr_lines, 5) =~
+             "live_control.asr outcome=too_long standby_hit=true first_interim_ms=nil seal_to_final_ms=14 interim_count=0 exact_match=nil norm_match=nil"
+
+    assert Enum.at(asr_lines, 6) =~
+             "live_control.asr outcome=asr_failed standby_hit=true first_interim_ms=25 seal_to_final_ms=nil interim_count=1 exact_match=nil norm_match=nil"
+
+    assert Enum.at(asr_lines, 7) =~
+             "live_control.asr outcome=empty_transcript standby_hit=true first_interim_ms=nil seal_to_final_ms=19 interim_count=0 exact_match=nil norm_match=nil"
+
+    assert Enum.at(asr_lines, 8) =~
+             "live_control.asr outcome=seal_timeout standby_hit=true first_interim_ms=nil seal_to_final_ms=15000 interim_count=0 exact_match=nil norm_match=nil"
+
+    assert Enum.at(asr_lines, 9) =~
+             "live_control.asr outcome=final standby_hit=true first_interim_ms=10 seal_to_final_ms=22 interim_count=1 exact_match=false norm_match=false"
+
+    assert Enum.at(asr_lines, 10) =~
+             "live_control.asr outcome=superseded standby_hit=true first_interim_ms=nil seal_to_final_ms=40 interim_count=0 exact_match=nil norm_match=nil"
+
+    # Zero-PII hard invariant: no transcript text, command_id, uid, group_id, or tenant_id in ASR logs.
+    asr_log = Enum.join(asr_lines, "\n")
+
+    refute asr_log =~
+             ~r/pii-cmd|pii-user|Open Tab|打开|Click Save|open mail|open calendar|scroll down|halfway|xxxx/i
+
+    refute asr_log =~ s0.group_id
+    refute asr_log =~ s0.tenant_id
   end
 end

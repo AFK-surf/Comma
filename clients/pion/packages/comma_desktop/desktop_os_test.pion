@@ -148,7 +148,7 @@ test "quick chat: held_global tracks Chord and TapOf uniformly without spurious 
   restore()
 }
 
-test "quick chat: the host's double tap on mbui.hotkey opens Quick Chat through the shell's one listener" {
+test "quick chat: the host's double tap on invar.hotkey opens Quick Chat through the shell's one listener" {
   let keys = fake_hotkeys()
   let b = signed_in_bridge()
   let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
@@ -169,12 +169,12 @@ test "quick chat: the host's double tap on mbui.hotkey opens Quick Chat through 
   })
   t.frame(ms=16.0)
   debug_assert(quick_held(keys) == "DoubleControl", "Ctrl's double tap given to the system")
-  t.post("mbui.hotkey", "{\"id\":\"quick-chat\"}")
+  t.post("invar.hotkey", "{\"id\":\"quick-chat\"}")
   t.frame(ms=16.0)
-  debug_assert(quicks[0].opened == 1 && opened == ["quick-chat:main"], "said on mbui.hotkey: Quick Chat open")
+  debug_assert(quicks[0].opened == 1 && opened == ["quick-chat:main"], "said on invar.hotkey: Quick Chat open")
   // (Quick Chat turned off in Settings: the system's double tap opens nothing)
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickChatEnabled", "false"))))
-  t.post("mbui.hotkey", "{\"id\":\"quick-chat\"}")
+  t.post("invar.hotkey", "{\"id\":\"quick-chat\"}")
   t.frame(ms=16.0)
   debug_assert(quicks[0].opened == 1 && signals::untracked(fn() { !b.model.pref_on("quickChatEnabled", true) }), "turned off: nothing opens")
   comma_app::set_web_views(None)
@@ -2304,7 +2304,6 @@ test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start hel
     show_in_airdrop: true,
     airdrop_name: "Desk Mac",
     show_in_notch: true,
-    show_computer_use_in_notch: true,
   }.to_json()
   let real_probe = comma_protocol::encode(json::Json::Array([
     helper_json(Helper::OpenDropKit, HelperState::Found("/opt/comma/opendropkit")),
@@ -2331,8 +2330,7 @@ test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start hel
   let mut saw_cold_airdrop = false
   let mut saw_rename_airdrop = false
   let mut saw_airdrop_stop = false
-  let mut saw_secret_bridge = false
-  let mut saw_notch_bridge_msg = false
+  let mut saw_notch_start = false
   let mut saw_notch_stop = false
   let mut saw_sg_failure_revert = false
   while true {
@@ -2347,36 +2345,9 @@ test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start hel
         }
       }
       Some(DeskCmd::AirDropStop) => saw_airdrop_stop = true
-      Some(DeskCmd::SaveSecret(path, body)) => {
-        if path.ends_with("/computer-use/notch-bridge.json") {
-          match json::parse(body) {
-            Ok(v) => {
-              let sock = v.get_str("socketPath").unwrap_or("")
-              let tok = v.get_str("token").unwrap_or("")
-              if sock.ends_with(".sock") && sock.length() < 104 && tok == desk.notch_bridge_token && tok.length() == 64 {
-                saw_secret_bridge = true
-              }
-            }
-            _ => ()
-          }
-        }
-      }
-      Some(DeskCmd::NotchBridge(prog, line)) => {
+      Some(DeskCmd::NotchStart(prog)) => {
         if prog == "/opt/comma/NotchHost" {
-          match json::parse(line.trim()) {
-            Ok(v) => {
-              if v.get_str("method") == Some("bridge") && v.get_str("id").unwrap_or("") != "" {
-                match v.get("bridge") {
-                  Some(br) =>
-                    if br.get_str("socketPath").unwrap_or("").ends_with(".sock") && br.get_str("token") == Some(desk.notch_bridge_token) {
-                      saw_notch_bridge_msg = true
-                    }
-                  None => ()
-                }
-              }
-            }
-            _ => ()
-          }
+          saw_notch_start = true
         }
       }
       Some(DeskCmd::NotchStop) => saw_notch_stop = true
@@ -2406,7 +2377,7 @@ test "P1-148 R3: OS CSPRNG token + 0600 atomic notch-bridge.json, cold-start hel
     }
   }
   debug_assert(saw_cold_airdrop && saw_rename_airdrop && saw_airdrop_stop, "cold-start opendropkit receive, rename restart, and stop")
-  debug_assert(saw_secret_bridge && saw_notch_bridge_msg && saw_notch_stop, "0600 atomic notch-bridge.json, real Notch bridge NDJSON, and stop")
+  debug_assert(saw_notch_start && saw_notch_stop, "NotchHost start and stop")
   debug_assert(saw_sg_failure_revert && awake_log.length() == 0, "async SleepGuard reports XPC failure honestly and never touches AwakeGuard")
   t.dispose()
 }
@@ -2555,12 +2526,12 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fa
     match ctx.recv() {
       None => break
       Some(DeskCmd::AirDropStart(_, _, _, _)) => saw_launch = true
-      Some(DeskCmd::NotchBridge(_, _)) => saw_launch = true
+      Some(DeskCmd::NotchStart(_)) => saw_launch = true
       Some(DeskCmd::SaveSecret(_, _)) => saw_launch = true
       _ => ()
     }
   }
-  debug_assert(!saw_launch, "missing helpers must not spawn or write notch-bridge.json")
+  debug_assert(!saw_launch, "missing helpers must not spawn")
 
   // 2. Real desk_step with nonexistent helper paths -> returns false, emits AirDropResult/NotchResult(_, false), reverts toggles.
   let b2 = signed_in_bridge()
@@ -2586,11 +2557,9 @@ test "P1-148 R5: missing helper after probe and nonexistent/early-exit helper fa
         let _ = (rd, id)
         ctx2.emit(DeskEv::AirDropResult(p + "\n" + n, false))
       }
-      Some(DeskCmd::NotchBridge(p, l)) => {
+      Some(DeskCmd::NotchStart(p)) => {
         ran_nt = true
-        let ok = os_notch_send_bridge(p, l)
-        debug_assert(!ok, "nonexistent NotchHost must return false")
-        ctx2.emit(DeskEv::NotchResult(p, ok))
+        ctx2.emit(DeskEv::NotchResult(p, false))
       }
       _ => ()
     }

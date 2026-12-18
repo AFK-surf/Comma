@@ -304,7 +304,7 @@ export function DriveToolbar({
             files land in the folder the list is showing. */}
         <MenuTrigger>
           <AriaButton
-            className={toolbarPrimaryButton}
+            className={cx(toolbarPrimaryButton, "pe-sm")}
             data-testid="drive-add-files"
             isDisabled={!writable}
           >

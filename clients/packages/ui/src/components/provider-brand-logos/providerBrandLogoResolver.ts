@@ -37,6 +37,7 @@ import {
   ZhipuProviderLogo,
 } from "./ChinaServiceProviderLogos";
 import {
+  AppStoreConnectProviderLogo,
   GithubProviderLogo,
   GmailProviderLogo,
   GoogleCalendarProviderLogo,
@@ -54,6 +55,7 @@ type ProviderBrandLogoComponent = ComponentType<ProviderBrandLogoProps>;
 
 const providerBrandLogos: Record<string, ProviderBrandLogoComponent> = {
   amap: AmapProviderLogo,
+  appstoreconnect: AppStoreConnectProviderLogo,
   baidumaps: BaiduMapsProviderLogo,
   blender: BlenderProviderLogo,
   canva: CanvaProviderLogo,

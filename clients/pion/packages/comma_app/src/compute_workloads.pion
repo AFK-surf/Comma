@@ -831,8 +831,18 @@ fn cw_workload_screen(page : view::View, m : comma_app_state::AppModel, k : CwKe
 pub fn compute_workloads_dialogs(f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
-  let rename = fn() { cw_dialog.get() == "rename" }
-  let target = fn() -> Workload { match cw_target.get() { Some(w) => w; None => Workload::{ id: "", environment_id: "", name: "", kind: "", revision: 0L, generation: 0L, desired_state: "", observed_state: "", phase: "", deletion: None, provider: "", device_id: "", can_rename: false, can_delete: false, can_retry: false, uses: [], uses_truncated: false, owned: false, problem: "", has_actions: false, has_uses: false, has_owner: false, has_problem: false } } }
+  // (the dialog and the workload shown, kept while it leaves: closed, it fades out as it was, a rename never turning
+  // into a deletion)
+  let last_mode = signals::signal("")
+  let last_target : signals::Signal[Option[Workload]] = signals::signal(None)
+  let _ = f.layer.node().reacts(fn() { (cw_dialog.get(), cw_target.get()) }, fn(now : (String, Option[Workload])) -> Unit {
+    if now.0 != "" && now.1 is Some(_) {
+      last_mode.set(now.0)
+      last_target.set(now.1)
+    }
+  })
+  let rename = fn() { last_mode.get() == "rename" }
+  let target = fn() -> Workload { match last_target.get() { Some(w) => w; None => Workload::{ id: "", environment_id: "", name: "", kind: "", revision: 0L, generation: 0L, desired_state: "", observed_state: "", phase: "", deletion: None, provider: "", device_id: "", can_rename: false, can_delete: false, can_retry: false, uses: [], uses_truncated: false, owned: false, problem: "", has_actions: false, has_uses: false, has_owner: false, has_problem: false } } }
   let _ = f.layer.node().reacts(fn() { cw_dialog.get() != "" && cw_target.get().is_some() }, fn(on : Bool) -> Unit { open.set(on) })
   let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit { if !on && signals::untracked(fn() { cw_dialog.get() }) != "" { cw_dialog.set("") } }, at_start=false)
   comma_ui::dialog_node(f.layer, open, fn() { if rename() { msg("compute_rename") } else { msg("compute_delete_workload_title", args=[("name", workload_label(target()))]) } }, description=fn() { if rename() { "" } else { msg("compute_delete_shell_confirm") } }, body=fn(b : view::View) {

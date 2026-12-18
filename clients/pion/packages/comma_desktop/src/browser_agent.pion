@@ -44,7 +44,7 @@ let BA_SNAPSHOT_CHARS : Int = 12000
 /// `{"commaAgent":1,nonce,doc,req,result}` (browser_agent_host.js, with cursor.js beside page.js); and `takeover` once
 /// a person's own input reaches the page while the agent is present.
 pub fn browser_agent_preload(nonce : String) -> String {
-  "(()=>{const N=\"" + nonce + "\",bridge=globalThis.mbuiHost;if(globalThis.top!==globalThis.self||!bridge||typeof bridge.post!==\"function\")return;" +
+  "(()=>{const N=\"" + nonce + "\",bridge=globalThis.invarHost||globalThis.mbuiHost;if(globalThis.top!==globalThis.self||!bridge||typeof bridge.post!==\"function\")return;" +
   "const say=bridge.post.bind(bridge),stringify=JSON.stringify,listen=globalThis.addEventListener.bind(globalThis),D=String(performance.timeOrigin)+\":\"+Math.random(),G={};" +
   "(function(globalThis){" + browser_agent_page_source + "\n" + browser_agent_cursor_source + "\n})(G);const A=G.__commaAgent,C=G.__commaAgentCursor;" +
   "const assign=Object.assign,tell=(m)=>{try{say(stringify(assign({commaAgent:1,nonce:N,doc:D},m)));}catch(_){}};\n" + browser_agent_host_source + "\n" +

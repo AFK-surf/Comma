@@ -24,7 +24,7 @@ defmodule Comma.Recommendations do
   # One Routine card holds four rows, and added matters fill one card.
   @added_limit 4
   @added_source "comma-added"
-  @source_kinds ~w(native_mcp_oauth managed_oauth composio im_connect)
+  @source_kinds ~w(native_mcp_oauth managed_oauth composio im_connect app_store_connect)
   @excluded_composio_key "excluded_composio_accounts"
   @excluded_composio_limit 100
 
@@ -1892,11 +1892,19 @@ defmodule Comma.Recommendations do
   defp public_source(source, reconnect) do
     source
     |> Map.take(~w(appId appName connectionId enabled iconUrl kind label))
+    |> Map.update("kind", nil, &public_source_kind/1)
     |> Map.put(
       "needsReconnect",
       source["enabled"] == true and MapSet.member?(reconnect, source["connectionId"])
     )
   end
+
+  # Older shipped clients validate Routine envelopes against the original 4-value
+  # `recommendationSourceKindSchema` enum; project `app_store_connect` onto
+  # `managed_oauth` in the wire envelope while keeping `app_store_connect` in
+  # internal profile storage and collector dispatch.
+  defp public_source_kind("app_store_connect"), do: "managed_oauth"
+  defp public_source_kind(kind), do: kind
 
   defp public_envelope(profile) do
     reconnect = reconnect_source_ids(profile)

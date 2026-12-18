@@ -79,17 +79,45 @@ test "dynamic UI host: a page's words are checked: links, proposals by character
   debug_assert(dynamic_ui_js("{\"a\":\"x\u{2028}y\u{2029}\"}") == "{\"a\":\"x\\u2028y\\u2029\"}", "line separators escaped for a script")
 }
 
-test "dynamic UI host: a page starts with what it saved, `{}` none; a saved value that is not JSON fails it" {
+test "dynamic UI host: a page starts with what it saved, `{}` none, localized copy and timeZone; invalid saved JSON fails" {
   let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{\"kind\":\"chart\"}", origin_task_id: "" }
-  let mount = fn(state : String, cards : String) {
-    comma_app::DynamicUiMount::{ widget: w, saved: fn() { (state, cards) }, scheme: fn() { "dark" }, locale: "en", told: fn(_t : comma_app::DynamicUiTold) { () } }
+  let mount = fn(state : String, cards : String, locale : String, time_zone : String) {
+    comma_app::DynamicUiMount::{ widget: w, saved: fn() { (state, cards) }, scheme: fn() { "dark" }, locale, time_zone, told: fn(_t : comma_app::DynamicUiTold) { () } }
   }
-  debug_assert(dynamic_ui_init(mount("", ""), "dark") == Ok("{\"payload\":{\"kind\":\"chart\"},\"state\":{},\"cardState\":{},\"seed\":\"c1\",\"theme\":{\"scheme\":\"dark\"},\"locale\":\"en\"}"), "none saved: {}")
-  match dynamic_ui_init(mount("{\"tab\":2}", "[1]"), "light") {
-    Ok(init) => debug_assert(init.contains("\"state\":{\"tab\":2},\"cardState\":[1]") && init.contains("\"scheme\":\"light\""), "what it saved")
+  match dynamic_ui_init(mount("", "", "en", ""), "dark") {
+    Ok(init) => {
+      let parsed = dh_msg(init)
+      debug_assert(parsed.get_str("seed") == Some("c1") && parsed.get_str("locale") == Some("en"), "seed and locale")
+      debug_assert(parsed.get_str("timeZone") == Some(""), "empty timeZone when omitted")
+      debug_assert(init.contains("\"state\":{},\"cardState\":{}"), "none saved: {}")
+      match parsed.get("copy") {
+        Some(cp) => {
+          debug_assert(cp.get_str("recommended") is Some(_) && cp.get_str("partFailed") is Some(_), "en copy populated")
+          debug_assert(cp.get_str("checklistProgress").unwrap_or("").contains("{done}"), "placeholders preserved for runtime")
+        }
+        None => debug_assert(false, "copy object present")
+      }
+    }
     Err(_) => debug_assert(false, "started")
   }
-  debug_assert(dynamic_ui_init(mount("{broken", ""), "dark") == Err("Saved UI state could not be read"), "not JSON: failed")
+  match dynamic_ui_init(mount("{\"tab\":2}", "[1]", "zh-CN", ":Asia/Shanghai"), "light") {
+    Ok(init) => {
+      let parsed = dh_msg(init)
+      debug_assert(init.contains("\"state\":{\"tab\":2},\"cardState\":[1]") && init.contains("\"scheme\":\"light\""), "what it saved")
+      debug_assert(parsed.get_str("timeZone") == Some("Asia/Shanghai"), "POSIX leading colon stripped from timeZone")
+      match parsed.get("copy") {
+        Some(cp) => {
+          let en_rec = dynamic_ui_copy("en").get_str("recommended").unwrap_or("")
+          let zh_rec = cp.get_str("recommended").unwrap_or("")
+          debug_assert(zh_rec != "" && zh_rec != en_rec, "zh-CN copy localized")
+        }
+        None => debug_assert(false, "zh-CN copy object present")
+      }
+    }
+    Err(_) => debug_assert(false, "started")
+  }
+  debug_assert(dynamic_ui_normalize_timezone("  :America/Los_Angeles ") == "America/Los_Angeles", "timezone normalization")
+  debug_assert(dynamic_ui_init(mount("{broken", "", "en", ""), "dark") == Err("Saved UI state could not be read"), "not JSON: failed")
 }
 
 test "dynamic UI host: with three running a fourth takes the place of the oldest out of view; all in view, one out of view waits, one in view takes the oldest's" {

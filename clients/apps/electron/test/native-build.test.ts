@@ -154,7 +154,6 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     for (const bundle of [
       "ComputerUseHost_CommaComputerUseDaemon",
       "ComputerUseHost_CUShared",
-      "PermissionFlow_PermissionFlow",
     ]) {
       const dir = join(resources, bundle + ".bundle");
       mkdirSync(dir, { recursive: true });
@@ -260,7 +259,6 @@ describe.skipIf(process.platform !== "darwin")("native build integration", () =>
     for (const name of [
       "ComputerUseHost_CommaComputerUseDaemon.bundle",
       "ComputerUseHost_CUShared.bundle",
-      "PermissionFlow_PermissionFlow.bundle",
     ]) {
       mkdirSync(join(bin, name));
       writeFileSync(join(bin, name, "resource.txt"), "fixture resource");
@@ -339,7 +337,7 @@ esac
       readFileSync(
         join(
           app,
-          "Contents/Resources/PermissionFlow_PermissionFlow.bundle/resource.txt"
+          "Contents/Resources/ComputerUseHost_CommaComputerUseDaemon.bundle/resource.txt"
         ),
         "utf8"
       )

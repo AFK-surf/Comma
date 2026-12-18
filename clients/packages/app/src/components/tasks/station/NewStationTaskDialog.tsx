@@ -21,20 +21,28 @@ import {
   Dialog,
   DialogPanel,
   DialogShortcutIcon,
-  dialogComposeShell,
+  dialogComposerCard,
+  dialogComposerShell,
 } from "@comma/ui/components/dialog";
 import { Button, CloseButton } from "@comma/ui/components/Button";
 import { Checkbox } from "@comma/ui/components/checkbox";
 import type { DropdownItem } from "@comma/ui/components/dropdown";
 import {
   BranchIcon,
+  CheckIcon,
+  ChevronDownSmallIcon,
   ChevronRightSmallIcon,
   ExclamationTriangleIcon,
   CloudIcon,
   CodeIcon,
   LoadingCircleIcon,
   MacbookIcon,
+  BubblesIcon,
+  ListChecksIcon,
+  MoreHorizontalIcon,
   PaperclipIcon,
+  PlusIcon,
+  NoteTextIcon,
 } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -49,7 +57,7 @@ import { motionDuration, spacing } from "@comma/ui/tokens";
 import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIcon";
 import { StillfailProviderLogo } from "@comma/ui/components/provider-brand-logos";
 import { toast } from "@comma/ui/components/toast";
-import { TooltipBubble } from "@comma/ui/components/tooltip";
+import { Tooltip, TooltipBubble } from "@comma/ui/components/tooltip";
 import { cx, isImeKeyEvent } from "@comma/ui/components/utils";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -66,9 +74,11 @@ import {
 } from "react";
 import {
   Button as AriaButton,
+  DialogTrigger,
   Header,
   ListLayout,
   MenuSection,
+  Popover,
   Tooltip as AriaTooltip,
   TooltipTriggerStateContext,
   Virtualizer,
@@ -104,6 +114,7 @@ import { useCommaSettingsOverlay } from "../../settingsOverlay";
 import { useOptionalCommaClientSettingsOwner } from "../../commaClientSettings";
 import { AgentCard, AgentCardFoot } from "../../chat/agent-card/AgentCard";
 import { deviceShortId } from "../../devices/deviceShortId";
+import { AddComputerDialog } from "../../devices/AddComputerDialog";
 import { SelectField, SelectFieldTrigger } from "./SelectField";
 import { swarmRequestFailure } from "./swarmRequestFailure";
 import {
@@ -151,8 +162,11 @@ type Run = { profile: StationProfile; model: string | null };
 const SALIX = "salix";
 /** Menu row prefix for a connected computer without a ready Station: opens Devices settings to install/update it. */
 const INSTALL_STATION_PREFIX = "install-station:";
+/** Menu row for adding a new computer/device directly from the New Task composer. */
 /** A Team Workspace's cloud Task on a connected computer that has no station: its Connector device id follows. */
 const WORK_DEVICE_PREFIX = "work-device:";
+/** Menu row under Your devices that opens Add device over the window: an action, never a place chosen or kept. */
+const ADD_COMPUTER = "add-computer";
 
 /**
  * A cloud sandbox of the Task's own, among the machines: a coding session, with a GitHub repository checked out
@@ -440,11 +454,13 @@ const virtualizedPropertyMenuLayoutOptions = {
 };
 const VIRTUALIZE_PROPERTY_MENU_THRESHOLD = 30;
 
-function propertyChipClass(raised: boolean) {
+function propertyChipClass(tone: "pill" | "ghost" | "raised") {
   // Its menu opens under it: the chip shows it holds the open menu.
-  return raised
-    ? `${chipHeight} shrink-0 gap-xs rounded-full border-primary bg-fg-button px-md py-0 text-xs aria-expanded:bg-tertiary aria-expanded:text-primary`
-    : `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] px-md py-0 text-xs shadow-none aria-expanded:bg-tertiary aria-expanded:text-primary`;
+  if (tone === "raised")
+    return `${chipHeight} shrink-0 gap-xs rounded-full border-primary bg-fg-button py-0 text-xs shadow-none aria-expanded:bg-tertiary aria-expanded:text-primary`;
+  if (tone === "pill")
+    return `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] border-primary bg-fg-button px-md py-0 text-xs font-medium text-primary shadow-xs transition-colors hover:bg-secondary-hover aria-expanded:bg-tertiary aria-expanded:text-primary [[data-segmented-ready=true]_&]:border-transparent [[data-segmented-ready=true]_&]:bg-transparent [[data-segmented-ready=true]_&]:shadow-none [[data-segmented-ready=true]_&]:hover:bg-transparent`;
+  return `${chipHeight} shrink-0 gap-xs rounded-full border-0 bg-transparent px-md py-0 text-xs font-medium text-secondary shadow-none transition-colors hover:bg-secondary-hover hover:text-primary aria-expanded:bg-tertiary aria-expanded:text-primary`;
 }
 
 type PropertyChipItem = DropdownItem & {
@@ -596,6 +612,7 @@ function groupModelFamilyItems(
  * its heading, in the column of the rows.
  */
 function PropertyChip({
+  chevron = false,
   disabled = false,
   field = false,
   hint,
@@ -604,10 +621,12 @@ function PropertyChip({
   loading = false,
   onChange,
   onKeyDown,
-  raised = false,
+  tone = "ghost",
   truncate = false,
   value,
 }: {
+  /** Show a quiet trailing chevron on borderless header target triggers. */
+  chevron?: boolean;
   disabled?: boolean;
   /** A form field instead of a chip: the label over a select trigger as wide as its form, as on the chat's card. */
   field?: boolean;
@@ -618,8 +637,8 @@ function PropertyChip({
   loading?: boolean;
   onChange: (id: string) => void;
   onKeyDown?: (event: ReactKeyboardEvent<HTMLElement>) => void;
-  /** Raised as the Inbox toolbar's buttons are: a 1px stroke on the button fill, with shadow-xs. */
-  raised?: boolean;
+  /** Pill surface for the active header mode; ghost for borderless header trigger; raised for footer chips. */
+  tone?: "pill" | "ghost" | "raised";
   /** The chip gives way to its row: a long choice is cut short rather than pushing the row wider. */
   truncate?: boolean;
   value: string | undefined;
@@ -815,11 +834,18 @@ function PropertyChip({
         <Button
           aria-label={label}
           className={cx(
-            propertyChipClass(raised),
+            propertyChipClass(tone),
             truncate && "max-w-full min-w-0 shrink"
           )}
           hierarchy="secondary-gray"
           iconLeading={leading}
+          {...(chevron
+            ? {
+                iconTrailing: (
+                  <ChevronDownSmallIcon className="size-3.5 shrink-0 text-quaternary" />
+                ),
+              }
+            : {})}
           isDisabled={disabled}
           {...(onKeyDown ? { onKeyDown } : {})}
           size="xs"
@@ -1135,6 +1161,26 @@ export function NewStationTaskDialog({
     if (!agentCard) messageRef.current?.focus();
   }, [agentCard]);
   const [pending, setPending] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [moreHint, setMoreHint] = useState<string | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!moreHint) return;
+    const onMove = (e: Event) => {
+      if (
+        moreMenuRef.current &&
+        !moreMenuRef.current.contains(e.target as Node | null)
+      ) {
+        setMoreHint(null);
+      }
+    };
+    document.addEventListener("pointerover", onMove, true);
+    document.addEventListener("mouseover", onMove, true);
+    return () => {
+      document.removeEventListener("pointerover", onMove, true);
+      document.removeEventListener("mouseover", onMove, true);
+    };
+  }, [moreHint]);
   const [error, setError] = useState<string>();
   const [key, setKey] = useState(newKey);
   const locale = useCommaLocale();
@@ -1569,8 +1615,15 @@ export function NewStationTaskDialog({
     };
   }, [call, chosen, inCloud, inSandbox, inStillfail, workspace]);
 
+  // Add device over the window, opened from the machine menu (it reads the devices again as it closes).
+  const [addingComputer, setAddingComputer] = useState(false);
+  const closeAddComputer = useCallback(() => setAddingComputer(false), []);
   const selectMachine = useCallback(
     (next: string) => {
+      if (next === ADD_COMPUTER) {
+        setAddingComputer(true);
+        return;
+      }
       if (next.startsWith(INSTALL_STATION_PREFIX)) {
         onClose();
         openSettings("devices");
@@ -1763,6 +1816,12 @@ export function NewStationTaskDialog({
         : stationEffort;
   const chosenEffort =
     rawEffort && availableEfforts.includes(rawEffort) ? rawEffort : undefined;
+  // A request's card on a Team Workspace offers no computer, so no Add device either (`machineItems`).
+  const canAddComputer =
+    localMachines &&
+    workspace !== "" &&
+    !choiceEditor &&
+    !(personalLlmAccounts === false && request);
   const machineItems: PropertyChipItem[] = [
     {
       id: SALIX,
@@ -1776,25 +1835,19 @@ export function NewStationTaskDialog({
       description: messages.station_task_code_hint(),
       leading: <CodeIcon className="size-4" />,
     },
-    ...(personalLlmAccounts === false && request ? [] : stations).map((s) => {
+    // Only the computers reached now are offered; an offline one is seen in Settings › Devices.
+    ...(personalLlmAccounts === false && request ? [] : reached).map((s) => {
       // Two computers of one name: each adds a short form of its id, so the person can tell them apart.
       // The person's own computers stand under one heading, after Comma's own places.
       const twin =
-        stations.filter((other) => (other.name || other.id) === (s.name || s.id))
+        reached.filter((other) => (other.name || other.id) === (s.name || s.id))
           .length > 1;
-      const subtitle = [
-        twin ? deviceShortId(s.id) : undefined,
-        s.link.state !== "online" ? messages.station_task_offline() : undefined,
-      ]
-        .filter(Boolean)
-        .join(" · ");
       return {
         id: s.id,
         label: s.name || s.id,
         leading: <MacbookIcon className="size-4" />,
-        disabled: s.link.state !== "online",
         group: messages.devices_section(),
-        ...(subtitle ? { subtitle } : {}),
+        ...(twin ? { subtitle: deviceShortId(s.id) } : {}),
       };
     }),
     ...(personalLlmAccounts === false && request ? [] : connectorOnlyDevices).map(
@@ -1803,7 +1856,7 @@ export function NewStationTaskDialog({
           connectorOnlyDevices.filter(
             (other) => (other.name || other.device_id) === (d.name || d.device_id)
           ).length > 1 ||
-          stations.some((s) => (s.name || s.id) === (d.name || d.device_id));
+          reached.some((s) => (s.name || s.id) === (d.name || d.device_id));
         const needsAccess =
           !!d.station_id && (d.access === "off" || d.access === "read");
         // A Team Workspace's Task runs in its cloud and only works on the computer, so it needs no station there.
@@ -1885,6 +1938,17 @@ export function NewStationTaskDialog({
                   : "Monoid",
           };
         })
+      : []),
+    // Last under Your devices, also with no computer listed: Add device, where the workspace takes a person's computers.
+    ...(canAddComputer
+      ? [
+          {
+            id: ADD_COMPUTER,
+            label: messages.settings_devices_add(),
+            leading: <PlusIcon className="size-4" />,
+            group: messages.devices_section(),
+          },
+        ]
       : []),
   ];
   const branchNames = [
@@ -2090,15 +2154,19 @@ export function NewStationTaskDialog({
   const body = text.trim();
   // An edit, or another person, answers what went wrong: it goes.
   useEffect(() => setError(undefined), [text, personId]);
+  // A computer chosen takes the Task only while the menu still offers it: one gone offline holds Create back until it
+  // is reached again, and stays chosen.
+  const chosenOffered = findLeafItem(machineItems, chosen) !== undefined;
   const ready =
     chosen !== undefined &&
     (inSandbox
       ? !!chosenRepo && !!chosenSandboxRun
       : inCloud
-        ? !!chosenCloudModel && (!onComputer || computerDevice !== undefined)
+        ? !!chosenCloudModel &&
+          (!onComputer || (computerDevice !== undefined && chosenOffered))
         : inStillfail
           ? !!chosenStillfail && chosenStillfail.connected
-          : !!chosenRun);
+          : !!chosenRun && chosenOffered);
   // A file still uploading goes with the Task, which waits for it; a failed one holds it back.
   const hasContent = body !== "" || files.attachments.length > 0;
   const created = (
@@ -2594,6 +2662,7 @@ export function NewStationTaskDialog({
   const placeChip = (field: boolean) =>
     together ? (
       <PropertyChip
+        chevron={!field}
         disabled={pending || personItems.length === 0}
         items={personItems}
         label={
@@ -2605,12 +2674,14 @@ export function NewStationTaskDialog({
         onChange={pickPerson}
         onKeyDown={submitOnModEnter}
         field={field}
+        tone="raised"
         truncate
         value={person?.id}
       />
     ) : asking ? (
       // With company Swarms, the person's own recipients and each organization's Swarms are listed under their names.
       <PropertyChip
+        chevron={!field}
         disabled={pending || targetItems.length === 0}
         items={targetItems}
         label={messages.task_requests_recipient()}
@@ -2619,11 +2690,13 @@ export function NewStationTaskDialog({
         onKeyDown={submitOnModEnter}
         field={field}
         hint={field ? chosenSwarm?.group : undefined}
+        tone="raised"
         truncate
         value={target}
       />
     ) : (
       <PropertyChip
+        chevron={!field}
         disabled={pending}
         items={machineItems}
         label={messages.station_task_machine()}
@@ -2635,8 +2708,11 @@ export function NewStationTaskDialog({
         value={selectedMachineValue}
       />
     );
-  const titleLeading = placeChip(false);
-  // Where the person may send requests, the title is a chip as the place's is: it switches what the window makes.
+  const hasAnyLocalDevice =
+    stations.length > 0 ||
+    connectorOnlyDevices.length > 0 ||
+    stillfailStations.length > 0;
+  // Where the person may send requests, the top bar offers Request / Together alongside pinned Cloud targets.
   const canSwitchKind =
     !request &&
     (asking ||
@@ -2665,24 +2741,333 @@ export function NewStationTaskDialog({
         ...(next === "together"
           ? {
               slashPersonId:
-                kind === "request" && chosenTarget?.workspace.owner
-                  ? chosenTarget.workspace.owner.id
-                  : person?.id,
+                (kind === "request" && chosenTarget?.workspace.owner?.id) ||
+                person?.id ||
+                undefined,
             }
           : {}),
       });
   };
-  const title = canSwitchKind ? (
-    <PropertyChip
-      disabled={pending}
-      onKeyDown={submitOnModEnter}
-      items={kindItems}
-      label={messages.station_task_kind()}
-      onChange={selectKind}
-      value={kind}
-    />
+  const cloudMachineItems = machineItems.filter(
+    (item) => item.id === SALIX || item.id === SANDBOX
+  );
+  const localMachineItems = machineItems.filter(
+    (item) => item.id !== SALIX && item.id !== SANDBOX && item.id !== ADD_COMPUTER
+  );
+  const activeLocalItem = localMachineItems.find(
+    (item) =>
+      !asking &&
+      !together &&
+      (selectedMachineValue === item.id ||
+        (item.children?.some((c) => c.id === selectedMachineValue) ?? false))
+  );
+  const localTabItem =
+    activeLocalItem ?? localMachineItems.find((item) => !item.disabled) ?? undefined;
+  const pickMachineTab = (id: string) => {
+    if (pending) return;
+    if (asking || together) selectKind("task");
+    selectMachine(id);
+  };
+  const taskCloudActive = !asking && !together && selectedMachineValue === SALIX;
+  const codeActive = !asking && !together && selectedMachineValue === SANDBOX;
+  const title = (
+    <div className="flex shrink-0 items-center gap-xs">
+      <Button
+        aria-pressed={taskCloudActive}
+        className={propertyChipClass(taskCloudActive ? "pill" : "ghost")}
+        hierarchy="secondary-gray"
+        iconLeading={<ListChecksIcon className="size-4" />}
+        isDisabled={pending}
+        onKeyDown={submitOnModEnter}
+        onPress={() => pickMachineTab(SALIX)}
+        size="xs"
+      >
+        Task
+      </Button>
+      {canSwitchKind ? (
+        <>
+          <Tooltip content={messages.station_task_request_tooltip()} placement="top">
+            <Button
+              aria-pressed={asking}
+              className={propertyChipClass(asking ? "pill" : "ghost")}
+              hierarchy="secondary-gray"
+              iconLeading={<NoteTextIcon className="size-4" />}
+              isDisabled={pending}
+              onKeyDown={submitOnModEnter}
+              onPress={() => selectKind("request")}
+              size="xs"
+            >
+              Request
+            </Button>
+          </Tooltip>
+          {peopleEnabled ? (
+            <Tooltip content={messages.station_task_group_tooltip()} placement="top">
+              <Button
+                aria-pressed={together}
+                className={propertyChipClass(together ? "pill" : "ghost")}
+                hierarchy="secondary-gray"
+                iconLeading={<BubblesIcon className="size-4" />}
+                isDisabled={pending}
+                onKeyDown={submitOnModEnter}
+                onPress={() => selectKind("together")}
+                size="xs"
+              >
+                Group
+              </Button>
+            </Tooltip>
+          ) : null}
+        </>
+      ) : null}
+      {codeActive ? (
+        <Button
+          aria-pressed
+          className={propertyChipClass("pill")}
+          hierarchy="secondary-gray"
+          iconLeading={<CodeIcon className="size-4" />}
+          isDisabled={pending}
+          onKeyDown={submitOnModEnter}
+          onPress={() => pickMachineTab(SANDBOX)}
+          size="xs"
+        >
+          {messages.coding_sandbox()}
+        </Button>
+      ) : null}
+    </div>
+  );
+  const titleLeading = request ? (
+    placeChip(false)
   ) : (
-    messages.station_task_new()
+    <>
+      {localTabItem ? (
+        (() => {
+          const active =
+            !asking &&
+            !together &&
+            (selectedMachineValue === localTabItem.id ||
+              (localTabItem.children?.some((c) => c.id === selectedMachineValue) ??
+                false));
+          return (
+            <Button
+              aria-pressed={active}
+              className={cx(
+                propertyChipClass(active ? "pill" : "ghost"),
+                "max-w-36 truncate"
+              )}
+              hierarchy="secondary-gray"
+              iconLeading={localTabItem.leading}
+              isDisabled={pending || Boolean(localTabItem.disabled)}
+              onKeyDown={submitOnModEnter}
+              onPress={() => pickMachineTab(localTabItem.id)}
+              size="xs"
+            >
+              {localTabItem.label}
+            </Button>
+          );
+        })()
+      ) : !hasAnyLocalDevice ? (
+        <Button
+          className={propertyChipClass("ghost")}
+          hierarchy="secondary-gray"
+          iconLeading={<MacbookIcon className="size-4" />}
+          isDisabled={pending}
+          onKeyDown={submitOnModEnter}
+          onPress={() => setAddingComputer(true)}
+          size="xs"
+        >
+          {messages.settings_devices_add()}
+        </Button>
+      ) : null}
+      <DialogTrigger isOpen={moreOpen} onOpenChange={setMoreOpen}>
+        <Button
+          aria-label={messages.station_task_machine()}
+          className={propertyChipClass("ghost")}
+          hierarchy="secondary-gray"
+          iconLeading={<MoreHorizontalIcon className="size-4" />}
+          isDisabled={pending}
+          onKeyDown={submitOnModEnter}
+          size="xs"
+        />
+        <Popover
+          className="z-50 w-60 rounded-2xl border-[0.5px] border-primary bg-popup-primary p-sm shadow-lg outline-none"
+          offset={6}
+          placement="bottom start"
+        >
+          <div
+            aria-label={messages.station_task_machine()}
+            className="flex flex-col gap-xxs"
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null))
+                setMoreHint(null);
+            }}
+            onMouseLeave={() => setMoreHint(null)}
+            onMouseOut={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null))
+                setMoreHint(null);
+            }}
+            onPointerLeave={() => setMoreHint(null)}
+            ref={moreMenuRef}
+            role="menu"
+            tabIndex={-1}
+          >
+            <div className="px-sm py-xs text-xs font-medium text-tertiary">Cloud</div>
+            {cloudMachineItems.map((item) => {
+              const checked = !asking && !together && selectedMachineValue === item.id;
+              return (
+                <button
+                  aria-checked={checked}
+                  aria-label={item.label}
+                  className="flex h-8 w-full min-w-0 cursor-pointer items-center gap-md rounded-lg px-sm text-left text-sm font-medium text-primary hover:bg-secondary-hover"
+                  key={item.id}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setMoreHint(null);
+                    pickMachineTab(item.id);
+                  }}
+                  onMouseEnter={() => setMoreHint(item.description ?? null)}
+                  onMouseLeave={() => setMoreHint(null)}
+                  onPointerEnter={() => setMoreHint(item.description ?? null)}
+                  onPointerLeave={() => setMoreHint(null)}
+                  role="menuitemradio"
+                  type="button"
+                >
+                  <span
+                    className={cx(
+                      "shrink-0",
+                      checked ? "text-primary" : "text-secondary"
+                    )}
+                  >
+                    {item.leading}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  {checked ? (
+                    <CheckIcon className="size-4 shrink-0 text-primary" />
+                  ) : null}
+                </button>
+              );
+            })}
+            <div className="my-xs h-px bg-border-secondary" />
+            <fieldset
+              aria-label={messages.devices_section()}
+              className="m-0 flex flex-col gap-xxs border-0 p-0"
+            >
+              <div className="px-sm py-xs text-xs font-medium text-tertiary">Local</div>
+              {localMachineItems.map((item) => {
+                const checked =
+                  !asking &&
+                  !together &&
+                  (selectedMachineValue === item.id ||
+                    (item.children?.some((c) => c.id === selectedMachineValue) ??
+                      false));
+                return (
+                  <div className="flex flex-col" key={item.id}>
+                    <button
+                      aria-checked={checked}
+                      aria-disabled={item.disabled ? "true" : undefined}
+                      aria-label={item.label}
+                      className={cx(
+                        "flex h-8 w-full min-w-0 items-center gap-md rounded-lg px-sm text-left text-sm font-medium",
+                        item.disabled
+                          ? "cursor-default text-quaternary"
+                          : "cursor-pointer text-primary hover:bg-secondary-hover"
+                      )}
+                      disabled={Boolean(item.disabled)}
+                      onClick={() => {
+                        if (item.disabled) return;
+                        setMoreOpen(false);
+                        pickMachineTab(item.id);
+                      }}
+                      role="menuitemradio"
+                      type="button"
+                    >
+                      <span
+                        className={cx(
+                          "shrink-0",
+                          item.disabled
+                            ? "text-quaternary"
+                            : checked
+                              ? "text-primary"
+                              : "text-secondary"
+                        )}
+                      >
+                        {item.leading}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {item.subtitle ? (
+                        <span className="shrink-0 text-xs font-normal text-quaternary">
+                          {item.subtitle}
+                        </span>
+                      ) : null}
+                      {checked ? (
+                        <CheckIcon className="size-4 shrink-0 text-primary" />
+                      ) : null}
+                    </button>
+                    {item.children?.length ? (
+                      <div className="flex flex-col ps-2xl">
+                        {item.children.map((child) => {
+                          const childChecked =
+                            !asking && !together && selectedMachineValue === child.id;
+                          return (
+                            <button
+                              aria-checked={childChecked}
+                              aria-disabled={child.disabled ? "true" : undefined}
+                              aria-label={child.label}
+                              className={cx(
+                                "flex h-7 min-w-0 items-center gap-sm rounded-lg px-sm text-left text-xs font-medium",
+                                child.disabled
+                                  ? "cursor-default text-quaternary"
+                                  : "cursor-pointer text-secondary hover:bg-secondary-hover hover:text-primary"
+                              )}
+                              disabled={Boolean(child.disabled)}
+                              key={child.id}
+                              onClick={() => {
+                                if (child.disabled) return;
+                                setMoreOpen(false);
+                                pickMachineTab(child.id);
+                              }}
+                              role="menuitemradio"
+                              type="button"
+                            >
+                              <span className="min-w-0 flex-1 truncate">
+                                {child.label}
+                              </span>
+                              {childChecked ? (
+                                <CheckIcon className="size-3.5 shrink-0 text-primary" />
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+              <button
+                className="flex h-8 w-full cursor-pointer items-center gap-md rounded-lg px-sm text-left text-sm font-medium text-primary hover:bg-secondary-hover"
+                onClick={() => {
+                  setMoreOpen(false);
+                  setAddingComputer(true);
+                }}
+                role="menuitem"
+                type="button"
+              >
+                <MacbookIcon className="size-4 shrink-0 text-secondary" />
+                <span>{messages.settings_devices_add()}...</span>
+              </button>
+            </fieldset>
+          </div>
+          {moreHint ? (
+            <div
+              className="pointer-events-none absolute top-0 left-full ms-sm w-56"
+              role="tooltip"
+            >
+              <TooltipBubble
+                content={<span className="whitespace-normal">{moreHint}</span>}
+              />
+            </div>
+          ) : null}
+        </Popover>
+      </DialogTrigger>
+    </>
   );
   // What runs it: a coding session's repository and base branch, and the model. Raised in the window's footer.
   const repoChips = (field: boolean) => (
@@ -2697,7 +3082,7 @@ export function NewStationTaskDialog({
         onLoadMoreRepos={loadMoreRepos}
         field={field}
         repos={repos}
-        triggerClassName={propertyChipClass(true)}
+        triggerClassName={propertyChipClass("raised")}
         value={chosenRepo}
         workspace={workspace}
       />
@@ -2708,7 +3093,7 @@ export function NewStationTaskDialog({
         loading={!!branchRepo && branches === null}
         field={field}
         onChange={selectBase}
-        raised={!field}
+        tone="raised"
         value={chosenBase}
       />
     </>
@@ -2735,7 +3120,7 @@ export function NewStationTaskDialog({
               ? selectStillfailRun
               : selectRun
       }
-      raised={!field}
+      tone="raised"
       value={selectedRunValue}
     />
   );
@@ -2800,10 +3185,10 @@ export function NewStationTaskDialog({
   }, [autoRequest, rememberedHolds]);
   const form = (
     <>
-      {/* Not positioned: the drop overlay covers the whole window, inset as on the composer. */}
+      {/* Nested composer card inside the outer chrome; the drop overlay covers the whole card. */}
       {/* oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- ⌘↵ / Ctrl+↵ submits the window from any control inside it */}
       <div
-        className="flex flex-col gap-lg"
+        className={cx(dialogComposerCard, "relative")}
         data-drop-active={dropActive ? "true" : undefined}
         data-testid="new-station-task"
         onKeyDown={submitOnModEnter}
@@ -2813,7 +3198,7 @@ export function NewStationTaskDialog({
         <textarea
           aria-label={messages.station_task_first_message()}
           ref={messageRef}
-          className="min-h-[calc(var(--text-sm--line-height)*3)] w-full resize-none border-0 bg-transparent p-0 text-sm text-primary outline-none placeholder:text-placeholder"
+          className="min-h-[calc(var(--text-sm--line-height)*4)] w-full resize-none border-0 bg-transparent p-0 text-sm text-primary outline-none placeholder:text-placeholder"
           onChange={(event) => setText(event.target.value)}
           readOnly={pending}
           onPaste={handlePaste}
@@ -2869,46 +3254,10 @@ export function NewStationTaskDialog({
             {chosenSwarm.group}
           </p>
         ) : null}
-        {/* Its files and what runs it, beside the button that makes it. A request has neither: its owner picks what runs it. */}
-        <div className="flex items-center gap-md">
-          {together ? (
-            <Button
-              adornmentTrailing={
-                <DialogShortcutIcon
-                  shortcut="mod+enter"
-                  tone={togetherDisabled ? "disabled" : "onPrimary"}
-                />
-              }
-              className="ml-auto"
-              hierarchy="primary"
-              {...(pending
-                ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
-                : {})}
-              isDisabled={togetherDisabled}
-              onPress={() => void startTogether()}
-              size="xs"
-            >
-              {messages.station_task_together_start()}
-            </Button>
-          ) : asking ? (
-            <Button
-              adornmentTrailing={
-                <DialogShortcutIcon
-                  shortcut="mod+enter"
-                  tone={sendDisabled ? "disabled" : "onPrimary"}
-                />
-              }
-              className="ml-auto"
-              hierarchy="primary"
-              {...(pending
-                ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
-                : {})}
-              isDisabled={sendDisabled}
-              onPress={() => void send()}
-              size="xs"
-            >
-              {messages.task_requests_send()}
-            </Button>
+        {/* Its files/model (New task) or recipient/collaborator with avatar (Request / Together) on the left; circular send button on the right. */}
+        <div className="flex min-h-8 items-center gap-md">
+          {together || asking ? (
+            placeChip(false)
           ) : (
             <>
               {request ? null : (
@@ -2917,7 +3266,7 @@ export function NewStationTaskDialog({
                   // The Inbox toolbar's button, as tall as the chips beside it.
                   className={cx(
                     taskToolbarIconButtonClassName,
-                    "size-[calc(var(--spacing-3xl)+var(--spacing-xs))] [&_svg]:size-4"
+                    "size-[calc(var(--spacing-3xl)+var(--spacing-xs))] shadow-none [&_svg]:size-4"
                   )}
                   data-testid="new-station-task-attach"
                   isDisabled={pending}
@@ -2929,43 +3278,67 @@ export function NewStationTaskDialog({
               {/* A coding session picks its repository. */}
               {inSandbox ? repoChips(false) : null}
               {runChip(false)}
-              {request ? (
-                <>
-                  {/* Declining is the quiet choice: no stroke or shadow, its hover only. */}
-                  <Button
-                    className="ml-auto"
-                    hierarchy="tertiary-gray"
-                    isDisabled={pending}
-                    onPress={decline}
-                    size="xs"
-                  >
-                    {messages.task_requests_decline()}
-                  </Button>
-                </>
-              ) : null}
+            </>
+          )}
+          <div className="ml-auto flex items-center gap-md">
+            {request ? (
+              <>
+                {/* Declining is the quiet choice: no stroke or shadow, its hover only. */}
+                <Button
+                  hierarchy="tertiary-gray"
+                  isDisabled={pending}
+                  onPress={decline}
+                  size="xs"
+                >
+                  {messages.task_requests_decline()}
+                </Button>
+                <Button
+                  adornmentTrailing={
+                    <DialogShortcutIcon
+                      shortcut="mod+enter"
+                      tone={createDisabled ? "disabled" : "onPrimary"}
+                    />
+                  }
+                  hierarchy="primary"
+                  {...(pending
+                    ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
+                    : {})}
+                  isDisabled={createDisabled}
+                  onPress={() => void create()}
+                  size="xs"
+                >
+                  {messages.task_requests_accept()}
+                </Button>
+              </>
+            ) : (
               <Button
                 adornmentTrailing={
                   <DialogShortcutIcon
                     shortcut="mod+enter"
-                    tone={createDisabled ? "disabled" : "onPrimary"}
+                    tone={submitDisabled ? "disabled" : "onPrimary"}
                   />
                 }
-                {...(request ? {} : { className: "ml-auto" })}
+                className="ml-auto shrink-0 disabled:border-transparent disabled:bg-ai-input-panel-bg-disabled"
                 hierarchy="primary"
-                // While the Task is made (its files still going up first), the button spins.
                 {...(pending
                   ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
                   : {})}
-                isDisabled={createDisabled}
-                onPress={() => void create()}
+                isDisabled={submitDisabled}
+                onPress={() =>
+                  void (together ? startTogether() : asking ? send() : create())
+                }
                 size="xs"
               >
-                {request
-                  ? messages.task_requests_accept()
-                  : messages.station_task_create()}
+                {together || asking
+                  ? messages.common_send()
+                  : selectedMachineValue != null &&
+                      selectedMachineValue !== SALIX &&
+                      selectedMachineValue !== SANDBOX
+                    ? messages.common_create()
+                    : messages.station_task_create()}
               </Button>
-            </>
-          )}
+            )}
+          </div>
         </div>
         <AiInputDropOverlay
           active={dropActive}
@@ -3030,6 +3403,10 @@ export function NewStationTaskDialog({
       </div>
     </>
   );
+
+  const addComputer = addingComputer ? (
+    <AddComputerDialog workspace={workspace} onClose={closeAddComputer} />
+  ) : null;
 
   if (choiceEditor)
     return (
@@ -3130,6 +3507,7 @@ export function NewStationTaskDialog({
             }
           />
         </div>
+        {addComputer}
       </AgentCard>
     );
   }
@@ -3139,32 +3517,47 @@ export function NewStationTaskDialog({
       <section
         aria-label={request.title}
         // Where the Task's message box would be: as wide as it.
-        className={cx(dialogComposeShell, "w-full")}
+        className={cx(dialogComposerShell, "w-full")}
         data-testid="task-request-card"
       >
         <DialogPanel
           title={request.title}
           titleLeading={titleLeading}
           titleTrailing={request.sender}
-          variant="compose"
+          variant="composer"
+          activeTabKey={
+            request
+              ? undefined
+              : together
+                ? "together"
+                : asking
+                  ? "request"
+                  : (selectedMachineValue ?? SALIX)
+          }
         >
           {form}
         </DialogPanel>
+        {addComputer}
       </section>
     );
 
   return (
     <Dialog
+      aria-label={messages.station_task_new()}
+      activeTabKey={
+        together ? "together" : asking ? "request" : (selectedMachineValue ?? SALIX)
+      }
       isOpen
       showCloseButton
       title={title}
       titleLeading={titleLeading}
-      variant="compose"
+      variant="composer"
       onOpenChange={(open) => {
         if (!open && !pending) onClose();
       }}
     >
       {form}
+      {addComputer}
     </Dialog>
   );
 }

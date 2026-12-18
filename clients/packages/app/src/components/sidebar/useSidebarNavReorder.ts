@@ -72,7 +72,7 @@ export function useSidebarNavReorder({
 }: {
   onOrderChange: (nextOrder: readonly string[]) => void;
   order: readonly string[];
-  /** The rail is collapsed: no drag can start and one in flight is dropped. */
+  /** Reordering is disabled (e.g. guest session): no drag can start and one in flight is dropped. */
   suspended: boolean;
 }) {
   const [dragging, setDragging] = useState(false);
@@ -252,7 +252,7 @@ export function useSidebarNavReorder({
         return;
       }
 
-      // Cancellation can precede pointerup (Escape, collapse, capture loss).
+      // Cancellation can precede pointerup (Escape, suspension, capture loss).
       // Keep swallowing the gesture's click until the document sees its end.
       suppressClick.current = true;
 
@@ -360,7 +360,7 @@ export function useSidebarNavReorder({
     return () => document.removeEventListener("keydown", cancelFromKeyboard, true);
   }, [finishDrag]);
 
-  // A rail that collapses, or an order that changes underneath the pointer,
+  // Suspending reorder, or an order that changes underneath the pointer,
   // ends the drag where it stands.
   useEffect(() => {
     const drag = dragRef.current;

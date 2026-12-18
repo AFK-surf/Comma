@@ -32,6 +32,7 @@ test "mobile Write code selects and submits real repository; TargetComputer wait
     more_repos: fn() { () },
     branches: fn(_o : String, _n : String) { Some(["main"]) },
     machines: fn() { (true, [comma_app::NewTaskMachine::{ id: "st1", name: "Test computer", online: true }], []) },
+    add_device: fn() { false },
     runs: fn() { ([comma_app::NewTaskRun::{ key: "codex", runtime: "codex", model: "", model_name: "", account: "", account_name: "" }], true) },
     run_chosen: fn() { "codex" },
     choose_run: fn(_k : String) { () },
@@ -82,6 +83,7 @@ test "mobile UI: selecting Claude updates sandbox run source and unavailable com
     more_repos: fn() { () },
     branches: fn(_o : String, _n : String) { Some(["main"]) },
     machines: fn() { (true, [comma_app::NewTaskMachine::{ id: "st1", name: "Mac", online: true }], []) },
+    add_device: fn() { false },
     runs: fn() { ([comma_app::NewTaskRun::{ key: "codex", runtime: "codex", model: "", model_name: "", account: "", account_name: "" }, comma_app::NewTaskRun::{ key: "claude", runtime: "claude", model: "", model_name: "", account: "", account_name: "" }], true) },
     run_chosen: fn() { chosen[0] },
     choose_run: fn(k : String) { chosen[0] = k },
@@ -117,6 +119,7 @@ test "mobile Write code distinguishes same-model accounts and selects non-defaul
     more_repos: fn() { () },
     branches: fn(_o : String, _n : String) { Some(["main", "dev"]) },
     machines: fn() { (true, [], []) },
+    add_device: fn() { false },
     runs: fn() { ([
       comma_app::NewTaskRun::{ key: "claude\twork\tstandard", runtime: "claude", model: "standard", model_name: "Standard", account: "work", account_name: "Work" },
       comma_app::NewTaskRun::{ key: "claude\tpersonal\tstandard", runtime: "claude", model: "standard", model_name: "Standard", account: "personal", account_name: "Personal" },

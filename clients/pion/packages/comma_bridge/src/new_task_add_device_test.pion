@@ -1,0 +1,46 @@
+// Add device opened from the New task window (#8121), through the core and the bridge: the account's machines are
+// read once more only as the whole of it ends (its Comma device setup included), never while it is open, never polled.
+// Made-up data (`lin@example.com`).
+
+import "comma_app_state"
+import "comma_core"
+
+fn ntad_reads(sent : Array[comma_core::CoreCmd]) -> Int {
+  let mut n = 0
+  for c in sent {
+    match c {
+      comma_core::CoreCmd::ReadTaskMachines => n += 1
+      _ => ()
+    }
+  }
+  n
+}
+
+test "New task Add device: the machines are read again once, as Add device and the setup it went on to close" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = ntd_rig(sent)
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_a\",\"name\":\"Lin\",\"group_id\":\"g_a\"}]}"), "workspaces")
+  ntd_sync(h, sigs, b)
+  let dialog = fn(d : comma_app_state::SettingsDialog) {
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(d)))
+    ntd_sync(h, sigs, b)
+  }
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  ntd_sync(h, sigs, b)
+  let opened = ntad_reads(sent)
+  debug_assert(opened >= 1, "read as the window opens")
+  dialog(comma_app_state::SettingsDialog::AddDevice)
+  debug_assert(ntad_reads(sent) == opened, "nothing read while Add device is open")
+  dialog(comma_app_state::SettingsDialog::SetUpCommaDevice)
+  ntd_sync(h, sigs, b)
+  debug_assert(ntad_reads(sent) == opened, "nothing read as its Comma device setup starts")
+  dialog(comma_app_state::SettingsDialog::NoDialog)
+  debug_assert(ntad_reads(sent) == opened + 1, "read once as the whole of it closed: \{ntad_reads(sent)}")
+  ntd_sync(h, sigs, b)
+  ntd_sync(h, sigs, b)
+  debug_assert(ntad_reads(sent) == opened + 1, "and not again")
+  debug_assert(b.model.new_task.get() is Some(_), "the window still open")
+}

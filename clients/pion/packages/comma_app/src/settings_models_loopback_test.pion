@@ -17,8 +17,10 @@ fn lbx_settings(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::S
   out
 }
 
+// (a read of Settings: the lists read before (Model & API's presets and profiles) kept, as each read carries them)
 fn lbx_feed(m : comma_app_state::AppModel, f : (comma_app_state::SettingsFeed) -> comma_app_state::SettingsFeed) -> Unit {
-  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f(comma_app_state::settings_feed_empty))))
+  let base = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: m.settings_feed.get().models }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f(base))))
 }
 
 test "loopback sign-in: the plan waits for the browser with its page to open again, says a port in use, and Cancel ends it" {
@@ -28,9 +30,16 @@ test "loopback sign-in: the plan waits for the browser with its page to open aga
   t.run_for(200.0)
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  let openai = comma_app_state::PresetRow::{ id: "openai", group: "cloud", brand: "openai", name: "OpenAI", key_source: "openai", subscription_source: "codex", base_url: false, key_optional: false, key_uses_plan: false, discover: false, discover_protocol: "", discover_placeholder: "", device_sign_in: true, protocols: [], plan: "ChatGPT" }
+  lbx_feed(m, fn(f) { comma_app_state::SettingsFeed::{ ..f, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, presets: [openai] }) } })
+  open_models_pick(m)
+  t.run_for(200.0)
+  choose_preset(m, openai)
   t.run_for(250.0)
-  t.click(view::Role::Button, label=msg("settings_providers_signin"))
+  let here = comma_app_state::ModelsPage::ModelsConnect("openai", "subscription")
+  t.click(view::Role::Button, label=msg("settings_providers_method_subscription_named", args=[("plan", "ChatGPT")]))
+  t.run_for(250.0)
+  debug_assert(m.models_page.get() == here, "the plan's way in")
   t.run_for(120.0)
   lbx_feed(m, fn(f) { comma_app_state::SettingsFeed::{ ..f, sign_in: Some(comma_app_state::SubscriptionSignInView::{ id: "loopback", url: "https://auth.example.test/oauth?state=s", mode: "loopback", user_code: "", provider: "codex" }) } })
   t.run_for(150.0)
@@ -40,11 +49,22 @@ test "loopback sign-in: the plan waits for the browser with its page to open aga
   debug_assert(t.query(view::Role::Button, label=msg("settings_providers_open_signin", args=[("name", provider_display_name("openai"))])) is Some(_) || shows(t, msg("settings_providers_open_signin", args=[("name", provider_display_name("openai"))])), "its page can be opened again")
   lbx_feed(m, fn(f) { comma_app_state::SettingsFeed::{ ..f, sign_in_error: "authorization_port_in_use" } })
   t.run_for(150.0)
-  debug_assert(shows(t, msg("settings_providers_port_in_use")) && m.settings_dialog.get() == comma_app_state::SettingsDialog::AddProvider, "a port in use is said, the dialog open")
-  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  debug_assert(shows(t, msg("settings_providers_port_in_use")) && m.models_page.get() == here, "a port in use is said, the page kept")
+  fx.clear()
+  // (Back to which way in: the browser's wait ended, the form cleared)
+  t.click(view::Role::Button, label=msg("settings_providers_connect_title", args=[("name", "OpenAI")]))
   t.run_for(150.0)
   let cmds = lbx_settings(fx)
-  debug_assert(cmds.contains(comma_app_state::SettingsCmd::LoopbackCancel("subscription")) && cmds.contains(comma_app_state::SettingsCmd::SignInClear), "Cancel ends the sign-in; the form is cleared")
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsConnect("openai", ""), "Back: which way in")
+  debug_assert(cmds.contains(comma_app_state::SettingsCmd::LoopbackCancel("subscription")) && cmds.contains(comma_app_state::SettingsCmd::SignInClear), "Back ends the sign-in; the form is cleared")
+  // (begun again, then Settings put away: cleared, not cancelled)
+  t.click(view::Role::Button, label=msg("settings_providers_method_subscription_named", args=[("plan", "ChatGPT")]))
+  t.run_for(150.0)
+  fx.clear()
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_for(150.0)
+  let closed = lbx_settings(fx)
+  debug_assert(closed.contains(comma_app_state::SettingsCmd::SignInClear) && !closed.contains(comma_app_state::SettingsCmd::LoopbackCancel("subscription")), "Settings put away clears the form, the browser's return still finishes it")
   t.dispose()
 }
 
@@ -78,18 +98,18 @@ test "loopback sign-in: TokenDance's tile where the desktop listens, its page wa
   t.run_for(100.0)
   lbx_feed(m, fn(f) { comma_app_state::SettingsFeed::{ ..f, token_dance: "" } })
   t.run_for(250.0)
-  debug_assert(settings_subpage_now(comma_app_state::SettingsTab::Models) is None, "saved: Model & API again")
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "saved: Model & API again")
   // (Back from its page is the explicit reset)
   start_token_dance(m)
   t.run_for(250.0)
+  fx.clear()
   t.click(view::Role::Button, label=msg("settings_providers_pick"))
   t.run_for(150.0)
-  let last = lbx_settings(fx)
-  debug_assert(last[last.length() - 1] == comma_app_state::SettingsCmd::LoopbackCancel("tokenDance"), "Back ends it")
+  debug_assert(lbx_settings(fx).contains(comma_app_state::SettingsCmd::LoopbackCancel("tokenDance")), "Back ends it")
   t.dispose()
 }
 
-test "Add profile: a tile chosen in an app dropped with the dialog open is not the next app's (reset_models_connect)" {
+test "Add profile: a tile chosen in an app dropped with its page open is not the next app's" {
   let custom = comma_app_state::PresetRow::{ id: "custom", group: "local", brand: "custom", name: "", key_source: "custom", subscription_source: "", base_url: true, key_optional: true, key_uses_plan: false, discover: true, discover_protocol: "", discover_placeholder: "https://api.example.com/v1", device_sign_in: false, protocols: [], plan: "" }
   let open = fn() -> (comma_app_state::AppModel, ui::Tester) {
     let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
@@ -99,17 +119,16 @@ test "Add profile: a tile chosen in an app dropped with the dialog open is not t
     t.run_for(200.0)
     (m, t)
   }
-  // (the Custom tile chosen, and the app dropped with its dialog still open)
+  // (the Custom tile chosen, and the app dropped with its page still open)
   let (m1, t1) = open()
   choose_preset(m1, custom)
   t1.run_for(250.0)
-  debug_assert(shows(t1, msg("settings_providers_connect_title", args=[("name", preset_title(custom))])), "the tile's connect form")
+  debug_assert(shows(t1, msg("settings_providers_connect_title", args=[("name", preset_title(custom))])), "the tile's connect page")
   t1.dispose()
-  // (a new app whose model opens Add profile itself: the dialog's own provider dropdown, its Sign in way)
-  reset_models_connect()
+  // (a new app: Model & API's rows, the page kept by the model that was dropped)
   let (m2, t2) = open()
-  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
   t2.run_for(250.0)
-  debug_assert(t2.query(view::Role::Button, label=msg("settings_providers_signin")) is Some(_), "the dropdown's Sign in, not the tile left before")
+  debug_assert(m2.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "a new model starts on the rows")
+  debug_assert(!shows(t2, msg("settings_providers_connect_title", args=[("name", preset_title(custom))])) && shows(t2, msg("settings_providers_add_profile")), "the rows, not the tile left before")
   t2.dispose()
 }

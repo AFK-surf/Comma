@@ -1,0 +1,148 @@
+// The bridge reads the Task list, the Inbox, the Tasks together and the cards' metas again only when the core's
+// versions moved: syncs with nothing new in the core leave the model as it is, and every change (a Task list read,
+// an Inbox mark, a membership, the language, another workspace, another account) shows on the next sync.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn svg_task(id : String, status : String, at : Int, more~ : String = "") -> String {
+  "{\"group_id\":\"g_a\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":\"" + id + "\",\"updated_at\":" + at.to_string() + more + "}"
+}
+
+// (the request waiting at exactly `path` answered: a prefix would also take one of a workspace's own paths)
+fn svg_answer(host : comma_core::FakeHost, method : String, path : String, body : String) -> Bool {
+  for r in host.waiting() {
+    if r.req.method == method && r.req.path == path {
+      host.answer_id(r.id, 200, [("content-type", "application/json")], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+fn svg_ids(m : comma_app_state::AppModel) -> String {
+  let ids : Array[String] = []
+  for t in m.tasks.get() {
+    ids.push(t.id)
+  }
+  ids.join(",")
+}
+
+fn svg_inbox(m : comma_app_state::AppModel) -> (String, String) {
+  match m.inbox_feed.get() {
+    Some(f) => {
+      let ids : Array[String] = []
+      for t in f.rows {
+        ids.push(t.id)
+      }
+      (ids.join(","), f.unread.join(","))
+    }
+    None => ("-", "-")
+  }
+}
+
+test "sync gate: idle syncs move nothing; Tasks, Inbox marks, together, language, workspace and account show at once" {
+  let host = comma_core::FakeHost::new(test_info())
+  let signals = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = signals.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let m = b.model
+  let settle = fn() {
+    let _ = signals.apply(host.core)
+    b.sync()
+  }
+  let sign_in = fn(email : String, user : String, ws : String, group : String) {
+    b.act(comma_app_state::AppAction::TypeEmail(email))
+    b.act(comma_app_state::AppAction::SubmitEmail)
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+    settle()
+    b.act(comma_app_state::AppAction::TypeCode("123456"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"tok_" + user + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}"), "verify")
+    settle()
+    debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}"), "profile")
+    debug_assert(svg_answer(host, "GET", "/v1/comma/workspaces", "{\"data\":[{\"id\":\"" + ws + "\",\"group_id\":\"" + group + "\",\"name\":\"Alpha\",\"status\":\"ready\"},{\"id\":\"ws_b\",\"group_id\":\"g_b\",\"name\":\"Beta\",\"status\":\"ready\"}]}"), "workspaces")
+    debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"" + ws + "\",\"group_id\":\"" + group + "\",\"name\":\"Alpha\"}}"), "bootstrap")
+    settle()
+    // (the list read again after the bootstrap, when the account asks for it)
+    let _ = svg_answer(host, "GET", "/v1/comma/workspaces", "{\"data\":[{\"id\":\"" + ws + "\",\"group_id\":\"" + group + "\",\"name\":\"Alpha\",\"status\":\"ready\"},{\"id\":\"ws_b\",\"group_id\":\"g_b\",\"name\":\"Beta\",\"status\":\"ready\"}]}")
+    settle()
+  }
+  // (the list of `group` read again and answered with `rows`)
+  let list = fn(group : String, rows : Array[String]) {
+    host.cmd(comma_core::CoreCmd::RefreshTasks)
+    debug_assert(host.respond("GET", "/v1/comma/groups/" + group + "/conversations?", 200, "{\"data\":[" + rows.join(",") + "]}"), "list of " + group)
+    settle()
+  }
+  host.start()
+  settle()
+  sign_in("lin@example.com", "u_1", "ws_a", "g_a")
+  list("g_a", [svg_task("t-a1", "active", 100)])
+  debug_assert(svg_ids(m) == "t-a1", "the first list shows: \{svg_ids(m)}")
+  debug_assert(svg_inbox(m).0 == "t-a1", "and its Inbox row")
+
+  // Idle: syncs with nothing new in the core change nothing and dispatch nothing.
+  let rev = m.rev.get()
+  let inbox = svg_inbox(m)
+  let sent = host.sent.length()
+  for _ in 0..<5 {
+    b.sync()
+  }
+  debug_assert(m.rev.get() == rev && svg_ids(m) == "t-a1" && svg_inbox(m) == inbox && host.sent.length() == sent, "idle syncs move nothing")
+
+  // A Task list read: a Task's change, a new Task together, at once in the Tasks, the Inbox and the Tasks together.
+  list("g_a", [svg_task("t-a1", "needs_review", 200), svg_task("t-a2", "active", 150, more=",\"together\":[\"u_2\"],\"together_count\":2")])
+  debug_assert(svg_ids(m) == "t-a1,t-a2", "the new list shows: \{svg_ids(m)}")
+  debug_assert(m.tasks.get()[0].state == comma_app_state::TaskState::NeedsReview, "the changed Task's state shows")
+  debug_assert(svg_inbox(m).0 == "t-a1,t-a2", "the Inbox follows the list: \{svg_inbox(m).0}")
+  debug_assert(b.wire.together == ["t-a2"], "the Task together is known")
+
+  // Inbox marks: read, then one marked unread again.
+  host.cmd(comma_core::CoreCmd::MarkAllInboxRead)
+  settle()
+  debug_assert(svg_inbox(m).1 == "", "all read: \{svg_inbox(m).1}")
+  host.cmd(comma_core::CoreCmd::MarkInboxUnread([comma_protocol::inbox_item_id("g_a", "t-a2")].to_imm()))
+  settle()
+  debug_assert(svg_inbox(m).1 == "t-a2", "marked unread shows: \{svg_inbox(m).1}")
+
+  // A Task the account joined: the memberships read show it as a Task together.
+  host.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
+  settle()
+  debug_assert(svg_answer(host, "GET", "/v1/comma/collaborations?workspace_id=ws_a", "{\"data\":[{\"id\":\"m1\",\"status\":\"active\",\"title\":\"Joined\",\"task\":{\"id\":\"t-x\",\"group_id\":\"g_a\",\"workspace_id\":\"ws_a\"},\"host\":null,\"members\":[]}]}"), "memberships")
+  settle()
+  debug_assert(b.wire.together == ["t-a2", "t-x"], "the joined Task is a Task together: \{b.wire.together.join(",")}")
+
+  // Another language, then a change under it.
+  host.cmd(comma_core::CoreCmd::SetLocale(comma_core::LocalePref::Zh))
+  settle()
+  debug_assert(svg_ids(m) == "t-a1,t-a2" && svg_inbox(m).0 == "t-a1,t-a2", "the language keeps the Tasks and the Inbox")
+  list("g_a", [svg_task("t-a3", "active", 300), svg_task("t-a1", "needs_review", 200)])
+  debug_assert(svg_ids(m) == "t-a3,t-a1" && svg_inbox(m).0 == "t-a3,t-a1", "a change after it shows: \{svg_ids(m)}")
+  debug_assert(b.wire.together == ["t-x"], "a Task together gone from the list is gone: \{b.wire.together.join(",")}")
+
+  // Another workspace: its own list, nothing of the one before.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_b/conversations?", 200, "{\"data\":[" + svg_task("t-b1", "active", 400).replace("g_a", "g_b") + "]}"), "ws_b list")
+  settle()
+  debug_assert(svg_ids(m) == "t-b1" && svg_inbox(m).0 == "t-b1", "ws_b's Tasks and Inbox: \{svg_ids(m)} / \{svg_inbox(m).0}")
+
+  // Another account: signed out, nothing kept; signed in, its own list.
+  b.act(comma_app_state::AppAction::SignOut)
+  settle()
+  debug_assert(svg_ids(m) == "", "signed out: no Tasks")
+  sign_in("kai@example.com", "u_2", "ws_c", "g_c")
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_c/conversations?", 200, "{\"data\":[" + svg_task("t-c1", "active", 500).replace("g_a", "g_c") + "]}"), "ws_c list")
+  settle()
+  debug_assert(svg_ids(m) == "t-c1" && svg_inbox(m).0 == "t-c1", "the other account's Tasks and Inbox: \{svg_ids(m)} / \{svg_inbox(m).0}")
+}

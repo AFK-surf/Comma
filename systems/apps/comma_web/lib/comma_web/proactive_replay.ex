@@ -480,10 +480,7 @@ defmodule CommaWeb.ProactiveReplay do
       },
       llm: fn round_input, llm_opts ->
         attention_opts =
-          [
-            allow_investigate: Keyword.get(llm_opts, :allow_investigate, false),
-            allow_card: Keyword.get(llm_opts, :allow_card, false)
-          ]
+          [allow_investigate: Keyword.get(llm_opts, :allow_investigate, false)]
           |> then(fn acc ->
             case Keyword.get(llm_opts, :allowed_research_sources) do
               [_ | _] = sources -> Keyword.put(acc, :allowed_research_sources, sources)

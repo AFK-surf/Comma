@@ -318,6 +318,15 @@ defmodule CommaWeb.RecommendationSourceCollector do
     do:
       CommaWeb.RecommendationComposioMemberSource.read(workspace, user_id, source, now, deadline)
 
+  defp read_member(
+         workspace,
+         user_id,
+         %{"kind" => "app_store_connect", "appId" => "app_store_connect"} = source,
+         _now,
+         deadline
+       ),
+       do: CommaWeb.RecommendationAscSource.read_member(workspace, user_id, source, deadline)
+
   defp read_member(workspace, user_id, source, _now, deadline),
     do: CommaWeb.RecommendationOAuthSource.read_member(workspace, user_id, source, deadline)
 

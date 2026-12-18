@@ -155,6 +155,10 @@ pub let filled_minimax : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://ww
 pub let filled_mistral : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M10.4236 16.6857V13.5436H7.2797V16.6857H10.4236ZM13.571 16.6857H10.4236L10.429 19.8287H1V16.6857H4.13672V4.11377H7.2797V7.25675H10.4227V10.3997H13.5657V7.25675H16.7078V4.11377H19.8516V16.6857H23V19.8287H13.571V16.6857ZM13.571 16.6857H16.7078V13.5436H13.5666L13.571 16.6857Z\" fill=\"currentColor\"/></svg>" }
 
 ///|
+/// @central-icons-react/round-filled-radius-2-stroke-2/IconNoteText (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
+pub let filled_note_text : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M3 6C3 4.34315 4.34315 3 6 3H18C19.6569 3 21 4.34315 21 6V14H17C15.3431 14 14 15.3431 14 17V21H6C4.34315 21 3 19.6569 3 18V6ZM8 9C8 8.44772 8.44772 8 9 8H15C15.5523 8 16 8.44772 16 9C16 9.55228 15.5523 10 15 10H9C8.44772 10 8 9.55228 8 9ZM9 12C8.44772 12 8 12.4477 8 13C8 13.5523 8.44772 14 9 14H11C11.5523 14 12 13.5523 12 13C12 12.4477 11.5523 12 11 12H9Z\" fill=\"currentColor\"/><path d=\"M16 20.8834C16.4843 20.7442 16.9302 20.484 17.2929 20.1213L20.1213 17.2929C20.484 16.9302 20.7442 16.4843 20.8834 16H17C16.4477 16 16 16.4477 16 17V20.8834Z\" fill=\"currentColor\"/></svg>" }
+
+///|
 /// @central-icons-react/round-filled-radius-2-stroke-2/IconNvidia (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let filled_nvidia : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M9.212 8.97602V7.62002C9.339 7.61002 9.468 7.60302 9.6 7.59902C13.196 7.48202 15.557 10.783 15.557 10.783C15.557 10.783 13.009 14.43 10.275 14.43C9.91336 14.4317 9.55402 14.3725 9.212 14.255V10.146C10.612 10.32 10.893 10.958 11.735 12.404L13.608 10.777C13.1661 10.2223 12.6092 9.76999 11.9756 9.4513C11.342 9.1326 10.6468 8.9551 9.938 8.93102C9.69437 8.93221 9.451 8.9469 9.209 8.97502M9.209 4.49902V6.52402C9.339 6.51402 9.468 6.50502 9.597 6.50002C14.599 6.32602 17.858 10.726 17.858 10.726C17.858 10.726 14.115 15.416 10.215 15.416C9.877 15.416 9.54 15.385 9.208 15.324V16.574C9.486 16.612 9.766 16.631 10.046 16.631C13.675 16.631 16.299 14.721 18.84 12.462C19.261 12.809 20.986 13.655 21.341 14.026C18.925 16.109 13.293 17.789 10.101 17.789C9.793 17.789 9.498 17.769 9.207 17.741V19.5H23V4.50002H9.21L9.209 4.49902ZM9.209 14.255V15.323C5.853 14.707 4.922 11.113 4.922 11.113C6.06376 9.93013 7.57721 9.17535 9.209 8.97502V10.147H9.204C8.7252 10.1425 8.25155 10.246 7.81834 10.45C7.38513 10.654 7.00354 10.9531 6.702 11.325C6.702 11.325 7.317 13.6 9.209 14.255ZM3.248 10.956C4.684 9.02102 6.852 7.80802 9.209 7.62002V6.52302C4.81 6.88702 1 10.723 1 10.723C1 10.723 3.158 17.15 9.21 17.738V16.572C4.77 16 3.25 10.958 3.25 10.958H3.248V10.956Z\" fill=\"currentColor\"/></svg>" }
 
@@ -409,6 +413,10 @@ pub let outlined_branch : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://w
 ///|
 /// @central-icons-react/round-outlined-radius-2-stroke-2/IconBubbleAlert (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
 pub let outlined_bubble_alert : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M11.9998 8.5V10.5M11.9977 20.5358L14.7377 18.2657C14.9171 18.1171 15.1427 18.0358 15.3757 18.0358L18.002 18.0358C19.1065 18.0357 20.002 17.1403 20.002 16.0358V6C20.002 4.89543 19.1065 4 18.0019 4L6.00195 4.00002C4.89738 4.00002 4.00195 4.89545 4.00195 6.00002V16.0358C4.00195 17.1403 4.89738 18.0358 6.00195 18.0358H8.65157C8.8865 18.0358 9.11393 18.1185 9.29398 18.2694L11.9977 20.5358Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M12 13.5H12.01M12.25 13.5C12.25 13.6381 12.1381 13.75 12 13.75C11.8619 13.75 11.75 13.6381 11.75 13.5C11.75 13.3619 11.8619 13.25 12 13.25C12.1381 13.25 12.25 13.3619 12.25 13.5Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>" }
+
+///|
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconBubbles (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
+pub let outlined_bubbles : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5.00195 8H15.002C16.1065 8 17.002 8.89543 17.002 10V16C17.002 17.1046 16.1065 18 15.002 18H10.502L6.00195 20.5V18H5.00195C3.89738 18 3.00195 17.1046 3.00195 16V10C3.00195 8.89543 3.89738 8 5.00195 8Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M16.9998 14H19.002C20.1065 14 21.002 13.1046 21.002 12V6C21.002 4.89543 20.1065 4 19.002 4H9.00195C7.89738 4 7.00195 4.89543 7.00195 6V8\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
 /// @central-icons-react/round-outlined-radius-2-stroke-2/IconBug (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
@@ -895,6 +903,10 @@ pub let outlined_moon : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www
 pub let outlined_nintendo_switch : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M9 8.25C9 9.2165 8.2165 10 7.25 10C6.2835 10 5.5 9.2165 5.5 8.25C5.5 7.2835 6.2835 6.5 7.25 6.5C8.2165 6.5 9 7.2835 9 8.25Z\" fill=\"currentColor\"/><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M3 7.25C3 4.90279 4.90279 3 7.25 3H11.5V21H7.25C4.90279 21 3 19.0972 3 16.75V7.25ZM7.25 4.5C5.73122 4.5 4.5 5.73122 4.5 7.25V16.75C4.5 18.2688 5.73122 19.5 7.25 19.5H10V4.5H7.25Z\" fill=\"currentColor\"/><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M16.75 3C19.0972 3 21 4.90279 21 7.25V16.75C21 19.0972 19.0972 21 16.75 21H12.5V3H16.75ZM18.5 13C18.5 13.9665 17.7165 14.75 16.75 14.75C15.7835 14.75 15 13.9665 15 13C15 12.0335 15.7835 11.25 16.75 11.25C17.7165 11.25 18.5 12.0335 18.5 13Z\" fill=\"currentColor\"/></svg>" }
 
 ///|
+/// @central-icons-react/round-outlined-radius-2-stroke-2/IconNoteText (used by iconRegistry.ts, packages/ui/src/components/icons/index.tsx).
+pub let outlined_note_text : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M4 6C4 4.89543 4.89543 4 6 4H18C19.1046 4 20 4.89543 20 6V15.1716C20 15.702 19.7893 16.2107 19.4142 16.5858L16.5858 19.4142C16.2107 19.7893 15.702 20 15.1716 20H6C4.89543 20 4 19.1046 4 18V6Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M15 20V17C15 15.8954 15.8954 15 17 15H20\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M9 9H15\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M9 13H11\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
+
+///|
 /// @central-icons-react/round-outlined-radius-2-stroke-2/IconNotion (used by iconRegistry.ts, packages/ui/src/components/icons/brandMarks.tsx, packages/ui/src/components/icons/index.tsx).
 pub let outlined_notion : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5.77634 5.57127C6.3924 6.07175 6.62351 6.03356 7.78029 5.95639L18.6861 5.30154C18.9174 5.30154 18.725 5.07078 18.6479 5.03243L16.8367 3.72306C16.4897 3.45364 16.0273 3.14508 15.1411 3.22226L4.58102 3.99248C4.19591 4.03067 4.11897 4.22322 4.27237 4.37758L5.77634 5.57127ZM6.43112 8.11284V19.5877C6.43112 20.2044 6.7393 20.4351 7.43292 20.3969L19.4184 19.7034C20.1124 19.6652 20.1896 19.2411 20.1896 18.7401V7.3423C20.1896 6.84214 19.9973 6.5724 19.5724 6.61091L7.04749 7.3423C6.58529 7.38113 6.43112 7.61235 6.43112 8.11284ZM18.2631 8.72838C18.34 9.0753 18.2631 9.42189 17.9156 9.46087L17.3381 9.57593V18.0474C16.8367 18.3169 16.3744 18.4709 15.9891 18.4709C15.3722 18.4709 15.2177 18.2782 14.7557 17.701L10.9783 11.7709V17.5084L12.1736 17.7781C12.1736 17.7781 12.1736 18.4709 11.2092 18.4709L8.55068 18.6251C8.47344 18.4709 8.55068 18.0862 8.82033 18.0091L9.5141 17.8168V10.2308L8.55084 10.1536C8.4736 9.80669 8.66599 9.30652 9.20592 9.26769L12.058 9.07544L15.9891 15.0827V9.76848L14.9868 9.65344C14.9099 9.22934 15.2177 8.9214 15.6032 8.88321L18.2631 8.72838ZM3.69437 2.95284L14.6786 2.14395C16.0275 2.02826 16.3745 2.10576 17.2223 2.72162L20.7286 5.186C21.3071 5.60978 21.5 5.72516 21.5 6.18713V19.7034C21.5 20.5505 21.1914 21.0514 20.1125 21.1281L7.35662 21.8984C6.54675 21.937 6.1613 21.8216 5.73717 21.2821L3.15508 17.932C2.6924 17.3154 2.5 16.854 2.5 16.3143V4.30009C2.5 3.60737 2.80866 3.02955 3.69437 2.95284Z\" fill=\"currentColor\"/></svg>" }
 
@@ -1308,6 +1320,7 @@ pub fn registry() -> Array[(String, Icon)] {
     ("TelegramBrandIcon", outlined_telegram),
     ("WechatBrandIcon", outlined_wechat),
     ("DiscordBrandIcon", outlined_discord),
+    ("BubblesIcon", outlined_bubbles),
     ("ChatBubbleIcon", outlined_chat_bubble_7),
     ("TagLabelIcon", outlined_tag),
     ("ShoppingBagIcon", outlined_shopping_bag_3),
@@ -1327,6 +1340,7 @@ pub fn registry() -> Array[(String, Icon)] {
     ("InboxDeleteIcon", outlined_archive_junk),
     ("InboxMarkUnreadIcon", outlined_email_2_unread),
     ("EmailPlusIcon", outlined_email_plus),
+    ("NoteTextIcon", outlined_note_text),
     ("InviteIcon", outlined_invite),
     ("MapPinIcon", outlined_map_pin),
     ("PinIcon", outlined_pin),
@@ -1360,6 +1374,7 @@ pub fn registry() -> Array[(String, Icon)] {
     ("CircleXFilledIcon", filled_circle_x),
     ("LoaderFilledIcon", filled_loader),
     ("BubbleAlertFilledIcon", filled_bubble_alert),
+    ("NoteTextFilledIcon", filled_note_text),
     ("InviteFilledIcon", filled_invite),
     ("PeopleCircleFilledIcon", filled_people_circle),
     ("InfinityFilledIcon", filled_infinity),

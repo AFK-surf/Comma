@@ -581,7 +581,7 @@ test "tray R8 probe 1 (P2 #2): concurrent PATCH rename and POST quota merge by f
   tray_r8_concurrent_order(2)
 }
 
-test "tray R8 probe 2 (P2 #3): quota retry 200 clears ManageProfile dialog error without affecting other accounts" {
+test "tray R8 probe 2 (P2 #3): quota retry 200 clears the profile page's error without affecting other accounts" {
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
   let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
   app.on_step(fn() { bridge.sync() })
@@ -602,9 +602,9 @@ test "tray R8 probe 2 (P2 #3): quota retry 200 clears ManageProfile dialog error
   let _ = screen.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
   let refresh_screen = fn() { let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(m.settings_feed.get()))) }
   refresh_screen()
-  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p1"))))
+  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsProfile("p1"))))
   let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, screen) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  // 1. Trigger 503 on p2 first, then 502 on p1; p1 dialog must show its failure (Electron's words: no internal code)
+  // 1. Trigger 503 on p2 first, then 502 on p1; p1's page must show its failure (Electron's words: no internal code)
   h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p2")))
   debug_assert(h.respond("POST", path2, 503, "{}"), "p2 quota failed 503")
   app.settle()
@@ -620,14 +620,14 @@ test "tray R8 probe 2 (P2 #3): quota retry 200 clears ManageProfile dialog error
       if word.alpha > 0.5 && word.words == comma_app::msg("settings_providers_error") { err = word.words }
       if word.alpha > 0.5 && word.words.contains("87%") { figure = word.words }
     }
-    if status == 502 { debug_assert(err != "", "control: initial 502 is visible in ManageProfile dialog") }
+    if status == 502 { debug_assert(err != "", "control: initial 502 is visible on the profile's page") }
     if status == 200 {
       debug_assert(figure != "", "updated 87% quota actually rendered")
       debug_assert(err == "", "successful Check Now retry must clear http_502 error, got: [\{figure}] + [\{err}]")
     }
   }
-  // 2. Verify p2's independent 503 error is still preserved when opening ManageProfile("p2")
-  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p2"))))
+  // 2. Verify p2's independent 503 error is still preserved when opening p2's page
+  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsProfile("p2"))))
   t.run_shown(400.0)
   let mut p2_err = ""
   for word in t.drawn() {
@@ -656,7 +656,7 @@ fn tray_r9_edit_and_quota_slots(patch_first : Bool) -> Unit {
   let _ = screen.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
   let refresh_screen = fn() { let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(m.settings_feed.get()))) }
   refresh_screen()
-  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p1"))))
+  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsProfile("p1"))))
   let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, screen) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   // Concurrent PATCH 503 (edit failure) and POST /quota 200 (87%) in either order
   h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ChangeProfile("p1", "name", "Renamed")))
@@ -681,7 +681,7 @@ fn tray_r9_edit_and_quota_slots(patch_first : Bool) -> Unit {
     if word.alpha > 0.5 && word.words.contains("87%") { has_87 = true }
     if word.alpha > 0.5 && word.words == comma_app::msg("settings_providers_error") { has_503 = true }
   }
-  debug_assert(has_87 && has_503, "patch_first=\{patch_first}: ManageProfile must show BOTH 87% quota and http_503 edit error (has_87=\{has_87}, has_503=\{has_503})")
+  debug_assert(has_87 && has_503, "patch_first=\{patch_first}: the profile's page must show BOTH 87% quota and http_503 edit error (has_87=\{has_87}, has_503=\{has_503})")
   // Subsequent POST /quota 502 then retry 200 must clear http_502 while STILL preserving http_503 edit error
   h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p1")))
   debug_assert(h.respond("POST", path + "/quota", 502, "{}"), "quota 502")

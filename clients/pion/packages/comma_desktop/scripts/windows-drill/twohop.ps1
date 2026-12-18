@@ -8,8 +8,10 @@
 #
 #   pwsh windows-drill/twohop.ps1 -Work <dir> -ElectronExe <electron.exe> -SeedBundle <electron-seed.cjs>
 #     -OldSetup <Comma-<v>-Setup.exe> -OldVersion <v> -FeedBase <the release host's public base> -Transition <dir>
-#     [-Fix <dir>]
+#     [-Fix <dir>] [-Channel staging|prod]
 #
+# -Channel (default staging): the Electron app and feeds drilled, staging's or production's (Channel-Paths: the app id,
+# program, data folders, API name, feed file and the release host's paths).
 # Without -Fix, hop 2 is only asked (the transition build must ask its feed through the loopback route and get the
 # server's 404). Runs as the runner's user, an administrator (hosts file, LocalMachine\Root, firewall rules).
 param(
@@ -78,7 +80,8 @@ param(
   # the transition build's API and hop 2 addresses are never overridden)
   [switch]$Lent,
   # (twohoprest: after the twohoplent checks, the app left alone this many minutes, its memory/CPU/VQ read every 30 s)
-  [int]$RestMinutes = 0
+  [int]$RestMinutes = 0,
+  [ValidateSet("staging", "prod")][string]$Channel = "staging"
 )
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
@@ -132,11 +135,33 @@ $Work = (Resolve-Path $Work).Path
 $Logs = Join-Path $Work "logs"
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 
-$AppId = "surf.comma.desktop.staging"
-$ExeName = "comma-staging.exe"
+# (what differs by channel: the Electron app's Velopack id and program, its data folder's name, the API's name, the feed
+# file, the release host's paths of the Electron feed and the switched build's feed, and the full package's name)
+function Channel-Paths([string]$Channel) {
+  if ($Channel -cnotin @("staging", "prod")) { throw "-Channel must be staging or prod (got '$Channel')" }
+  $prod = $Channel -ceq "prod"
+  $id = $(if ($prod) { "surf.comma.desktop" } else { "surf.comma.desktop.staging" })
+  [pscustomobject]@{
+    AppId = $id
+    ExeName = $(if ($prod) { "comma.exe" } else { "comma-staging.exe" })
+    ElectronDir = $(if ($prod) { "@comma" } else { "@comma-staging" })
+    ApiHost = $(if ($prod) { "salix.comma.surf" } else { "salix-staging.comma.surf" })
+    FeedFile = "releases.$Channel.json"
+    OldPath = "/comma/electron/$Channel/win32"
+    InheritPath = "/comma/pion/$Channel-inherit/win-x64"
+    NupkgPrefix = "$id-"
+    NupkgSuffix = "-$Channel-full.nupkg"
+  }
+}
+$Paths = Channel-Paths $Channel
+$AppId = $Paths.AppId
+$ExeName = $Paths.ExeName
+$FeedFile = $Paths.FeedFile
+$OldPath = $Paths.OldPath
+$InheritPath = $Paths.InheritPath
 $InstallRoot = Join-Path $env:LOCALAPPDATA $AppId
-$PionData = Join-Path $env:LOCALAPPDATA "Comma\$AppId\staging"
-$ElectronData = Join-Path $env:APPDATA "@comma-staging"
+$PionData = Join-Path $env:LOCALAPPDATA "Comma\$AppId\$Channel"
+$ElectronData = Join-Path $env:APPDATA $Paths.ElectronDir
 $RealLocal = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
 # (spelled in two halves: this script's own words never hold it)
 $Canary = "LEAK" + "CANARY"
@@ -148,10 +173,10 @@ $Results = [System.Collections.Generic.List[object]]::new()
 $WorkspaceId = "ws-drill"
 $Synch = $env:COMMA_SYNCH_BIN
 $Summary = [ordered]@{ scenario = $(if ($Real) { "realhop" } elseif ($RestMinutes -gt 0) { "twohoprest" } elseif ($Lent) { "twohoplent" } elseif ($HandApply) { "twohophand" } else { "twohop" }) }
-# (twohoplent: the staging API's name, as the transition build has it built in; the made-up account's bearer as the
+# (twohoplent: the channel's API name, as the transition build has it built in; the made-up account's bearer as the
 # Electron seed wrote it, and the connector token the drill's API mints: each with the canary, so a leak of either is
 # found by the same scan, and never printed)
-$ApiHost = "salix-staging.comma.surf"
+$ApiHost = $Paths.ApiHost
 $LentBearer = "tok-" + $Canary + "-drill-0001"
 $LentConnector = "ctok-" + $Canary + "-lent-0001"
 $LentProfile = "Drill lent account"
@@ -673,13 +698,13 @@ function Ver-Compare([string]$A, [string]$B) {
 }
 function Velopack-Errors() { @(Velopack-Logs | ForEach-Object { try { (Read-Shared $_.FullName) -split "`r?`n" } catch { } } | Where-Object { $_ -cmatch '\b(ERROR|FATAL|WARN)\b|\[ERROR\]|\[WARN\]' } | Select-Object -Last 12) }
 
-# A package folder as the packaging workflow's artifact has it (release\: the full nupkg, releases.staging.json,
-# assets.staging.json, RELEASES-staging; SHA256SUMS beside it): what it holds and what its build says.
+# A package folder as the packaging workflow's artifact has it (release\: the full nupkg, releases.<channel>.json,
+# assets.<channel>.json, RELEASES-<channel>; SHA256SUMS beside it): what it holds and what its build says.
 function Read-Package([string]$Dir, [string]$Label) {
   $rel = Join-Path $Dir "release"
-  $feed = Get-Content -Raw -LiteralPath (Join-Path $rel "releases.staging.json") | ConvertFrom-Json
+  $feed = Get-Content -Raw -LiteralPath (Join-Path $rel $FeedFile) | ConvertFrom-Json
   $assets = @($feed.Assets)
-  if ($assets.Count -ne 1 -or $assets[0].Type -cne "Full") { throw "${Label}: releases.staging.json does not hold exactly one Full" }
+  if ($assets.Count -ne 1 -or $assets[0].Type -cne "Full") { throw "${Label}: $FeedFile does not hold exactly one Full" }
   $a = $assets[0]
   $nupkg = Join-Path $rel $a.FileName
   $sha = (Get-FileHash -LiteralPath $nupkg -Algorithm SHA256).Hash
@@ -867,7 +892,7 @@ try {
   $Prefix = $BaseUri.AbsolutePath.TrimEnd("/")
   $script:LogMark = 0
   if ($Real) { Verdict "T1" "realhop: no package is read; hop 1 is what the released app's own address offers" $true "base $Base" } else {
-  if ($Fault -ceq "t1") { Add-Content -LiteralPath (Join-Path $Transition "SHA256SUMS") -Value ("0" * 64 + " *release/releases.staging.json") }
+  if ($Fault -ceq "t1") { Add-Content -LiteralPath (Join-Path $Transition "SHA256SUMS") -Value ("0" * 64 + " *release/$FeedFile") }
   $Trans = Read-Package $Transition "transition"
   $Hops.hop1.version = $Trans.version
   $Summary["transition"] = [ordered]@{ version = $Trans.version; file = $Trans.file; sha256 = $Trans.sha256; build = $Trans.build }
@@ -900,8 +925,8 @@ try {
   # ---- T3. The release host's name on loopback, its certificate trusted for the drill -----------------------------
   Section "T3. the loopback route"
   $Srv0 = Join-Path $Work "srv"
-  $Hop1 = Join-Path $Srv0 (($Prefix + "/comma/electron/staging/win32").TrimStart("/").Replace("/", "\"))
-  $Hop2 = Join-Path $Srv0 (($Prefix + "/comma/pion/staging-inherit/win-x64").TrimStart("/").Replace("/", "\"))
+  $Hop1 = Join-Path $Srv0 (($Prefix + $OldPath).TrimStart("/").Replace("/", "\"))
+  $Hop2 = Join-Path $Srv0 (($Prefix + $InheritPath).TrimStart("/").Replace("/", "\"))
   New-Item -ItemType Directory -Force -Path $Hop1, $Hop2 | Out-Null
   Copy-Item -Path (Join-Path $Trans.dir "*") -Destination $Hop1
   if ($FixPkg -and -not $HandApply) { Copy-Item -Path (Join-Path $FixPkg.dir "*") -Destination $Hop2 }
@@ -960,22 +985,22 @@ try {
   while ((Get-Date) -lt $d -and -not ((Test-Path -LiteralPath (Join-Path $Logs "feed-server.out.log")) -and (Get-Content -Raw -LiteralPath (Join-Path $Logs "feed-server.out.log")) -match "listening")) { Start-Sleep -Milliseconds 300 }
   if (-not ((Test-Path -LiteralPath (Join-Path $Logs "feed-server.out.log")) -and (Get-Content -Raw -LiteralPath (Join-Path $Logs "feed-server.out.log")) -match "listening")) { throw "the drill's server is not listening: $(Get-Content -Raw -LiteralPath (Join-Path $Logs 'feed-server.err.log') -ErrorAction SilentlyContinue)" }
   # (twohopbreak: the served hop 1 feed given a UTF-8 byte order mark, the same text to a decoder, other bytes)
-  if ($BreakRoute) { $served = Join-Path $Hop1 "releases.staging.json"; [System.IO.File]::WriteAllBytes($served, [byte[]](0xEF, 0xBB, 0xBF) + [System.IO.File]::ReadAllBytes($served)) }
+  if ($BreakRoute) { $served = Join-Path $Hop1 $FeedFile; [System.IO.File]::WriteAllBytes($served, [byte[]](0xEF, 0xBB, 0xBF) + [System.IO.File]::ReadAllBytes($served)) }
   # (the route shown before it counts: the name resolves to loopback only, and a client on the system's TLS and trust
   # store reads both feeds' exact bytes from the drill's server)
   $addrs = @([System.Net.Dns]::GetHostAddresses($RelHost) | ForEach-Object { "$_" })
   $loopOnly = $addrs.Count -gt 0 -and @($addrs | Where-Object { $_ -notin @("127.0.0.1", "::1") }).Count -eq 0
-  $u1 = "https://$RelHost$Prefix/comma/electron/staging/win32/releases.staging.json"
-  $u2 = "https://$RelHost$Prefix/comma/pion/staging-inherit/win-x64/releases.staging.json"
+  $u1 = "https://$RelHost$Prefix$OldPath/$FeedFile"
+  $u2 = "https://$RelHost$Prefix$InheritPath/$FeedFile"
   # (each answer saved as the raw bytes received and compared by SHA-256 with the artifact's own file: no decoding)
   function Sha([string]$Path) { if (Test-Path -LiteralPath $Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } else { "none" } }
   function Fetch-Net([string]$Url, [string]$Out) { try { $null = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 20 -OutFile $Out; "200" } catch { "$($_.Exception.Message)" } }
   function Fetch-Curl([string]$Url, [string]$Out, [string]$Name) { $c = Run-Bounded $Name (Join-Path $env:SystemRoot "System32\curl.exe") @("-sS", "-o", $Out, "-w", "%{http_code}", $Url) 60; "exit $($c.Code) http $($c.Out) $($c.Err.Trim())" }
-  $want1 = Sha (Join-Path $Trans.dir "releases.staging.json")
+  $want1 = Sha (Join-Path $Trans.dir $FeedFile)
   $n1 = Fetch-Net $u1 "$Work\net-hop1.json"; $c1 = Fetch-Curl $u1 "$Work\curl-hop1.json" "T3-curl-hop1"
   $net1 = (Sha "$Work\net-hop1.json") -ceq $want1; $curl1 = (Sha "$Work\curl-hop1.json") -ceq $want1
   if ($FixPkg -and -not $HandApply) {
-    $want2 = Sha (Join-Path $FixPkg.dir "releases.staging.json")
+    $want2 = Sha (Join-Path $FixPkg.dir $FeedFile)
     $n2 = Fetch-Net $u2 "$Work\net-hop2.json"; $c2 = Fetch-Curl $u2 "$Work\curl-hop2.json" "T3-curl-hop2"
     $hop2Ok = ((Sha "$Work\net-hop2.json") -ceq $want2) -and ((Sha "$Work\curl-hop2.json") -ceq $want2)
     $hop2Said = "same SHA-256 (.NET, curl): $hop2Ok ($n2; $c2)"
@@ -984,7 +1009,7 @@ try {
     $hop2Ok = ($n2 -match "404") -and ($c2 -match "http 404")
     $hop2Said = "404 as there is no fix$(if ($HandApply) { ' served (twohophand)' }) (.NET, curl): $hop2Ok ($n2; $c2)"
   }
-  $routeOk = $loopOnly -and $net1 -and $curl1 -and $hop2Ok -and (Wait-Log ([regex]::Escape("https GET $Prefix/comma/electron/staging/win32/releases.staging.json 200")) 5)
+  $routeOk = $loopOnly -and $net1 -and $curl1 -and $hop2Ok -and (Wait-Log ([regex]::Escape("https GET $Prefix$OldPath/$FeedFile 200")) 5)
   $routeDetail = "hop 1 same SHA-256 as the artifact: .NET $net1 ($n1), curl.exe Schannel with revocation $curl1 ($c1); hop 2 $hop2Said; "
   if ($BreakRoute) {
     Verdict "T3" "twohopbreak: a served feed that is not the package's bytes is not taken as the route" (-not $routeOk) $routeDetail
@@ -1017,11 +1042,11 @@ try {
   foreach ($p in Install-Procs) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Seconds 3
   Verdict "T4" "the released app $OldVersion is installed" ((Sq-Version) -ceq $OldVersion) "version '$(Sq-Version)'"
-  # (realhop: no account is written: a made-up bearer would be sent to the real staging service once nothing blocks it)
+  # (realhop: no account is written: a made-up bearer would be sent to the channel's real service once nothing blocks it)
   if ($Real) { Verdict "T4" "realhop: no account is written into the released app (signed out, as it ships)" $true } else {
   foreach ($mode in @("write", "verify")) {
     $res = Join-Path $Work "seed-$mode.json"
-    $e = Run-Bounded "T4-electron-$mode" $ElectronExe @($SeedBundle) 180 @{ DRILL_MODE = $mode; DRILL_USER_DATA = $ElectronData; DRILL_RESULT = $res; ELECTRON_RUN_AS_NODE = $null }
+    $e = Run-Bounded "T4-electron-$mode" $ElectronExe @($SeedBundle) 180 @{ DRILL_MODE = $mode; DRILL_USER_DATA = $ElectronData; DRILL_RESULT = $res; DRILL_AUDIENCE = "https://$ApiHost"; ELECTRON_RUN_AS_NODE = $null }
     $j = if (Test-Path -LiteralPath $res) { Get-Content -Raw -LiteralPath $res | ConvertFrom-Json } else { $null }
     Verdict "T4" "Electron's SecureSessionStore ($mode) reads back the made-up account" ($e.Code -eq 0 -and $j -and $j.ok -eq $true) $(if ($j) { $j | ConvertTo-Json -Compress } else { "exit $($e.Code)" })
   }
@@ -1073,7 +1098,7 @@ try {
   # (no override of any kind: none of the names the Electron app reads for its update URL is set)
   foreach ($k in @("COMMA_UPDATE_URL", "COMMA_R2_PUBLIC_BASE_URL", "CLOUDFLARE_R2_PUBLIC_BASE_URL", "COMMA_API_BASE_URL")) { $null = $psi.Environment.Remove($k) }
   $Hop1Scheme = "https"
-  if ($Hop1Override) { $psi.Environment["COMMA_UPDATE_URL"] = "http://127.0.0.1:18080$Prefix/comma/electron/staging/win32/"; $Hop1Scheme = "http" }
+  if ($Hop1Override) { $psi.Environment["COMMA_UPDATE_URL"] = "http://127.0.0.1:18080$Prefix$OldPath/"; $Hop1Scheme = "http" }
   $Summary["hop1_address"] = $(if ($Hop1Override) { "COMMA_UPDATE_URL (loopback http)" } else { "its own, unchanged" })
   $Hops.hop1.address = $(if ($Hop1Override) { "overridden: COMMA_UPDATE_URL, loopback http" } else { "its own https address, unchanged" })
   $Hops.hop1.before = Sq-Version
@@ -1105,7 +1130,7 @@ try {
     Verdict "T5" "realhop: the released app, untouched, downloads exactly the bridge $($Expect.v1) (SHA-256 $($Expect.s1)) from its own address within $RealWaitSeconds s" ([bool]$new -and $ver -ceq $Expect.v1 -and $Trans.sha256 -ieq $Expect.s1) "after $gotS s: $($Trans.file) ($($Trans.size) bytes, $($Trans.sha256)); packages\ now: $($Summary['real_hop1']['packages_now'] -join ', '); Velopack's warnings and errors: $((Velopack-Errors) -join ' || ')"
     if (-not ($new -and $ver)) { throw "realhop: no newer full package came within $RealWaitSeconds s" }
   } else {
-  $asked = Wait-Log ([regex]::Escape("$Hop1Scheme GET $Prefix/comma/electron/staging/win32/releases.staging.json 200")) 300
+  $asked = Wait-Log ([regex]::Escape("$Hop1Scheme GET $Prefix$OldPath/$FeedFile 200")) 300
   Verdict "T5" "the released app asks $($Summary['hop1_address']) update URL, served on loopback" $asked "after $([int]$sw.Elapsed.TotalSeconds) s; Velopack's warnings and errors: $((Velopack-Errors) -join ' || ')"
   if (-not $asked) { throw "the released app never asked the loopback feed (see Velopack's lines above: TLS?)" }
   $Got = Join-Path $InstallRoot "packages\$($Trans.file)"
@@ -1256,9 +1281,9 @@ try {
   if (-not $Lent) {
   Section "T7. hop 2"
   if ($Real) { $asked2 = $true; $Hops.hop2.run = "real"; $Hops.hop2.address = "its own https address, the real release host" } else {
-  $asked2 = Wait-Log ([regex]::Escape("https GET $Prefix/comma/pion/staging-inherit/win-x64/releases.staging.json ")) 300
+  $asked2 = Wait-Log ([regex]::Escape("https GET $Prefix$InheritPath/$FeedFile ")) 300
   # (when the transition build first asked, by the server's own clock, from the restart: red past 30 s)
-  $firstAsk = @(Log-Lines | Select-Object -Skip $script:LogMark | Where-Object { $_ -cmatch [regex]::Escape("https GET $Prefix/comma/pion/staging-inherit/win-x64/releases.staging.json ") } | Select-Object -First 1)
+  $firstAsk = @(Log-Lines | Select-Object -Skip $script:LogMark | Where-Object { $_ -cmatch [regex]::Escape("https GET $Prefix$InheritPath/$FeedFile ") } | Select-Object -First 1)
   $askS = if ($firstAsk.Count) { ([DateTimeOffset]::Parse(($firstAsk[0] -split " ", 2)[0]).UtcDateTime - $Hop1At.ToUniversalTime()).TotalSeconds } else { $null }
   $Summary["first_update_check_s"] = $(if ($null -ne $askS) { [math]::Round($askS, 1) } else { "never" })
   Verdict "T7" "the transition build asks its own feed, served on loopback" $asked2 "first asked $($Summary['first_update_check_s']) s after the restart (server clock)"
@@ -1284,7 +1309,7 @@ try {
       $live = $null
       if ($ready -and $AllowVerifiedFeedAdvance -and (Pion-Number $FixPkg.version) -gt (Pion-Number $Expect.v2)) {
         $feedTmp = Join-Path $Work "live-follow-up-feed.json"
-        try { Real-Get "$Base/comma/pion/staging-inherit/win-x64/releases.staging.json" $feedTmp (Real-ReadCap); $live = Get-Content -Raw -LiteralPath $feedTmp | ConvertFrom-Json } catch { $live = $null; Say "the live follow-up feed: $($_.Exception.Message)" } finally { Remove-Item -LiteralPath $feedTmp -Force -ErrorAction SilentlyContinue }
+        try { Real-Get "$Base$InheritPath/$FeedFile" $feedTmp (Real-ReadCap); $live = Get-Content -Raw -LiteralPath $feedTmp | ConvertFrom-Json } catch { $live = $null; Say "the live follow-up feed: $($_.Exception.Message)" } finally { Remove-Item -LiteralPath $feedTmp -Force -ErrorAction SilentlyContinue }
       }
       $m2 = Test-RealHop2 $FixPkg.version $gotSha2 $Expect.v2 $Expect.s2 ([bool]$AllowVerifiedFeedAdvance) $live
       # (the feed is a pointer that a later publish moves on, and an edge may still serve an older one: the version's
@@ -1293,7 +1318,7 @@ try {
         $pubSha = ""
         $tmp = Join-Path $Work "published-$($FixPkg.version).nupkg"
         try {
-          Real-Get "$Base/comma/pion/staging-inherit/win-x64/surf.comma.desktop.staging-$($FixPkg.version)-staging-full.nupkg" $tmp (Real-ReadCap)
+          Real-Get "$Base$InheritPath/$($Paths.NupkgPrefix)$($FixPkg.version)$($Paths.NupkgSuffix)" $tmp (Real-ReadCap)
           $pubSha = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
         } catch { Say "the published package of $($FixPkg.version): $($_.Exception.Message)" } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
         $m2 = Test-RealHop2 $FixPkg.version $gotSha2 $Expect.v2 $Expect.s2 ([bool]$AllowVerifiedFeedAdvance) $live $pubSha
@@ -1302,7 +1327,7 @@ try {
       Verdict "T7" "realhop: the bridge downloads the follow-up $($Expect.v2) (SHA-256 $($Expect.s2))$(if ($AllowVerifiedFeedAdvance) { ', or a newer one the live feed holds as is,' }) from its own address and its ledger says ready within $RealWaitSeconds s" ($ready -and $m2.ok) "$($m2.note); $(if ($lj) { $lj | ConvertTo-Json -Compress } else { 'no ledger' })"
       if (-not ($lj -and "$($lj.state)" -ceq "ready")) { throw "realhop: hop 2 never got ready" }
     } else {
-    $got2 = Wait-Log ([regex]::Escape("https GET $Prefix/comma/pion/staging-inherit/win-x64/$($FixPkg.file) 200")) 5
+    $got2 = Wait-Log ([regex]::Escape("https GET $Prefix$InheritPath/$($FixPkg.file) 200")) 5
     Verdict "T7" "it downloads the fix and its ledger says ready" ($got2 -and $lj -and "$($lj.state)" -ceq "ready") $(if ($lj) { $lj | ConvertTo-Json -Compress } else { "no ledger" })
     }
     if ($Hop2Fault) { Invoke-Hop2Fault $Hop2Fault } else {

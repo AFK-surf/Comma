@@ -196,8 +196,8 @@ describe("commaAppShortcuts", () => {
     localStorage.setItem(
       legacyCommaAppShortcutsStorageKey,
       JSON.stringify({
-        "go-settings": chordKeybinding("KeyB", { control: true }),
-        "toggle-left-sidebar": chordKeybinding("KeyB", { meta: true }),
+        "go-settings": chordKeybinding("KeyJ", { control: true }),
+        "toggle-comma-chat": chordKeybinding("KeyJ", { meta: true }),
       })
     );
 
@@ -206,12 +206,12 @@ describe("commaAppShortcuts", () => {
     });
 
     expect(result.current.bindings["go-settings"]).toEqual(
-      chordKeybinding("KeyB", { control: true })
+      chordKeybinding("KeyJ", { control: true })
     );
-    expect(result.current.bindings["toggle-left-sidebar"]).toBeNull();
+    expect(result.current.bindings["toggle-comma-chat"]).toBeNull();
     expect(readStoredOverrides()).toEqual({
-      "go-settings": chordKeybinding("KeyB", { control: true }),
-      "toggle-left-sidebar": null,
+      "go-settings": chordKeybinding("KeyJ", { control: true }),
+      "toggle-comma-chat": null,
     });
   });
 });

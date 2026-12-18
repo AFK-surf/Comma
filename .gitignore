@@ -75,6 +75,7 @@ erl_crash.dump
 *.ez
 # Bundled subscription worker built from systems/account-proxy.
 systems/apps/salix_agent/priv/subscription_worker
+systems/apps/salix_agent/priv/subscription_worker_test
 # Tailcat gateway and its test peer, built from systems/tailcat-gateway.
 systems/apps/salix_agent/priv/tailcat_gateway
 systems/apps/salix_agent/priv/tailcat_testpeer

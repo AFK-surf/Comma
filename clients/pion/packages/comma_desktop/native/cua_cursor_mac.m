@@ -274,6 +274,10 @@ void comma_cua_cursor_show(void) {
 }
 
 void comma_cua_cursor_close(int32_t fly) {
+    if (fly) {
+        [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"com.comma.cua.daemonStopRequested"
+            object:nil userInfo:nil deliverImmediately:YES];
+    }
     opened = NO;
     if (!fly || !panel.visible) { hide(); return; }
     if (leaving) return;

@@ -307,9 +307,7 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         val compute = link(R.drawable.ic_settings_devices, R.string.ds_compute, open { surf.comma.android.settings.desktop.ComputePage(ctx) })
             .opens(surf.comma.android.settings.desktop.ComputePage.KEY)
         workspaceRows += compute
-        val debug = link(R.drawable.ic_settings_build, R.string.ds_debug, open { DebugPage(ctx) }).opens(DebugPage.KEY)
-        debug.id = R.id.settings_debug
-        layout.section(SettingsSection(activity, activity.getString(R.string.ds_group_advanced)).add(routerKeys).add(devices).add(compute).add(debug))
+        layout.section(SettingsSection(activity, activity.getString(R.string.ds_group_advanced)).add(routerKeys).add(devices).add(compute))
 
         developer = DeveloperSettings.section(ctx)?.also { layout.section(it.first) }?.second
 
@@ -458,7 +456,7 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         val hasWorkspace = connected?.selection != null
         val local = ctx.local.state.value
         workspaceRows.forEach { it.isVisible = hasWorkspace }
-        meetings.isVisible = local.personalMeetingBot &&
+        meetings.isVisible =
             connected?.selection?.workspace?.let { surf.comma.android.settings.desktop.hasMeetingBot(it) } == true
         listOf(commaSection, workSection, archivedSection, sharedSection).forEach { it.isVisible = hasWorkspace }
         language.value(languageLabel(local.language))
@@ -871,55 +869,4 @@ internal class NotificationsPage(private val ctx: SettingsContext) : SettingsPag
     }
 
     companion object { const val KEY = "notifications" }
-}
-
-/**
- * Debug feature flags kept on this device, matching desktop Settings › Advanced › Debug. Off by default.
- */
-internal class DebugPage(private val ctx: SettingsContext) : SettingsPage {
-    override val key = KEY
-    private val activity = ctx.activity
-    private val layout = SettingsPageLayout(activity, activity.getString(R.string.ds_debug)) { ctx.back() }
-    override val view: View = layout
-    private val meetingBotSwitch = SettingsSwitch(activity)
-    private val meetingBotRow = SettingsRow(activity, null, activity.getString(R.string.ds_debug_personal_meeting_bot))
-        .trailing(meetingBotSwitch)
-    private val meetingBotSection = SettingsSection(activity, activity.getString(R.string.ds_debug_personal_meeting_bot_title))
-        .add(meetingBotRow)
-        .footer(activity.getString(R.string.ds_debug_personal_meeting_bot_footer))
-
-    init {
-        meetingBotRow.id = R.id.settings_debug_personal_meeting_bot
-        meetingBotRow.onClick {
-            val nextEnabled = !meetingBotSwitch.checked
-            ctx.local.setPersonalMeetingBot(nextEnabled)
-            val workspace = (ctx.auth as? AuthState.Connected)?.selection?.workspace
-            val scope = if (workspace != null && surf.comma.android.settings.desktop.hasMeetingBot(workspace)) {
-                ctx.workspaceScope()
-            } else {
-                null
-            }
-            if (scope != null && scope.groupId.isNotEmpty()) {
-                activity.lifecycleScope.launch {
-                    try {
-                        scope.call(
-                            "personalMeetings.updateSettings",
-                            org.json.JSONObject().put("groupId", scope.groupId).put("enabled", nextEnabled),
-                            workspaceParameter = false,
-                        )
-                    } catch (_: Exception) {
-                        // Best-effort sync to server opt-in; local debug flag still updates immediately.
-                    }
-                }
-            }
-        }
-        layout.section(meetingBotSection, top = 0)
-        var first = true
-        ctx.onRender(this) {
-            meetingBotSwitch.set(ctx.local.state.value.personalMeetingBot, animate = !first)
-            first = false
-        }
-    }
-
-    companion object { const val KEY = "debug" }
 }

@@ -38,6 +38,37 @@ describe("createMainWindowOptions", () => {
     expect(options.titleBarStyle).toBe("hidden");
     expect(options.titleBarOverlay).toBeUndefined();
   });
+
+  it("uses a restored size when provided and keeps explicit bounds taking precedence", () => {
+    const restored = createMainWindowOptions({
+      platform: "darwin",
+      windowId: "win_main",
+      windowRole: "main-window",
+      preloadPath: "/tmp/comma-preload.js",
+      productName: "Comma Test",
+      size: { width: 1120, height: 780 },
+    });
+    expect(restored.width).toBe(1120);
+    expect(restored.height).toBe(780);
+    expect(restored.minWidth).toBe(500);
+    expect(restored.minHeight).toBe(640);
+
+    const bounded = createMainWindowOptions({
+      platform: "darwin",
+      windowId: "win_panel",
+      windowRole: "main-window",
+      preloadPath: "/tmp/comma-preload.js",
+      productName: "Comma Test",
+      size: { width: 1120, height: 780 },
+      bounds: { x: 40, y: 50, width: 420, height: 500 },
+    });
+    expect(bounded.x).toBe(40);
+    expect(bounded.y).toBe(50);
+    expect(bounded.width).toBe(420);
+    expect(bounded.height).toBe(500);
+    expect(bounded.minWidth).toBe(420);
+    expect(bounded.minHeight).toBe(500);
+  });
 });
 
 describe("createProactivePreviewWindowOptions", () => {

@@ -7,16 +7,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import surf.comma.android.R
 import surf.comma.android.auth.AuthGraph
 import surf.comma.android.auth.AuthState
 import surf.comma.android.conversation.AuthConversationSessions
 import surf.comma.android.settings.ConfirmDialog
-import surf.comma.android.settings.SettingsGraph
 import surf.comma.android.settings.desktop.MeetingPhase
 import surf.comma.android.settings.desktop.MeetingStatusDot
 import surf.comma.android.settings.desktop.PersonalMeeting
@@ -119,11 +115,10 @@ internal class HomeMeetings(
 
     /** Follows until cancelled (the activity stopping). */
     suspend fun follow() {
-        val flag = SettingsGraph.local(activity).state.map { it.personalMeetingBot }.distinctUntilChanged()
-        combine(sessions.scopes, flag) { session, enabled -> session to enabled }.collectLatest { (session, enabled) ->
+        sessions.scopes.collectLatest { session ->
             val workspace = (store.auth.state.value as? AuthState.Connected)?.selection?.workspace
             val core = AuthGraph.core(activity)
-            if (!enabled || session == null || session.workspaceId.isEmpty() || core == null || workspace == null || !hasMeetingBot(workspace)) {
+            if (session == null || session.workspaceId.isEmpty() || core == null || workspace == null || !hasMeetingBot(workspace)) {
                 drop()
                 return@collectLatest
             }

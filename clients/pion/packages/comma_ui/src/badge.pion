@@ -201,9 +201,11 @@ pub fn tag_node(
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .shrink(view::Live::Is(0.0))
     .gap(view::Live::Is(gap))
-    // (the gray tag's `border` sits outside its padding, as the browser's box adds it)
+    // (the gray tag's `border` sits outside its padding, as the browser's box adds it;
+    // Tag.tsx trims trailing padding by 4px (`pe-1`/`pe-1.5`) when `onRemove` is present)
     let bw = if tone == Tone::Gray { comma_tokens::border_width_default } else { 0.0 }
-    let _ = b.padding(view::Live::Is((px + bw, py + bw, px + bw, py + bw)))
+    let px_r = if remove is Some(_) { px - comma_tokens::space_xs } else { px }
+    let _ = b.padding(view::Live::Is((px + bw, py + bw, px_r + bw, py + bw)))
     face(
       b,
       fn() { 5.0 },

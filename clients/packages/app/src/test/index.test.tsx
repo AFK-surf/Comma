@@ -35,7 +35,6 @@ import {
   CommaAuthGate,
   CommaSessionHostProvider,
   CommaSidebarPanel,
-  CommaSidebarProvider,
   CommaWebClientSettingsProvider,
   commaClientSettingsStorageKey,
   createCoreSessionHostController,
@@ -51,10 +50,7 @@ import {
   waitFor,
   within,
 } from "@comma/test-utils/render";
-import {
-  chordKeybinding,
-  sequenceKeybinding,
-} from "@comma/ui/components/settings-shortcut";
+import { chordKeybinding } from "@comma/ui/components/settings-shortcut";
 import { toast } from "@comma/ui/components/toast";
 import { motionDuration } from "@comma/ui/tokens";
 import type { ReactElement } from "react";
@@ -1674,48 +1670,6 @@ describe("CommaApp", () => {
     expect(app.sentTo("chat.resolveWorkspaceChat")).toEqual([]);
   });
 
-  it("keeps the rail toggle shortcut active on Settings", async () => {
-    seedAppShortcutOverrides({
-      "toggle-left-sidebar": sequenceKeybinding("KeyG", "KeyB"),
-    });
-    seedCommaSession();
-    window.location.hash = "#/settings";
-    renderCommaApp();
-    await settle();
-
-    expect(screen.getByRole("heading", { level: 1, name: "General" })).toBeVisible();
-    const sidebarSlot = screen.getByTestId("comma-sidebar-slot");
-    const toggle = screen.getByRole("button", { name: "Collapse sidebar" });
-    const content = screen.getByRole("region", { name: "Content" });
-    expect(sidebarSlot).toHaveAttribute("data-collapsed", "false");
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-
-    fireEvent.keyDown(window, { code: "KeyG" });
-    fireEvent.keyDown(window, { code: "KeyB" });
-    await settle();
-
-    expect(sidebarSlot).toHaveAttribute("data-collapsed", "true");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(content).toHaveAttribute("data-sidebar-collapsed", "true");
-    // Settings stays put; only the rail slot gave up its width.
-    expect(
-      screen.getByRole("dialog", { name: "Settings sections" })
-    ).toBeInTheDocument();
-    expect(window.location.hash).toBe("#/settings");
-
-    // The modal owns pointer input while it is open, so the toggle behind it
-    // only takes clicks again once Settings closes.
-    await user.click(screen.getByRole("button", { name: "Close settings" }));
-    await settle();
-    expect(screen.queryByRole("dialog", { name: "Settings sections" })).toBeNull();
-
-    await user.click(toggle);
-
-    expect(sidebarSlot).toHaveAttribute("data-collapsed", "false");
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(content).toHaveAttribute("data-sidebar-collapsed", "false");
-  });
-
   it("dispatches a customized history chord from the Settings route", async () => {
     seedAppShortcutOverrides({
       "history-back": chordKeybinding("KeyH", { control: true }),
@@ -1798,74 +1752,38 @@ describe("CommaApp", () => {
 
   it("lets sidebar provider compose concrete sidebar children", () => {
     render(
-      <CommaSidebarProvider>
-        <CommaSidebarPanel>
-          <button type="button">Custom action</button>
-        </CommaSidebarPanel>
-      </CommaSidebarProvider>
+      <CommaSidebarPanel>
+        <button type="button">Custom action</button>
+      </CommaSidebarPanel>
     );
 
     const slot = screen.getByTestId("comma-sidebar-slot");
     const sidebar = screen.getByRole("complementary", { name: "App sidebar" });
-    expect(slot).toHaveAttribute("data-collapsed", "false");
     expect(slot).toHaveStyle({
-      "--comma-sidebar-layout-width": "68px",
-      "--comma-sidebar-rail-width": "68px",
+      "--comma-sidebar-rail-width": "44px",
     });
     expect(slot).toContainElement(sidebar);
-    expect(sidebar).toHaveAttribute("data-collapsed", "false");
     expect(screen.getByRole("button", { name: "Custom action" })).toBeInTheDocument();
   });
 
-  it("toggles the sidebar between expanded and collapsed layout widths", async () => {
+  it("renders the 44px icon rail with primary navigation", async () => {
     seedCommaSession();
     renderCommaApp();
     await settle();
 
-    const toggle = screen.getByRole("button", { name: "Collapse sidebar" });
     const slot = screen.getByTestId("comma-sidebar-slot");
     const sidebar = screen.getByTestId("comma-sidebar");
     const content = screen.getByRole("region", { name: "Content" });
     const outlet = screen.getByTestId("comma-route-outlet");
 
-    expect(slot).toHaveAttribute("data-collapsed", "false");
-    expect(sidebar).toHaveAttribute("data-collapsed", "false");
     expect(slot).toHaveStyle({
-      "--comma-sidebar-layout-width": "68px",
-      "--comma-sidebar-rail-width": "68px",
+      "--comma-sidebar-rail-width": "44px",
     });
-    expect(content).toHaveAttribute("data-sidebar-collapsed", "false");
+    expect(slot).toContainElement(sidebar);
     expect(content).toHaveClass("comma-content-split");
     expect(outlet).toHaveClass("bg-main-panel-bg");
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
-
-    await user.click(toggle);
-
-    expect(slot).toHaveAttribute("data-collapsed", "true");
-    expect(sidebar).toHaveAttribute("data-collapsed", "true");
-    // The slot gives up its width; the rail keeps its own and slides under
-    // the content panel.
-    expect(slot).toHaveStyle({
-      "--comma-sidebar-layout-width": "var(--comma-window-gutter)",
-      "--comma-sidebar-rail-width": "68px",
-    });
-    expect(content).toHaveAttribute("data-sidebar-collapsed", "true");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    // History lives in the window bar now, so collapsing the rail keeps it.
-    expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
-
-    await user.click(toggle);
-
-    expect(slot).toHaveAttribute("data-collapsed", "false");
-    expect(sidebar).toHaveAttribute("data-collapsed", "false");
-    expect(slot).toHaveStyle({
-      "--comma-sidebar-layout-width": "68px",
-      "--comma-sidebar-rail-width": "68px",
-    });
-    expect(content).toHaveAttribute("data-sidebar-collapsed", "false");
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Home" })).toBeVisible();
   });
 
   it("runs an app alone in its own window, without the product shell", async () => {

@@ -654,6 +654,8 @@ export function makeComputerUse(
       const normalized = normalizeComputerUseAction(action);
       if (normalized === "read_image") return yield* readImage(text((params.args as Record<string, unknown> | undefined)?.path));
       if (normalized === "script") return yield* runScript(params);
+      const selfTargetError = commaSelfTargetError(params.args);
+      if (selfTargetError) return failure(selfTargetError);
       const isHoldProtected = normalized !== "start" && !HOLD_ALLOWED_ACTIONS.has(normalized);
       if (isHoldProtected && desktopControl?.held()) return userTookControl();
       const sessionKey = sessionKeyFor(text(params.session_id));
@@ -1409,13 +1411,13 @@ Global shortcut (no snapshot_id, no snapshot returned): press_global_key {key} �
   const launchRule =
     os === "windows"
       ? 'Never activate or bring an already-running app to the foreground. Only when list_apps does not show the app, launch it via env.exec "Start-Process <App>".'
-      : 'Pass target app names in start (args.apps) or get_app_state (args.app): on macOS, Computer Use launches installed apps silently in the background without stealing focus (and, when the session uses the isolated virtual desktop, moves their windows onto it). NEVER bring an app to the foreground or steal focus (never run `open -a <App>` or AppleScript `activate`). Only if get_app_state cannot find an app outside standard Applications folders, launch it in the background with env.exec "open -g -a <App>" (always include `-g`), then call get_app_state.';
+      : 'Pass target app names in start (args.apps) or get_app_state (args.app): on macOS, Computer Use launches installed apps silently in the background without stealing focus. NEVER bring an app to the foreground or steal focus (never run `open -a <App>` or AppleScript `activate`). Only if get_app_state cannot find an app outside standard Applications folders, launch it in the background with env.exec "open -g -a <App>" (always include `-g`), then call get_app_state.';
   const shortcut = os === "windows" ? '"ctrl+a"' : '"cmd+a"';
   const mac = os === "macos";
   const treeDesc = mac ? "bounded accessibility tree (pass args.full=true for full tree)" : "full accessibility tree";
   return `ComputerUse background mode
 
-Background mode drives one app window through its accessibility tree. The user keeps their screen, pointer and keyboard; other apps are never touched. Pass action-specific inputs under args, and a short top-level thinking string with each action.
+Background mode drives one native desktop app window through its accessibility tree. The user keeps their screen, pointer and keyboard; other apps are never touched. Never use Computer Use to open URLs, drive a web browser, or automate Comma itself — use direct APIs, the cloud browser, or Comma's in-app browser via env.exec (\`comma run\` / \`comma call in-app-browser\`). Pass action-specific inputs under args, and a short top-level thinking string with each action.
 
 Rules:
 - Work on one app at a time: the app named in get_app_state. Name the app the task is about; never act on whatever window happens to be in front.
@@ -1426,12 +1428,12 @@ Rules:
 - Check that the state is the target app and window before acting. If it is not, call get_app_state for the target app again instead of acting.
 - Prefer element_index from the latest state over x/y. Use x/y (screenshot pixels of the latest state) only for elements missing from the tree.
 - A snapshot_id is valid until the UI changes. On a stale-state error, call get_app_state and retry with the new snapshot_id.
-- If any call or script fails with \`user_took_control\` (the user took control in Comma or paused/brought windows back from the macOS Notch), stop calling Computer Use actions immediately, tell the user you paused for them, and wait until they return control before calling get_app_state to refresh and continue.
+- If any call or script fails with \`user_took_control\` (the user took control in Comma), stop calling Computer Use actions immediately, tell the user you paused for them, and wait until they return control before calling get_app_state to refresh and continue.
 - Decide what success looks like before acting, and confirm it from the returned tree/diff (for a switch or checkbox, its value) rather than from a screenshot alone.
 
 Session:
 - Only one Computer Use session can be active at a time. Calling get_app_state automatically starts a background session if none is active; if another task is using Computer Use, wait for it to finish instead of calling stop.
-- start: optional — only needed to pre-launch multiple apps (args.apps? = [app names]) or set args.title? / args.virtual_desktop? explicitly
+- start: optional — only needed to pre-launch multiple apps (args.apps? = [app names]) or set args.title? explicitly
 - status or permissions-status: inspect permissions and session state (only needed if an action reports missing permissions)
 - open-permission-flow: open CommaComputerUse's guided permission flow
 - end or stop: end the session
@@ -1462,4 +1464,43 @@ ${
 - perform_secondary_action: args.element_index, args.action (an action name listed on that element)
 - drag: args.from_x, args.from_y, args.to_x, args.to_y
 `;
+}
+
+const COMMA_SELF_TARGETS = new Set([
+  "comma",
+  "comma desktop",
+  "comma staging",
+  "comma beta",
+  "comma dev",
+  "comma canary",
+  "surf.comma.desktop",
+  "surf.comma.desktop.staging",
+  "surf.comma.desktop.dev",
+  "surf.cue.desktop",
+  "surf.cue.desktop.staging",
+  "surf.cue.desktop.dev",
+  "surf.cue.comma",
+]);
+
+function isCommaSelfTarget(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim().toLowerCase();
+  const base = trimmed.split(/[\\/]/).pop() ?? trimmed;
+  const normalized = base.replace(/\.(app|exe)$/, "");
+  return COMMA_SELF_TARGETS.has(trimmed) || COMMA_SELF_TARGETS.has(normalized);
+}
+
+export function commaSelfTargetError(args: unknown): string | null {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const record = args as Record<string, unknown>;
+  const targets: unknown[] = [record.app];
+  if (Array.isArray(record.apps)) targets.push(...record.apps);
+  if (targets.some(isCommaSelfTarget)) {
+    return (
+      "computer_use_self_target: env.computer_use cannot automate Comma itself. " +
+      "Use env.exec with `comma run` / `comma call in-app-browser` for web tasks in Comma's in-app browser, " +
+      "or `comma call <module>` for Comma settings."
+    );
+  }
+  return null;
 }

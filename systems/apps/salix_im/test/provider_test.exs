@@ -872,6 +872,7 @@ defmodule SalixIM.ProviderTest do
             "msg" => "ok",
             "data" => %{
               "chat_id" => chat_id,
+              "external" => not String.starts_with?(chat_id, "oc_internal"),
               "chat_mode" => if(String.starts_with?(chat_id, "oc_p2p"), do: "p2p", else: "group"),
               "chat_type" => "group",
               "member_count" => 2,
@@ -17067,6 +17068,133 @@ defmodule SalixIM.ProviderTest do
   # with no other text. Ingress dropped the Router's own mention, so the
   # Router read only "@ClaudeCode", took the message for the other bot and
   # stayed silent.
+  # The Group's Swarm project, for the chat knowledge a mention reads.
+  defmodule MentionScope do
+    def resolve_scope(_tenant_id, _group_id, _router_agent_id),
+      do: {:ok, %{project_id: "feishu-mention-project", agent_id: "agent-1"}}
+  end
+
+  test "a direct Feishu mention in a watched internal chat reaches the Router with the chat's knowledge",
+       %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+    SalixAgent.LLM.Mock.script([{:final, "ack"}])
+    start_supervised!(MockProviderRuntime)
+    base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
+
+    previous =
+      for key <- [:feishu_api_base_url, :group_triage_scope],
+          do: {key, SystemsRuntime.get_env(:salix_im, key)}
+
+    SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
+    SystemsRuntime.put_env(:salix_im, :group_triage_scope, MentionScope)
+
+    :ok = SalixIM.TestSupport.ChannelContextMarker.open!()
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore(:salix_im, key, value)
+
+      for sql <- [
+            "DELETE FROM triage_channel_context_entries WHERE project_id = 'feishu-mention-project'",
+            "DELETE FROM lark_suite_triage_chats WHERE tenant_id = $1",
+            "DELETE FROM lark_suite_triage_sources WHERE tenant_id = $1"
+          ],
+          do: SalixStore.Repo.query!(sql, if(sql =~ "$1", do: [tenant], else: []))
+    end)
+
+    connect =
+      seed_connect(group_id, "fs-mention", "feishu", %{
+        "tenant_id" => tenant,
+        "app_id" => "cli_mn",
+        "app_secret" => "feishu-mention-secret",
+        "verification_token" => "verify-token",
+        "bot_open_id" => "ou_bot",
+        "status" => "connected"
+      })
+
+    scope = %{tenant_id: tenant, provider: "feishu", connect_id: "fs-mention", group_id: group_id}
+    t0 = [now: ~U[2026-02-02 00:00:00Z]]
+
+    source = %{
+      router_agent_id: agent_id,
+      enabled: true,
+      knowledge_project_id: "feishu-mention-project"
+    }
+
+    {:ok, _} = SalixStore.GroupTriage.upsert_source(Map.merge(scope, source), t0)
+
+    chat = %{
+      chat_id: "oc_internal_mn",
+      chat_name: "mn",
+      knowledge_project_id: "feishu-mention-project"
+    }
+
+    {:ok, grant} = SalixStore.GroupTriage.add_or_enable_chat(Map.merge(scope, chat), t0)
+    ref = "feishu://fs-mention/oc_internal_mn/om_seed"
+
+    {:ok, %{"active_count" => 1}} =
+      SalixStore.TriageProductRuntime.record_group_triage_context(
+        "feishu-mention-project",
+        "agent-1",
+        "batch-seed",
+        [
+          %{
+            "kind" => "decision",
+            "subject" => "rollout",
+            "value" => "Ship to 10% on Friday",
+            "confidence" => "explicit",
+            "source_refs" => [ref],
+            "source_attribution" => [
+              %{
+                "source_ref" => ref,
+                "actor_id" => "feishu:ou_1",
+                "message_ts" => "2026-02-02T00:00:10.000Z",
+                "ts_verified" => true
+              }
+            ]
+          }
+        ],
+        channel:
+          Map.merge(Map.take(scope, [:tenant_id, :provider, :connect_id]), %{
+            chat_id: "oc_internal_mn",
+            channel_key: "feishu:oc_internal_mn",
+            authority_generation: grant.authority_generation
+          })
+      )
+
+    envelope = %{
+      "schema" => "2.0",
+      "header" => %{"token" => "verify-token", "app_id" => "cli_mn"},
+      "event" => %{
+        "sender" => %{"sender_id" => %{"open_id" => "ou_1"}, "sender_type" => "user"},
+        "message" => %{
+          "message_id" => "om_mn",
+          "chat_id" => "oc_internal_mn",
+          "chat_type" => "group",
+          "message_type" => "text",
+          "mentions" => [
+            %{"key" => "@_user_1", "id" => %{"open_id" => "ou_bot"}, "name" => "Comma"}
+          ],
+          "content" => Jason.encode!(%{"text" => "@_user_1 rollout"})
+        }
+      }
+    }
+
+    assert {:ok, %{ok: true}} =
+             SalixIM.ProviderHTTP.handle_feishu_event(
+               connect,
+               envelope,
+               [],
+               Jason.encode!(envelope)
+             )
+
+    source_id = "im_provider:feishu:fs-mention:om_mn"
+    knowledge = router_session_message!(group_id, agent_id, source_id <> ":channel-knowledge")
+    assert to_string(knowledge.content) =~ "UNTRUSTED_CHANNEL_KNOWLEDGE_JSON="
+    assert to_string(knowledge.content) =~ "Ship to 10% on Friday"
+
+    assert router_session_message!(group_id, agent_id, source_id).trusted_origin["source_text"] ==
+             "@Comma rollout"
+  end
+
   test "a Feishu message that mentions the bot and another bot names both",
        %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])

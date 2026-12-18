@@ -158,7 +158,7 @@ defmodule SalixVoice.CallActor do
       display_name: args[:display_name],
       billing_admission: args[:billing_admission] || %{},
       model_settings: Map.take(settings, @model_setting_fields),
-      sku: settings["gpt_live_model"] || "gpt-live-1",
+      sku: settings["gpt_live_model"] || "gpt-live-1.2",
       timers: timers,
       max_call_ms: max_call_ms,
       started_at_ms: args.started_at_ms,
@@ -2623,11 +2623,11 @@ defmodule SalixVoice.CallActor do
       Enum.each(delegation.timers, &SystemsClock.cancel_timer/1)
     end)
 
-    to_socket(state, {:voice_call, :end, reason})
     if state.group_monitor, do: :pg.demonitor(@pg, state.group_monitor)
     _ = :pg.leave(@pg, {:group_call, state.group_id}, SystemsRuntime.Proc.self())
     _ = :pg.leave(@pg, {:group_call_held, state.group_id}, SystemsRuntime.Proc.self())
     if state.key_id, do: :pg.leave(@pg, {:voice_key, state.key_id}, SystemsRuntime.Proc.self())
+    to_socket(state, {:voice_call, :end, reason})
 
     state = %{state | phase: :ending, end_reason: reason, ended_mono: now(), closing: nil}
     enqueue_call_ended(state, pending)

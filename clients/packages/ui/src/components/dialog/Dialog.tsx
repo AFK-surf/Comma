@@ -19,7 +19,13 @@ import { NativeSurfaceSuppressor } from "../native-surface/NativeSurfaceSuppress
 import { cx, definedProps, isImeKeyEvent } from "../utils";
 import { resolveShortcut } from "./DialogActions";
 import { DialogPanel, dialogPanelShellClass } from "./DialogPanel";
-import { dialogComposeShell, dialogModal, dialogOverlay, dialogShell } from "./styles";
+import {
+  dialogComposeShell,
+  dialogComposerShell,
+  dialogModal,
+  dialogOverlay,
+  dialogShell,
+} from "./styles";
 import type { DialogPanelProps, DialogProps } from "./types";
 
 const dialogOverlayMotion = {
@@ -173,14 +179,21 @@ const DialogSurface = ({
   const close = useCallback(() => overlayState?.close(), [overlayState]);
   const handleEnterShortcut = useDialogEnterShortcut(panelProps.actions, close);
 
+  const ariaLabel = panelProps["aria-label"];
+
   return (
     <RacDialog
-      {...definedProps({ "aria-describedby": descriptionId })}
-      aria-labelledby={titleId}
+      {...definedProps({
+        "aria-describedby": descriptionId,
+        "aria-label": ariaLabel,
+        "aria-labelledby": ariaLabel ? undefined : titleId,
+      })}
       className={cx(
-        panelProps.variant === "compose"
-          ? dialogComposeShell
-          : cx(dialogShell, dialogPanelShellClass),
+        panelProps.variant === "composer"
+          ? dialogComposerShell
+          : panelProps.variant === "compose"
+            ? dialogComposeShell
+            : cx(dialogShell, dialogPanelShellClass),
         className
       )}
       render={(domProps) => (
@@ -227,6 +240,7 @@ const DialogOverlay = ({
     className={(state) =>
       cx(
         dialogOverlay,
+        panelProps.variant === "composer" && "pb-[20vh]",
         "comma-native-surface-overlay",
         state.isEntering && dialogOverlayMotion.enter,
         state.isExiting && dialogOverlayMotion.exit

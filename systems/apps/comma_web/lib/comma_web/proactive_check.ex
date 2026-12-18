@@ -148,20 +148,36 @@ defmodule CommaWeb.ProactiveCheck do
     rows =
       from(j in Oban.Job,
         where:
-          j.worker == "CommaWeb.ProactiveCheck" and
+          j.worker in ["CommaWeb.ProactiveCheck", "CommaWeb.MemberPortrait"] and
             fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}) and
             ((j.state == "cancelled" and not is_nil(j.cancelled_at) and j.cancelled_at >= ^cutoff and
                 fragment("cardinality(?) > 0", j.errors)) or
                (j.state == "executing" and
                   fragment(
-                    "(CASE WHEN (?->>'billing_denied_at_ms') ~ '^[0-9]{1,15}$' THEN (?->>'billing_denied_at_ms')::bigint ELSE 0 END) >= ?",
+                    "(CASE WHEN (?->>'billing_denied_at_ms') ~ '^[0-9]{1,15}$' THEN (?->>'billing_denied_at_ms')::bigint ELSE 0 END) >= ? AND ((?->>'billing_denied_attempt') IS NULL OR (CASE WHEN (?->>'billing_denied_attempt') ~ '^[0-9]{1,9}$' THEN (?->>'billing_denied_attempt')::int ELSE -1 END) = ?)",
                     j.meta,
                     j.meta,
-                    ^cutoff_ms
+                    ^cutoff_ms,
+                    j.meta,
+                    j.meta,
+                    j.meta,
+                    j.attempt
                   )) or
                (j.state == "completed" and not is_nil(j.completed_at) and
                   j.completed_at >= ^cutoff and
-                  fragment("coalesce(?->>'billing_cooldown_skipped', 'false') != 'true'", j.meta))),
+                  ((j.worker == "CommaWeb.ProactiveCheck" and
+                      fragment(
+                        "coalesce(?->>'billing_cooldown_skipped', 'false') != 'true'",
+                        j.meta
+                      )) or
+                     (j.worker == "CommaWeb.MemberPortrait" and j.attempt > 0 and
+                        fragment(
+                          "coalesce(?->>'billing_verified', 'false') = 'true' AND (CASE WHEN (?->>'billing_verified_attempt') ~ '^[0-9]{1,9}$' THEN (?->>'billing_verified_attempt')::int ELSE -1 END) = ?",
+                          j.meta,
+                          j.meta,
+                          j.meta,
+                          j.attempt
+                        ))))),
         order_by: [
           desc:
             fragment(
@@ -401,11 +417,13 @@ defmodule CommaWeb.ProactiveCheck do
           {:ok, outcome} ->
             if is_map(job.meta) and
                  (job.meta["billing_cooldown_skipped"] == true or
-                    not is_nil(job.meta["billing_denied_at_ms"])) do
+                    not is_nil(job.meta["billing_denied_at_ms"]) or
+                    not is_nil(job.meta["billing_denied_attempt"])) do
               _ =
                 put_job_meta(job, %{
                   "billing_cooldown_skipped" => false,
-                  "billing_denied_at_ms" => nil
+                  "billing_denied_at_ms" => nil,
+                  "billing_denied_attempt" => nil
                 })
             end
 
@@ -596,7 +614,8 @@ defmodule CommaWeb.ProactiveCheck do
                                 ^%{
                                   "proactive_lock_until_ms" => lock_until_ms,
                                   "proactive_lock_token" => claim_token,
-                                  "billing_denied_at_ms" => nil
+                                  "billing_denied_at_ms" => nil,
+                                  "billing_denied_attempt" => nil
                                 }
                               )
                           ]
@@ -650,7 +669,8 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp lock_snooze_count(_meta), do: 0
 
-  defp record_billing_cancel_streak(job, profile_id) do
+  @doc false
+  def record_billing_cancel_streak(job, profile_id) do
     now = SystemsClock.utc_now()
     now_ms = DateTime.to_unix(now, :millisecond)
 
@@ -660,10 +680,22 @@ defmodule CommaWeb.ProactiveCheck do
         :none -> 0
       end
 
-    case put_job_meta(job, %{
-           "billing_streak" => min(prev_streak + 1, @billing_streak_cap),
-           "billing_denied_at_ms" => now_ms
-         }) do
+    attrs =
+      %{
+        "billing_streak" => min(prev_streak + 1, @billing_streak_cap),
+        "billing_denied_at_ms" => now_ms
+      }
+      |> then(fn map ->
+        case job do
+          %Oban.Job{attempt: attempt} when is_integer(attempt) and attempt > 0 ->
+            Map.put(map, "billing_denied_attempt", attempt)
+
+          _ ->
+            map
+        end
+      end)
+
+    case put_job_meta(job, attrs) do
       :ok ->
         :ok
 
@@ -673,8 +705,9 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  defp put_job_meta(%Oban.Job{id: job_id, state: "executing", attempt: attempt}, attrs)
-       when is_integer(job_id) and is_integer(attempt) and is_map(attrs) do
+  @doc false
+  def put_job_meta(%Oban.Job{id: job_id, state: "executing", attempt: attempt}, attrs)
+      when is_integer(job_id) and is_integer(attempt) and is_map(attrs) do
     case from(j in Oban.Job,
            where: j.id == ^job_id and j.state == "executing" and j.attempt == ^attempt,
            update: [set: [meta: fragment("coalesce(?, '{}'::jsonb) || ?::jsonb", j.meta, ^attrs)]]
@@ -687,7 +720,7 @@ defmodule CommaWeb.ProactiveCheck do
     _ -> {:error, :meta_update_failed}
   end
 
-  defp put_job_meta(_job, _attrs), do: :ok
+  def put_job_meta(_job, _attrs), do: :ok
 
   @doc false
   def effective_attempt(attempt, lock_snoozes) do
@@ -800,9 +833,7 @@ defmodule CommaWeb.ProactiveCheck do
 
           non_pending =
             Enum.reject(pending_views, fn item ->
-              ref = reference(item)
-              key = MailInteraction.key(item["sourceId"], ref["source_ref"])
-              expected_obs = ref["observation_id"]
+              {_key, expected_obs, entry} = resolve_existing_entry(routed, item, owner)
 
               match?(
                 %{
@@ -810,7 +841,7 @@ defmodule CommaWeb.ProactiveCheck do
                   "message_id" => ^expected_obs,
                   "pending" => %{"command" => %{"action" => "present", "direct_home" => %{}}}
                 },
-                routed[key]
+                entry
               )
             end)
 
@@ -970,10 +1001,7 @@ defmodule CommaWeb.ProactiveCheck do
 
     {recovered_rev, failed_rev, remaining_rev, any_committed?} =
       Enum.reduce(views, {[], [], [], false}, fn item, {rec, failed, rem, changed?} ->
-        ref = reference(item)
-        expected_obs = ref["observation_id"]
-        key = MailInteraction.key(item["sourceId"], ref["source_ref"])
-        entry = routed[key]
+        {key, expected_obs, entry} = resolve_existing_entry(routed, item, owner)
 
         case entry do
           %{
@@ -1079,10 +1107,7 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp ensure_routed_earlier_fallback(workspace, home, owner, routed, item) do
-    ref = reference(item)
-    expected_obs = ref["observation_id"]
-    key = MailInteraction.key(item["sourceId"], ref["source_ref"])
-    entry = routed[key]
+    {key, expected_obs, entry} = resolve_existing_entry(routed, item, owner)
 
     case entry do
       %{
@@ -1278,7 +1303,14 @@ defmodule CommaWeb.ProactiveCheck do
            ProactiveDirectHome.snapshot_history(ctx.group_id, home) do
       owner_ctx = ProactiveOwnerContext.load(workspace, ctx, home, profile, conversation, at)
       abort = :atomics.new(1, signed: false)
-      pipeline_ctx = ProactiveOwnerContext.to_pipeline_ctx(owner_ctx, history)
+
+      pipeline_ctx =
+        owner_ctx
+        |> ProactiveOwnerContext.to_pipeline_ctx(history)
+        |> Map.put(
+          :scope_rules,
+          MailInteraction.active_scope_rules(conversation, profile.user_id, now)
+        )
 
       ports = %{
         clock: %{now_ms: now, at: at},
@@ -1321,7 +1353,10 @@ defmodule CommaWeb.ProactiveCheck do
         CommaWeb.ProactiveCheck.Pipeline.screen_batch(matters, pipeline_ctx, ports)
 
       route_screened(workspace, ctx, home, profile, conversation, screened, now, handoff_limit,
-        snapshot_tail_seq: snapshot_tail_seq
+        snapshot_tail_seq: snapshot_tail_seq,
+        model: model,
+        owner_ctx: owner_ctx,
+        now_at: at
       )
     end
   end
@@ -1373,6 +1408,70 @@ defmodule CommaWeb.ProactiveCheck do
         matter
       )
     )
+  end
+
+  @doc """
+  Matches an incoming proactive `matter` against the owner's deterministic
+  per-scope mute / brief-only rules (`scope_rules`), returning
+  `{:matched, mode, scope_key, label}` or `:none`. Never suppresses login or
+  verification code candidates or `upcoming_meeting_prep` items.
+  """
+  def matched_scope_rule(matter, scope_rules, now_ms)
+      when is_map(matter) and is_map(scope_rules) and map_size(scope_rules) > 0 do
+    items =
+      [matter | Enum.filter(List.wrap(matter["members"]), &is_map/1)]
+
+    if Enum.any?(items, &scope_rule_exempt?(&1, now_ms)) do
+      :none
+    else
+      case SalixIM.ProactiveScope.key_from_item(matter) do
+        primary_key when is_binary(primary_key) ->
+          case Map.get(scope_rules, primary_key) do
+            %{"mode" => primary_mode} = primary_rule
+            when primary_mode in ~w(muted brief_only) ->
+              member_rules =
+                Enum.map(items, fn item ->
+                  case SalixIM.ProactiveScope.key_from_item(item) do
+                    key when is_binary(key) -> Map.get(scope_rules, key)
+                    _ -> nil
+                  end
+                end)
+
+              if Enum.all?(
+                   member_rules,
+                   &match?(%{"mode" => m} when m in ~w(muted brief_only), &1)
+                 ) do
+                modes = member_rules |> Enum.map(& &1["mode"]) |> Enum.uniq()
+
+                effective_mode =
+                  case modes do
+                    [single] -> single
+                    _ -> "mixed"
+                  end
+
+                {:matched, effective_mode, primary_key, primary_rule["label"] || primary_key}
+              else
+                :none
+              end
+
+            _ ->
+              :none
+          end
+
+        _ ->
+          :none
+      end
+    end
+  end
+
+  def matched_scope_rule(_matter, _scope_rules, _now_ms), do: :none
+
+  defp scope_rule_exempt?(item, now_ms) do
+    item["pool"] == "code" or
+      item["meeting_prep"] == true or
+      item["relationship"] == "upcoming_meeting_prep" or
+      (is_integer(now_ms) and
+         CommaWeb.ProactiveOtpFastPath.candidate_code(item, now_ms) != :none)
   end
 
   @doc """
@@ -1762,7 +1861,7 @@ defmodule CommaWeb.ProactiveCheck do
   defp consent_timestamp(_), do: nil
 
   @doc false
-  def pregate_request(matter, statements, notebook \\ nil) do
+  def pregate_request(matter, statements, notebook \\ nil, standing_memory \\ []) do
     excerpt = pregate_excerpt(matter)
 
     state =
@@ -1774,7 +1873,8 @@ defmodule CommaWeb.ProactiveCheck do
         "url" => slice_utf8(matter["url"] || "", 300),
         "linked" => pregate_linked(matter["linked"]),
         "portrait" => pregate_portrait(matter, statements),
-        "notebook" => pregate_notebook(notebook)
+        "notebook" => pregate_notebook(notebook),
+        "standingMemory" => pregate_standing_memory(standing_memory)
       }
       |> Map.reject(fn {_k, v} -> v in [nil, "", []] end)
 
@@ -1784,12 +1884,12 @@ defmodule CommaWeb.ProactiveCheck do
         "gate" => %{
           "type" => "choice",
           "instructions" =>
-            "Classify whether this arrival is unambiguously passive noise unrelated to the user's portrait or notebook that needs no Home interruption, or whether it must escalate to the full attention model. Escalate for any login or verification code, direct human request, security/billing/account/order/verification notice, deadline, personal obligation, anything touching a product, project, personal interest, or open item in portrait or notebook, or any uncertainty.",
+            "Classify whether this arrival is unambiguously passive noise unrelated to the user's portrait, notebook, or standing memory that needs no Home interruption, or whether it must escalate to the full attention model. Escalate for any login or verification code, direct human request, security/billing/account/order/verification notice, deadline, personal obligation, anything touching a product, project, personal interest, or open item in portrait, notebook, or standing memory, or any uncertainty.",
           "criteria" => %{
             "quiet" =>
-              "Passive noise or generic promotions unrelated to the user's duties, interests, portrait, or notebook that needs no action or Home notice",
+              "Passive noise or generic promotions unrelated to the user's duties, interests, portrait, notebook, or standing memory that needs no action or Home notice",
             "escalate" =>
-              "May need action, reply, code, or account/billing/verification attention; relates to a duty, interest, or open item in portrait or notebook; or is uncertain"
+              "May need action, reply, code, or account/billing/verification attention; relates to a duty, interest, preference, or open item in portrait, notebook, or standing memory; or is uncertain"
           }
         }
       }
@@ -1865,6 +1965,43 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp pregate_notebook(_other), do: []
+
+  defp pregate_standing_memory(entries) when is_list(entries) do
+    entries
+    |> Enum.flat_map(fn
+      %{"text" => text} = entry when is_binary(text) ->
+        trimmed = String.trim(text)
+
+        if trimmed == "" do
+          []
+        else
+          kind =
+            if is_binary(entry["kind"]) and entry["kind"] != "",
+              do: entry["kind"],
+              else: "preference"
+
+          prefix = if entry["pinned"] == true, do: "[pinned #{kind}] ", else: "[#{kind}] "
+          [Comma.ProactiveText.slice_utf8(prefix <> trimmed, 140)]
+        end
+
+      _ ->
+        []
+    end)
+    |> Enum.take(8)
+    |> Enum.reduce_while({[], 0}, fn line, {acc, bytes} ->
+      next_bytes = bytes + byte_size(line) + 4
+
+      if next_bytes <= 800 do
+        {:cont, {[line | acc], next_bytes}}
+      else
+        {:halt, {acc, bytes}}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp pregate_standing_memory(_other), do: []
 
   defp slice_utf8(text, max_bytes), do: Comma.ProactiveText.slice_utf8(text, max_bytes)
 
@@ -2022,33 +2159,134 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp handoff_deadline_ms(item), do: due_ms(item) || item["prep_start_ms"] || :infinity
 
+  @github_url_scan_re ~r/https:\/\/[^\s<>()\[\]"'）】，。；、]+/iu
+  @github_resource_path_re ~r/^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(pull|issues|actions\/runs)\/(\d+)(?:\/|$)/i
+
   @doc false
   def dedupe_cross_mailbox_handoffs(handoffs) when is_list(handoffs) do
-    {kept_rev, dup_rev, _seen} =
-      Enum.reduce(handoffs, {[], [], []}, fn {item, _message} = entry, {kept, dups, seen_mails} ->
-        case cross_mailbox_signature(item) do
-          nil ->
-            {[entry | kept], dups, seen_mails}
+    {kept_rev, dup_rev, _seen_mails, _seen_gh} =
+      Enum.reduce(handoffs, {[], [], [], %{}}, fn {item, _message} = entry,
+                                                  {kept, dups, seen_mails, seen_gh} ->
+        gh_key = single_github_resource_key(item)
+        item_src = {item["toolkit"], item["sourceId"]}
 
-          {source_id, subject, ts_ms} ->
-            match =
-              Enum.find(seen_mails, fn {kept_source, kept_subject, kept_ts, _kept_key} ->
-                kept_source != source_id and kept_subject == subject and
-                  abs(kept_ts - ts_ms) <= @cross_mailbox_dedup_ms
-              end)
+        gh_dup_key =
+          if is_binary(gh_key) do
+            case Map.get(seen_gh, gh_key) do
+              {kept_src, kept_key} when kept_src != item_src -> kept_key
+              _ -> nil
+            end
+          end
 
-            case match do
-              {_kept_source, _kept_subject, _kept_ts, kept_key} ->
-                {kept, [{item, kept_key} | dups], seen_mails}
+        cond do
+          is_binary(gh_dup_key) ->
+            {kept, [{item, gh_dup_key} | dups], seen_mails, seen_gh}
 
+          true ->
+            case cross_mailbox_signature(item) do
               nil ->
-                {[entry | kept], dups, [{source_id, subject, ts_ms, item_key(item)} | seen_mails]}
+                next_gh = register_github_key(seen_gh, gh_key, {item_src, item_key(item)})
+                {[entry | kept], dups, seen_mails, next_gh}
+
+              {source_id, untrusted?, subject, ts_ms, sender, body_sig} ->
+                match =
+                  Enum.find(seen_mails, fn {kept_source, kept_untrusted?, kept_subject, kept_ts,
+                                            kept_sender, kept_body, _kept_key} ->
+                    same_partition? = kept_untrusted? == untrusted?
+
+                    same_window? =
+                      same_partition? and kept_subject == subject and
+                        abs(kept_ts - ts_ms) <= @cross_mailbox_dedup_ms
+
+                    cross_mailbox? = kept_source != source_id and same_window?
+
+                    same_mailbox_burst? =
+                      kept_source == source_id and same_window? and
+                        is_binary(sender) and sender != "" and kept_sender == sender and
+                        is_binary(body_sig) and body_sig != "" and kept_body == body_sig
+
+                    cross_mailbox? or same_mailbox_burst?
+                  end)
+
+                case match do
+                  {_kept_source, _ku, _kept_subject, _kept_ts, _ks, _kb, kept_key} ->
+                    {kept, [{item, kept_key} | dups], seen_mails, seen_gh}
+
+                  nil ->
+                    k = item_key(item)
+                    next_gh = register_github_key(seen_gh, gh_key, {item_src, k})
+
+                    {[entry | kept], dups,
+                     [{source_id, untrusted?, subject, ts_ms, sender, body_sig, k} | seen_mails],
+                     next_gh}
+                end
             end
         end
       end)
 
     {Enum.reverse(kept_rev), Enum.reverse(dup_rev)}
   end
+
+  defp register_github_key(seen_gh, key, entry) when is_binary(key),
+    do: Map.put_new(seen_gh, key, entry)
+
+  defp register_github_key(seen_gh, _key, _entry), do: seen_gh
+
+  # Only trusted, non-synthetic, non-code items with one unambiguous canonical
+  # GitHub PR/issue/actions-run resource participate in cross-source dedup.
+  defp single_github_resource_key(item) when is_map(item) do
+    if synthetic?(item) or code?(item) or ProactiveTrust.untrusted?(item) do
+      nil
+    else
+      case canonical_github_url_key(item["url"]) do
+        key when is_binary(key) ->
+          key
+
+        nil ->
+          keys =
+            [item["title"], item["excerpt"]]
+            |> Enum.filter(&is_binary/1)
+            |> Enum.flat_map(&scan_canonical_github_keys/1)
+            |> Enum.uniq()
+
+          case keys do
+            [only_key] -> only_key
+            _ -> nil
+          end
+      end
+    end
+  end
+
+  defp single_github_resource_key(_item), do: nil
+
+  defp scan_canonical_github_keys(text) do
+    Regex.scan(@github_url_scan_re, text)
+    |> Enum.map(&hd/1)
+    |> Enum.map(&Comma.ProactiveText.strip_trailing_url_punct/1)
+    |> Enum.map(&canonical_github_url_key/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp canonical_github_url_key(url) when is_binary(url) do
+    case URI.parse(String.trim(url)) do
+      %URI{scheme: "https", host: host, path: path}
+      when is_binary(host) and is_binary(path) ->
+        if String.downcase(host) == "github.com" do
+          case Regex.run(@github_resource_path_re, path) do
+            [_, repo, kind, id] ->
+              "gh:#{String.downcase(repo)}/#{String.downcase(kind)}/#{id}"
+
+            _ ->
+              nil
+          end
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp canonical_github_url_key(_), do: nil
 
   defp cross_mailbox_signature(%{"toolkit" => toolkit} = item)
        when toolkit in ~w(gmail outlook) do
@@ -2061,12 +2299,86 @@ defmodule CommaWeb.ProactiveCheck do
 
       if is_binary(source_id) and source_id != "" and String.length(subject) >= 8 and
            is_integer(ts_ms) do
-        {source_id, subject, ts_ms}
+        untrusted? = ProactiveTrust.untrusted?(item)
+
+        sender =
+          (get_in(item, ["facts", "sender"]) || get_in(item, ["facts", "from"]) || "")
+          |> to_string()
+          |> String.downcase()
+          |> String.trim()
+
+        body_sig = independent_mail_body_signature(item, subject)
+
+        {source_id, untrusted?, subject, ts_ms, sender, body_sig}
       end
     end
   end
 
   defp cross_mailbox_signature(_item), do: nil
+
+  @mail_meta_header_re ~r/^(?:sender|to|subject):\s*/i
+  @mail_complete_body_label_re ~r/^(?:messageText|body):\s*/
+  @mail_preview_body_label_re ~r/^(?:bodyPreview|snippet):\s*/
+
+  # Same-mailbox bursts require complete, independent substantive body text
+  # beyond leading projected headers (`sender`/`to`/`subject`) and the subject
+  # itself: truncated bodies, unread attachments, preview-only contexts, and
+  # header-only contexts never collapse, and body lines like `Date:` stay intact.
+  defp independent_mail_body_signature(item, subject) do
+    ctx = if is_map(item["context"]), do: item["context"], else: %{}
+    ctx_text = ctx["text"]
+    norm_title = normalize_mail_text(item["title"] || "")
+
+    cond do
+      ctx["truncated"] == true or ctx["attachments"] == "unread" or ctx["scope"] == "snippet" ->
+        nil
+
+      is_binary(ctx_text) and String.trim(ctx_text) != "" ->
+        remaining =
+          ctx_text
+          |> String.split(~r/\r?\n/)
+          |> Enum.drop_while(&Regex.match?(@mail_meta_header_re, String.trim_leading(&1)))
+
+        case remaining do
+          [] ->
+            nil
+
+          [first | rest] ->
+            first_trimmed = String.trim_leading(first)
+
+            if ctx["scope"] == "record_excerpt" and
+                 Regex.match?(@mail_preview_body_label_re, first_trimmed) do
+              nil
+            else
+              first_clean = Regex.replace(@mail_complete_body_label_re, first_trimmed, "")
+
+              body =
+                [first_clean | rest]
+                |> Enum.join(" ")
+                |> normalize_mail_text()
+
+              if body != "" and body != subject and body != norm_title, do: body
+            end
+        end
+
+      is_binary(item["excerpt"]) ->
+        norm_excerpt = normalize_mail_text(item["excerpt"])
+
+        if norm_excerpt != "" and norm_excerpt != subject and norm_excerpt != norm_title do
+          norm_excerpt
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  defp normalize_mail_text(text) when is_binary(text) do
+    text
+    |> String.downcase()
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+  end
 
   defp normalize_mail_subject(title) when is_binary(title) do
     title
@@ -2142,19 +2454,23 @@ defmodule CommaWeb.ProactiveCheck do
             _ = Comma.OpenThreads.resolve_by_url(profile.id, matter["url"], resolve_opts)
           end
         else
-          {_updated, settled_ids} =
-            settle_if_pending_with_ids(
-              [matter],
-              outcome,
-              @urgency[decision],
-              Map.delete(assessment, "reason"),
-              decision: decision,
-              reason: assessment["reason"],
-              due_at: due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
-            )
+          if assessment["scope_rule_mixed"] == true do
+            settle_mixed_scope_matter(conversation, profile, matter, decision, assessment, now)
+          else
+            {_updated, settled_ids} =
+              settle_if_pending_with_ids(
+                [matter],
+                outcome,
+                @urgency[decision],
+                Map.delete(assessment, "reason"),
+                decision: decision,
+                reason: assessment["reason"],
+                due_at: due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
+              )
 
-          if primary_record_settled?(matter, settled_ids) do
-            maybe_record_assigned_obligation(profile, matter, assessment, now)
+            if primary_record_settled?(matter, settled_ids) do
+              maybe_record_assigned_obligation(profile, matter, assessment, now)
+            end
           end
         end
 
@@ -2208,6 +2524,77 @@ defmodule CommaWeb.ProactiveCheck do
         failed([matter], reason)
         []
     end
+  end
+
+  @doc false
+  def settle_mixed_scope_matter(conversation, profile, matter, decision, _assessment, now) do
+    scope_rules = MailInteraction.active_scope_rules(conversation, profile.user_id, now)
+
+    ProactiveMatters.items([matter])
+    |> Enum.each(fn member ->
+      scope_key = SalixIM.ProactiveScope.key_from_item(member)
+      rule = if is_binary(scope_key), do: Map.get(scope_rules, scope_key), else: nil
+      standalone = Map.delete(member, "members")
+
+      case rule do
+        %{"mode" => "brief_only"} = r ->
+          label = r["label"] || scope_key
+
+          member_assessment = %{
+            "role" => "reference",
+            "link" => "subscribed",
+            "cost" => "",
+            "due" => nil,
+            "reversible" => true,
+            "repeats" => false,
+            "code" => false,
+            "quietReason" => "scope_brief_only",
+            "scope_brief_only" => true,
+            "scope_key" => scope_key,
+            "scope_label" => label
+          }
+
+          settle_if_pending_with_ids(
+            [standalone],
+            outcome("reference"),
+            @urgency[decision],
+            member_assessment,
+            decision: decision,
+            reason: "Downgraded to daily brief by owner scope rule (#{label})",
+            due_at: nil
+          )
+
+        %{"mode" => "muted"} = r ->
+          label = r["label"] || scope_key
+
+          member_assessment = %{
+            "role" => "reference",
+            "link" => "subscribed",
+            "cost" => "",
+            "due" => nil,
+            "reversible" => true,
+            "repeats" => false,
+            "code" => false,
+            "quietReason" => "scope_muted",
+            "scope_muted" => true,
+            "scope_key" => scope_key,
+            "scope_label" => label
+          }
+
+          settle_if_pending_with_ids(
+            [standalone],
+            outcome("reference"),
+            @urgency[decision],
+            member_assessment,
+            decision: decision,
+            reason: "Muted by owner scope rule (#{label})",
+            due_at: nil
+          )
+
+        _ ->
+          :ok
+      end
+    end)
   end
 
   defp reconcile_resolved_interaction(
@@ -2274,82 +2661,93 @@ defmodule CommaWeb.ProactiveCheck do
 
             case advised_owner_text(group_id, home, agent_id, key, entry) do
               {:ok, prior_advice} ->
-                closure_text = closure_summary(matter, assessment, entry)
+                if owner_replied_in_evidence?(matter) do
+                  _ =
+                    ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                      "action" => "handled",
+                      "key" => key,
+                      "generation" => generation,
+                      "request_id" => "resolved_owner_replied:" <> obs,
+                      "resolution" => Map.put(resolution, "owner_replied", true)
+                    })
+                else
+                  closure_text = closure_summary(matter, assessment, entry)
 
-                if is_integer(quiet_until_ms) do
-                  # Overnight closure: close MailInteraction atomically right now
-                  # (cancelling unread IM fallback and preventing stale follow-ups)
-                  # and deliver the pre-rendered closure note at 09:00 local with
-                  # zero LLM re-screening.
-                  case ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                         "action" => "handled",
-                         "key" => key,
-                         "generation" => generation,
-                         "request_id" => "close_advice_quiet:" <> obs,
-                         "resolution" => Map.put(resolution, "advice_closed", true)
-                       }) do
-                    {:ok, _} ->
-                      _ =
-                        CommaWeb.ProactiveDeferredDelivery.enqueue_close_advice(
-                          %{
-                            "workspace_id" => profile.workspace_id,
-                            "group_id" => group_id,
-                            "home_id" => home,
-                            "owner_id" => owner,
-                            "router_agent_id" => agent_id,
-                            "key" => key,
-                            "obs" => obs,
-                            "subject" => entry["subject"] || matter["title"] || "",
-                            "url" => matter["url"] || entry["source_url"],
-                            "closure_text" => closure_text,
-                            "prior_advice" => clip_resolution_text(prior_advice, 400),
-                            "resolution" => resolution
-                          },
-                          quiet_until_ms
+                  if is_integer(quiet_until_ms) do
+                    # Overnight closure: close MailInteraction atomically right now
+                    # (cancelling unread IM fallback and preventing stale follow-ups)
+                    # and deliver the pre-rendered closure note at 09:00 local with
+                    # zero LLM re-screening.
+                    case ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                           "action" => "handled",
+                           "key" => key,
+                           "generation" => generation,
+                           "request_id" => "close_advice_quiet:" <> obs,
+                           "resolution" => Map.put(resolution, "advice_closed", true)
+                         }) do
+                      {:ok, _} ->
+                        _ =
+                          CommaWeb.ProactiveDeferredDelivery.enqueue_close_advice(
+                            %{
+                              "workspace_id" => profile.workspace_id,
+                              "group_id" => group_id,
+                              "home_id" => home,
+                              "owner_id" => owner,
+                              "router_agent_id" => agent_id,
+                              "key" => key,
+                              "obs" => obs,
+                              "subject" => entry["subject"] || matter["title"] || "",
+                              "url" => matter["url"] || entry["source_url"],
+                              "closure_text" => closure_text,
+                              "prior_advice" => clip_resolution_text(prior_advice, 400),
+                              "resolution" => resolution
+                            },
+                            quiet_until_ms
+                          )
+
+                        Logger.info(
+                          "proactive_check closed_advice_deferred key=#{key} generation=#{generation} deliver_at=#{quiet_until_ms}"
                         )
 
-                      Logger.info(
-                        "proactive_check closed_advice_deferred key=#{key} generation=#{generation} deliver_at=#{quiet_until_ms}"
-                      )
+                      _ ->
+                        :ok
+                    end
+                  else
+                    close_cmd = %{
+                      "action" => "close_advice",
+                      "key" => key,
+                      "generation" => generation,
+                      "request_id" => "close_advice:" <> obs,
+                      "text" => closure_text,
+                      "prior_advice" => clip_resolution_text(prior_advice, 400),
+                      "resolution" => resolution
+                    }
 
-                    _ ->
-                      :ok
-                  end
-                else
-                  close_cmd = %{
-                    "action" => "close_advice",
-                    "key" => key,
-                    "generation" => generation,
-                    "request_id" => "close_advice:" <> obs,
-                    "text" => closure_text,
-                    "prior_advice" => clip_resolution_text(prior_advice, 400),
-                    "resolution" => resolution
-                  }
+                    case ConversationServer.mail_interaction(
+                           group_id,
+                           home,
+                           owner,
+                           agent_id,
+                           close_cmd
+                         ) do
+                      {:ok, _} ->
+                        Logger.info(
+                          "proactive_check closed_advice key=#{key} generation=#{generation}"
+                        )
 
-                  case ConversationServer.mail_interaction(
-                         group_id,
-                         home,
-                         owner,
-                         agent_id,
-                         close_cmd
-                       ) do
-                    {:ok, _} ->
-                      Logger.info(
-                        "proactive_check closed_advice key=#{key} generation=#{generation}"
-                      )
+                      {:error, :proactive_disabled} ->
+                        _ =
+                          ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                            "action" => "handled",
+                            "key" => key,
+                            "generation" => generation,
+                            "request_id" => "resolved:" <> obs,
+                            "resolution" => resolution
+                          })
 
-                    {:error, :proactive_disabled} ->
-                      _ =
-                        ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                          "action" => "handled",
-                          "key" => key,
-                          "generation" => generation,
-                          "request_id" => "resolved:" <> obs,
-                          "resolution" => resolution
-                        })
-
-                    _ ->
-                      :ok
+                      _ ->
+                        :ok
+                    end
                   end
                 end
 
@@ -2443,6 +2841,20 @@ defmodule CommaWeb.ProactiveCheck do
         nil
     end
   end
+
+  defp owner_replied_in_evidence?(matter) when is_map(matter) do
+    matter
+    |> Map.get("linked")
+    |> List.wrap()
+    |> Enum.any?(fn
+      %{"kind" => "slack_channel_after"} -> false
+      %{"owner_replied" => true} -> true
+      %{"ownerReplied" => true} -> true
+      _ -> false
+    end)
+  end
+
+  defp owner_replied_in_evidence?(_matter), do: false
 
   defp closure_summary(matter, assessment, entry) do
     summary =
@@ -3022,8 +3434,8 @@ defmodule CommaWeb.ProactiveCheck do
         })
       end
 
-    key = item_key(item)
-    current = MailInteraction.entries(conversation)[key]
+    entries = MailInteraction.entries(conversation)
+    {key, _obs, current} = resolve_route_entry(entries, item, profile.user_id)
     item_continues = continues(item, key)
     snapshot_tail_seq = Keyword.get(opts, :snapshot_tail_seq)
 
@@ -3040,6 +3452,21 @@ defmodule CommaWeb.ProactiveCheck do
         home: home,
         snapshot_tail_seq: snapshot_tail_seq
       })
+
+    {message, evidence} =
+      if delivery_mode == :direct do
+        CommaWeb.ProactiveBriefing.enrich(
+          workspace,
+          ctx,
+          profile,
+          item,
+          message,
+          evidence,
+          Keyword.put(opts, :direct_code?, direct_code?)
+        )
+      else
+        {message, evidence}
+      end
 
     route_opts = [
       delivery_mode: delivery_mode,
@@ -3533,20 +3960,20 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  # The Home matter this one only repeats. The judgment must say so
+  # The Home matter this one only repeats. Either the judgment says so
   # (`repeats`: a copy, a resend, another alert of the same failure, with no
-  # new cost, deadline, person waiting or change of state); the server can
-  # tell a copy from a new event in the same thread or chain only through
-  # that answer. Then a matter of the same key that changed within a day (a
-  # week once handled), or the earlier matter it continues in another thread
-  # once the Router stayed quiet about it or it was handled, absorbs it,
-  # unless the new judgment rates it higher, gives an earlier due time or
-  # makes it reserve-eligible. A later step that is not a copy reaches the
-  # Router with the earlier matter, its decision and reason (`continues`),
-  # and the Router weighs what the owner already said.
+  # new cost, deadline, person waiting or change of state), or a non-code
+  # arrival shares the exact same key as an active, unacted automatic Home
+  # notification (`state: "active"`, `decision: "notify"`, no pending command,
+  # task, or schedule). Within a day (a week once handled), the matching key or
+  # earlier handled/quiet `continues` matter absorbs it, unless the new
+  # judgment rates it higher, gives an earlier due time or makes it
+  # reserve-eligible. A later step after the owner handled or quieted it (that
+  # is not a copy) reaches the Router with the earlier matter (`continues`).
   defp repeated(conversation, owner, key, item, now) do
     entries = MailInteraction.entries(conversation)
     earlier = get_in(item, ["assessment", "continues", "key"])
+    code? = item["pool"] == "code" or get_in(item, ["assessment", "code"]) == true
 
     [{key, :same}, {earlier, :continues}]
     |> Enum.filter(fn {matter_key, _} -> is_binary(matter_key) end)
@@ -3554,7 +3981,18 @@ defmodule CommaWeb.ProactiveCheck do
     |> Enum.find_value(fn {matter_key, relation} ->
       value = entries[matter_key]
 
-      with true <- get_in(item, ["assessment", "repeats"]) == true,
+      same_active_unacted? =
+        relation == :same and
+          not code? and
+          is_map(value) and
+          value["state"] == "active" and
+          value["automatic"] == true and
+          get_in(value, ["decision", "decision"]) == "notify" and
+          is_nil(value["pending"]) and
+          is_nil(value["task_id"]) and
+          is_nil(value["schedule_id"])
+
+      with true <- get_in(item, ["assessment", "repeats"]) == true or same_active_unacted?,
            %{"owner_id" => ^owner, "urgency" => urgency} when is_binary(urgency) <- value,
            changed when is_integer(changed) <- value["changed_at"],
            true <-
@@ -3967,14 +4405,122 @@ defmodule CommaWeb.ProactiveCheck do
   def already_routed?(routed, watched, item) do
     ref = reference(item)
     key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+    {_matched_key, observation, entry} = resolve_existing_entry(routed, item, nil)
+
+    watched? =
+      MapSet.member?(watched, key) or
+        (String.starts_with?(ref["source_ref"], "slack:") and
+           MapSet.member?(
+             watched,
+             MailInteraction.key(
+               item["sourceId"],
+               ProactiveRoutine.legacy_slack_source_ref(item["sourceId"], item["url"])
+             )
+           ))
 
     # The owner's active watch follows this matter and wakes the Router itself.
-    observation = ref["observation_id"]
-    entry = routed[key]
-
-    MapSet.member?(watched, key) or
+    watched? or
       (is_map(entry) and entry["message_id"] == observation and is_nil(entry["pending"]))
   end
+
+  defp resolve_existing_entry(routed, item, owner) do
+    ref = reference(item)
+    obs = ref["observation_id"]
+    key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+    obs_candidates = Enum.uniq([obs | prior_fingerprints(item)])
+    entry = routed[key]
+
+    cond do
+      exact_entry_match?(entry, item, obs_candidates, obs, owner) ->
+        {key, entry["message_id"], entry}
+
+      legacy_match = find_legacy_slack_entry(routed, ref, item, obs_candidates, owner) ->
+        legacy_match
+
+      is_map(entry) ->
+        {key, obs, entry}
+
+      true ->
+        {key, obs, nil}
+    end
+  end
+
+  defp exact_entry_match?(
+         %{"message_id" => mid} = entry,
+         item,
+         obs_candidates,
+         current_obs,
+         owner
+       )
+       when is_binary(mid) do
+    owner_ok? = is_nil(owner) or entry["owner_id"] == owner
+    account_ok? = is_nil(entry["account_id"]) or entry["account_id"] == item["sourceId"]
+
+    url_ok? =
+      mid == current_obs or is_nil(entry["source_url"]) or entry["source_url"] == item["url"]
+
+    owner_ok? and account_ok? and url_ok? and mid in obs_candidates
+  end
+
+  defp exact_entry_match?(_entry, _item, _obs_candidates, _current_obs, _owner), do: false
+
+  defp find_legacy_slack_entry(routed, ref, item, obs_candidates, owner) do
+    source_id = item["sourceId"]
+    item_url = item["url"]
+
+    if String.starts_with?(ref["source_ref"], "slack:") and is_binary(source_id) and
+         is_binary(item_url) do
+      legacy_key =
+        MailInteraction.key(
+          source_id,
+          ProactiveRoutine.legacy_slack_source_ref(source_id, item_url)
+        )
+
+      case routed[legacy_key] do
+        %{"account_id" => ^source_id, "source_url" => ^item_url, "message_id" => mid} = legacy
+        when is_binary(mid) ->
+          owner_ok? = is_nil(owner) or legacy["owner_id"] == owner
+
+          if owner_ok? and mid in obs_candidates do
+            {legacy_key, mid, legacy}
+          end
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  defp resolve_route_entry(routed, item, owner) do
+    {key, obs, entry} = resolve_existing_entry(routed, item, owner)
+    {key, obs, entry}
+  end
+
+  defp resolve_route_reference(routed, item, owner) do
+    ref = reference(item)
+    {key, obs, entry} = resolve_existing_entry(routed, item, owner)
+
+    resolved_ref =
+      if is_map(entry) do
+        ref
+        |> then(fn r ->
+          if is_binary(entry["thread_id"]) and entry["thread_id"] != r["source_ref"],
+            do: Map.put(r, "source_ref", entry["thread_id"]),
+            else: r
+        end)
+        |> Map.put("observation_id", obs)
+      else
+        ref
+      end
+
+    {resolved_ref, key, entry}
+  end
+
+  defp prior_fingerprints(%{"record" => %MemberSourceItem{provider_ids: %{"_prior_fps" => fps}}})
+       when is_list(fps),
+       do: Enum.filter(fps, &is_binary/1)
+
+  defp prior_fingerprints(_item), do: []
 
   # Matter keys of the owner's active watches (at most 17 rows per agent).
   defp watched_keys(ctx, owner) do
@@ -4085,7 +4631,8 @@ defmodule CommaWeb.ProactiveCheck do
         now \\ SystemsClock.utc_now(),
         matters \\ [],
         notebook \\ nil,
-        member_identity \\ nil
+        member_identity \\ nil,
+        standing_memory \\ []
       ),
       do:
         %{
@@ -4093,11 +4640,13 @@ defmodule CommaWeb.ProactiveCheck do
           "conversation" => history(home_messages, now, items),
           "memberIdentity" => member_identity,
           "member" => CommaWeb.MemberPortrait.view(statements),
+          "standingMemory" => standing_memory,
           "matters" => Enum.map(matters, &model_matter/1),
           "notebook" => notebook_for_items(notebook, items)
         }
         |> Map.reject(fn {key, value} ->
-          key in ~w(memberIdentity member matters notebook) and value in [[], %{}, nil, ""]
+          key in ~w(memberIdentity member standingMemory matters notebook) and
+            value in [[], %{}, nil, ""]
         end)
 
   @doc false
@@ -4269,12 +4818,6 @@ defmodule CommaWeb.ProactiveCheck do
           |> sanitize_message_links(matter, matters, opts)
           |> Comma.ProviderDisplay.replace_raw_ids(matter)
 
-        item =
-          case ProactiveDirectHome.sanitize_card(answer["card"], item) do
-            %{} = card -> Map.put(item, "card", card)
-            nil -> item
-          end
-
         if cleaned == "" or String.length(cleaned) > 900,
           do: {:error, :invalid_attention_decision},
           else: {:ok, {:handoff, item, cleaned}}
@@ -4289,9 +4832,14 @@ defmodule CommaWeb.ProactiveCheck do
 
       decision == "briefing" and Map.has_key?(answer, "quietReason") and
           invalid_act_briefing?(matter, role, assessment, quiet_reason, now) ->
+        logged_quiet_reason =
+          if quiet_reason in [nil | ~w(portrait_muted ordinary_ci repeat tracked_future_due)],
+            do: quiet_reason,
+            else: :invalid
+
         Logger.warning(
           "proactive_check invalid_act_briefing id=#{id} link=#{assessment["link"]} " <>
-            "quiet_reason=#{inspect(answer["quietReason"])} due=#{inspect(assessment["due"])}"
+            "quiet_reason=#{inspect(logged_quiet_reason)} due=#{inspect(assessment["due"])}"
         )
 
         {:error, :invalid_attention_decision}
@@ -4427,39 +4975,63 @@ defmodule CommaWeb.ProactiveCheck do
   def sanitize_message_links(message, matter, matters \\ [], opts \\ [])
       when is_binary(message) do
     allowed = verified_urls(matter, matters, opts)
+    marker = unique_strip_marker(message)
 
-    Regex.replace(
-      @sanitize_link_re,
-      message,
-      fn full, md_label, md_target, auto_target, bare_url ->
-        cond do
-          md_target != "" ->
-            if String.starts_with?(md_target, "https://") and MapSet.member?(allowed, md_target),
-              do: full,
-              else: md_label
+    replaced =
+      Regex.replace(
+        @sanitize_link_re,
+        message,
+        fn full, md_label, md_target, auto_target, bare_url ->
+          cond do
+            md_target != "" ->
+              if String.starts_with?(md_target, "https://") and MapSet.member?(allowed, md_target),
+                do: full,
+                else: md_label
 
-          auto_target != "" ->
-            if String.starts_with?(auto_target, "https://") and
-                 MapSet.member?(allowed, auto_target),
-               do: full,
-               else: ""
+            auto_target != "" ->
+              if String.starts_with?(auto_target, "https://") and
+                   MapSet.member?(allowed, auto_target),
+                 do: full,
+                 else: marker
 
-          bare_url != "" ->
-            clean = Comma.ProactiveText.strip_trailing_url_punct(bare_url)
-            punct = String.replace_prefix(bare_url, clean, "")
+            bare_url != "" ->
+              clean = Comma.ProactiveText.strip_trailing_url_punct(bare_url)
+              punct = String.replace_prefix(bare_url, clean, "")
 
-            if String.starts_with?(clean, "https://") and MapSet.member?(allowed, clean),
-              do: full,
-              else: punct
+              if String.starts_with?(clean, "https://") and MapSet.member?(allowed, clean),
+                do: full,
+                else: marker <> punct
 
-          true ->
-            full
+            true ->
+              full
+          end
         end
-      end
-    )
+      )
+
+    replaced
+    |> cleanup_stripped_url_remnants(marker)
     |> String.replace(~r/[ \t]{2,}/, " ")
     |> String.replace(~r/ ([.,;:!?）】，。；、])/u, "\\1")
     |> String.trim()
+  end
+
+  defp unique_strip_marker(message) do
+    Stream.iterate("__COMMA_STRIPPED_URL__", &(&1 <> "_"))
+    |> Enum.find(&(not String.contains?(message, &1)))
+  end
+
+  defp cleanup_stripped_url_remnants(text, marker) do
+    if String.contains?(text, marker) do
+      escaped = Regex.escape(marker)
+
+      text
+      |> String.replace(~r/[(（]\s*#{escaped}\s*[)）]/u, "")
+      |> String.replace(~r/[,，;；]\s*#{escaped}\s*([)）])/u, "\\1")
+      |> String.replace(~r/([(（])\s*#{escaped}\s*[,，;；]\s*/u, "\\1")
+      |> String.replace(marker, "")
+    else
+      text
+    end
   end
 
   defp verified_urls(matter, matters, opts) do
@@ -4837,9 +5409,8 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp route(ctx, home, owner, conversation, item, message, evidence, opts) do
-    ref = reference(item)
-    key = MailInteraction.key(item["sourceId"], ref["source_ref"])
-    current = MailInteraction.entries(conversation)[key]
+    entries = MailInteraction.entries(conversation)
+    {ref, key, current} = resolve_route_reference(entries, item, owner)
     text = CommaWeb.Proactive.message(message, item["title"], item["url"])
     read_recipe = ref["live_read"] || ref["read"]
     item_continues = continues(item, key)

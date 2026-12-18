@@ -110,6 +110,20 @@ defmodule SalixAgent.LoopsTest do
     def deliver(_row, _content, _dedup, _origin), do: {:ok, :created}
   end
 
+  defmodule PinnedAdapter do
+    @moduledoc "Authorization adapter that pins a dynamic MCP read tool."
+
+    def authorize(_row, capability, _args) do
+      if pid = SystemsRuntime.PersistentTerm.get({__MODULE__, :test}),
+        do: send(pid, {:pinned_authorize, capability})
+
+      :ok
+    end
+
+    def pinned_tools(_row), do: ["mcp.custom_read"]
+    def deliver(_row, _content, _dedup, _origin), do: {:ok, :created}
+  end
+
   test "a Collaborative Task Worker's Loop reaches no tool its Worker may not call", %{
     ctx: ctx,
     sha: sha
@@ -481,6 +495,45 @@ defmodule SalixAgent.LoopsTest do
                Loops.create(task, %{"path" => "/loops/next.elf"})
 
       assert {:ok, %{"status" => "ended"}} = Store.get(id)
+    end
+
+    test "refuses to replace or device-pause a Loop paused by user or admin until resumed", %{
+      id: id,
+      task: task,
+      ctx: ctx
+    } do
+      prev_dispatch = SystemsRuntime.get_env(:salix_agent, :env_dispatch)
+      SystemsRuntime.put_env(:salix_agent, :env_dispatch, DeviceDispatch)
+
+      on_exit(fn ->
+        SystemsRuntime.PersistentTerm.erase({DeviceDispatch, :status})
+        restore(:salix_agent, :env_dispatch, prev_dispatch)
+      end)
+
+      for actor <- ["user", "admin"] do
+        {:ok, _} = Loops.pause(ctx.agent_id, id, actor)
+
+        for status <- ["disconnected", "connected"] do
+          SystemsRuntime.PersistentTerm.put({DeviceDispatch, :status}, status)
+          assert {:error, :user_paused} = Loops.pause_until_device(ctx.agent_id, id, "dev_mac")
+          assert {:ok, %{"status" => "paused", "paused_by" => ^actor}} = Store.get(id)
+
+          assert_raise RuntimeError, ~r/paused by a person/i, fn ->
+            SalixAgent.Tools.Loops.pause(%{"loop_id" => id, "until_device_id" => "dev_mac"}, task)
+          end
+        end
+
+        if actor == "admin",
+          do: assert({:ok, %{"paused_by" => "admin"}} = Loops.pause(ctx.agent_id, id, "user"))
+
+        assert {:error, :user_paused} = Loops.create(task, %{"path" => "/loops/next.elf"})
+
+        assert_raise RuntimeError, ~r/paused by a person/i, fn ->
+          SalixAgent.Tools.Loops.create(%{"path" => "/loops/next.elf"}, task)
+        end
+
+        assert {:ok, %{"status" => "active"}} = Loops.resume(ctx.agent_id, id)
+      end
     end
   end
 
@@ -876,6 +929,75 @@ defmodule SalixAgent.LoopsTest do
              Loops.create(ctx, %{"path" => "/loops/main.elf", "capabilities" => ["fs.write_file"]})
 
     refute Map.has_key?(ignored, "capabilities")
+    refute Map.has_key?(ignored, "read_only")
+  end
+
+  test "read_only enforces capability boundary, blocks pinned tools, cannot be downgraded, and fails closed",
+       %{ctx: ctx, sha: sha} do
+    assert {:error, {:invalid, "read_only"}} =
+             Loops.create(ctx, %{"path" => "/loops/main.elf", "read_only" => "yes"})
+
+    put_probes!()
+    task = in_task(ctx, "cnv_ro")
+    ro = create!(task, sha, %{"read_only" => true})
+    assert ro["read_only"] == true
+    {:ok, row} = Store.get(ro["loop_id"])
+    ref = Reconciler.loop_ref(row)
+    assert ref.read_only == true
+
+    prev_adapter = SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter)
+    SystemsRuntime.PersistentTerm.put({PinnedAdapter, :test}, self())
+    SystemsRuntime.put_env(:salix_agent, :loop_authorization_adapter, PinnedAdapter)
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({PinnedAdapter, :test})
+      restore(:salix_agent, :loop_authorization_adapter, prev_adapter)
+    end)
+
+    loaded = Enum.map(Capabilities.load_capabilities(row), & &1["name"])
+    assert Enum.all?(Capabilities.builtin(), &(&1 in loaded))
+    assert "fs.read_file" in loaded
+    assert "im_api.internal.read_conversation" in loaded
+
+    for denied <-
+          ~w(env.exec device.get ssh.open web.http_request composio.execute decide live_activity.upsert im_api.internal.task.create mcp.custom_read) do
+      refute denied in loaded
+
+      assert {:error, "capability not available to loops: " <> ^denied} =
+               Capabilities.call(ref, denied, %{})
+    end
+
+    refute_received {:pinned_authorize, "mcp.custom_read"}
+    assert {:ok, _} = Capabilities.call(ref, "loop.state.get", %{})
+
+    # Replacing a Task Loop cannot downgrade read_only back to false.
+    assert {:ok, %{"read_only" => true}} =
+             Loops.create(task, %{"path" => "/loops/main.elf", "read_only" => false})
+
+    # Ordinary Loops omit read_only from public/1 and reach PinnedAdapter.authorize/3.
+    ordinary = create!(ctx, sha, %{"read_only" => false})
+    refute Map.has_key?(ordinary, "read_only")
+    {:ok, ord_row} = Store.get(ordinary["loop_id"])
+    assert "mcp.custom_read" in Enum.map(Capabilities.load_capabilities(ord_row), & &1["name"])
+
+    refute Capabilities.call(Reconciler.loop_ref(ord_row), "mcp.custom_read", %{}) ==
+             {:error, "capability not available to loops: mcp.custom_read"}
+
+    assert_received {:pinned_authorize, "mcp.custom_read"}
+
+    # Missing :read_only fails closed when the store lookup cannot read the row.
+    missing_ref = %{Map.delete(ref, :read_only) | loop_id: SalixStore.Ids.new_loop_id()}
+
+    assert {:error, "loop capability check unavailable: :not_found"} =
+             Capabilities.call(missing_ref, "env.exec", %{})
+
+    prev_store = SystemsRuntime.get_env(:salix_agent, :loops_store_mod)
+    FlakyStore.configure(1)
+    SystemsRuntime.put_env(:salix_agent, :loops_store_mod, FlakyStore)
+    on_exit(fn -> restore(:salix_agent, :loops_store_mod, prev_store) end)
+
+    assert {:error, "loop capability check unavailable: :unavailable"} =
+             Capabilities.call(Map.delete(ref, :read_only), "env.exec", %{})
   end
 
   test "the per-agent quota is enforced at creation", %{ctx: ctx, sha: sha} do
@@ -1977,7 +2099,8 @@ defmodule SalixAgent.LoopsTest do
       group_id: record["group_id"],
       task_conversation_id: record["task_conversation_id"],
       name: record["name"],
-      creator: SalixAgent.Loops.creator(record)
+      creator: SalixAgent.Loops.creator(record),
+      read_only: SalixAgent.Loops.read_only?(record)
     }
   end
 

@@ -388,7 +388,7 @@ fn inbox_filter_sections(m : comma_app_state::AppModel) -> Array[FilterSection] 
   }
   if people.length() > 0 {
     people.push(FilterOption::{ id: comma_app_state::inbox_not_request, label: msg("inbox_filter_not_request"), count: of(by_request, comma_app_state::inbox_not_request), lead: None, group: "" })
-    out.push(FilterSection::{ id: comma_app_state::inbox_by_request, label: msg("tasks_filter_request"), icon: "InviteIcon", options: people })
+    out.push(FilterSection::{ id: comma_app_state::inbox_by_request, label: msg("tasks_filter_request"), icon: "NoteTextIcon", options: people })
   }
   let by_platform = comma_app_state::inbox_counts(rows, metas, comma_app_state::inbox_by_platform)
   let chosen_platforms = now.chosen(comma_app_state::inbox_by_platform).unwrap_or([])
@@ -699,7 +699,7 @@ fn inbox_archived_badge() -> comma_ui::InboxBadge {
 
 // (a request's badge: the invite glyph, orange while it waits, gray once it ended without a Task)
 fn inbox_invite_badge(tone : comma_ui::InboxBadgeTone) -> comma_ui::InboxBadge {
-  comma_ui::InboxBadge::{ icon: comma_icons::filled_invite, tone, spins: false }
+  comma_ui::InboxBadge::{ icon: comma_icons::filled_note_text, tone, spins: false }
 }
 
 // (a person's face on an Inbox row (InboxPersonAvatar, 32): their picture by its media key ("" none), else initials)

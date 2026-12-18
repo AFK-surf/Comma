@@ -14,8 +14,7 @@
   --comma-rail-fold-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --comma-window-corner-radius: var(--radius-xl);
   --comma-window-inset: var(--spacing-none);
-  /* The gap between the content panel and the window's right, bottom and,
-     with the rail collapsed, left edge. */
+  /* The gap between the content panel and the window's right and bottom edges. */
   --comma-window-gutter: var(--spacing-xs);
   --comma-window-inner-corner-radius: calc(
     var(--comma-window-corner-radius) - var(--comma-window-inset)
@@ -85,7 +84,7 @@ html[data-comma-window-material]:not([data-comma-window-translucency="off"]) {
 }
 
 /* A picked-up rail row cannot repaint a ground the page does not draw: it
-   blurs the rows it crosses instead, so their labels still give way. */
+   blurs the rows it crosses instead, so they still give way. */
 [data-comma-window-material]:not([data-comma-window-translucency="off"])
   .comma-sidebar-nav-row[data-pointer-dragging="true"]
   .comma-sidebar-link {
@@ -116,9 +115,9 @@ html[data-comma-window-material]:not([data-comma-window-translucency="off"]) {
 }
 
 /* Windows' acrylic lets the desktop behind the window through, blurred but
-   at its own colour and brightness, so the shell's mid-grey icons and rail
-   labels (tuned for the opaque window ground) fade into it, and a disabled
-   history arrow nearly vanishes. Over it the window bar and the sidebar draw
+   at its own colour and brightness, so the shell's mid-grey icons (tuned for
+   the opaque window ground) fade into it, and a disabled history arrow nearly
+   vanishes. Over it the window bar and the sidebar draw
    them one step stronger, as Windows' own caption buttons are; disabled keeps
    below enabled. The opaque content panels keep their tokens. */
 [data-comma-window-material="acrylic"]:not([data-comma-window-translucency="off"])

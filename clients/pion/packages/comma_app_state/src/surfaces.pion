@@ -548,7 +548,6 @@ pub fn palette_actions() -> Array[Shortcut] {
     Shortcut::NewTask,
     Shortcut::ToggleCommaChat,
     Shortcut::GoSettings,
-    Shortcut::ToggleLeftSidebar,
     Shortcut::ToggleRightSidebar,
   ]
 }
@@ -565,7 +564,6 @@ pub fn Shortcut::title_key(self : Shortcut) -> String {
     Shortcut::GoTasks => "settings_go_tasks"
     Shortcut::GoPlugins => "settings_go_plugins"
     Shortcut::NewTask => "settings_new_task"
-    Shortcut::ToggleLeftSidebar => "settings_toggle_left_sidebar"
     Shortcut::HistoryBack => "settings_history_back"
     Shortcut::HistoryForward => "settings_history_forward"
     Shortcut::ToggleRightSidebar => "settings_toggle_right_sidebar"
@@ -974,8 +972,8 @@ pub enum SidebarTab {
 ///|
 /// The Chat Sidebar's width for a drag to `want` in a window `frame` wide: no narrower than its 320 minimum, no wider
 /// than its 720 maximum or than leaves the route its minimum beside the rail (chatSidebarMaxWidthForFrame).
-pub fn sidebar_width_for(want : Double, frame : Double, rail : Bool, content_min_width : Double) -> Double {
-  let floor_by_frame = match chat_sidebar_max_for_frame(frame, if rail { left_rail_width } else { 0.0 }, content_min_width) {
+pub fn sidebar_width_for(want : Double, frame : Double, content_min_width : Double) -> Double {
+  let floor_by_frame = match chat_sidebar_max_for_frame(frame, left_rail_width, content_min_width) {
     Some(w) => w
     None => chat_sidebar_max_width
   }
@@ -994,12 +992,12 @@ pub fn sidebar_width_for(want : Double, frame : Double, rail : Bool, content_min
 /// route its minimum in the content panel, which the rail's column and the window's inset are not of, and the gap
 /// between their cards (shell-layout.css: `min(width, max(0px, 100cqw - route minimum - --comma-split-panel-gap))`).
 /// The width they chose stays theirs.
-pub fn sidebar_drawn_width(width : Double, frame : Double, rail : Bool, content_min_width : Double) -> Double {
+pub fn sidebar_drawn_width(width : Double, frame : Double, content_min_width : Double) -> Double {
   let want = if width < chat_sidebar_min_width { chat_sidebar_min_width } else { width }
   if frame <= 0.0 {
     return want
   }
-  let room = route_width_for(frame, rail, comma_tokens::space_xs) - content_min_width - split_panel_gap
+  let room = route_width_for(frame, comma_tokens::space_xs) - content_min_width - split_panel_gap
   if room < 0.0 { 0.0 } else if room < want { room } else { want }
 }
 

@@ -552,7 +552,7 @@ try {
   if (-not $Program) { throw "no program folder: the rest of the drill needs it" }
   $id = Run-Bounded "1-build-identity" (Join-Path $Program $ExeName) @("--build-identity") 5 @{ LOCALAPPDATA = (Join-Path $Work "id-home"); APPDATA = (Join-Path $Work "id-home"); USERPROFILE = (Join-Path $Work "id-home") }
   Verdict "1" "the program says app_id=$AppId" ($id.Out -cmatch "(?m)^app_id=surf\.comma\.desktop\.staging\r?$") (($id.Out -split "`r?`n") -join " | ")
-  # (as package-win.ps1 packs an inheriting program: its data, the shaders' cache with it, under MBUI_DATA_DIR, and no MBUI_SHADERS keeping them apart)
+  # (as package-win.ps1 packs an inheriting program: its data, the shaders' cache with it, under INVAR_DATA_DIR, and no INVAR_SHADERS keeping them apart)
   Verdict "1" "its data is under %LOCALAPPDATA%\Comma\$AppId\staging\host, no shaders= apart" (($id.Out -cmatch ("(?m)^" + [regex]::Escape("data_dir=%LOCALAPPDATA%\Comma\$AppId\staging\host") + "\r?$")) -and -not ($id.Out -cmatch "(?m)^shaders=")) (($id.Out -split "`r?`n") -join " | ")
   $bj = Get-Content -Raw -LiteralPath (Join-Path $Program "resources\build.json") | ConvertFrom-Json
   Verdict "1" "build.json identity is inherit, feedBase empty" (($bj.identity -ceq "inherit") -and ($bj.feedBase -ceq "") -and ($bj.channel -ceq "staging")) "identity=$($bj.identity) channel=$($bj.channel) feedBase='$($bj.feedBase)'"

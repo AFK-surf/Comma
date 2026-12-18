@@ -17,7 +17,7 @@ fn asp_rep(c : String, n : Int) -> String {
 }
 
 test "agent settings: a global patch strict, at least one key, systemNotifications the person's, the AirDrop name and Notch width bounded" {
-  for ok in ["{\"showInDock\":false}", "{\"airDropName\":null}", "{\"airDropName\":\"  Office Mac \"}", "{\"notchSideWidth\":32}", "{\"notchSideWidth\":240.0}", "{\"keepAwakeWhenLidClosed\":true,\"launchAtLogin\":false,\"notificationSound\":true,\"notifyRouterMessages\":false,\"quickChatEnabled\":true,\"showInAirDrop\":true,\"showInMenuBar\":false,\"showComputerUseInNotch\":true,\"showInNotch\":false}", "{\"airDropName\":\"" + asp_rep("\u{1F600}", 32) + "\"}"] {
+  for ok in ["{\"showInDock\":false}", "{\"airDropName\":null}", "{\"airDropName\":\"  Office Mac \"}", "{\"notchSideWidth\":32}", "{\"notchSideWidth\":240.0}", "{\"keepAwakeWhenLidClosed\":true,\"launchAtLogin\":false,\"notificationSound\":true,\"notifyRouterMessages\":false,\"quickChatEnabled\":true,\"showInAirDrop\":true,\"showInMenuBar\":false,\"showInNotch\":false}", "{\"airDropName\":\"" + asp_rep("\u{1F600}", 32) + "\"}"] {
     debug_assert(global_settings_patch_ok(asp(ok)), "taken: " + ok)
   }
   for bad in ["{}", "[]", "null", "{\"systemNotifications\":false}", "{\"revision\":1}", "{\"clientSettings\":{}}", "{\"showInDock\":1}", "{\"notchSideWidth\":31}", "{\"notchSideWidth\":241}", "{\"notchSideWidth\":100.5}", "{\"notchSideWidth\":\"100\"}", "{\"airDropName\":\"\"}", "{\"airDropName\":\" \\t \"}", "{\"airDropName\":\"" + asp_rep("x", 65) + "\"}", "{\"airDropName\":\"" + asp_rep("\u{1F600}", 33) + "\"}", "{\"airDropName\":\"a\\u0007b\"}", "{\"airDropName\":\"a\\u0085b\"}", "{\"airDropName\":7}"] {

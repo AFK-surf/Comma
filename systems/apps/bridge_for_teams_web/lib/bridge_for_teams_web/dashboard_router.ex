@@ -203,17 +203,6 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/onboarding/connect", DashboardAPIController, :connect_onboarding_toolkit)
     post("/onboarding/complete", DashboardAPIController, :complete_onboarding)
     post("/onboarding/skip", DashboardAPIController, :skip_onboarding)
-
-    # Existing AI colleagues (`BridgeForTeams.Operators`): changes and
-    # corrections of its plan and memory write text the Router follows, so a
-    # person makes them in a browser.
-    patch("/orgs/:org/projects/:id/operator", DashboardAPIController, :update_project_operator)
-
-    put(
-      "/orgs/:org/projects/:id/operator/docs/:doc",
-      DashboardAPIController,
-      :update_project_operator_doc
-    )
   end
 
   # Org-scoped API: a BFT CLI session reaches only orgs granted to it.

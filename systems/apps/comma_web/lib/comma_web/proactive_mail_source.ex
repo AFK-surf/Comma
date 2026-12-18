@@ -313,19 +313,61 @@ defmodule CommaWeb.ProactiveMailSource do
     end
   end
 
-  # The decoded inline bodies: non-empty text/plain parts, else text/html parts.
+  @html_placeholder_part_re ~r/^(?:(?:sorry[!,.\s]+)?(?:this\s+(?:email|message)\s+(?:requires?\s+an?\s+html(?:-capable|-compatible)?\s+(?:email|mail)\s+client|is\s+only\s+available\s+in\s+html(?:\s+format)?|can\s+only\s+be\s+viewed\s+in\s+html(?:\s+format)?)|(?:please\s+)?(?:view|open|read)\s+this\s+(?:email|message)\s+in\s+an?\s+html(?:-capable|-compatible)?\s+(?:email|mail)\s+(?:client|viewer)|your\s+(?:email|mail)\s+client\s+(?:does\s+not|doesn't)\s+support\s+html(?:\s+(?:emails?|messages?))?|please\s+enable\s+html(?:\s+to\s+view\s+this\s+(?:email|message))?)[.!]*)$/i
+
+  # The decoded inline bodies: substantive text/plain parts, else text/html parts.
+  # Multipart transactional mail often pairs an HTML body (e.g. verification code)
+  # with a one-line text/plain stub ("This message requires an HTML-capable email client.").
   defp bodies(parts) do
     inline = Enum.filter(parts, &(&1["filename"] in [nil, ""]))
     plain = Enum.filter(inline, &(&1["mimeType"] == "text/plain"))
     html = Enum.filter(inline, &(&1["mimeType"] == "text/html"))
 
     with {:ok, plain_bodies} <- decode_body_parts(plain) do
-      if plain_bodies != [] or html == [] do
-        {:ok, plain_bodies}
-      else
-        decode_body_parts(html)
+      cond do
+        plain_bodies == [] and html != [] ->
+          decode_body_parts(html)
+
+        html != [] and all_html_placeholders?(plain_bodies) ->
+          case decode_body_parts(html) do
+            {:ok, [_ | _] = html_bodies} ->
+              if html_bodies_readable?(html_bodies),
+                do: {:ok, html_bodies},
+                else: {:ok, plain_bodies}
+
+            _ ->
+              {:ok, plain_bodies}
+          end
+
+        true ->
+          {:ok, plain_bodies}
       end
     end
+  end
+
+  defp all_html_placeholders?(plain_bodies) when is_list(plain_bodies) and plain_bodies != [] do
+    Enum.all?(plain_bodies, fn {_mime, text} ->
+      normalized =
+        text
+        |> String.replace(~r/\s+/u, " ")
+        |> String.trim()
+
+      normalized == "" or
+        (byte_size(normalized) <= 280 and Regex.match?(@html_placeholder_part_re, normalized))
+    end)
+  end
+
+  defp all_html_placeholders?(_plain_bodies), do: false
+
+  defp html_bodies_readable?(html_bodies) do
+    html_bodies
+    |> Enum.map_join("\n", fn {_mime, data} ->
+      case Floki.parse_document(data) do
+        {:ok, tree} -> tree |> Floki.filter_out("script,style") |> Floki.text(sep: " ")
+        _ -> ""
+      end
+    end)
+    |> String.trim() != ""
   end
 
   defp decode_body_parts(selected) do

@@ -234,16 +234,11 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
 ///|
 /// Comma's tooltip by the pointer on `anchor`, in `layer` (RightSidebar.tsx RightSidebarResizeHandle's): shown as the
 /// pointer rests on it 300 ms (`resizeTooltipShowDelay`), 14 (`resizeTooltipPointerOffset`) left of it, its
-/// middle level with it, right of it where it has not the room; gone at a press or as the pointer leaves. `side`: the
-/// side of the pointer it goes on (SidebarPanel.tsx SidebarEdgeToggle's: `Right`, `edgeTooltipPointerOffset` the same
-/// 14); `shortcut_by`: the keys that do what its anchor does, as keycaps after its words, read as it opens;
-/// `press_hides`: a press hides it till the pointer has left and come again (SidebarEdgeToggle's `onPointerDown`: its
-/// timer starts only as the pointer enters), where without it the tip comes back as the press is let go.
-pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String, side~ : view::Side = view::Side::Left, shortcut_by? : () -> Array[String], press_hides~ : Bool = false) -> Unit {
+/// middle level with it, right of it where it has not the room; gone at a press or as the pointer leaves.
+pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String) -> Unit {
   let open : signals::Signal[Bool] = signals::signal(false)
   let pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
-  let pressed_away : signals::Ref[Bool] = signals::ref_new(false)
   let ensure_holder = fn() {
     if holder_mounted.v {
       return
@@ -253,9 +248,8 @@ pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String
       let h = layer.holder(anchor)
       h.show(fn() { open.get() }, fn(t : view::View) -> Unit {
         let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
-        let _ = t.beside(anchor.id(), side=side, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
-        let keys = match shortcut_by { Some(f) => f(); None => [] }
-        tooltip_bubble(t, e, label, shortcut=keys)
+        let _ = t.beside(anchor.id(), side=view::Side::Left, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
+        tooltip_bubble(t, e, label)
       })
     })
   }
@@ -263,12 +257,7 @@ pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String
     let (on, down) = w
     (pending.v)()
     pending.v = fn() { () }
-    if !on && !down {
-      pressed_away.v = false
-    } else if down && press_hides {
-      pressed_away.v = true
-    }
-    if on && !down && !pressed_away.v {
+    if on && !down {
       pending.v = anchor.at_moment(anchor.cause_at() + 300.0, fn() {
         ensure_holder()
         cause(fn() { open.set(true) })
@@ -810,9 +799,9 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_md))
     // (select-primitives.tsx selectRowHeightClassName: sm `text-sm line + 2·md`, md `text-sm line + 2·(md + xxs)`;
-    // Dropdown.tsx's trigger `px-[calc(var(--spacing-lg)+var(--spacing-xxs))]` on both sides)
+    // Dropdown.tsx's trigger `ps-[calc(var(--spacing-lg)+var(--spacing-xxs))] pe-2.5` for optical chevron balance)
     .height(view::Live::Is(Some(comma_tokens::type_small.line + 2.0 * (if size == ControlSize::ControlSm { comma_tokens::space_md } else { comma_tokens::space_md + comma_tokens::space_xxs }))))
-    .padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, comma_tokens::space_lg + comma_tokens::space_xxs, 0.0)))
+    .padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, tw(2.5), 0.0)))
     .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
     match width {
       Some(w) => { let _ = t.width(view::Live::Is(Some(w))) }
@@ -927,8 +916,12 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
 /// (`isDismissable={false}`: only its own actions close it, the scrim taking presses and closing nothing; `dismiss_while`:
 /// the scrim and Escape close it only while it holds, as `isDismissable={!pending}`). Read out a dialog named `title`.
 /// `owner`: what it belongs to, the dialog let go with it (a part of a page or a conversation made again and again,
-/// never one left in the layer for each time it was made); none, it lives as long as the layer.
-pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)]) -> Unit {
+/// never one left in the layer for each time it was made); none, it lives as long as the layer. Enter (also a body
+/// input's Enter) runs the first action wearing the return keycap that is shown now, wherever and whenever it was made
+/// in the dialog (an action in a `show` or `switch_by` of the footer's own counts while it is there, not as it leaves);
+/// `enter_by`: what Enter runs now instead; `escape_by`: what Escape does now instead of closing it (a confirming step's
+/// Cancel, back a step). The actions row wraps where it has not the room.
+pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit]) -> Unit {
   let close = fn() { if dismissable && signals::untracked(dismiss_while) { cause(fn() { open.set(false) }) } }
   // (with an owner, in a box of the layer's own that lives with it (not a page's scoped holder: what the dialog opens
   // floats over it in the layer, as it always has); else in the layer itself, as long as the window)
@@ -941,17 +934,23 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
     h.show(fn() { open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
       // (Escape closes it; Enter runs the action wearing the return keycap (Dialog.tsx useDialogEnterShortcut), unless
       // what has the focus took the key first, or that action is disabled)
-      let enter : signals::Ref[Option[(() -> Unit, () -> Bool)]] = signals::ref_new(None)
+      // (the dialog's Enter actions, found by every action and input made in it, however late: in the tree under it)
+      let enters = DialogEnters::{ live: [], by: enter_by }
+      dialog_enters.provide(s, view::Live::Is(Some(enters)))
       let _ = s.on_key(fn(k : view::Key) -> Bool {
         if !signals::untracked(fn() { open.get() }) {
           false
         } else if k.code == ui::key_escape {
-          close()
+          // (an Escape that follows what the dialog shows now, where its Escape-keycap action is not closing it:
+          // `escape_by`, as a confirmation step's Cancel going back a step)
+          match (match escape_by { Some(f) => f(); None => None }) {
+            Some(back) => back()
+            None => close()
+          }
           true
         } else if k.code == ui::key_enter && k.mods == 0 {
           // (an Enter that follows what the dialog shows now, where its actions change with it: `enter_by`)
-          let now = match enter_by { Some(f) => f(); None => enter.v }
-          match now {
+          match enters.now() {
             Some((press, disabled)) => {
               if !signals::untracked(disabled) {
                 press()
@@ -1021,30 +1020,65 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
               let _ = d.words(view::Live::By(description), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_quaternary }))
             })
           })
-          let body_before = dialog_body_making.v
-          dialog_body_making.v = Some(enter)
           body(group)
-          dialog_body_making.v = body_before
         })
         let _ = p.box(fn(f : view::View) -> Unit {
           words(f)
-          let _ = f.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-          let before = dialog_making.v
-          dialog_making.v = Some(enter)
+          // (DialogActions.tsx `flex w-full flex-wrap items-center justify-end gap-md`: actions too many or too long
+          // for one line go on to the next, never out of the panel)
+          let _ = f.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
           actions(f)
-          dialog_making.v = before
         })
       })
     })
   })
 }
 
-// The footer of the dialog being made: the first action wearing the return keycap is the one its Enter runs.
-let dialog_making : signals::Ref[Option[signals::Ref[Option[(() -> Unit, () -> Bool)]]]] = signals::ref_new(None)
+// A dialog's Enter (Dialog.tsx useDialogEnterShortcut): the actions wearing the return keycap made in it, in the order
+// they were made, each as long as it lives; `by` its `enter_by`.
+struct DialogEnters {
+  mut live : Array[(view::View, () -> Unit, () -> Bool)]
+  by : Option[() -> Option[(() -> Unit, () -> Bool)]]
+}
 
-// The body of the dialog being made: a single-line input in it with no Enter of its own runs that action
-// (Dialog.test.tsx "retains ordinary Enter" in a dialog's input).
-let dialog_body_making : signals::Ref[Option[signals::Ref[Option[(() -> Unit, () -> Bool)]]]] = signals::ref_new(None)
+// (what Enter runs now: `enter_by`'s, else the first action that is there and not leaving)
+fn DialogEnters::now(self : DialogEnters) -> Option[(() -> Unit, () -> Bool)] {
+  match self.by {
+    Some(f) => return f()
+    None => ()
+  }
+  for e in self.live {
+    if e.0.alive() && !e.0.leaving_now() {
+      return Some((e.1, e.2))
+    }
+  }
+  None
+}
+
+// (an action wearing the return keycap, in it until it is let go)
+fn DialogEnters::add(self : DialogEnters, b : view::View, press : () -> Unit, disabled : () -> Bool) -> Unit {
+  self.live.push((b, press, disabled))
+  let id = b.id()
+  let _ = b.owns(fn() {
+    let kept : Array[(view::View, () -> Unit, () -> Bool)] = []
+    for e in self.live {
+      if e.0.id() != id { kept.push(e) }
+    }
+    self.live = kept
+  })
+}
+
+// (a single-line input in a dialog's body with no Enter of its own runs what the dialog's Enter runs (Dialog.test.tsx
+// "retains ordinary Enter" in a dialog's input))
+fn DialogEnters::press(self : DialogEnters) -> Unit {
+  match self.now() {
+    Some((press, off)) => if !signals::untracked(off) { press() }
+    None => ()
+  }
+}
+
+// The dialog a part is made in, provided on the dialog's root: its Enter.
+let dialog_enters : ui::Context[Option[DialogEnters]] = ui::Context::new(fn() { None })
 
 ///|
 /// A dialog footer shortcut (types.ts DialogShortcut): Escape or Enter.
@@ -1105,27 +1139,27 @@ pub fn dialog_shortcut_node(parent : view::View, shortcut : DialogShortcut, on_p
 ///|
 /// A dialog's footer button (DialogActions.tsx: an md button of `hierarchy` held to dialogActionButton `h-8 px-3`),
 /// wearing its shortcut keycap (`shortcut`, by default the one its hierarchy resolves to; None none). In a
-/// `dialog_node`'s actions, the first wearing the return keycap is what Enter runs in the dialog; `disabled` it is
-/// pressed neither by the pointer nor by Enter. It is bound as the actions are made, in the same build as the dialog
-/// (an action made later, in a `show` of its own, is not bound: give such a dialog's Enter its own handler).
-pub fn dialog_action_node(parent : view::View, label : () -> String, press : () -> Unit, hierarchy~ : Hierarchy = Hierarchy::SecondaryGray, shortcut? : Option[DialogShortcut], disabled~ : () -> Bool = fn() { false }) -> view::View {
+/// `dialog_node`, the first wearing the return keycap that is shown now is what Enter runs in the dialog, made with
+/// the dialog or later in a `show` or `switch_by` of its own; `disabled` it is pressed neither by the pointer nor by
+/// Enter. `keycap` false: the keycap not drawn, what it does the same (DialogAction `keycap={false}`).
+pub fn dialog_action_node(parent : view::View, label : () -> String, press : () -> Unit, hierarchy~ : Hierarchy = Hierarchy::SecondaryGray, shortcut? : Option[DialogShortcut], disabled~ : () -> Bool = fn() { false }, keycap~ : Bool = true) -> view::View {
   let key = match shortcut {
     Some(s) => s
     None => dialog_shortcut_of(hierarchy)
   }
-  if key == Some(DialogShortcut::Enter) {
-    match dialog_making.v {
-      Some(r) => if r.v is None { r.v = Some((press, disabled)) }
-      None => ()
-    }
-  }
   let on_primary = hierarchy == Hierarchy::Primary || hierarchy == Hierarchy::Destructive
   let b = button_node(parent, label, press, hierarchy=hierarchy, size=Size::Md, disabled=disabled, adornment=fn(v : view::View) {
     match key {
-      Some(k) => { let _ = dialog_shortcut_node(v, k, on_primary, muted=fn() { hierarchy == Hierarchy::Primary && disabled() }) }
+      Some(k) => if keycap { let _ = dialog_shortcut_node(v, k, on_primary, muted=fn() { hierarchy == Hierarchy::Primary && disabled() }) }
       None => ()
     }
   })
+  if key == Some(DialogShortcut::Enter) {
+    match dialog_enters.try_untracked(parent) {
+      Some(Some(d)) => d.add(b, press, disabled)
+      _ => ()
+    }
+  }
   let _ = b.padding(view::Live::Is((tw(3.0), 0.0, tw(3.0), 0.0))).height(view::Live::Is(Some(tw(8.0))))
   b
 }

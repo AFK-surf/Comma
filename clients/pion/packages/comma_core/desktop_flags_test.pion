@@ -6,14 +6,14 @@ let flags_off : String = "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_
 
 test "desktop flags: one PUT at a time, one field per write, both results published without a list read" {
   let h = qc_host(); let c = h.core
-  debug_assert(c.desktop_flags_ready() && !c.proactivity_enabled() && !c.point_to_ask_enabled(), "missing fields default off")
+  debug_assert(c.desktop_flags_ready() && !c.proactivity_enabled() && c.point_to_ask_enabled(), "proactivity defaults off; point to ask defaults on")
   h.cmd(.SetDesktopFlag("proactivity_enabled", true))
   h.cmd(.SetDesktopFlag("point_to_ask_enabled", true))
   debug_assert(sa_count(h, "PUT", flags_path) == 1 && pb_body(h, "PUT", flags_path) == "{\"proactivity_enabled\":true}", "second queued")
   debug_assert(c.desktop_flag_saving("proactivity_enabled") && c.desktop_flag_saving("point_to_ask_enabled"), "both pending")
   let rev = c.version_account()
   debug_assert(h.respond("PUT", flags_path, 200, "{\"ok\":true,\"proactivity_enabled\":true,\"point_to_ask_enabled\":false}"), "first")
-  debug_assert(c.version_account() > rev && c.proactivity_enabled() && !c.point_to_ask_enabled(), "immediate")
+  debug_assert(c.version_account() > rev && c.proactivity_enabled() && c.point_to_ask_enabled(), "immediate")
   debug_assert(!c.desktop_flag_saving("proactivity_enabled") && pb_body(h, "PUT", flags_path) == "{\"point_to_ask_enabled\":true}", "second")
   debug_assert(h.respond("PUT", flags_path, 200, flags_both), "second answered")
   debug_assert(c.proactivity_enabled() && c.point_to_ask_enabled() && !h.has_request("GET", comma_protocol::WORKSPACES_PATH), "no refresh")
@@ -30,17 +30,17 @@ test "desktop flags: admin stop and later enable survive both kinds of late read
   h.cmd(.Extra(.RequestsWatch("missing")))
   debug_assert(h.respond("PUT", flags_path, 200, flags_off), "admin stop")
   debug_assert(h.respond("GET", comma_protocol::WORKSPACES_PATH, 200, comma_protocol::encode(both)), "earlier list")
-  debug_assert(!c.proactivity_enabled() && !c.point_to_ask_enabled(), "old list cannot restore either")
+  debug_assert(!c.proactivity_enabled() && c.point_to_ask_enabled(), "old list cannot restore proactivity")
   h.cmd(.SetDesktopFlag("point_to_ask_enabled", true))
   h.cmd(.Extra(.RequestsWatch("another")))
   debug_assert(h.respond("PUT", flags_path, 200, flags_both), "enabled")
   debug_assert(h.fail("GET", comma_protocol::WORKSPACES_PATH, "offline"), "earlier request failed")
   debug_assert(c.proactivity_enabled() && c.point_to_ask_enabled(), "old failure cannot clear either")
   c.on_workspaces(comma_protocol::jobj([]), request=c.fresh_id())
-  debug_assert(!c.proactivity_enabled() && !c.point_to_ask_enabled(), "new failure clears both")
+  debug_assert(!c.proactivity_enabled() && c.point_to_ask_enabled(), "new failure clears proactivity")
   c.on_workspaces(both, request=c.fresh_id())
   c.on_workspaces(point_list(""), request=c.fresh_id())
-  debug_assert(!c.proactivity_enabled() && !c.point_to_ask_enabled(), "missing grants revoke both")
+  debug_assert(!c.proactivity_enabled() && c.point_to_ask_enabled(), "missing grants revoke proactivity")
 }
 
 test "desktop flags: refused and malformed writes retain the last server values and release the queue" {

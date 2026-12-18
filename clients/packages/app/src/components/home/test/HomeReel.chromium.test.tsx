@@ -1,14 +1,18 @@
 import "@comma/app/styles.css";
 import { ReloadIcon } from "@comma/ui/components/icons";
 import { CommaI18nProvider } from "@comma/i18n/react";
-import { cleanup, render } from "@comma/test-utils/render";
+import { act, cleanup, render } from "@comma/test-utils/render";
+import { Toaster } from "@comma/ui/components/toast";
 import { Button as AriaButton } from "react-aria-components";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
+import { HomeFirstPrinciples } from "../HomeFirstPrinciples";
 import { HomeReel } from "../HomeReel";
+import type { HomeReviewItem } from "../homeReviewModels";
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   document.documentElement.classList.remove("dark");
   document.documentElement.removeAttribute("data-theme");
 });
@@ -155,5 +159,161 @@ describe("HomeReel corner buttons", () => {
     for (const animation of refresh.getAnimations()) animation.finish();
     expect(getComputedStyle(refresh).backgroundColor).toBe("rgba(255, 255, 255, 0.1)");
     expect(getComputedStyle(refresh).color).toBe("rgba(255, 255, 255, 0.9)");
+  });
+});
+
+function deckItems(): HomeReviewItem[] {
+  return [
+    {
+      id: "routine:mail:first",
+      kind: "routine",
+      snoozeKey: "https://mail.example.com/1",
+      title: "First decision waiting for review",
+      reason: "Gmail waiting 2h",
+      sourceLabel: "Gmail",
+      sourceUrl: "https://mail.example.com/1",
+      body: {
+        kind: "draft_reply",
+        draft: {
+          body: "Sounds good, let's ship it.",
+          recipient: "lin@example.com",
+          subject: "Re: Release sign-off",
+        },
+      },
+      primaryAction: { kind: "send_reply", label: "Send reply" },
+      discussPrompt: "Discuss first decision",
+    },
+    {
+      id: "routine:slack:second",
+      kind: "routine",
+      snoozeKey: "https://slack.example.com/2",
+      title: "Second decision waiting beside the first",
+      reason: "Slack mention",
+      sourceLabel: "Slack",
+      sourceUrl: "https://slack.example.com/2",
+      body: {
+        kind: "draft_reply",
+        draft: {
+          body: "Confirmed.",
+          recipient: "#release",
+          subject: "Release check",
+        },
+      },
+      primaryAction: { kind: "send_reply", label: "Send reply" },
+      discussPrompt: "Discuss second decision",
+    },
+  ];
+}
+
+function renderCollapsedHome() {
+  localStorage.setItem("comma.home.greetCollapsed", "1");
+  render(
+    <CommaI18nProvider locale="en">
+      <Toaster />
+      <div
+        data-testid="home-panel-frame"
+        style={{
+          display: "flex",
+          height: "100vh",
+          position: "relative",
+          width: "100vw",
+        }}
+      >
+        <HomeFirstPrinciples
+          items={deckItems()}
+          onExecute={vi.fn()}
+          renderRouterChat={() => <div style={{ flex: 1 }} />}
+          workspaceId="ws-test"
+        />
+      </div>
+    </CommaI18nProvider>
+  );
+  for (const animation of document.getAnimations()) animation.finish();
+}
+
+describe("To decide pill spacing and HomeReel entrance", () => {
+  it("anchors the To decide pill 12px from both top and left panel edges at wide collapsed and narrow viewports", async () => {
+    for (const width of [960, 480]) {
+      cleanup();
+      await page.viewport(width, 720);
+      renderCollapsedHome();
+
+      const frame = page.getByTestId("home-panel-frame").element() as HTMLElement;
+      const pill = page.getByTestId("fp-deck-pill").element() as HTMLElement;
+      const frameRect = frame.getBoundingClientRect();
+      const pillRect = pill.getBoundingClientRect();
+
+      expect(Math.round(pillRect.left - frameRect.left)).toBe(12);
+      expect(Math.round(pillRect.top - frameRect.top)).toBe(12);
+
+      // Pill stays clickable above the collapsed left rail handle across its whole width.
+      const hitLeft = document.elementFromPoint(
+        pillRect.left + 2,
+        pillRect.top + pillRect.height / 2
+      );
+      expect(pill.contains(hitLeft)).toBe(true);
+    }
+  });
+
+  it("opens HomeReel centered without diagonal drift and fans side peers outward from center", async () => {
+    await page.viewport(960, 720);
+    renderCollapsedHome();
+
+    const pill = page.getByTestId("fp-deck-pill").element() as HTMLButtonElement;
+    act(() => {
+      pill.click();
+    });
+
+    const col = document.querySelector(".comma-ig-reel-column") as HTMLElement;
+    const peer = document.querySelector(
+      '.comma-ig-reel-peer[data-near="true"]'
+    ) as HTMLElement;
+    expect(col).not.toBeNull();
+    expect(peer).not.toBeNull();
+
+    const colAnim = col.getAnimations()[0];
+    const peerAnim = peer.getAnimations()[0];
+    expect(colAnim).toBeDefined();
+    expect(peerAnim).toBeDefined();
+
+    colAnim!.pause();
+    peerAnim!.pause();
+
+    // At t = 0: center card starts horizontally centered below its resting y,
+    // never diagonally displaced toward the top-left pill or clipped off top.
+    colAnim!.currentTime = 0;
+    peerAnim!.currentTime = 0;
+    const colStart = col.getBoundingClientRect();
+    const peerStart = peer.getBoundingClientRect();
+
+    // Settled pose: finish animations and compare start vs rest.
+    colAnim!.finish();
+    peerAnim!.finish();
+    const colRest = col.getBoundingClientRect();
+    const peerRest = peer.getBoundingClientRect();
+
+    const startCenterX = colStart.left + colStart.width / 2;
+    const restCenterX = colRest.left + colRest.width / 2;
+    const startCenterY = colStart.top + colStart.height / 2;
+    const restCenterY = colRest.top + colRest.height / 2;
+
+    expect(Math.abs(startCenterX - restCenterX)).toBeLessThan(1);
+    expect(startCenterY).toBeGreaterThan(restCenterY + 6);
+    expect(colStart.top).toBeGreaterThan(20);
+
+    // Right flanking peer starts slightly closer to center and fans outward to rest.
+    const peerStartCenterX = peerStart.left + peerStart.width / 2;
+    const peerRestCenterX = peerRest.left + peerRest.width / 2;
+    expect(peerStartCenterX).toBeLessThan(peerRestCenterX - 10);
+
+    // Closing clears opening state immediately so exit never competes with enter.
+    const close = page
+      .getByRole("button", { name: "Close" })
+      .element() as HTMLButtonElement;
+    act(() => {
+      close.click();
+    });
+    const stage = document.querySelector(".comma-ig-reel-stage");
+    expect(stage?.getAttribute("data-opening")).not.toBe("true");
   });
 });

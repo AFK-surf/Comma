@@ -386,22 +386,6 @@ func parseWithOptionsHandlesNoHelpFlagAndDefaultsIncludeHelpTrue() throws {
 }
 
 @Test
-func notchActivityTextHandlesActionsAndNonContiguousIndices() {
-    let target = NotchActivityText.Target(appName: "Notes", elements: [
-        CachedNodeSignature(depth: 0, role: "AXWindow", subrole: "", title: "Main", identifier: "", childIndexAmongSameRole: 0, index: 0),
-        CachedNodeSignature(depth: 1, role: "AXButton", subrole: "", title: "Save", identifier: "", childIndexAmongSameRole: 0, index: 42),
-    ])
-    #expect(
-        NotchActivityText.describe(.click(snapshotID: "s", elementIndex: 42, x: nil, y: nil), target: target)
-            == "Clicking “Save” in Notes"
-    )
-    #expect(
-        NotchActivityText.describe(.actions(snapshotID: "s", steps: [.pressKey(key: "cmd+s"), .wait(milliseconds: 50)]), target: target)
-            == "Running 2 actions in Notes"
-    )
-}
-
-@Test
 func daemonResponseNeverReadsInjectedScreenshotPathsFromAXText() throws {
     let injectedText = """
     Completed 1/1 steps.
@@ -667,65 +651,6 @@ func sessionRegistryLocalPauseAndRemoteHoldInterlockIndependently() async {
     #expect(!blockedLocal.ok)
     #expect(blockedLocal.error == SessionRegistry.pausedByUserMessage)
     #expect(registry.sessionStatusJSON(for: "sess-1").contains("\"paused_by_user\":true"))
-}
-
-@Test
-@MainActor
-func notchViewModelPauseResumeAndAwaitingUserChatTransitions() {
-    var scheduled: [(delay: TimeInterval, action: @MainActor () -> Void, cancelled: Bool)] = []
-    let anchor = NotchAnchorMetrics(
-        screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
-        hasHardwareNotch: true,
-        notchWidth: 188,
-        notchHeight: 32
-    )
-    let vm = NotchViewModel(
-        anchor: anchor,
-        stream: VirtualDesktopStream(),
-        taskTitle: "Expense approval",
-        activeAppName: "Notes",
-        isMenuBarDark: true,
-        scheduleAfter: { delay, action in
-            let idx = scheduled.count
-            scheduled.append((delay, action, false))
-            return { scheduled[idx].cancelled = true }
-        }
-    )
-
-    #expect(vm.pauseState == .running)
-    #expect(vm.isShowingActiveSpinner)
-
-    // Local pause stops spinner and displays honest takeover text.
-    vm.setPauseState(.localPaused)
-    #expect(vm.isPaused)
-    #expect(!vm.isShowingActiveSpinner)
-    #expect(vm.statusLine == NotchViewModel.localPausedStatus)
-
-    // Remote Comma Control shows distinct remote status.
-    vm.setPauseState(.remoteHeld)
-    #expect(vm.isPaused)
-    #expect(!vm.isShowingActiveSpinner)
-    #expect(vm.statusLine == NotchViewModel.remoteHeldStatus)
-
-    // Local Resume enters resumedWaiting and schedules a 2s idle fallback to Ready prompt.
-    vm.setPauseState(.resumedWaiting)
-    #expect(!vm.isPaused)
-    #expect(vm.isShowingActiveSpinner)
-    #expect(!vm.awaitingUserChat)
-    #expect(scheduled.count == 1)
-    #expect(scheduled[0].delay == NotchViewModel.resumeIdleDelay)
-
-    // Firing the idle timer stops fake spinning and shows Ready prompt.
-    scheduled[0].action()
-    #expect(vm.awaitingUserChat)
-    #expect(!vm.isShowingActiveSpinner)
-    #expect(vm.statusLine == NotchViewModel.readyReplyStatus)
-
-    // Next real agent activity returns cleanly to running.
-    vm.markAgentActive()
-    #expect(vm.pauseState == .running)
-    #expect(!vm.awaitingUserChat)
-    #expect(vm.isShowingActiveSpinner)
 }
 
 @Test

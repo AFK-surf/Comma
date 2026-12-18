@@ -1,6 +1,7 @@
 import { initializeCommaI18n } from "@comma/i18n";
 import { act, render, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
+import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
 import { useSyncExternalStore, type ReactNode } from "react";
 import {
   Outlet,
@@ -221,6 +222,25 @@ describe("SidebarChrome", () => {
     expect(badge()).toBeNull();
     act(() => publish("other-account-history"));
     expect(badge()).toBeNull();
+  });
+
+  it("opens rail entry hover tooltips immediately with shortcut and keeps Account without a tooltip", async () => {
+    const user = userEvent.setup();
+    renderRail();
+    const home = await screen.findByRole("link", { name: "Home" });
+    const account = screen.getByRole("button", { name: "Account" });
+    setInteractionModality("pointer");
+
+    await user.hover(account);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    await user.unhover(account);
+    await user.hover(home);
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip).toHaveAttribute("data-instant", "true");
+    expect(tooltip).toHaveTextContent("Go to Home");
+    expect(tooltip).toHaveTextContent("G");
+    expect(tooltip).toHaveTextContent("C");
   });
 });
 

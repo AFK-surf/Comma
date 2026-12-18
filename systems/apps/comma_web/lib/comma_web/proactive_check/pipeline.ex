@@ -14,12 +14,14 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
     * `:llm` — `(round_input, opts -> {:ok, map()} | {:error, term()})`
   """
 
+  require SystemsClock
+
   alias CommaWeb.{
     MemberPortrait,
     ProactiveCheck,
-    ProactiveDirectHome,
     ProactiveEvidence,
     ProactiveOtpFastPath,
+    ProactiveOwnerContext,
     ProactiveResearch,
     ProactiveTrust
   }
@@ -27,8 +29,14 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
   alias SalixStore.ProactiveKernel
 
   @evidence_limit 12
+  @max_warmup_matters 4
+  @warmup_wait_ms 6_000
   @otp_deadline_ms 1_500
   @pregate_deadline_ms 3_000
+  @url_extract_re ~r/https:\/\/[^\s<>()\[\]"'）】，。；、]+/iu
+  @angle_email_re ~r/^(?:"(?:[^"\\]|\\.)*"|[^<>,"]*)\s*<([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>\s*$/u
+  @bare_email_re ~r/^\s*([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*$/
+  @sender_slice_limit 160
 
   @doc """
   Runs OTP fast-pass classification on `matters` using `ports.decide`.
@@ -142,6 +150,8 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
   investigation. Returns `{screened_pairs, meta_list}`.
   """
   def screen_batch(matters, context, ports \\ %{}) when is_list(matters) and is_map(context) do
+    ports = pin_batch_clock(ports)
+    context = enrich_batch_github_anchors(context, matters)
     statements = context[:statements] || []
     portrait_terms = MemberPortrait.targets(statements)["terms"] || []
     evidence_limit = Map.get(ports, :evidence_limit, @evidence_limit)
@@ -151,37 +161,347 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
     abort_ref = Map.get(ports, :abort_ref)
     abort_check = Map.get(ports, :abort_on_error?)
 
+    run_one_concurrent = fn matter ->
+      if batch_aborted?(abort_ref) do
+        batch_aborted_result(matter)
+      else
+        load_evidence? = MapSet.member?(read_ids, matter["id"])
+        screen_one(matter, context, ports, portrait_terms, load_evidence?)
+      end
+    end
+
+    run_one_serial = fn matter ->
+      if batch_aborted?(abort_ref) do
+        batch_aborted_result(matter)
+      else
+        load_evidence? = MapSet.member?(read_ids, matter["id"])
+        {res_pair, meta} = screen_one(matter, context, ports, portrait_terms, load_evidence?)
+        maybe_trip_abort(abort_ref, abort_check, res_pair)
+        {res_pair, meta}
+      end
+    end
+
     results =
-      matters
-      |> run_stream(
-        fn matter ->
-          if is_reference(abort_ref) and :atomics.get(abort_ref, 1) == 1 do
-            {{matter, {:error, :batch_aborted}}, empty_meta(matter, :batch_aborted)}
-          else
-            load_evidence? = MapSet.member?(read_ids, matter["id"])
-            {res_pair, meta} = screen_one(matter, context, ports, portrait_terms, load_evidence?)
+      cond do
+        matters == [] ->
+          []
 
-            if is_reference(abort_ref) and is_function(abort_check, 1) and
-                 abort_check.(elem(res_pair, 1)) do
-              :atomics.put(abort_ref, 1, 1)
-            end
+        concurrency > 1 ->
+          run_concurrent_batch(
+            matters,
+            run_one_concurrent,
+            concurrency,
+            timeout_ms,
+            abort_ref,
+            abort_check
+          )
 
-            {res_pair, meta}
-          end
-        end,
-        concurrency,
-        timeout_ms
-      )
-      |> Enum.zip(matters)
-      |> Enum.map(fn
-        {{:ok, {res_pair, meta}}, _matter} ->
-          {res_pair, meta}
-
-        {{:exit, _reason}, matter} ->
-          {{matter, {:error, :model_timed_out}}, empty_meta(matter, :timeout)}
-      end)
+        true ->
+          Enum.map(matters, run_one_serial)
+      end
 
     {Enum.map(results, &elem(&1, 0)), Enum.map(results, &elem(&1, 1))}
+  end
+
+  defp maybe_trip_abort(abort_ref, abort_check, res_pair) do
+    if is_reference(abort_ref) and is_function(abort_check, 1) and
+         abort_check.(elem(res_pair, 1)) do
+      :atomics.put(abort_ref, 1, 1)
+    end
+  end
+
+  defp batch_aborted?(abort_ref),
+    do: is_reference(abort_ref) and :atomics.get(abort_ref, 1) == 1
+
+  defp batch_aborted_result(matter),
+    do: {{matter, {:error, :batch_aborted}}, empty_meta(matter, :batch_aborted)}
+
+  defp run_concurrent_batch(matters, run_one, concurrency, timeout_ms, abort_ref, abort_check) do
+    {:ok, sup} = Task.Supervisor.start_link()
+
+    try do
+      warmup_ms =
+        case timeout_ms do
+          ms when is_integer(ms) -> min(max(ms, 0), @warmup_wait_ms)
+          :infinity -> @warmup_wait_ms
+        end
+
+      state = %{
+        sup: sup,
+        run_one: run_one,
+        concurrency: concurrency,
+        timeout_ms: timeout_ms,
+        abort_ref: abort_ref,
+        abort_check: abort_check,
+        pending: Enum.with_index(matters),
+        in_flight: %{},
+        results: %{},
+        warming?: match?([_, _ | _], matters) and warmup_ms > 0,
+        warmup_left: @max_warmup_matters,
+        warmup_ms: warmup_ms,
+        warmup_deadline_ms: nil
+      }
+
+      final_state =
+        state
+        |> launch_ready(SystemsClock.monotonic_time(:millisecond))
+        |> await_batch()
+
+      0..(length(matters) - 1)
+      |> Enum.map(&Map.fetch!(final_state.results, &1))
+    after
+      stop_linked_task_supervisor(sup)
+    end
+  end
+
+  defp await_batch(%{in_flight: in_flight, pending: []} = state)
+       when map_size(in_flight) == 0 do
+    state
+  end
+
+  defp await_batch(state) do
+    # Drain already-delivered completions before checking deadlines so a task
+    # that finished before or at the cutoff (including billing refusals) is
+    # never overwritten with :model_timed_out.
+    state = drain_ready(state)
+    now_ms = SystemsClock.monotonic_time(:millisecond)
+
+    state =
+      state
+      |> expire_timed_out(now_ms)
+      |> expire_warmup(now_ms)
+      |> launch_ready(now_ms)
+
+    if map_size(state.in_flight) == 0 and state.pending == [] do
+      state
+    else
+      in_flight = state.in_flight
+      wait_ms = next_wait_ms(state, SystemsClock.monotonic_time(:millisecond))
+
+      next_state =
+        SystemsClock.vreceive do
+          {ref, result} when is_map_key(in_flight, ref) ->
+            handle_completed(state, ref, result)
+
+          {:DOWN, ref, :process, _pid, reason} when is_map_key(in_flight, ref) ->
+            handle_down(state, ref, reason)
+        after
+          wait_ms ->
+            state
+        end
+
+      await_batch(next_state)
+    end
+  end
+
+  defp drain_ready(%{in_flight: in_flight} = state) when map_size(in_flight) == 0, do: state
+
+  defp drain_ready(%{in_flight: in_flight} = state) do
+    receive do
+      {ref, result} when is_map_key(in_flight, ref) ->
+        state |> handle_completed(ref, result) |> drain_ready()
+
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(in_flight, ref) ->
+        state |> handle_down(ref, reason) |> drain_ready()
+    after
+      0 ->
+        state
+    end
+  end
+
+  defp expire_timed_out(%{in_flight: in_flight} = state, now_ms) do
+    expired =
+      Enum.filter(in_flight, fn {_ref, entry} ->
+        is_integer(entry.deadline_ms) and entry.deadline_ms <= now_ms
+      end)
+
+    Enum.reduce(expired, state, fn {ref, %{idx: idx, matter: matter, pid: pid}}, acc ->
+      case terminate_or_collect_task(acc.sup, pid, ref) do
+        {:completed, result} ->
+          handle_completed(acc, ref, result)
+
+        {:down, reason} ->
+          handle_down(acc, ref, reason)
+
+        :timed_out ->
+          %{
+            acc
+            | in_flight: Map.delete(acc.in_flight, ref),
+              results:
+                Map.put(
+                  acc.results,
+                  idx,
+                  {{matter, {:error, :model_timed_out}}, empty_meta(matter, :timeout)}
+                ),
+              warming?: false,
+              warmup_deadline_ms: nil
+          }
+      end
+    end)
+  end
+
+  defp expire_warmup(%{warming?: true, warmup_deadline_ms: deadline} = state, now_ms)
+       when is_integer(deadline) and deadline <= now_ms do
+    %{state | warming?: false, warmup_deadline_ms: nil}
+  end
+
+  defp expire_warmup(state, _now_ms), do: state
+
+  defp launch_ready(%{pending: []} = state, _now_ms), do: state
+
+  defp launch_ready(state, now_ms) do
+    if batch_aborted?(state.abort_ref) do
+      results =
+        Enum.reduce(state.pending, state.results, fn {matter, idx}, acc ->
+          Map.put(acc, idx, batch_aborted_result(matter))
+        end)
+
+      %{state | pending: [], results: results, warming?: false, warmup_deadline_ms: nil}
+    else
+      limit = if state.warming?, do: 1, else: state.concurrency
+
+      if map_size(state.in_flight) < limit do
+        [{matter, idx} | rest] = state.pending
+
+        %Task{pid: pid, ref: ref} =
+          Task.Supervisor.async_nolink(state.sup, fn -> state.run_one.(matter) end,
+            shutdown: :brutal_kill
+          )
+
+        deadline_ms =
+          if is_integer(state.timeout_ms), do: now_ms + state.timeout_ms, else: :infinity
+
+        warmup_deadline_ms =
+          if state.warming? and state.warmup_deadline_ms == nil do
+            now_ms + state.warmup_ms
+          else
+            state.warmup_deadline_ms
+          end
+
+        entry = %{idx: idx, matter: matter, pid: pid, deadline_ms: deadline_ms}
+
+        %{
+          state
+          | pending: rest,
+            in_flight: Map.put(state.in_flight, ref, entry),
+            warmup_deadline_ms: warmup_deadline_ms
+        }
+        |> launch_ready(now_ms)
+      else
+        state
+      end
+    end
+  end
+
+  defp next_wait_ms(state, now_ms) do
+    deadlines =
+      state.in_flight
+      |> Map.values()
+      |> Enum.map(& &1.deadline_ms)
+      |> then(fn list ->
+        if state.warming? and is_integer(state.warmup_deadline_ms) do
+          [state.warmup_deadline_ms | list]
+        else
+          list
+        end
+      end)
+      |> Enum.filter(&is_integer/1)
+
+    case deadlines do
+      [] -> :infinity
+      _ -> max(Enum.min(deadlines) - now_ms, 0)
+    end
+  end
+
+  defp handle_completed(state, ref, result) do
+    {%{idx: idx}, in_flight} = Map.pop!(state.in_flight, ref)
+    Process.demonitor(ref, [:flush])
+    {res_pair, meta} = result
+    maybe_trip_abort(state.abort_ref, state.abort_check, res_pair)
+
+    {warming?, warmup_left, warmup_deadline_ms} =
+      if state.warming? do
+        next_left = state.warmup_left - 1
+
+        if meta.stage in [:llm_screen, :timeout, :batch_aborted] or next_left <= 0 or
+             batch_aborted?(state.abort_ref) do
+          {false, 0, nil}
+        else
+          {true, next_left, state.warmup_deadline_ms}
+        end
+      else
+        {false, state.warmup_left, state.warmup_deadline_ms}
+      end
+
+    %{
+      state
+      | in_flight: in_flight,
+        results: Map.put(state.results, idx, result),
+        warming?: warming?,
+        warmup_left: warmup_left,
+        warmup_deadline_ms: warmup_deadline_ms
+    }
+  end
+
+  defp handle_down(state, ref, reason) do
+    {%{idx: idx, matter: matter}, in_flight} = Map.pop!(state.in_flight, ref)
+
+    if reason == :timeout do
+      %{
+        state
+        | in_flight: in_flight,
+          results:
+            Map.put(
+              state.results,
+              idx,
+              {{matter, {:error, :model_timed_out}}, empty_meta(matter, :timeout)}
+            ),
+          warming?: false,
+          warmup_deadline_ms: nil
+      }
+    else
+      exit(reason)
+    end
+  end
+
+  defp terminate_or_collect_task(sup, pid, ref) do
+    receive do
+      {^ref, result} ->
+        Process.demonitor(ref, [:flush])
+        {:completed, result}
+
+      {:DOWN, ^ref, :process, _, reason} ->
+        {:down, reason}
+    after
+      0 ->
+        _ = Task.Supervisor.terminate_child(sup, pid)
+        Process.demonitor(ref, [:flush])
+
+        receive do
+          {^ref, result} -> {:completed, result}
+        after
+          0 -> :timed_out
+        end
+    end
+  end
+
+  defp stop_linked_task_supervisor(sup) do
+    Process.unlink(sup)
+
+    try do
+      Supervisor.stop(sup, :shutdown)
+    catch
+      :exit, :noproc -> :ok
+      :exit, :normal -> :ok
+      :exit, :shutdown -> :ok
+      :exit, {:noproc, _} -> :ok
+    end
+
+    receive do
+      {:EXIT, ^sup, _} -> :ok
+    after
+      0 -> :ok
+    end
   end
 
   @doc false
@@ -194,6 +514,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
     worker_anchors = context[:worker_anchors] || MapSet.new()
     recent_consents = context[:recent_consents] || []
+    scope_rules = context[:scope_rules] || %{}
 
     cond do
       ProactiveCheck.absorbed_by_worker?(matter, worker_anchors) ->
@@ -227,14 +548,92 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
          empty_meta(matter, :self_oauth_suppressed)}
 
       true ->
-        case run_jev_pregate(matter, context, ports) do
-          {:quiet, assessment} ->
-            meta = empty_meta(matter, :jev_pregate)
-            {{matter, {:ok, {:settle_local, "briefing", assessment}}}, meta}
+        case ProactiveCheck.matched_scope_rule(matter, scope_rules, clock_now_ms(ports)) do
+          {:matched, "muted", scope_key, label} ->
+            assessment = %{
+              "role" => "reference",
+              "link" => "subscribed",
+              "cost" => "",
+              "due" => nil,
+              "reversible" => true,
+              "repeats" => false,
+              "code" => false,
+              "quietReason" => "scope_muted",
+              "scope_muted" => true,
+              "scope_key" => scope_key,
+              "scope_label" => label,
+              "reason" => "Muted by owner scope rule (#{label})"
+            }
 
-          :escalate_to_llm ->
-            {result, meta} = run_llm_screen(matter, context, ports)
-            {{matter, result}, meta}
+            {{matter, {:ok, {:settle_local, "briefing", assessment}}},
+             empty_meta(matter, :scope_muted)}
+
+          {:matched, "brief_only", scope_key, label} ->
+            assessment = %{
+              "role" => "reference",
+              "link" => "subscribed",
+              "cost" => "",
+              "due" => nil,
+              "reversible" => true,
+              "repeats" => false,
+              "code" => false,
+              "quietReason" => "scope_brief_only",
+              "scope_brief_only" => true,
+              "scope_key" => scope_key,
+              "scope_label" => label,
+              "reason" => "Downgraded to daily brief by owner scope rule (#{label})"
+            }
+
+            {{matter, {:ok, {:settle_local, "briefing", assessment}}},
+             empty_meta(matter, :scope_brief_only)}
+
+          {:matched, "mixed", scope_key, label} ->
+            assessment = %{
+              "role" => "reference",
+              "link" => "subscribed",
+              "cost" => "",
+              "due" => nil,
+              "reversible" => true,
+              "repeats" => false,
+              "code" => false,
+              "quietReason" => "scope_mixed",
+              "scope_rule_mixed" => true,
+              "scope_key" => scope_key,
+              "scope_label" => label,
+              "reason" => "Settled per-member under mixed owner scope rules (#{label})"
+            }
+
+            {{matter, {:ok, {:settle_local, "briefing", assessment}}},
+             empty_meta(matter, :scope_mixed)}
+
+          :none ->
+            if github_notification_mail_covered?(matter, context[:github_anchors]) do
+              assessment = %{
+                "role" => "reference",
+                "link" => "subscribed",
+                "cost" => "",
+                "due" => nil,
+                "reversible" => true,
+                "repeats" => false,
+                "code" => false,
+                "quietReason" => "repeat",
+                "github_source_covered" => true,
+                "reason" => "Covered by active GitHub source"
+              }
+
+              {{matter, {:ok, {:settle_local, "briefing", assessment}}},
+               empty_meta(matter, :github_mail_covered)}
+            else
+              case run_jev_pregate(matter, context, ports) do
+                {:quiet, assessment} ->
+                  meta = empty_meta(matter, :jev_pregate)
+                  {{matter, {:ok, {:settle_local, "briefing", assessment}}}, meta}
+
+                :escalate_to_llm ->
+                  {result, meta} = run_llm_screen(matter, context, ports)
+                  {{matter, result}, meta}
+              end
+            end
         end
     end
   end
@@ -251,7 +650,12 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
       true ->
         args =
-          ProactiveCheck.pregate_request(matter, context[:statements] || [], context[:notebook])
+          ProactiveCheck.pregate_request(
+            matter,
+            context[:statements] || [],
+            context[:notebook],
+            context[:standing_memory] || []
+          )
 
         deadline = clock_monotonic_ms(ports) + @pregate_deadline_ms
 
@@ -302,7 +706,8 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
         now,
         known,
         notebook,
-        identity
+        identity,
+        context[:standing_memory] || []
       )
 
     allow_investigate? = Map.get(context, :allow_investigate, true)
@@ -326,6 +731,8 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
         _ -> clock_monotonic_ms(ports) + ProactiveResearch.total_timeout_ms()
       end
 
+    standing_memory = context[:standing_memory] || []
+
     investigate_loop(
       matter,
       input,
@@ -343,7 +750,9 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       deadline_ms,
       MapSet.new(),
       [],
-      []
+      [],
+      standing_memory,
+      standing_memory != []
     )
   end
 
@@ -364,7 +773,9 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
          deadline_ms,
          seen_queries,
          all_queries,
-         all_findings
+         all_findings,
+         guard_standing_memory,
+         can_strip_retry?
        ) do
     has_time? =
       deadline_ms == :infinity or deadline_ms - clock_monotonic_ms(ports) > 2_000
@@ -393,11 +804,20 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
     llm_port = Map.fetch!(ports, :llm)
 
-    with {:ok, answer} <-
-           llm_port.(round_input,
-             allow_investigate: can_investigate?,
-             allowed_research_sources: permitted_sources,
-             allow_card: ProactiveDirectHome.card_allowed?(matter)
+    llm_opts = [
+      now: now,
+      allow_investigate: can_investigate?,
+      allowed_research_sources: permitted_sources
+    ]
+
+    with {:ok, answer, next_input, next_can_strip_retry?} <-
+           call_llm_with_standing_guard(
+             llm_port,
+             round_input,
+             input,
+             llm_opts,
+             guard_standing_memory,
+             can_strip_retry?
            ),
          {:ok, decision} <-
            ProactiveCheck.decide(answer, matter, now, known,
@@ -421,7 +841,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
             investigate_loop(
               matter,
-              input,
+              next_input,
               now,
               known,
               env,
@@ -436,7 +856,9 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
               deadline_ms,
               seen_queries,
               all_queries,
-              ProactiveResearch.merge_findings(all_findings, [policy_finding])
+              ProactiveResearch.merge_findings(all_findings, [policy_finding]),
+              guard_standing_memory,
+              next_can_strip_retry?
             )
           else
             {{:ok, :unclear},
@@ -465,7 +887,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
           if fresh_queries == [] or (remaining_ms != :infinity and remaining_ms <= 1_000) do
             investigate_loop(
               matter,
-              input,
+              next_input,
               now,
               known,
               env,
@@ -480,7 +902,9 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
               deadline_ms,
               seen_queries,
               all_queries,
-              all_findings
+              all_findings,
+              guard_standing_memory,
+              next_can_strip_retry?
             )
           else
             sources = Map.get(ports, :sources, %{})
@@ -509,7 +933,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
             investigate_loop(
               matter,
-              input,
+              next_input,
               now,
               known,
               env,
@@ -524,7 +948,9 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
               deadline_ms,
               next_seen,
               all_queries ++ fresh_queries,
-              merged_findings
+              merged_findings,
+              guard_standing_memory,
+              next_can_strip_retry?
             )
           end
 
@@ -784,6 +1210,331 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       queries: [],
       findings: []
     }
+  end
+
+  defp call_llm_with_standing_guard(
+         llm_port,
+         round_input,
+         base_input,
+         llm_opts,
+         guard_standing_memory,
+         can_strip_retry?
+       ) do
+    with {:ok, answer} <- llm_port.(round_input, llm_opts) do
+      cond do
+        guard_standing_memory == [] or not standing_memory_echoed?(answer, guard_standing_memory) ->
+          {:ok, answer, base_input, can_strip_retry?}
+
+        can_strip_retry? ->
+          stripped_round = Map.delete(round_input, "standingMemory")
+          stripped_base = Map.delete(base_input, "standingMemory")
+
+          with {:ok, retry_answer} <- llm_port.(stripped_round, llm_opts) do
+            if standing_memory_echoed?(retry_answer, guard_standing_memory) do
+              {:error, :invalid_attention_decision}
+            else
+              {:ok, retry_answer, stripped_base, false}
+            end
+          end
+
+        true ->
+          {:error, :invalid_attention_decision}
+      end
+    end
+  end
+
+  @doc false
+  def standing_memory_echoed?(answer, standing_memory)
+      when is_map(answer) and is_list(standing_memory) and standing_memory != [] do
+    needles =
+      standing_memory
+      |> Enum.flat_map(fn
+        %{"text" => text} when is_binary(text) ->
+          norm = normalize_echo_text(text)
+          if norm == "", do: [], else: [norm]
+
+        _ ->
+          []
+      end)
+
+    if needles == [] do
+      false
+    else
+      haystacks =
+        answer_egress_strings(answer)
+        |> Enum.map(&normalize_echo_text/1)
+        |> Enum.reject(&(&1 == ""))
+
+      Enum.any?(needles, fn needle ->
+        Enum.any?(haystacks, &String.contains?(&1, needle))
+      end)
+    end
+  end
+
+  def standing_memory_echoed?(_answer, _standing_memory), do: false
+
+  defp answer_egress_strings(answer) do
+    direct =
+      for key <- ~w(message reason quietReason cost),
+          val = Map.get(answer, key),
+          is_binary(val),
+          do: val
+
+    queries =
+      for q <- List.wrap(answer["queries"]),
+          is_map(q),
+          val = q["query"],
+          is_binary(val),
+          do: val
+
+    card_strings =
+      case answer["card"] do
+        %{} = card ->
+          prompt = if is_binary(card["prompt"]), do: [card["prompt"]], else: []
+
+          choices =
+            for c <- List.wrap(card["choices"]),
+                is_map(c),
+                val <- [c["label"], c["description"]],
+                is_binary(val),
+                do: val
+
+          prompt ++ choices
+
+        _ ->
+          []
+      end
+
+    direct ++ queries ++ card_strings
+  end
+
+  defp normalize_echo_text(text) when is_binary(text) do
+    text
+    |> String.downcase()
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+    |> String.trim_trailing(".")
+    |> String.trim_trailing("。")
+    |> String.trim_trailing("!")
+    |> String.trim_trailing("！")
+    |> String.trim()
+  end
+
+  defp pin_batch_clock(ports) when is_map(ports) do
+    clock = if is_map(ports[:clock]), do: ports[:clock], else: %{}
+
+    now_ms =
+      case clock[:now_ms] do
+        ms when is_integer(ms) -> ms
+        _ -> SystemsClock.system_time(:millisecond)
+      end
+
+    at =
+      case clock[:at] do
+        %DateTime{} = dt -> dt
+        _ -> DateTime.from_unix!(now_ms, :millisecond)
+      end
+
+    Map.put(ports, :clock, clock |> Map.put(:now_ms, now_ms) |> Map.put(:at, at))
+  end
+
+  defp enrich_batch_github_anchors(context, matters) do
+    base = context[:github_anchors] || MapSet.new()
+    healthy_ids = context[:healthy_github_source_ids] || MapSet.new()
+
+    if MapSet.size(healthy_ids) == 0 do
+      context
+    else
+      extra =
+        matters
+        |> Enum.flat_map(&[&1 | List.wrap(&1["members"])])
+        |> Enum.reduce(base, fn item, acc ->
+          if is_map(item) and item["toolkit"] == "github" and
+               MapSet.member?(healthy_ids, item["sourceId"]) do
+            case ProactiveOwnerContext.canonical_github_anchor(item["url"]) do
+              anchor when is_binary(anchor) -> MapSet.put(acc, anchor)
+              nil -> acc
+            end
+          else
+            acc
+          end
+        end)
+
+      Map.put(context, :github_anchors, extra)
+    end
+  end
+
+  @doc false
+  def github_notification_mail_covered?(matter, github_anchors)
+      when is_map(matter) and is_struct(github_anchors, MapSet) do
+    if MapSet.size(github_anchors) == 0 do
+      false
+    else
+      members = effective_mail_members(matter)
+
+      not prior_wakeup_item?(matter) and
+        not Enum.any?(members, &prior_wakeup_item?/1) and
+        Enum.all?(members, &github_notification_mail_member_covered?(&1, github_anchors))
+    end
+  end
+
+  def github_notification_mail_covered?(_matter, _anchors), do: false
+
+  # `with_evidence` updates top-level context/excerpt/linked on the matter while
+  # `members` retains pre-evidence maps; overlay the refreshed top-level fields
+  # onto the matching member so full-mail reads are never bypassed.
+  defp effective_mail_members(matter) do
+    case matter["members"] do
+      [_ | _] = list ->
+        top_id = matter["id"]
+
+        overlay =
+          Map.take(matter, ~w(context excerpt facts url title linked priorAttention record))
+
+        Enum.map(list, fn
+          %{"id" => ^top_id} = member when is_binary(top_id) -> Map.merge(member, overlay)
+          member -> member
+        end)
+
+      _ ->
+        [matter]
+    end
+  end
+
+  defp prior_wakeup_item?(item) when is_map(item) do
+    record_att =
+      case item["record"] do
+        %{attention: %{} = att} -> att
+        _ -> nil
+      end
+
+    item["trigger"] == "due_wakeup" or
+      is_map(item["priorAttention"]) or
+      match?(%{"due_at" => due_at} when is_integer(due_at), record_att) or
+      match?(%{"outcome" => outcome} when outcome in ["deferred", "waiting"], record_att)
+  end
+
+  defp prior_wakeup_item?(_), do: false
+
+  @projected_header_re ~r/^(?:sender|to|subject):\s*/i
+  @complete_excerpt_body_re ~r/^(?:messageText|body):\s*/
+
+  defp github_notification_mail_member_covered?(item, github_anchors) when is_map(item) do
+    ctx = if is_map(item["context"]), do: item["context"], else: %{}
+
+    item["toolkit"] in ~w(gmail outlook) and
+      item["synthetic"] != true and
+      item["pool"] not in ~w(code prep) and
+      get_in(item, ["assessment", "code"]) != true and
+      not incomplete_mail_context?(ctx) and
+      github_notifications_sender?(item) and
+      ProactiveOtpFastPath.extract_unique_code(item) == :none and
+      case extract_github_anchors(item) do
+        [_ | _] = anchors -> Enum.all?(anchors, &MapSet.member?(github_anchors, &1))
+        [] -> false
+      end
+  end
+
+  defp github_notification_mail_member_covered?(_, _), do: false
+
+  # Reject truncated contexts, unread attachments, and provider-preview-only
+  # `record_excerpt` projections (`bodyPreview:` / `snippet:` / header-only) so
+  # an unseen link past a preview boundary is never silently suppressed.
+  defp incomplete_mail_context?(ctx) when is_map(ctx) do
+    cond do
+      ctx["truncated"] == true or ctx["attachments"] == "unread" ->
+        true
+
+      ctx["scope"] == "snippet" ->
+        true
+
+      ctx["scope"] == "record_excerpt" ->
+        text = ctx["text"]
+
+        if is_binary(text) and String.trim(text) != "" do
+          remaining =
+            text
+            |> String.split(~r/\r?\n/)
+            |> Enum.drop_while(&Regex.match?(@projected_header_re, String.trim_leading(&1)))
+
+          case remaining do
+            [first | _] -> not Regex.match?(@complete_excerpt_body_re, String.trim_leading(first))
+            [] -> true
+          end
+        else
+          true
+        end
+
+      true ->
+        false
+    end
+  end
+
+  defp incomplete_mail_context?(_), do: false
+
+  defp github_notifications_sender?(item) do
+    facts = if is_map(item["facts"]), do: item["facts"], else: %{}
+
+    raw_sender =
+      cond do
+        is_binary(facts["from"]) and String.trim(facts["from"]) != "" ->
+          facts["from"]
+
+        is_binary(facts["sender"]) and String.trim(facts["sender"]) != "" ->
+          facts["sender"]
+
+        true ->
+          nil
+      end
+
+    case extract_mailbox_email(raw_sender) do
+      "notifications@github.com" -> true
+      _ -> false
+    end
+  end
+
+  defp extract_mailbox_email(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      trimmed == "" or byte_size(raw) >= @sender_slice_limit ->
+        nil
+
+      match = Regex.run(@angle_email_re, trimmed) ->
+        match |> Enum.at(1) |> String.downcase()
+
+      match = Regex.run(@bare_email_re, trimmed) ->
+        match |> Enum.at(1) |> String.downcase()
+
+      true ->
+        nil
+    end
+  end
+
+  defp extract_mailbox_email(_), do: nil
+
+  defp extract_github_anchors(item) do
+    facts = if is_map(item["facts"]), do: item["facts"], else: %{}
+
+    texts =
+      [
+        item["url"],
+        item["excerpt"],
+        get_in(item, ["context", "text"]),
+        facts["url"],
+        facts["threadUrl"]
+      ]
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+
+    texts
+    |> Enum.flat_map(fn text ->
+      Regex.scan(@url_extract_re, text)
+      |> Enum.map(&hd/1)
+      |> Enum.map(&Comma.ProactiveText.strip_trailing_url_punct/1)
+    end)
+    |> Enum.map(&ProactiveOwnerContext.canonical_github_anchor/1)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
   end
 
   defp clock_now_ms(ports) do

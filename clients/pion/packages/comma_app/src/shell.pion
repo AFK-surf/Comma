@@ -12,7 +12,6 @@ import "comma_tokens"
 import "comma_ui"
 import "comma_workspace"
 import "hostapi"
-import "motion"
 import "signals"
 import "ui"
 import "view"
@@ -142,9 +141,9 @@ pub fn rail_order_words(order : Array[comma_app_state::Nav]) -> String {
   s
 }
 
-// (one rail item's room down the rail (comma_ui `rail_item_node`): `py-sm` round its icon slot (`py-xs`, the 20 glyph),
-// `gap-xxs`, its text-xs label, then the rail's `gap-xs`; the rail starts `pt-sm` down)
-let rail_pitch : Double = comma_tokens::space_sm * 2.0 + comma_tokens::space_xs * 2.0 + comma_ui::tw(5.0) + comma_tokens::space_xxs + comma_tokens::type_mini.line + comma_tokens::space_xs
+// (one rail item's room down the rail (comma_ui `rail_item_node`): `py-xs` round its icon slot (`p-sm`, the 20 glyph),
+// then the rail's `gap-xs`; the rail starts `pt-sm` down)
+let rail_pitch : Double = comma_tokens::space_xs * 2.0 + comma_tokens::space_sm * 2.0 + comma_ui::tw(5.0) + comma_tokens::space_xs
 
 ///|
 /// The parts of the frame the pages float things in.
@@ -335,7 +334,7 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
   let inviting = fn() { !m.more.guest_session.get() && m.more.invitations.get().length() > 0 }
   let _ = r.box(fn(sw : view::View) -> Unit {
     // (SidebarChrome.tsx:169 / LeftRail.tsx:47-90 / comma_ui rail_item_node: foot has no extra bottom margin because
-    // the row's `py-sm` (8) + icon slot's `py-xs` (4) already supply the 12px bottom inset)
+    // the row's `py-xs` (4) + avatar slot padding `p-xs` (4) supply the 8px bottom inset)
     // (named for the workspace worked in, else the account's)
     let face_label = fn() {
       let w = match current_workspace(m) { Some(x) => x.name; None => m.account.get().workspace }
@@ -345,29 +344,29 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
       let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
       let _ = b
       .width(view::Live::Is(Some(comma_ui::left_rail_width - comma_tokens::space_md)))
-      .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+      .padding(view::Live::Is((comma_tokens::space_none, comma_tokens::space_xs, comma_tokens::space_none, comma_tokens::space_xs)))
       .radius(view::Live::Is(comma_tokens::radius_lg))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       let _ = b.box(fn(host : view::View) -> Unit {
         let _ = host.box(fn(slot : view::View) -> Unit {
           let _ = slot
-          .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
-          .radius(view::Live::Is(comma_tokens::radius_sm))
+          .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
           .ground(view::Live::By(fn() { let c = comma_ui::colors(); if open.get() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(b)) } }))
-          workspace_face(slot, m, fn() { current_workspace(m) })
-        })
-        // (LeftRailItemControl's `badge`: the rail's unread dot while invitations wait)
-        host.show(inviting, at_once=true, fn(d : view::View) -> Unit {
-          let _ = d
-          .over(view::Live::Is(true), edges=(None, Some(comma_ui::tw(0.5)), Some(comma_ui::tw(1.0)), None))
-          .width(view::Live::Is(Some(7.2)))
-          .height(view::Live::Is(Some(7.2)))
-          .points(view::Live::Is(false))
-          comma_ui::seat_node(d, 1.5, fn() { comma_ui::colors().bg_window }, fill=fn() { comma_ui::colors().bg_brand_solid })
+          workspace_face(slot, m, fn() { current_workspace(m) }, size=comma_ui::AvatarSize::AvatarXs)
         })
       })
+      // (LeftRailItemControl's `badge`: belongs to the whole 36x40 button as an unclipped overlay, not inside the 32x32 circular slot; top 4+2=6, right 2+4=6)
+      b.show(inviting, at_once=true, fn(d : view::View) -> Unit {
+        let _ = d
+        .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_sm), Some(comma_tokens::space_sm), None))
+        .width(view::Live::Is(Some(7.2)))
+        .height(view::Live::Is(Some(7.2)))
+        .points(view::Live::Is(false))
+        comma_ui::seat_node(d, 1.5, fn() { comma_ui::colors().bg_window }, fill=fn() { comma_ui::colors().bg_brand_solid })
+      })
     }, hover_ground=false)
-    comma_ui::tooltip_node(f.layer, face, face_label, side=view::Side::Right, disabled=fn() { open.get() })
+    comma_ui::tooltip_node(f.layer, face, face_label, side=view::Side::Right, delay=0.0, disabled=fn() { open.get() })
     // (its rows follow what they name while it is open (a role lost, an invitation answered); another workspace or
     // account worked in closes it)
     comma_ui::menu_node(f.layer, face, open, fn() { account_menu_rows(m, creating, reviewing, reviewing_open) }, label=msg("nav_account_menu"), width=comma_ui::tw(56.0), side=view::Side::Right, along=view::Along::End, live=true)
@@ -628,76 +627,50 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         )
       })
     })
-    let rail_shown = signals::computed(fn(_) { m.rail_shown() })
     let inbox_dot = signals::computed(fn(_) { m.inbox_tab_unread() })
     let home_dot = signals::computed(fn(_) { !m.floating_router_on() && m.router_unread.get() > 0L })
     let _ = win.box(fn(body : view::View) -> Unit {
-      // (AppLayout `.comma-content`: the window's `--comma-window-inset` (space-xs) on its right and foot, and on its
-      // left once the rail is gone, so the panel never meets the window's edge)
+      // (AppLayout `.comma-content`: the window's `--comma-window-inset` (space-xs) on its right and foot;
+      // the left rail is fixed at 44px on the left)
       let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xs, comma_tokens::space_xs)))
-      // (SidebarPanel.tsx + sidebar.css `.comma-sidebar-slot`: the rail's slot goes between the rail's width and the
-      // window's gutter (`--comma-window-gutter`, space-xs) on railFoldSpring.ts's motionRailFold spring, the panel's left
-      // edge with it, while the rail keeps its own width and slides under the panel (`.comma-sidebar-body`: `-lg` along
-      // with the fold, faded out over its first 40%); hidden, and out of reach, only once the fold rests shut. A fold the
-      // reader makes (⌘B, the menu) springs, keeping its speed when turned back mid-way; one the layout makes on its own
-      // (a narrower window, the Chat Sidebar taking the room) and Reduce motion land at once.)
-      let rail_fold = motion::NodeWay::new(if signals::untracked(fn() { rail_shown.get() }) { 0.0 } else { 1.0 })
-      let rail_open_before : signals::Ref[Bool] = signals::ref_new(signals::untracked(fn() { m.left_rail_open.get() }))
-      body.reacts(fn() { (rail_shown.get(), m.left_rail_open.get()) }, fn(st : (Bool, Bool)) -> Unit {
-        let (shown, open) = st
-        let toggled = rail_open_before.v != open
-        rail_open_before.v = open
-        let target = if shown { 0.0 } else { 1.0 }
-        if !toggled || signals::untracked(fn() { ui::reduced_motion() }) {
-          rail_fold.put(target)
-        } else {
-          rail_fold.go(body, target, home_rail_fold_spec(rail_fold_span), marks_turn=true)
-        }
-      }, at_start=false)
-      let rail_slot = body.box(fn(slot : view::View) -> Unit {
-        let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(rail_slot_width(rail_fold.shown(slot))) }))
-        slot.show(fn() { rail_shown.get() || rail_fold.goes(slot) || rail_fold.target() < 0.999 }, at_once=true, fn(rail : view::View) -> Unit {
-        let _ = rail.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-        .alpha(view::Live::By(fn() { home_rail_fold_alpha(rail_fold.shown(rail)) }))
-        .offset(view::Live::By(fn() { (-comma_tokens::space_lg * home_rail_fold_clamp(rail_fold.shown(rail)), 0.0) }))
-        .points(view::Live::By(fn() { rail_shown.get() }))
+      let _ = body.box(fn(slot : view::View) -> Unit {
+        let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_app_state::left_rail_width)))
         // (made again only as the places move; a new unread or another language redraws just the pip or the names, so
         // the account menu open at its foot stays open)
-        rail.switch_by(order, fn(rail : view::View, places : Array[comma_app_state::Nav]) -> Unit {
-        let _ = rail.row(view::Live::Is(true))
-        // (SidebarItemTooltip: each place's tooltip to the right of its icon slot (`placement="right"`, `triggerRef`:
-        // the row spans the rail while only its centred slot is painted), its shortcut's keycaps after its words, none
-        // while a place is dragged along the rail (`tooltipDisabled={dragging}`))
-        let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places, tip=fn(n : comma_app_state::Nav, node : view::View, icon_slot : view::View) {
-          let (key, shortcut) = rail_item_tip(n)
-          let keys = match shortcut {
-            Some(sc) => binding_caps(sc)
-            None => fn() -> Array[String] { [] }
+        slot.switch_by(order, fn(rail : view::View, places : Array[comma_app_state::Nav]) -> Unit {
+          let _ = rail.row(view::Live::Is(true))
+          // (SidebarItemTooltip: each place's tooltip to the right of its icon slot (`placement="right"`, `triggerRef`:
+          // the row spans the rail while only its centred slot is painted), its shortcut's keycaps after its words, none
+          // while a place is dragged along the rail (`tooltipDisabled={dragging}`))
+          let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places, tip=fn(n : comma_app_state::Nav, node : view::View, icon_slot : view::View) {
+            let (key, shortcut) = rail_item_tip(n)
+            let keys = match shortcut {
+              Some(sc) => binding_caps(sc)
+              None => fn() -> Array[String] { [] }
+            }
+            comma_ui::tooltip_node(frame.layer, node, fn() { msg(key) }, side=view::Side::Right, delay=0.0, shortcut_by=keys, disabled=fn() { dragging.get() != None }, beside=icon_slot)
+          })
+          let rail_list : Array[comma_ui::RailItem] = []
+          for e in items {
+            rail_list.push(e.1)
           }
-          comma_ui::tooltip_node(frame.layer, node, fn() { msg(key) }, side=view::Side::Right, shortcut_by=keys, disabled=fn() { dragging.get() != None }, beside=icon_slot)
-        })
-        let rail_list : Array[comma_ui::RailItem] = []
-        for e in items {
-          rail_list.push(e.1)
-        }
-        let r = comma_ui::left_rail_of(
-          rail,
-          rail_list,
-          fn(i : Int) { is_nav(items[i].0.message_key()) },
-          fn(i : Int) {
-            m.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(items[i].0, view=signals::untracked(fn() { m.tasks_view.get() }))))
-          },
-          foot=fn(r : view::View) {
-            let _ = r.box(fn(col : view::View) -> Unit {
-              let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-              sidebar_call_item(col, frame)
-              workspace_switcher(col, frame)
-            })
-          },
-          label=msg("nav_primary"),
-        )
-        rail_drag(r, m, items.length(), dragging)
-        })
+          let r = comma_ui::left_rail_of(
+            rail,
+            rail_list,
+            fn(i : Int) { is_nav(items[i].0.message_key()) },
+            fn(i : Int) {
+              m.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(items[i].0, view=signals::untracked(fn() { m.tasks_view.get() }))))
+            },
+            foot=fn(r : view::View) {
+              let _ = r.box(fn(col : view::View) -> Unit {
+                let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                sidebar_call_item(col, frame)
+                workspace_switcher(col, frame)
+              })
+            },
+            label=msg("nav_primary"),
+          )
+          rail_drag(r, m, items.length(), dragging)
         })
       })
       let _ = body.box(fn(panel : view::View) -> Unit {
@@ -708,11 +681,10 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         let _ = panel.box(fn(card : view::View) -> Unit {
           // (`.comma-route-outlet`: `flex-1 overflow-clip bg-main-panel-bg`; its width steps at once as the sidebar
           // takes its room or gives it back, the gap with it, all it holds laid out anew in that frame)
-          // (and with the rail's slot as it folds, frame by frame, as the content panel's flex-1 follows it)
           let _ = card.fill().lays_anew(view::Live::By(fn() {
             let (w, _) = m.window.get()
             let side = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap } else { 0.0 }
-            w - rail_slot_width(rail_fold.shown(card)) - comma_tokens::space_xs - side
+            w - comma_app_state::left_rail_width - comma_tokens::space_xs - side
           }))
           panel_card(card, fn(inner : view::View) {
             let _ = inner.box(fn(outlet : view::View) -> Unit {
@@ -739,16 +711,6 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           tip=(layer, fn() { msg("shell_sidebar_drag_to_resize") }),
           split=true,
         )
-        // (SidebarPanel.tsx SidebarEdgeToggle: the rail's edge folds it and, folded to the window's gutter, unfolds it;
-        // its hairline over the panel's edge, its hint by the pointer with ToggleLeftSidebar's keycaps)
-        let _ = comma_ui::rail_edge_toggle_node(
-          rail_slot,
-          panel,
-          fn() { rail_slot_width(rail_fold.shown(rail_slot)) },
-          fn() { if rail_shown.get() { msg("shell_collapse_sidebar") } else { msg("shell_expand_sidebar") } },
-          fn() { m.act(comma_app_state::AppAction::ToggleLeftRail) },
-          tip=(layer, binding_caps(comma_app_state::Shortcut::ToggleLeftSidebar)),
-        )
       })
     })
   })
@@ -768,16 +730,6 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   lost_workspace_dialog(frame)
   onboarding_node(frame)
   notices_node(frame, owner=Some(root))
-}
-
-// (the rail fold's travel: the rail's width down to the window's gutter, SidebarPanel.tsx `span`)
-let rail_fold_span : Double = comma_app_state::left_rail_width - comma_tokens::space_xs
-
-///|
-/// The rail's slot `progress` of the way shut (0 open, 1 shut): from the rail's width to the window's gutter
-/// (SidebarPanel.tsx `write`: `railWidth + (collapsedWidth - railWidth) * progress`).
-pub fn rail_slot_width(progress : Double) -> Double {
-  comma_app_state::left_rail_width - rail_fold_span * home_rail_fold_clamp(progress)
 }
 
 ///|

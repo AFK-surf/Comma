@@ -97,11 +97,11 @@ fn side_card(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
 }
 
 test "content split: in a narrow window the sidebar's card keeps its drawn width all the way in and all the way out" {
-  // (960: the route's minimum 560 leaves the sidebar 320, less than the 440 chosen)
+  // (960: the route's minimum 560 leaves the sidebar 344, less than the 440 chosen)
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("req-1"), w=960.0, h=800.0)
   let t = page(m, w=960.0, h=800.0)
   t.run_shown(400.0)
-  let want = 960.0 - 4.0 - 68.0 - 560.0 - comma_app_state::split_panel_gap
+  let want = 960.0 - 4.0 - comma_app_state::left_rail_width - 560.0 - comma_app_state::split_panel_gap
   comma_ui::cause(fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
   let mut seen_in = 0
   for _ in 0..<20 {

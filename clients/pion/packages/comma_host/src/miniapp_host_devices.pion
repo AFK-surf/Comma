@@ -402,7 +402,7 @@ let CAMERA_PAGE : String = "<!doctype html><html><head><meta charset=\"utf-8\"><
 "(()=>{\"use strict\";\n" +
 "const W=__WORDS__;const T=__TOKENS__;const facing=__FACING__;\n" +
 "const r=document.documentElement;r.style.colorScheme=__DARK__?\"dark\":\"light\";for(const n of Object.keys(T))if(/^--[a-zA-Z0-9-]{1,64}$/.test(n)&&typeof T[n]===\"string\")r.style.setProperty(n,T[n]);\n" +
-"const post=(m)=>{if(window.mbuiHost)window.mbuiHost.post(JSON.stringify(m));};\n" +
+"const post=(m)=>{const h=window.invarHost||window.mbuiHost;if(h)h.post(JSON.stringify(m));};\n" +
 "const q=(x)=>document.querySelector(x);q(\"h2\").textContent=W.title||\"\";q(\"p\").textContent=W.description||\"\";q(\".n\").textContent=W.cancel||\"Cancel\";q(\".t\").textContent=W.take||\"Take photo\";\n" +
 "let media=null;let over=false;const video=q(\"video\");\n" +
 "const stop=()=>{if(media)for(const t of media.getTracks())t.stop();media=null;video.srcObject=null;};\n" +

@@ -243,7 +243,7 @@ export const ChatPanelFileOpenInMenu = ({
             <Button
               aria-busy={pending}
               {...(operation === "error" ? { "aria-describedby": feedbackId } : {})}
-              className={cx(secondaryActionTreatment, "min-w-0 max-w-full px-lg")}
+              className={cx(secondaryActionTreatment, "min-w-0 max-w-full ps-lg pe-md")}
               isDisabled={pending}
             >
               <span className="truncate">

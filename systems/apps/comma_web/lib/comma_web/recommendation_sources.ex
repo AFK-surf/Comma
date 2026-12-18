@@ -22,9 +22,10 @@ defmodule CommaWeb.RecommendationSources do
       when mode in ~w(generic member) and is_list(existing_sources) do
     with :ok <- member_scope(workspace, user_id),
          native = discover_oauth(tenant_id, group_id),
+         asc = discover_app_store_connect(tenant_id, group_id),
          {:ok, composio} <- discover_composio(workspace, user_id, existing_sources) do
       {:ok,
-       (native ++ composio)
+       (native ++ asc ++ composio)
        |> Enum.uniq_by(& &1["connectionId"])
        |> Enum.sort_by(&{&1["appName"], &1["label"], &1["connectionId"]})
        |> Enum.take(12)}
@@ -58,6 +59,45 @@ defmodule CommaWeb.RecommendationSources do
       )
     end)
   end
+
+  defp discover_app_store_connect(tenant_id, group_id) do
+    if Salix.Control.Plugins.plugin_enabled?(tenant_id, group_id, "app-store-connect") do
+      case asc_account_mod().get_active_account(tenant_id, group_id) do
+        {:ok, %{"binding_id" => binding_id} = account} when is_binary(binding_id) ->
+          if present?(clean(binding_id)) do
+            label =
+              if present?(clean(account["default_app_name"])),
+                do: clean(account["default_app_name"]),
+                else: RecommendationSourceCatalog.app_name("app_store_connect")
+
+            [
+              source(
+                "app_store_connect",
+                "app_store_connect",
+                binding_id,
+                label,
+                %{"toolkit" => "app_store_connect"}
+              )
+            ]
+          else
+            []
+          end
+
+        _ ->
+          []
+      end
+    else
+      []
+    end
+  end
+
+  defp asc_account_mod,
+    do:
+      SystemsRuntime.get_env(
+        :comma_web,
+        :recommendation_asc_account_mod,
+        SalixAgent.AppStoreConnect.Account
+      )
 
   defp discover_composio(
          %{"salix_tenant_id" => tenant_id, "default_group_id" => group_id} = workspace,

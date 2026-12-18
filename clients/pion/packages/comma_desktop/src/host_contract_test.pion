@@ -1,0 +1,26 @@
+// Cross-repo Invar host integration contracts: global hotkey channel, single-instance window class prefix, and
+// webview bridge injection (`invarHost` / `mbuiHost`). References production constants and builders directly so an
+// accidental rename on either side fails here immediately.
+
+import "comma_app_state"
+import "comma_host"
+
+test "host contract: global hotkey channel matches Invar host (`invar.hotkey`)" {
+  debug_assert(hotkey_channel == "invar.hotkey", "hotkey channel must stay invar.hotkey")
+  debug_assert(hotkey_open == "open-comma", "open-comma hotkey id preserved")
+}
+
+test "host contract: single-instance window class prefix matches Invar (`mbui `)" {
+  debug_assert(INVAR_WINDOW_CLASS_PREFIX == "mbui ", "single-instance prefix must stay `mbui `")
+  debug_assert(velo_window_class("surf.comma.desktop") == "mbui surf.comma.desktop", "window class format")
+}
+
+test "host contract: webview bridges inject `invarHost` across browser agent, captcha, and dynamic UI" {
+  let agent = browser_agent_preload("deadbeef")
+  debug_assert(agent.contains("globalThis.invarHost||globalThis.mbuiHost"), "browser agent reads invarHost")
+  let captcha = comma_app_state::captcha_frame_html("https://api.example.com/check", "ch-1")
+  debug_assert(captcha.contains("window.invarHost||window.mbuiHost"), "captcha frame reads invarHost")
+  let shell = comma_host::dynamic_ui_shell_html("deadbeef")
+  debug_assert(shell.contains("globalThis.commaUiNonce=\"deadbeef\""), "dynamic UI shell injects nonce")
+  debug_assert(comma_host::DYNAMIC_UI_HOST_JS.contains("globalThis.invarHost"), "dynamic UI host script bridges invarHost")
+}

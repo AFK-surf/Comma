@@ -196,4 +196,16 @@ def result (text : Term) (calls : List Term) (metadata : Term := empty) (assista
   else if metadata == empty then .tuple [a "final", text]
   else .tuple [a "final", text, metadata, empty]
 
+def attachTrace (result extra : Term) : Term :=
+  if !extra.isMap || extra == empty then result else
+  let merge (m : Term) := mergeMaps (if m.isMap then m else empty) extra
+  match result with
+  | .tuple [.atom "final", text] => .tuple [a "final", text, extra]
+  | .tuple [.atom "final", text, traceMeta] => .tuple [a "final", text, merge traceMeta]
+  | .tuple [.atom "final", text, providerMeta, traceMeta] => .tuple [a "final", text, providerMeta, merge traceMeta]
+  | .tuple [.atom "assistant", text, calls] => .tuple [a "assistant", text, calls, nil, extra]
+  | .tuple [.atom "assistant", text, calls, providerMeta] => .tuple [a "assistant", text, calls, providerMeta, extra]
+  | .tuple [.atom "assistant", text, calls, providerMeta, traceMeta] => .tuple [a "assistant", text, calls, providerMeta, merge traceMeta]
+  | _ => result
+
 end VerifiedKernel.Provider

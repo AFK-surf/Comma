@@ -33,6 +33,12 @@ const releaseStorageScript = resolve(
 );
 const testDirectories: string[] = [];
 
+type ReleaseStorageCommand =
+  | "promote-production"
+  | "publish-production-pending"
+  | "publish-prod"
+  | "publish-staging";
+
 const fakeAwsScript = resolve(import.meta.dirname, "fixtures/fake-aws.sh");
 
 interface ReleaseHarness {
@@ -97,7 +103,7 @@ function getReleaseAsset(fileName: string, content: string) {
 
 function buildCliArguments(
   harness: ReleaseHarness,
-  command: "promote-production" | "publish-production-pending" | "publish-staging",
+  command: ReleaseStorageCommand,
   extraArguments: string[] = []
 ) {
   const cliArguments = [
@@ -119,7 +125,7 @@ function buildCliArguments(
 
 function runReleaseStorage(
   harness: ReleaseHarness,
-  command: "promote-production" | "publish-production-pending" | "publish-staging",
+  command: ReleaseStorageCommand,
   extraEnvironment: NodeJS.ProcessEnv = {},
   extraArguments: string[] = []
 ) {
@@ -323,7 +329,7 @@ function createInProcessAws(
 
 async function runReleaseStorageInProcess(
   harness: ReleaseHarness,
-  command: "promote-production" | "publish-production-pending" | "publish-staging",
+  command: ReleaseStorageCommand,
   extraEnvironment: NodeJS.ProcessEnv = {},
   extraArguments: string[] = []
 ) {
@@ -710,5 +716,128 @@ describe("release storage publication", () => {
       `${installer}\n`
     );
     expect(existsSync(getRemotePath(harness, "dmg.prod.txt"))).toBe(false);
+  });
+  it("refuses to promote an Electron pending feed over the active Pion Windows feed", async () => {
+    const harness = createHarness("comma/electron/prod/win32");
+    const pionPackage = "surf.comma.desktop-2.0.0-pion.1-prod-full.nupkg";
+    const activeFeed = `${JSON.stringify({
+      Assets: [
+        {
+          ...getReleaseAsset(pionPackage, "pion full"),
+          Version: "2.0.0-pion.1",
+        },
+      ],
+    })}\n`;
+    const activeSetup = "Comma-2.0.0-pion.1-Setup.exe\n";
+    const activeManifest = JSON.stringify([
+      { RelativeFileName: pionPackage, Type: "Full" },
+    ]);
+    writeRemote(harness, "releases.prod.json", activeFeed);
+    writeRemote(harness, "setup.prod.txt", activeSetup);
+    writeRemote(harness, "assets.prod.json", activeManifest);
+
+    const electronPackage = "Comma-1.0.24-full.nupkg";
+    const installer = "Comma-1.0.24-Setup.exe";
+    writeRemote(
+      harness,
+      "releases.prod.pending.json",
+      `${JSON.stringify({
+        Assets: [
+          { ...getReleaseAsset(electronPackage, "electron full"), Version: "1.0.24" },
+        ],
+      })}\n`
+    );
+    writeRemote(harness, electronPackage, "electron full");
+    writeRemote(harness, "setup.prod.pending.txt", `${installer}\n`);
+    writeRemote(harness, installer, "electron installer");
+    writeRemote(
+      harness,
+      "assets.prod.pending.json",
+      JSON.stringify([{ RelativeFileName: electronPackage, Type: "Full" }])
+    );
+
+    const promoted = await runReleaseStorageInProcess(
+      harness,
+      "promote-production",
+      {},
+      ["--dmg", "none"]
+    );
+    expect(promoted.status).not.toBe(0);
+    expect(promoted.stderr).toContain(
+      "Refusing to overwrite active Pion production feed (2.0.0-pion.1) with Electron pending feed (1.0.24)"
+    );
+    expect(readFileSync(getRemotePath(harness, "releases.prod.json"), "utf8")).toBe(
+      activeFeed
+    );
+    expect(readFileSync(getRemotePath(harness, "setup.prod.txt"), "utf8")).toBe(
+      activeSetup
+    );
+    expect(readFileSync(getRemotePath(harness, "assets.prod.json"), "utf8")).toBe(
+      activeManifest
+    );
+  });
+  it("publishes a Windows release straight to the active production feed, feed last and without a DMG", async () => {
+    const harness = createHarness("comma/electron/prod/win32");
+    const packageName = "surf.comma.desktop-2.0.0-pion.1-prod-full.nupkg";
+    const packageContent = "inheriting full package";
+    const oldFeed = `${JSON.stringify({
+      Assets: [getReleaseAsset("Comma-1.0.24-full.nupkg", "electron full")],
+    })}\n`;
+    writeRemote(harness, "releases.prod.json", oldFeed);
+    writeRemote(harness, "Comma-1.0.24-full.nupkg", "electron full");
+    writeRemote(harness, "setup.prod.txt", "Comma-1.0.24-Setup.exe\n");
+    writeRemote(harness, "Comma-1.0.24-Setup.exe", "electron installer");
+
+    writeFileSync(resolve(harness.releaseDir, packageName), packageContent);
+    writeFileSync(
+      resolve(harness.releaseDir, "releases.prod.json"),
+      JSON.stringify({ Assets: [getReleaseAsset(packageName, packageContent)] })
+    );
+    writeFileSync(
+      resolve(harness.releaseDir, "assets.prod.json"),
+      JSON.stringify([{ RelativeFileName: packageName, Type: "Full" }])
+    );
+    writeFileSync(resolve(harness.releaseDir, "RELEASES-prod"), `${packageName}\n`);
+
+    const published = await runReleaseStorageInProcess(harness, "publish-prod", {}, [
+      "--dmg",
+      "none",
+    ]);
+    expect(published.status, published.stderr).toBe(0);
+
+    const feed = JSON.parse(
+      readFileSync(getRemotePath(harness, "releases.prod.json"), "utf8")
+    ) as { Assets: { FileName: string }[] };
+    expect(feed.Assets[0]?.FileName).toBe(packageName);
+    expect(readFileSync(getRemotePath(harness, "RELEASES-prod"), "utf8")).toBe(
+      `${packageName}\n`
+    );
+    // The Electron installer pointer the release does not carry stays as it was.
+    expect(readFileSync(getRemotePath(harness, "setup.prod.txt"), "utf8")).toBe(
+      "Comma-1.0.24-Setup.exe\n"
+    );
+    expect(existsSync(getRemotePath(harness, "dmg.prod.txt"))).toBe(false);
+    expect(existsSync(getRemotePath(harness, "releases.prod.pending.json"))).toBe(
+      false
+    );
+
+    const operations = readAwsOperations(harness);
+    const syncIndex = operations.findIndex(
+      (arguments_) => arguments_[0] === "s3" && arguments_[1] === "sync"
+    );
+    const feedUploads = operations
+      .map((arguments_, index) => ({ arguments_, index }))
+      .filter(
+        ({ arguments_ }) =>
+          arguments_[0] === "s3" &&
+          arguments_[1] === "cp" &&
+          arguments_[3] ===
+            `s3://${harness.bucket}/${harness.prefix}/releases.prod.json`
+      );
+    expect(syncIndex).toBeGreaterThanOrEqual(0);
+    expect(feedUploads.map(({ index }) => index)).toEqual([operations.length - 1]);
+    expect(operations[syncIndex]).toEqual(
+      expect.arrayContaining(["--exclude", "releases.prod.json"])
+    );
   });
 });

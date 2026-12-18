@@ -73,6 +73,7 @@ defmodule SalixIM.Application do
       lark_suite_progress_card_children() ++
       slack_router_status_children() ++
       conversation_archive_children() ++
+      conversation_threads_backfill_children() ++
       conversation_search_children() ++
       task_files_children() ++
       task_feed_children() ++
@@ -221,6 +222,15 @@ defmodule SalixIM.Application do
     repo? = SystemsRuntime.get_env(:salix_store, :start_repo, false)
 
     if enabled? and repo?, do: [SalixIM.ConversationArchiveWorker], else: []
+  end
+
+  defp conversation_threads_backfill_children do
+    enabled? =
+      SystemsRuntime.get_env(:salix_im, :conversation_threads_backfill_worker, true) != false
+
+    repo? = SystemsRuntime.get_env(:salix_store, :start_repo, false)
+
+    if enabled? and repo?, do: [SalixIM.ConversationThreadsBackfillWorker], else: []
   end
 
   defp slack_router_status_supervisor do

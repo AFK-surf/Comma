@@ -121,6 +121,8 @@ defmodule CommaWeb.StationMcp do
     web.search
     web.read_pages
     web.http_request
+    knowledge.search
+    knowledge.record
     loop.quiet
   )
 

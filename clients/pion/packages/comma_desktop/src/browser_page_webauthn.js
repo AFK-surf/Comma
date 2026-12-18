@@ -7,7 +7,7 @@
 // each passkey request, so the site offers its other sign-in methods; a USB security key, the one authenticator that can
 // answer, keeps working. On Windows (`systemDialog`) each request goes to Windows' own dialog, autofill aside.
 //
-// In the top frame, where the app gave the tab a bridge (`mbuiHost.post`, kept here and taken from the page), a request
+// In the top frame, where the app gave the tab a bridge (`invarHost.post`, kept here and taken from the page), a request
 // a phone can answer goes to the app: `{"type":"request"}`, `{"type":"cancel"}` and, as each document begins,
 // `{"type":"document"}`, every one under this document's own random id. The app takes the origin and the frame from the
 // web view, never from these words, builds clientDataJSON itself and hands the outcome back to this document alone
@@ -19,11 +19,12 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
   const container = globalThis.CredentialsContainer && globalThis.CredentialsContainer.prototype;
   // (the app's bridge is the guard's alone: kept, bound to its host, then taken from every frame before the page's
   // scripts run)
-  const bridge = globalThis.mbuiHost;
+  const bridge = globalThis.invarHost || globalThis.mbuiHost;
   const topFrame = globalThis.top === globalThis.self;
   const say = topFrame && bridge && typeof bridge.post === "function" ? bridge.post.bind(bridge) : undefined;
   if (bridge !== undefined) {
     try {
+      delete globalThis.invarHost;
       delete globalThis.mbuiHost;
     } catch {}
   }

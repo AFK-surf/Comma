@@ -134,8 +134,8 @@ test "parity gate: Home's task panel sits 8 over the composer, their left edges 
     let gap = shell_top - (py + ph)
     debug_assert(gap >= 6.0 && gap <= 10.0, "the task panel's foot to the composer's top: \{gap} (React: 8, margin-block-end md), chat of \{chat.length()}")
     debug_assert((px - shell_left).abs() < 0.5, "the panel and the composer start at one left edge: \{px} vs \{shell_left}")
-    // (2-column Home at 1440px without permanently docked right deck rail: panel 570, Add attachment 575)
-    debug_assert(px == 570.0 && ax == 575.0, "2-column Home left edges: panel \{px} (570), Add attachment \{ax} (575)")
+    // (2-column Home at 1440px without permanently docked right deck rail: panel 558, Add attachment 563)
+    debug_assert(px == 558.0 && ax == 563.0, "2-column Home left edges: panel \{px} (558), Add attachment \{ax} (563)")
     t.dispose()
   }
 }
@@ -151,7 +151,7 @@ test "parity gate: a Task's header holds its title, Share and Show task details;
   let others : Array[String] = []
   for n in t.semantics() {
     let (x, y, w, h) = n.rect
-    if x >= sx - 400.0 && (y + h / 2.0 - mid).abs() < 6.0 && w > 0.0 && (n.role == view::Role::Button || n.role == view::Role::Combobox || n.role == view::Role::Switch) {
+    if x >= comma_ui::left_rail_width && x >= sx - 400.0 && (y + h / 2.0 - mid).abs() < 6.0 && w > 0.0 && (n.role == view::Role::Button || n.role == view::Role::Combobox || n.role == view::Role::Switch) {
       // (the Task's place among the board's and its arrows (TaskSequenceNavigator.tsx) are ConversationRoute's header too)
       if n.label != msg("task_share_button") && n.label != msg("task_panel_toggle") && n.label != msg("task_sequence_next") && n.label != msg("task_sequence_previous") {
         others.push(n.label)

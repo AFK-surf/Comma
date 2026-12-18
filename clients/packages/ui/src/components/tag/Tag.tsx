@@ -22,6 +22,12 @@ const sizeClasses: Record<TagSize, string> = {
   lg: "px-2.5 py-1 text-sm leading-5 gap-1.5",
 };
 
+const removablePaddingClasses: Record<TagSize, string> = {
+  sm: "pe-1",
+  md: "pe-1.5",
+  lg: "pe-1.5",
+};
+
 export interface TagProps extends HTMLAttributes<HTMLSpanElement> {
   size?: TagSize;
   color?: TagColor;
@@ -44,6 +50,7 @@ export const Tag = ({
         "inline-flex items-center rounded-[5px] whitespace-nowrap font-medium",
         colorClasses[color],
         sizeClasses[size],
+        onRemove && removablePaddingClasses[size],
         className
       )}
       {...rest}

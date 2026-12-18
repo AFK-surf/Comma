@@ -29,6 +29,7 @@ import {
   TrainIcon,
 } from "@comma/ui/components/icons";
 import { brandMarks, isBrandKey } from "@comma/ui/components/icons/brandMarks";
+import { resolveProviderBrandLogo } from "@comma/ui/components/provider-brand-logos";
 
 /**
  * Host side of the `comma.card` templates: the glyphs, logos, copy and theme
@@ -127,8 +128,11 @@ export const cardBrandIcons = async (names: unknown) => {
   return Object.fromEntries(
     await Promise.all(
       keys.map(async (key) => {
-        // Explicit empty replies settle unknown brands without settling other requests.
-        if (!isBrandKey(key)) return [key, ""] as const;
+        if (!isBrandKey(key)) {
+          const Logo = resolveProviderBrandLogo(key);
+          // Explicit empty replies settle unknown brands without settling other requests.
+          return [key, Logo ? renderToStaticMarkup(createElement(Logo)) : ""] as const;
+        }
         const Mark = brandMarks[key];
         await Mark.preload();
         return [key, renderToStaticMarkup(createElement(Mark))] as const;

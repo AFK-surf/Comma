@@ -83,25 +83,19 @@ defmodule SalixWeb.Dashboard.AccountPoolLiveTest do
   end
 
   setup_all do
-    dir =
-      Path.join(
-        System.tmp_dir!(),
-        "salix-pool-ui-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-      )
-
-    File.mkdir_p!(dir)
-    binary = Path.join(dir, "proxy")
+    binary = Path.join(:code.priv_dir(:salix_agent), "subscription_worker")
     source = Path.expand("../../../../account-proxy", __DIR__)
+    key = {__MODULE__, :subscription_worker_built, binary}
 
-    {output, status} =
-      System.cmd("go", ["build", "-o", binary, "./cmd/salix-account-proxy"],
-        cd: source,
-        stderr_to_stdout: true
-      )
+    unless SystemsRuntime.PersistentTerm.get(key, false) and File.exists?(binary) do
+      {output, status} =
+        System.cmd("make", ["-s", "-C", source, "OUT=" <> binary], stderr_to_stdout: true)
 
-    assert status == 0, output
-    on_exit(fn -> File.rm_rf!(dir) end)
-    {:ok, binary: binary, dir: dir}
+      assert status == 0, output
+      SystemsRuntime.PersistentTerm.put(key, true)
+    end
+
+    {:ok, binary: binary}
   end
 
   setup %{binary: binary} do

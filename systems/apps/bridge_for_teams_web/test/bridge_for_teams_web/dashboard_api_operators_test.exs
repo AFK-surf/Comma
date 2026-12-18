@@ -1,12 +1,13 @@
 defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   @moduledoc """
-  AI colleagues through the dashboard API, against the in-process Salix: a
-  hire makes the Swarm, the real reconciler creates its Group and Router and
-  then bootstraps its documents and schedules; the badge reads them back; the
-  lead confirms it; a member without a Swarm admin role is refused; archiving
-  leaves no schedule behind.
+  Existing AI colleagues through the dashboard API, against the in-process
+  Salix: no new one is made and its profile and documents are no longer
+  written; the badge reads it; only a Swarm admin pauses it; the real
+  reconciler retires its fixed schedules, and archiving leaves none.
   """
   use BridgeForTeamsWeb.DashboardCase, async: false
+
+  require Ecto.Query
 
   alias BridgeForTeams.{Memberships, Operators, Projects, Repo}
   alias BridgeForTeams.Salix.{Erpc, Reconciler}
@@ -53,40 +54,32 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     end
   end
 
-  # The first sync row (not the verify row a change also commits) of a Swarm.
-  defp sync_row(project_id, status \\ nil) do
-    import Ecto.Query
-
-    from(r in BridgeForTeams.Schema.ReconcileOutbox,
-      where:
-        r.aggregate_id == ^project_id and r.op == "bootstrap_operator" and
-          fragment("COALESCE((?->>'verify')::boolean, false) = false", r.payload),
-      order_by: [asc: r.created_at],
-      limit: 1
-    )
-    |> then(&if(status, do: where(&1, [r], r.status == ^status), else: &1))
-    |> Repo.one!()
-  end
-
-  defp deliveries(project, fired),
-    do:
-      BridgeForTeamsWeb.ScheduleDeliveries.count(
-        Enum.find(Repo.preload(project, :agents).agents, &(&1.role == "router")).salix_agent_id,
-        fired
-      )
-
   defp schedule_ids(project) do
     router = Enum.find(Repo.preload(project, :agents).agents, &(&1.role == "router"))
     {:ok, schedules} = Erpc.list_schedules_for_owners([router.salix_agent_id], nil)
     schedules |> Enum.map(& &1["id"]) |> MapSet.new()
   end
 
-  defp hire!(org, actor, params) do
-    {:ok, project} = Operators.hire(org, actor, params)
-    project
+  defp hire!(org, actor, params),
+    do: BridgeForTeams.TestSupport.OperatorFixture.existing!(org, actor, params)
+
+  defp router(project),
+    do: Enum.find(Repo.preload(project, :agents).agents, &(&1.role == "router"))
+
+  # A fixed schedule an earlier release made for the colleague's Router.
+  defp legacy_schedule!(project, kind) do
+    {:ok, _} =
+      Erpc.create_schedule(%{
+        "id" => Operators.schedule_id(project, kind),
+        "agent_id" => router(project).salix_agent_id,
+        "name" => kind,
+        "cron" => "0 9 * * *",
+        "timezone" => "UTC",
+        "prompt" => "Legacy #{kind}."
+      })
   end
 
-  test "hire, hire-options, and upgrading a plain Swarm are closed", ctx do
+  test "hire, profile and document writes are closed", ctx do
     %{conn: conn, org: org, owner: owner} = ctx
 
     assert conn |> get(api(org, "/operators/hire-options")) |> response(404)
@@ -99,60 +92,81 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
            })
            |> response(404)
 
-    {:ok, plain} =
-      Projects.create_project(org.id, %{"name" => "Plain Swarm"}, creator_user_id: owner.id)
+    %{id: id} = hire!(org, owner, %{"charter" => "Watch the queue."})
+    drain_all()
 
-    assert %{"error" => %{"code" => "operator_not_found"}} =
-             conn
-             |> patch(api(org, "/projects/#{plain.id}/operator"), %{
-               "role_template" => "custom",
-               "charter" => "Upgrade attempt."
-             })
-             |> json_response(404)
+    assert conn
+           |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Changed."})
+           |> response(404)
 
-    assert is_nil(Repo.get!(Project, plain.id).operator_role_template)
+    assert conn
+           |> put(api(org, "/projects/#{id}/operator/docs/plan"), %{
+             "content" => "Changed.",
+             "base_revision" => nil
+           })
+           |> response(404)
+
+    assert Repo.get!(Project, id).operator_charter == "Watch the queue."
   end
 
-  test "bootstrap, badge and archive of an existing operator", ctx do
+  test "the retirement row removes an existing colleague's schedules; the badge still reads it",
+       ctx do
     %{org: org, owner: owner, lead: lead, lead_conn: lead_conn} = ctx
 
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Support colleague",
-        "role_template" => "customer_support",
-        "charter" => "Answer tickets. Never promise refunds.",
-        "lead_user_id" => lead.id,
-        "probation_days" => 7
-      })
+    project =
+      hire!(org, owner, %{"name" => "Support colleague", "lead_user_id" => lead.id})
 
     drain_all()
 
-    project = Repo.get!(Project, id)
-    ids = schedule_ids(project)
+    for kind <- ~w(beat digest), do: legacy_schedule!(project, kind)
+    assert MapSet.size(schedule_ids(project)) == 2
 
-    assert ids == MapSet.new(~w(beat digest), &Operators.schedule_id(project, &1))
+    :ok = Operators.enqueue_sync(project)
+    drain_all()
+    assert schedule_ids(project) == MapSet.new()
 
     assert %{
              "operator" => %{
                "operator" => %{"status" => "active", "day1_started" => false},
-               "lead" => %{"email" => lead_email},
-               "plan" => %{"status" => "pending"}
+               "lead" => %{"email" => lead_email}
              }
            } =
              lead_conn
-             |> get(api(org, "/projects/#{id}/operator"))
+             |> get(api(org, "/projects/#{project.id}/operator"))
              |> json_response(200)
              |> data()
 
     assert lead_email == lead.email
-
-    {:ok, _archived} = Projects.archive_project(Repo.get!(Project, id))
-    drain_all()
-
-    assert schedule_ids(project) == MapSet.new()
   end
 
-  test "archiving a Swarm with a stale plain struct retires its Operator schedules", ctx do
+  test "archiving is blocked only by schedules people made, and retires the colleague's own",
+       ctx do
+    %{org: org, owner: owner, conn: conn} = ctx
+    project = hire!(org, owner, %{"name" => "Archive own"})
+    drain_all()
+    legacy_schedule!(project, "beat")
+
+    {:ok, _} =
+      Erpc.create_schedule(%{
+        "id" => "sch1_0000000000000000777",
+        "agent_id" => router(project).salix_agent_id,
+        "name" => "Mine",
+        "cron" => "0 9 * * *",
+        "timezone" => "UTC",
+        "prompt" => "Check the queue."
+      })
+
+    assert %{"error" => %{"code" => "archive_blocked"}} =
+             conn |> post(api(org, "/projects/#{project.id}/archive")) |> json_response(409)
+
+    :ok = Erpc.delete_schedule("sch1_0000000000000000777")
+
+    conn |> post(api(org, "/projects/#{project.id}/archive")) |> json_response(200)
+    drain_all()
+    assert MapSet.size(schedule_ids(project)) == 0
+  end
+
+  test "archiving a Swarm with a stale plain struct retires its colleague's schedules", ctx do
     %{org: org, owner: owner} = ctx
 
     {:ok, stale_plain} =
@@ -170,15 +184,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
       })
       |> Repo.update!()
 
-    assert {:ok, :converged} =
-             Operators.bootstrap_from_outbox(%{
-               "project_id" => operator.id,
-               "mode" => "bootstrap",
-               "actor_user_id" => owner.id
-             })
-
-    assert schedule_ids(operator) ==
-             MapSet.new(~w(beat digest), &Operators.schedule_id(operator, &1))
+    for kind <- ~w(beat digest), do: legacy_schedule!(operator, kind)
+    assert MapSet.size(schedule_ids(operator)) == 2
 
     assert is_nil(stale_plain.operator_role_template)
     assert {:ok, _} = Projects.archive_project(stale_plain)
@@ -188,14 +195,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
 
   test "a CLI session reads the badge and pauses an existing colleague", ctx do
     %{owner: owner, org: org} = ctx
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Bot",
-        "role_template" => "custom",
-        "charter" => "Watch the queue."
-      })
-
+    %{id: id} = hire!(org, owner, %{"name" => "Bot", "role_template" => "custom"})
     drain_all()
 
     {:ok, %{token: token, session: session}} =
@@ -220,406 +220,82 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     assert %Project{operator_paused_at: %DateTime{}} = Repo.get!(Project, id)
   end
 
-  test "bad input is 422 and only a Swarm admin changes or pauses it", ctx do
+  test "bad input is 422 and only a Swarm admin pauses it", ctx do
     %{conn: conn, org: org, owner: owner, bystander: bystander, bystander_conn: bystander_conn} =
       ctx
 
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Bot",
-        "role_template" => "custom",
-        "charter" => "Watch the queue."
-      })
+    %{id: id} = hire!(org, owner, %{"name" => "Bot", "role_template" => "custom"})
+    drain_all()
 
-    # A page opened before the probation was retired may still send a
-    # confirmation or a length: refused, and nothing changes.
-    for {field, value} <- [{"graduate", true}, {"probation_days", 14}] do
-      assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => fields}}} =
-               conn
-               |> patch(api(org, "/projects/#{id}/operator"), %{field => value})
-               |> json_response(422)
-
-      assert Map.keys(fields) == [field]
-    end
+    assert %{"error" => %{"code" => "invalid_operator"}} =
+             conn
+             |> post(api(org, "/projects/#{id}/operator/pause"), %{"paused" => "yes"})
+             |> json_response(422)
 
     # Not granted: the Swarm is not visible.
     assert %{"error" => %{"code" => "project_not_found"}} =
              bystander_conn
-             |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Mine."})
+             |> post(api(org, "/projects/#{id}/operator/pause"), %{"paused" => true})
              |> json_response(404)
 
     {:ok, _} = Memberships.put_project_member(id, bystander.id, "user")
 
     assert %{"error" => %{"code" => "forbidden"}} =
              bystander_conn
-             |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Mine."})
-             |> json_response(403)
-
-    assert %{"error" => %{"code" => "forbidden"}} =
-             bystander_conn
              |> post(api(org, "/projects/#{id}/operator/pause"), %{"paused" => true})
              |> json_response(403)
 
-    assert Repo.get!(Project, id).operator_charter == "Watch the queue."
     assert is_nil(Repo.get!(Project, id).operator_paused_at)
   end
 
-  defp router_prompt(project) do
-    router = Enum.find(Repo.preload(project, :agents, force: true).agents, &(&1.role == "router"))
-    org = Repo.get!(BridgeForTeams.Schema.Organization, project.org_id)
-    {:ok, record} = Erpc.get_agent(router.salix_agent_id, org.salix_tenant_id)
-    record["system_prompt"]
-  end
-
-  defp failed_rows do
-    import Ecto.Query
-
-    Repo.all(
-      from(r in BridgeForTeams.Schema.ReconcileOutbox,
-        where: r.status == "failed",
-        select: {r.op, r.last_error}
-      )
-    )
-  end
-
-  test "each change reaches the Router's instructions in Salix", ctx do
-    %{org: org, owner: owner, lead: lead, lead_conn: lead_conn} = ctx
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Support colleague",
-        "role_template" => "customer_support",
-        "charter" => "Answer tickets. Never promise refunds.",
-        "lead_user_id" => lead.id
-      })
-
+  test "an Operator's pause and resume touch no Loop", ctx do
+    plain = hire!(ctx.org, ctx.owner, %{"name" => "Loops"})
     drain_all()
-    project = Repo.get!(Project, id)
-    assert router_prompt(project) =~ lead.email
+    project = Repo.get!(Project, plain.id)
+    agent_id = router(project).salix_agent_id
 
-    patch_ok = fn body ->
-      lead_conn |> patch(api(org, "/projects/#{id}/operator"), body) |> json_response(200)
-      drain_all()
+    [running, mine] =
+      for _n <- 1..2 do
+        loop_id = SalixStore.Ids.new_loop_id()
+
+        {:ok, _} =
+          SalixStore.Loops.create(%{
+            "id" => loop_id,
+            "tenant_id" => ctx.org.salix_tenant_id,
+            "group_id" => project.salix_group_id,
+            "agent_id" => agent_id,
+            "session_id" => "ses_review",
+            "elf_sha256" => "deadbeef",
+            "elf_path" => "/loops/main.elf",
+            "trigger" => %{"every_minutes" => 60},
+            "config" => %{},
+            "created_at" => 1_700_000_000_000
+          })
+
+        loop_id
+      end
+
+    try do
+      assert :ok =
+               BridgeForTeams.Loops.manage_project_loop(project, mine, :pause,
+                 actor_user_id: ctx.owner.id
+               )
+
+      {:ok, before} = SalixStore.Loops.get(running)
+
+      assert {:ok, _} = Operators.set_paused(ctx.org, project, ctx.owner, true)
+      assert {:ok, %{"status" => "paused", "paused_by" => "user"}} = SalixStore.Loops.get(mine)
+      assert {:ok, %{"status" => status}} = SalixStore.Loops.get(running)
+      assert status == before["status"]
+
+      assert {:ok, _} =
+               Operators.set_paused(ctx.org, Repo.get!(Project, plain.id), ctx.owner, false)
+
+      assert {:ok, %{"status" => "paused", "paused_by" => "user"}} = SalixStore.Loops.get(mine)
+      assert {:ok, %{"status" => ^status}} = SalixStore.Loops.get(running)
+    after
+      for id <- [running, mine],
+          do: SalixStore.Repo.delete_all(SalixStore.Loops.Row |> Ecto.Query.where(id: ^id))
     end
-
-    patch_ok.(%{"charter" => "Answer tickets within four hours."})
-    assert router_prompt(project) =~ "Answer tickets within four hours."
-
-    new_lead = user_fixture()
-    {:ok, _} = Memberships.put_org_member(org.id, new_lead.id, "member")
-    patch_ok.(%{"lead_user_id" => new_lead.id})
-    assert router_prompt(project) =~ new_lead.email
-    refute router_prompt(project) =~ lead.email
-
-    assert failed_rows() == []
-  end
-
-  # Regressions from the independent review (Astra, PR #7114 round 1).
-
-  # Day 1 and its plan report fire once each. A replay of the bootstrap
-  # row makes the same occurrence again (its time is a stored fact), and its
-  # run claim answers the second firing without delivering.
-  test "a one-shot that fired is not delivered again when its bootstrap row is replayed",
-       ctx do
-    %{org: org, owner: owner} = ctx
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Welcome review",
-        "role_template" => "custom",
-        "charter" => "Review tickets."
-      })
-
-    drain_all()
-    project = Repo.get!(Project, id)
-    # Day 1 starts with its first ready chat connect.
-    :ok = BridgeForTeams.Operators.Reachability.connect_ready(project, "feishu")
-    drain_all()
-    project = Repo.get!(Project, id)
-    ids = for kind <- ~w(day1 day1_report), do: Operators.schedule_id(project, kind)
-
-    fired =
-      for schedule_id <- ids do
-        {:ok, schedule} = Erpc.get_schedule(schedule_id)
-        assert {:ok, :fired} = fire(schedule)
-        assert {:error, :not_found} = Erpc.get_schedule(schedule_id)
-        schedule
-      end
-
-    assert deliveries(project, fired) == 2
-
-    row = sync_row(id)
-
-    assert {:ok, :converged} = Operators.bootstrap_from_outbox(row.payload)
-
-    for first <- fired do
-      case Erpc.get_schedule(first["id"]) do
-        {:ok, again} ->
-          assert again["run_at"] == first["run_at"]
-          assert {:ok, :already_fired} = fire(again)
-
-        {:error, :not_found} ->
-          :ok
-      end
-    end
-
-    assert deliveries(project, fired) == 2
-  end
-
-  # A one-shot occurrence its run claim records as fired is not made again by
-  # any later convergence, here a replay after the Router changed its session:
-  # correctness does not rest on how each session dedupes a delivery.
-  test "a one-shot that fired is not made again after the Router changed its session", ctx do
-    %{org: org, owner: owner} = ctx
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Session review",
-        "role_template" => "custom",
-        "charter" => "Review tickets."
-      })
-
-    drain_all()
-    project = Repo.get!(Project, id)
-    # Day 1 and its plan report start with its first ready chat connect.
-    :ok = BridgeForTeams.Operators.Reachability.connect_ready(project, "feishu")
-    drain_all()
-    project = Repo.get!(Project, id)
-    org = Repo.get!(BridgeForTeams.Schema.Organization, org.id)
-    ids = for kind <- ~w(day1 day1_report), do: Operators.schedule_id(project, kind)
-
-    fired =
-      for schedule_id <- ids do
-        {:ok, schedule} = Erpc.get_schedule(schedule_id)
-        assert {:ok, :fired} = fire(schedule)
-        schedule
-      end
-
-    router = Enum.find(Repo.preload(project, :agents).agents, &(&1.role == "router"))
-    {:ok, record} = SalixAgent.Control.get(router.salix_agent_id, org.salix_tenant_id)
-
-    assert {:ok, _switched} =
-             SalixAgent.AgentActor.switch_router_session(
-               router.salix_agent_id,
-               org.salix_tenant_id,
-               record["router_session_id"]
-             )
-
-    # Firing again after the change adds nothing: no occurrence is remade.
-    before = deliveries(project, fired)
-    assert before >= 2
-
-    # The replay and the verify rows: neither occurrence is made again.
-    assert {:ok, :converged} = Operators.bootstrap_from_outbox(sync_row(id).payload)
-    verify_all_rows(id)
-
-    for schedule_id <- ids, do: assert({:error, :not_found} = Erpc.get_schedule(schedule_id))
-    assert deliveries(project, fired) == before
-  end
-
-  defp fire(schedule),
-    do: SalixCluster.Schedules.fire(schedule, schedule["run_at"], now: schedule["run_at"])
-
-  # Every verify row of the Swarm, run now (as after their 15 minutes).
-  defp verify_all_rows(project_id) do
-    import Ecto.Query
-
-    from(r in BridgeForTeams.Schema.ReconcileOutbox,
-      where:
-        r.aggregate_id == ^project_id and r.op == "bootstrap_operator" and
-          fragment("COALESCE((?->>'verify')::boolean, false) = true", r.payload)
-    )
-    |> Repo.all()
-    |> Enum.each(&assert({:ok, :converged} = Operators.bootstrap_from_outbox(&1.payload)))
-  end
-
-  test "a strict hire has a single lead", ctx do
-    %{org: org, owner: owner, lead: lead} = ctx
-    {:ok, _} = BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: owner.id)
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Strict review",
-        "role_template" => "custom",
-        "charter" => "Review tickets.",
-        "lead_user_id" => lead.id
-      })
-
-    assert Memberships.explicit_project_admin_ids(id) == [lead.id]
-  end
-
-  # The row of an earlier change arrives after a newer one: the Router keeps
-  # the newer charter, because each row writes the profile as it is when it
-  # applies.
-  test "a late row of an earlier change does not bring back the earlier charter", ctx do
-    %{org: org, owner: owner, conn: conn} = ctx
-    alias BridgeForTeams.Schema.ReconcileOutbox
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Charter review",
-        "role_template" => "custom",
-        "charter" => "First charter."
-      })
-
-    drain_all()
-    path = api(org, "/projects/#{id}/operator")
-    conn |> patch(path, %{"charter" => "Review weekly."}) |> json_response(200)
-
-    late = sync_row(id, "pending")
-
-    late
-    |> Ecto.Changeset.change(payload: Map.put(late.payload, "not_before_ms", 9_000_000_000_000))
-    |> Repo.update!()
-
-    conn |> patch(path, %{"charter" => "Review monthly."}) |> json_response(200)
-    drain_all()
-    project = Repo.get!(Project, id)
-    assert router_prompt(project) =~ "Review monthly."
-
-    Repo.get!(ReconcileOutbox, late.id)
-    |> Ecto.Changeset.change(payload: late.payload)
-    |> Repo.update!()
-
-    drain_all()
-    assert router_prompt(project) =~ "Review monthly."
-    refute router_prompt(project) =~ "Review weekly."
-  end
-
-  test "editing the charter changes the Router's actual instructions", ctx do
-    %{org: org, owner: owner, conn: conn} = ctx
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Edit review",
-        "role_template" => "custom",
-        "charter" => "Review weekly."
-      })
-
-    drain_all()
-
-    conn
-    |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Review monthly."})
-    |> json_response(200)
-
-    drain_all()
-    project = Repo.get!(Project, id)
-    assert project.operator_charter == "Review monthly."
-    assert router_prompt(project) =~ "Review monthly."
-    assert router_prompt(project) =~ "/memory/semantic/agent.md"
-    refute router_prompt(project) =~ "/MEMORY.md"
-  end
-
-  # The AI colleague's own schedules do not block archiving (archiving deletes
-  # them); a schedule someone made still does.
-  test "archiving is blocked only by schedules people made", ctx do
-    %{org: org, owner: owner, conn: conn} = ctx
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Archive own",
-        "role_template" => "custom",
-        "charter" => "Review tickets."
-      })
-
-    drain_all()
-    project = Repo.get!(Project, id)
-    assert MapSet.size(schedule_ids(project)) == 2
-    router = Enum.find(Repo.preload(project, :agents).agents, &(&1.role == "router"))
-
-    {:ok, _} =
-      Erpc.create_schedule(%{
-        "id" => "sch1_0000000000000000777",
-        "agent_id" => router.salix_agent_id,
-        "name" => "Mine",
-        "cron" => "0 9 * * *",
-        "timezone" => "UTC",
-        "prompt" => "Check the queue."
-      })
-
-    assert %{"error" => %{"code" => "archive_blocked"}} =
-             conn |> post(api(org, "/projects/#{id}/archive")) |> json_response(409)
-
-    :ok = Erpc.delete_schedule("sch1_0000000000000000777")
-
-    conn |> post(api(org, "/projects/#{id}/archive")) |> json_response(200)
-    drain_all()
-    assert MapSet.size(schedule_ids(project)) == 0
-  end
-
-  # The hire form fills the charter with the role's way of working; it reaches
-  # the Router's instructions with the rest of the charter.
-  test "the way of working in the charter reaches the Router's instructions", ctx do
-    %{org: org, owner: owner} = ctx
-
-    charter =
-      "Answer customer questions.\n\nHow you work and speak\n" <>
-        "Acknowledge the person's concern first, then give the next step."
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Style review",
-        "role_template" => "customer_support",
-        "charter" => charter
-      })
-
-    drain_all()
-    prompt = router_prompt(Repo.get!(Project, id))
-    assert prompt =~ "How you work and speak"
-    assert prompt =~ "Acknowledge the person's concern first"
-  end
-
-  test "update mentor_user_id through API without granting Swarm admin", ctx do
-    %{
-      conn: conn,
-      org: org,
-      owner: owner,
-      lead: lead,
-      bystander: mentor,
-      bystander_conn: mentor_conn
-    } =
-      ctx
-
-    %{id: id} =
-      hire!(org, owner, %{
-        "name" => "Mentored colleague",
-        "role_template" => "customer_support",
-        "charter" => "Help colleagues.",
-        "lead_user_id" => lead.id,
-        "mentor_user_id" => mentor.id
-      })
-
-    drain_all()
-
-    assert %{
-             "operator" => %{
-               "mentor" => %{
-                 "person" => %{"id" => mentor_id, "email" => mentor_email},
-                 "workspace" => %{"status" => "none", "connected" => false}
-               }
-             }
-           } =
-             conn
-             |> get(api(org, "/projects/#{id}/operator"))
-             |> json_response(200)
-             |> data()
-
-    assert mentor_id == mentor.id
-    assert mentor_email == mentor.email
-
-    # Mentor has no Swarm grant (not even visibility) and cannot update the Operator.
-    assert Memberships.project_grant(id, mentor.id) == {:error, :not_found}
-
-    assert %{"error" => %{"code" => "project_not_found"}} =
-             mentor_conn
-             |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Unauthorized."})
-             |> json_response(404)
-
-    # Lead/owner can clear the mentor with empty string.
-    assert %{"operator" => %{"mentor" => %{"person" => nil}}} =
-             conn
-             |> patch(api(org, "/projects/#{id}/operator"), %{"mentor_user_id" => ""})
-             |> json_response(200)
-             |> data()
   end
 end

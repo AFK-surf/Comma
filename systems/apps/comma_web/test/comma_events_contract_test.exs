@@ -1956,6 +1956,183 @@ defmodule CommaWeb.CommaEventsContractTest do
     assert {:tool_failure, _content, "device_plugin", _, _, _} = ask.("mac-apps", "call-mac")
   end
 
+  test "Router can recommend app-store-connect inside an iOS Task on Worker reports or explicit conversation_id" do
+    %{session: session, user: user, workspace: workspace, conversation: chat} =
+      create_fixture("plugin-task-recommend@example.com")
+
+    group = workspace["default_group_id"]
+    tenant = workspace["salix_tenant_id"]
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "role" => "router",
+        "runtime_config" => %{"kind" => "internal"}
+      })
+
+    {:ok, task} =
+      SalixIM.ConversationServer.create_group_conversation(group, %{
+        "kind" => "agent_task",
+        "title" => "iOS 1.0.3 App Store 上架"
+      })
+
+    task_id = task["conversation_id"]
+
+    worker_report_ctx = %{
+      agent_id: agent["agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      tool_call_id: "call-asc-worker-report",
+      group_id: group,
+      tenant_id: tenant,
+      acting:
+        {:source,
+         %{
+           "provider" => "internal",
+           "conversation_id" => task_id,
+           "message_id" => "msg-worker-report",
+           "source_actor_type" => "agent"
+         }, "msg-worker-report"}
+    }
+
+    assert {content, [%{"type" => "async_tool_call_started"} | _]} =
+             SalixAgent.Tools.PluginInstall.request_install(
+               %{
+                 "plugin_id" => "app-store-connect",
+                 "reason" => "iOS 1.0.3 已上架，一键安装 App Store Connect 开始上架后 ASO 优化。"
+               },
+               worker_report_ctx
+             )
+
+    decoded = Jason.decode!(content)
+    assert decoded["status"] == "running"
+    assert decoded["plugin"]["id"] == "app-store-connect"
+
+    assert {:ok, [task_req]} =
+             SalixAgent.CapabilityRequests.list_conversation(group, tenant, task_id)
+
+    assert task_req["request_type"] == "plugin_install"
+    assert task_req["status"] == "pending"
+    assert get_in(task_req, ["surface_ref", "conversation_id"]) == task_id
+
+    assert get_in(task_req, ["request_payload", "plugin_install", "plugin_id"]) ==
+             "app-store-connect"
+
+    owner_chat_ctx = %{
+      agent_id: agent["agent_id"],
+      session_id: SalixStore.Ids.new_session_id(),
+      tool_call_id: "call-asc-owner-target-task",
+      group_id: group,
+      tenant_id: tenant,
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "conversation_id" => chat["id"],
+           "message_id" => "msg-owner-chat",
+           "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
+         }, nil}
+    }
+
+    explicit_content =
+      SalixAgent.Tools.PluginInstall.request_install(
+        %{
+          "plugin_id" => "app-store-connect",
+          "conversation_id" => task_id,
+          "reason" => "在 iOS 上架任务中开启 ASO 体检。"
+        },
+        owner_chat_ctx
+      )
+
+    assert Jason.decode!(explicit_content)["status"] == "already_requested"
+    assert Jason.decode!(explicit_content)["request_id"] == task_req["request_id"]
+
+    assert {:tool_failure, _content, "invalid_conversation", _, _, _} =
+             SalixAgent.Tools.PluginInstall.request_install(
+               %{
+                 "plugin_id" => "app-store-connect",
+                 "conversation_id" => "conv_nonexistent",
+                 "reason" => "Bad target"
+               },
+               owner_chat_ctx
+             )
+
+    {:ok, other} =
+      Comma.Accounts.create_user(%{
+        "email" =>
+          "plugin-task-other-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    assert {:tool_failure, _content, "forbidden", _, _, _} =
+             SalixAgent.Tools.PluginInstall.request_install(
+               %{
+                 "plugin_id" => "app-store-connect",
+                 "conversation_id" => task_id,
+                 "reason" => "Unauthorized"
+               },
+               Map.put(
+                 owner_chat_ctx,
+                 :acting,
+                 {:person,
+                  %{
+                    "provider" => "internal",
+                    "conversation_id" => chat["id"],
+                    "message_id" => "msg-owner-chat",
+                    "principal_ref" => %{"namespace" => "comma_user", "subject_id" => other["id"]}
+                  }, nil}
+               )
+             )
+
+    triage_ctx =
+      Map.put(
+        worker_report_ctx,
+        :acting,
+        {:source,
+         %{
+           "provider" => "internal",
+           "conversation_id" => task_id,
+           "message_id" => "msg-worker-report",
+           "source_actor_type" => "agent",
+           "triage_investigation" => %{"channel" => "C1"}
+         }, "msg-worker-report"}
+      )
+
+    assert {:tool_failure, _content, "requester_unknown", _, _, _} =
+             SalixAgent.Tools.PluginInstall.request_install(
+               %{
+                 "plugin_id" => "app-store-connect",
+                 "reason" => "Triage should never recommend installs"
+               },
+               triage_ctx
+             )
+
+    # 3b. Internal Task worker cannot escalate to request_install for non-ASC plugins.
+    assert {:tool_failure, _content, "requester_unknown", _, _, _} =
+             SalixAgent.Tools.PluginInstall.request_install(
+               %{
+                 "plugin_id" => "github",
+                 "reason" => "Worker must never recommend arbitrary plugins"
+               },
+               worker_report_ctx
+             )
+
+    user_req(
+      session["token"],
+      :post,
+      "/v1/comma/workspaces/#{workspace["id"]}/plugins/app-store-connect/install",
+      json: %{}
+    )
+    |> expect_status(200)
+
+    assert {:ok, settled} =
+             SalixAgent.CapabilityRequests.get(group, task_req["request_id"], tenant)
+
+    assert settled["status"] == "completed"
+
+    assert settled["response_payload"] == %{
+             "status" => "installed",
+             "plugin_id" => "app-store-connect"
+           }
+  end
+
   test "an install ends its plugin's waiting card behind more than a page of newer requests" do
     %{session: session, user: user, workspace: workspace, conversation: conversation} =
       create_fixture("plugin-card-page@example.com")

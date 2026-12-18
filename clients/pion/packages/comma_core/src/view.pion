@@ -286,6 +286,12 @@ pub fn Core::tasks_view(self : Core) -> TasksView {
   }
 }
 
+///|
+/// `tasks_view()`'s `live` and `error` without building its items.
+pub fn Core::tasks_status(self : Core) -> (Bool, Option[String]) {
+  (self.tasks.stream_id.is_some(), self.tasks.error)
+}
+
 pub fn Core::settings(self : Core) -> Settings {
   self.settings
 }

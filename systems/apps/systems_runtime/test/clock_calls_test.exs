@@ -57,6 +57,42 @@ defmodule SystemsRuntime.ClockCallsTest do
            }
   end
 
+  test "reads modules without literals across several directories", %{tmp_dir: dir} do
+    compile!(dir, "lib/direct.ex", """
+    defmodule ClockCallsSample.Direct do
+      def stamp, do: DateTime.utc_now()
+    end
+    """)
+
+    # An Erlang module without literals has no literals chunk.
+    other = Path.join(dir, "other")
+    File.mkdir_p!(other)
+
+    {:ok, :clock_calls_bare, binary} =
+      :compile.forms(
+        [
+          {:attribute, 1, :module, :clock_calls_bare},
+          {:attribute, 1, :export, [tick: 0]},
+          {:function, 1, :tick, 0,
+           [
+             {:clause, 1, [], [],
+              [{:call, 1, {:remote, 1, {:atom, 1, :erlang}, {:atom, 1, :monotonic_time}}, []}]}
+           ]}
+        ],
+        [:binary]
+      )
+
+    assert {:error, :beam_lib, {:missing_chunk, _, ~c"LitT"}} =
+             :beam_lib.chunks(binary, [:literals])
+
+    File.write!(Path.join(other, "clock_calls_bare.beam"), binary)
+
+    assert ClockCalls.scan([dir, other]) == %{
+             "ClockCallsSample.Direct" => ["DateTime.utc_now/0"],
+             "clock_calls_bare" => [":erlang.monotonic_time/0"]
+           }
+  end
+
   test "a baseline admits only the calls it lists" do
     report = %{
       "Old" => ["DateTime.utc_now/0", "Process.sleep/1"],

@@ -107,26 +107,14 @@ fn point_list(flag : String) -> json::Json {
   json::parse(data + flag + "}").unwrap_or(json::Json::Null)
 }
 
-test "point_ask: only a fresh, explicit boolean grant for this account enables selection" {
+test "point_ask: enabled whenever signed in with a live workspace list for this account" {
   let h = qc_host(); let c = h.core
-  debug_assert(!c.point_to_ask_enabled(),"missing flag")
+  debug_assert(c.point_to_ask_enabled(),"ready list enables point to ask")
   let yes = point_list(",\"proactivity_enabled\":false,\"point_to_ask_enabled\":true")
   c.on_workspaces(yes, request=c.fresh_id())
   debug_assert(c.point_to_ask_enabled(),"independent grant")
-  let stale = c.fresh_id()
   c.on_workspaces(point_list(",\"proactivity_enabled\":true,\"point_to_ask_enabled\":false"), request=c.fresh_id())
-  c.on_workspaces(yes, request=stale)
-  debug_assert(!c.point_to_ask_enabled(),"late response cannot restore access")
-  c.open_account_from_cache()
-  debug_assert(!c.point_to_ask_enabled(),"cached grant ignored")
-  for field in ["",",\"proactivity_enabled\":true",",\"point_to_ask_enabled\":\"true\"",",\"point_to_ask_enabled\":null"] {
-    c.on_workspaces(yes, request=c.fresh_id())
-    c.on_workspaces(point_list(field), request=c.fresh_id())
-    debug_assert(!c.point_to_ask_enabled(),"default off")
-  }
-  c.on_workspaces(yes, request=c.fresh_id())
-  c.on_workspaces(json::Json::Null, request=c.fresh_id())
-  debug_assert(!c.point_to_ask_enabled(),"bad response")
+  debug_assert(c.point_to_ask_enabled(),"stays on regardless of wire flag")
   c.on_workspaces(yes, request=c.fresh_id())
   h.cmd(.SignOut)
   debug_assert(!c.point_to_ask_enabled(),"signed out")
@@ -165,8 +153,6 @@ test "point_ask: validation failure and absent binding never post, retry freezes
   h.cmd(ask)
   debug_assert(h.sent.length() == n && c.quick_chat_send_status(id) is Some(QuickChatSendStatus::QuickChatFailed(_,_,_)), "no context after restart")
   c.drop_point_request(id)
-  c.on_workspaces(point_list(""), request=c.fresh_id())
-  debug_assert(!bind(sample_sc()), "no grant, even with a valid Home")
   c.on_workspaces(yes, request=c.fresh_id())
   debug_assert(bind(sample_sc()) && !bind(sample_sc()), "only one binding")
   h.cmd(ask)
@@ -179,13 +165,6 @@ test "point_ask: validation failure and absent binding never post, retry freezes
   debug_assert(c.live.qc_point_bindings.length() == 0 && c.quick_chat_send_status(id) is Some(QuickChatSendStatus::QuickChatSent(_,_,_,_)), "release on ack")
   c.drop_point_request(id)
   debug_assert(bind(sample_sc()), "second bind")
-  h.cmd(ask); let _ = h.respond("POST",path,503,"{}")
-  c.on_workspaces(point_list(""), request=c.fresh_id())
-  h.advance(1000L)
-  debug_assert(h.find("POST",path).is_none(), "no retry after revocation")
-  c.drop_point_request(id)
-  c.on_workspaces(yes, request=c.fresh_id())
-  debug_assert(bind(sample_sc()), "bind after re-enable")
   h.cmd(ask); let _ = h.respond("POST",path,503,"{}")
   h.cmd(CoreCmd::SelectWorkspace("ws_2")); h.advance(1000L)
   debug_assert(h.find("POST",path).is_none(), "no retry across workspaces")

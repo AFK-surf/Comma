@@ -6,22 +6,22 @@
 #   pwsh clients/pion/packages/comma_desktop/scripts/package-win.ps1 -OutDir <dir> [-Channel staging|prod] [-Identity own|inherit]
 #     [-Version <version>] [-VersionCode <n>] [-Exe <comma_desktop.exe>] [-FontDir <dir>] [-AudioDir <dir>]
 #
-# -Channel (COMMA_CHANNEL, default staging): the app's name, identity (MBUI_APP_ID), link scheme, icon
+# -Channel (COMMA_CHANNEL, default staging): the app's name, identity (INVAR_APP_ID), link scheme, icon
 # (clients/apps/electron/build/icons/<channel>), install folder and release feed: a staging build and a production
 # build are two apps side by side. -Identity (COMMA_IDENTITY, default own): `inherit` takes the Electron app's
 # AppUserModelID (`surf.comma.desktop[.staging]`) and program name (`comma.exe`, `comma-staging.exe`:
 # clients/apps/electron/src/release-config.ts) for the build that replaces it in place, and makes the program folder and
 # no zip and no installer, removing those an earlier run left in -OutDir; it prints the program folder last
 # (`program_folder <path>`).
-# build.json's identity is what the program says it was built with (`comma_desktop --build-identity`, its MBUI_ENV),
+# build.json's identity is what the program says it was built with (`comma_desktop --build-identity`, its INVAR_ENV),
 # never -Identity's word: a program that says otherwise (an own build given with -Exe) is not packed. -VersionCode (COMMA_VERSION_CODE, default 1): the build number the host updates by
-# (MBUI_BUILD in the program's settings). -Version (COMMA_VERSION, default 0.1.<code>): the version people see.
+# (INVAR_BUILD in the program's settings). -Version (COMMA_VERSION, default 0.1.<code>): the version people see.
 # COMMA_FEED_BASE: the release feeds' public base URL (src/release.pion), written to `resources\build.json`.
 #
 # Without -Exe it builds the program first: `pionc build --release` with PIONC set, pionc driving clang for
 # x86_64-pc-windows-msvc (CC = LLVM clang.exe, PION_WIN_ABI=msvc, the Visual Studio environment; Invar's host needs the
 # WebView2 SDK in its checkout: .github/workflows/comma-pion-windows.yml shows the whole setup). The icon and the host's
-# settings are resources of the program (assets/comma.rc, assets/mbui.env): for the build they are written for the
+# settings are resources of the program (assets/comma.rc, assets/invar.env): for the build they are written for the
 # channel and the build number, and put back as they were after. A program given with -Exe keeps the identity it was
 # built with (the committed assets'): only a build made here is a release. The fonts are
 # clients/packages/ui/src/fonts' Inter and Geist Mono, made TrueType here (python with fontTools and brotli) unless
@@ -90,17 +90,17 @@ switch -CaseSensitive ($Identity) {
   default { throw "package-win: -Identity must be own or inherit (got '$Identity')" }
 }
 # An inheriting build's host keeps its data (logs, shaders, updater state and downloads, notification icon, browser
-# partitions, the pages' WebView2 data) in MBUI_DATA_DIR: a `host` folder in the app's own data folder (src/release.pion
+# partitions, the pages' WebView2 data) in INVAR_DATA_DIR: a `host` folder in the app's own data folder (src/release.pion
 # `data_dir_for`). Its host's default, %LOCALAPPDATA%\<app id>, is the Electron app's Velopack install folder, which
 # its uninstaller removes whole. Whether the host can use the folder is the host's to say, as the app starts
 # (src/host_data.pion); here only that it is the agreed one and under no install folder. An own build names none: its
-# host keeps its data where it always has, %LOCALAPPDATA%\<app id>, its shaders where MBUI_SHADERS says.
+# host keeps its data where it always has, %LOCALAPPDATA%\<app id>, its shaders where INVAR_SHADERS says.
 $DataDir = if ($Identity -ceq "inherit") { "%LOCALAPPDATA%\Comma\$AppId\$Channel\host" } else { "" }
 function Test-DataDir([string]$Raw, [string]$What) {
   # (either separator: the host takes / as \)
   $low = ($Raw -replace '/', '\').ToLowerInvariant().TrimEnd('\') + "\"
   foreach ($installed in @("%LOCALAPPDATA%\$ElectronId\", "%LOCALAPPDATA%\Programs\$InstallName\")) {
-    if ($low.StartsWith($installed.ToLowerInvariant())) { throw "package-win: $What MBUI_DATA_DIR '$Raw' is under the install folder $installed" }
+    if ($low.StartsWith($installed.ToLowerInvariant())) { throw "package-win: $What INVAR_DATA_DIR '$Raw' is under the install folder $installed" }
   }
 }
 if ($DataDir) { Test-DataDir $DataDir "this build's" }
@@ -122,9 +122,9 @@ if ($Exe) {
   Copy-Item -LiteralPath $Exe -Destination $Unstripped -Force
 } else {
   if (-not $env:PIONC) { throw "package-win: set PIONC to pionc2.exe, or pass -Exe" }
-  # The program's resources for this channel and build (assets/comma.rc, assets/mbui.env), put back after the build.
+  # The program's resources for this channel and build (assets/comma.rc, assets/invar.env), put back after the build.
   $RcFile = Join-Path $Here "assets/comma.rc"
-  $EnvFile = Join-Path $Here "assets/mbui.env"
+  $EnvFile = Join-Path $Here "assets/invar.env"
   $RcWas = [System.IO.File]::ReadAllText($RcFile)
   $EnvWas = [System.IO.File]::ReadAllText($EnvFile)
   try {
@@ -141,13 +141,13 @@ if ($Exe) {
       $Rc = [regex]::Replace($Rc, $pattern, $RcValues[$pattern].Replace('$', '$$'))
     }
     [System.IO.File]::WriteAllText($RcFile, $Rc, $Utf8)
-    # (an inheriting build: MBUI_DATA_DIR and no MBUI_SHADERS, which would win over it and keep the shaders apart, in
+    # (an inheriting build: INVAR_DATA_DIR and no INVAR_SHADERS, which would win over it and keep the shaders apart, in
     # Invar's strict mode (INVAR_DATA_DIR_ONLY=1; MBUI_DATA_DIR_ONLY is its old name: where the folder cannot be used,
     # nothing written to the default one, the install folder: src/host_data.pion); an own build: its shaders' folder, as
     # before)
-    $Where = if ($DataDir) { @("MBUI_DATA_DIR=$DataDir", "INVAR_DATA_DIR_ONLY=1") } else { @("MBUI_SHADERS=%LOCALAPPDATA%\$InstallName\shaders") }
+    $Where = if ($DataDir) { @("INVAR_DATA_DIR=$DataDir", "INVAR_DATA_DIR_ONLY=1") } else { @("INVAR_SHADERS=%LOCALAPPDATA%\$InstallName\shaders") }
     $Settings = @($EnvWas -split "`r?`n" | Where-Object { $_ -ne "" -and $_ -notmatch '^(MBUI|INVAR)_(APP_ID|APP_NAME|SCHEMES|BUILD|SHADERS|DATA_DIR|DATA_DIR_ONLY)=' }) +
-      @("MBUI_APP_ID=$AppId", "MBUI_APP_NAME=$AppName", "MBUI_SCHEMES=$Scheme", "MBUI_BUILD=$VersionCode") + $Where
+      @("INVAR_APP_ID=$AppId", "INVAR_APP_NAME=$AppName", "INVAR_SCHEMES=$Scheme", "INVAR_BUILD=$VersionCode") + $Where
     [System.IO.File]::WriteAllText($EnvFile, (($Settings -join "`n") + "`n"), $Utf8)
     Invoke-Checked $env:PIONC @("build", "--release", "-o", ($Unstripped -replace '\\', '/'), ($Here -replace '\\', '/'))
   } finally {
@@ -165,7 +165,7 @@ if ($Strip) { Invoke-Checked $Strip @("--strip-all", $Program) } else { Write-Ho
 $HookHome = Join-Path $OutDir "veloapp-hook-home"
 if (Test-Path -LiteralPath $HookHome) { Remove-Item -Recurse -Force -LiteralPath $HookHome }
 New-Item -ItemType Directory -Force -Path $HookHome | Out-Null
-# Runs the program with $Arguments, its home folders $HookHome and its own MBUI_ENV (none from this environment), for at
+# Runs the program with $Arguments, its home folders $HookHome and its own INVAR_ENV (none from this environment), for at
 # most 5 s (Velopack waits 15 s for a hook and kills it after): its exit code and what it wrote, or it is killed and
 # the packing stops.
 function Invoke-Program([string[]]$Arguments) {
@@ -209,15 +209,15 @@ $Packed = if ($SaidId -cin @("surf.comma.desktop.pion", "surf.comma.desktop.pion
 if ($Packed -cne $Identity) { throw "package-win: -Identity $Identity, but the program says it is '$SaidId' ($Packed)" }
 if ($Packed -ceq "inherit" -and $SaidId -cne $ElectronId) { throw "package-win: -Channel $Channel, but the program was built as '$SaidId'" }
 # (where the program itself says its host keeps its data, as packed: an inheriting program, made here or given with -Exe,
-# in the agreed folder for its channel, in Invar's strict mode and no MBUI_SHADERS keeping the shaders apart; an own
-# program in its host's default folder, no MBUI_DATA_DIR and no strict mode)
+# in the agreed folder for its channel, in Invar's strict mode and no INVAR_SHADERS keeping the shaders apart; an own
+# program in its host's default folder, no INVAR_DATA_DIR and no strict mode)
 if ($Packed -ceq "inherit") {
-  if ($SaidShaders -ne "") { throw "package-win: the program keeps its shaders apart ('$SaidShaders'): no MBUI_SHADERS beside MBUI_DATA_DIR" }
+  if ($SaidShaders -ne "") { throw "package-win: the program keeps its shaders apart ('$SaidShaders'): no INVAR_SHADERS beside INVAR_DATA_DIR" }
   if ($SaidDataDir -cne $DataDir) { throw "package-win: the program keeps its data in '$SaidDataDir', not '$DataDir'" }
   if ($SaidDataDirOnly -cne "1") { throw "package-win: the program is not packed with INVAR_DATA_DIR_ONLY=1 ('$SaidDataDirOnly'): its host could write to the install folder" }
   Test-DataDir $SaidDataDir "the program's"
 } elseif ($SaidDataDir -ne "") {
-  throw "package-win: an own program names MBUI_DATA_DIR ('$SaidDataDir'): its host keeps its data in %LOCALAPPDATA%\$SaidId"
+  throw "package-win: an own program names INVAR_DATA_DIR ('$SaidDataDir'): its host keeps its data in %LOCALAPPDATA%\$SaidId"
 } elseif ($SaidDataDirOnly -ne "") {
   throw "package-win: an own program is packed in Invar's strict mode ('$SaidDataDirOnly'): its host keeps its data in %LOCALAPPDATA%\$SaidId"
 }
@@ -734,7 +734,7 @@ $Ends
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKey" "UninstallString" "`$\"`$INSTDIR\Uninstall.exe`$\""
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKey" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKey" "NoRepair" 1
-  ; the channel's links (${Scheme}://): the running app is handed each (MBUI_SCHEMES)
+  ; the channel's links (${Scheme}://): the running app is handed each (INVAR_SCHEMES)
   WriteRegStr HKCU "Software\Classes\$Scheme" "" "URL:$AppName"
   WriteRegStr HKCU "Software\Classes\$Scheme" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\$Scheme\DefaultIcon" "" "`$INSTDIR\Comma.exe,0"

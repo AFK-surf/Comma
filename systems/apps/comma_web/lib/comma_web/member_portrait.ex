@@ -51,6 +51,7 @@ defmodule CommaWeb.MemberPortrait do
     HomeMail,
     ProactiveCheck,
     ProactivePeriodicRetry,
+    ProactiveSourceError,
     RecommendationComposioMemberSource,
     RecommendationOAuthSource,
     RecommendationRenderer
@@ -161,14 +162,61 @@ defmodule CommaWeb.MemberPortrait do
          true <- CommaWeb.ProactiveOwner.single_owner_workspace?(workspace, profile.user_id),
          {:ok, workspace, ctx, home} <-
            HomeMail.context(user, %{}, workspace["default_group_id"]) do
-      case refresh(workspace, ctx, home, profile) do
-        {:ok, count} ->
-          Logger.info("member_portrait refreshed entries=#{count}")
-          :ok
+      cooling_down? = ProactiveCheck.billing_cooldown_active?(profile.id)
+      recovered? = cooling_down? and ProactiveCheck.billing_recovered?(workspace)
 
-        {:error, reason} ->
-          Logger.warning("member_portrait failed reason=#{inspect(reason, limit: 3)}")
-          ProactivePeriodicRetry.disposition(reason, job)
+      if cooling_down? and not recovered? do
+        Logger.info("member_portrait skipped reason=billing_cooldown")
+        :ok
+      else
+        case refresh(workspace, ctx, home, profile) do
+          {:ok, count, verified?} ->
+            if verified? do
+              attrs =
+                %{
+                  "billing_verified" => true,
+                  "billing_denied_at_ms" => nil,
+                  "billing_denied_attempt" => nil
+                }
+                |> then(fn map ->
+                  case job do
+                    %Oban.Job{attempt: attempt} when is_integer(attempt) and attempt > 0 ->
+                      Map.put(map, "billing_verified_attempt", attempt)
+
+                    _ ->
+                      map
+                  end
+                end)
+
+              case ProactiveCheck.put_job_meta(job, attrs) do
+                :ok ->
+                  :ok
+
+                {:error, meta_reason} ->
+                  Logger.warning(
+                    "member_portrait billing_verified_meta_failed reason=#{inspect(meta_reason)}"
+                  )
+              end
+            end
+
+            Logger.info("member_portrait refreshed entries=#{count}")
+            :ok
+
+          {:error, reason} ->
+            Logger.warning("member_portrait failed reason=#{inspect(reason, limit: 3)}")
+
+            case ProactivePeriodicRetry.disposition(reason, job) do
+              {:cancel, cancel_reason} = disposition ->
+                if ProactiveSourceError.billing_denied?(cancel_reason) do
+                  ProactiveCheck.record_billing_cancel_streak(job, profile.id)
+                end
+
+                disposition
+
+              disposition ->
+                disposition
+            end
+        end
       end
     else
       _ -> :ok
@@ -225,7 +273,7 @@ defmodule CommaWeb.MemberPortrait do
              extra
            ) do
       if not has_evidence?(input) do
-        {:ok, 0}
+        {:ok, 0, false}
       else
         with :ok <-
                if(has_external_sources?,
@@ -239,7 +287,7 @@ defmodule CommaWeb.MemberPortrait do
           content = render_note(note, entries, Comma.Accounts.locale(profile.user_id))
 
           if content == note do
-            {:ok, length(entries)}
+            {:ok, length(entries), true}
           else
             with {:ok, event} <- AgentWorkspace.prepare_write(agent, @path, content),
                  {:ok, _} <-
@@ -252,7 +300,7 @@ defmodule CommaWeb.MemberPortrait do
                      billing_context: billing,
                      actor_type: "system"
                    ) do
-              {:ok, length(entries)}
+              {:ok, length(entries), true}
             end
           end
         end

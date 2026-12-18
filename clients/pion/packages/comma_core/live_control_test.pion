@@ -307,3 +307,31 @@ test "live_control: Disconnect revokes immediately at <= 60s TTL and aligns sub-
   h.cmd(CoreCmd::LiveControl(LiveControlCmd::Disconnect))
   debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-sub", 204, ""), "Disconnect revokes immediately at <= 60s TTL")
 }
+
+test "live_control: OpenWithAudio sets pcm16_16k and SendAudio enforces open + even <=16384B bounds" {
+  let h = lc_test_host()
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::OpenWithAudio("ws-1", "dev-1", None, true)))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-aud", "wss://salix.example.com/v1/agent-groups/g-1/voice/sessions")),
+    "minted key",
+  )
+  debug_assert(h.live_control_opens.length() == 1 && h.live_control_opens[0].4.contains("\"pcm16_16k\""), "session.start enables audio")
+  let cid = h.live_control_opens[0].0
+  // Before open: SendAudio is ignored.
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::SendAudio(Bytes::new(1280).to_imm())))
+  debug_assert(h.live_control_binaries.is_empty(), "binary dropped before open")
+  h.lc_open(cid)
+  // Invalid sizes: empty, odd, >16384B all dropped.
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::SendAudio(Bytes::new(0).to_imm())))
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::SendAudio(Bytes::new(3).to_imm())))
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::SendAudio(Bytes::new(16386).to_imm())))
+  debug_assert(h.live_control_binaries.is_empty(), "invalid binary lengths dropped")
+  // Valid even sizes <= 16384B emitted.
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::SendAudio(Bytes::new(1280).to_imm())))
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::SendAudio(Bytes::new(16384).to_imm())))
+  debug_assert(h.live_control_binaries.length() == 2 && h.live_control_binaries[0].0 == cid && h.live_control_binaries[0].1.length() == 1280 && h.live_control_binaries[1].1.length() == 16384, "valid binaries forwarded")
+  // Disconnect + reuse cached key keeps audio=true in session.start.
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Disconnect))
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::OpenWithAudio("ws-1", "dev-1", None, true)))
+  debug_assert(h.live_control_opens.length() == 2 && h.live_control_opens[1].4.contains("\"pcm16_16k\""), "cached key reopen keeps audio config")
+}

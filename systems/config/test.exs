@@ -191,6 +191,7 @@ config :systems_observability, port: 0
 # assertions against the node-global Salix test database.
 config :salix_im, :conversation_search_worker, false
 config :salix_im, :conversation_archive_worker, false
+config :salix_im, :conversation_threads_backfill_worker, false
 # Tests run the Task owner sweep themselves (`SalixIM.TaskWatchRecovery.sweep/1`).
 config :salix_im, :task_watch_recovery, false
 config :salix_im, :task_files_backfill, false
@@ -621,3 +622,8 @@ config :salix_store, :oauth_endpoint_overrides, %{
 # Comma for Teams requests to a member's own personal Comma (see config.exs).
 config :comma_core, cft_to_personal_handoff_enabled: true
 config :comma_core, cft_to_personal_colleague_handoff_enabled: true
+
+config :salix_agent,
+  asc_api_base_url: "http://127.0.0.1:1/v1",
+  asc_itunes_base_url: "http://127.0.0.1:1",
+  asc_hints_base_url: "http://127.0.0.1:1"

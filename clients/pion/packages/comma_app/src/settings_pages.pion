@@ -27,6 +27,13 @@ fn open_dialog(m : comma_app_state::AppModel, d : comma_app_state::SettingsDialo
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(d)))
 }
 
+// (Add device, from Settings › Devices or the New task window's Machine menu: its install command asked as it opens
+// (DeviceSettings.tsx `addContent`), the dialog over what opened it)
+fn open_add_device(m : comma_app_state::AppModel) -> Unit {
+  act_do(m, comma_app_state::SettingsCmd::EnrollDevice)
+  open_dialog(m, comma_app_state::SettingsDialog::AddDevice)
+}
+
 ///|
 /// A settings dropdown (SettingsPanel `type: "dropdown"`): the trigger (settings.pion `dropdown`'s look) showing the
 /// chosen item's label, and its menu of `items` (id, label), the chosen one checked; `pick` with the id chosen;
@@ -607,7 +614,7 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
         _ => ("", 0)
       },
       open_comma: m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default),
-      point_to_ask_visible: m.platform == comma_app_state::Platform::MacOS && m.settings_feed.get().point_to_ask_enabled,
+      point_to_ask_visible: m.platform == comma_app_state::Platform::MacOS,
       point_to_ask: m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default),
       quick_chat: m.quick_chat_shortcut(),
       quick_on: m.pref_on("quickChatEnabled", true),
@@ -1602,13 +1609,13 @@ pub fn create_team_dialog(f : Frame, open : signals::Signal[Bool]) -> Unit {
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
-    let _ = comma_ui::button_node(a, fn() { msg("workspace_create_submit") }, fn() {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_create_submit") }, fn() {
       let n = name.text().trim()
       let sl = slug.text()
       if team_workspace_valid(n, sl) {
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CreateTeam(n, sl))))
       }
-    }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md, disabled=fn() { !team_workspace_valid(name.text(), slug.text()) || busy() })
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !team_workspace_valid(name.text(), slug.text()) || busy() })
   })
 }
 
@@ -2007,8 +2014,14 @@ fn voice_category(c : view::View, f : Frame) -> Unit {
           match signals::untracked(fn() { m.settings_feed.get().voice }) {
             Some(vv) => {
               for pn in vv.voices {
-                // (a preset by its name capitalized: `name.charAt(0).toUpperCase() + name.slice(1)`)
-                out.push(("preset:" + pn, if pn == "" { pn } else { ascii_upper_first(pn) }))
+                // (a preset by its display name or capitalized API name, matching useVoiceSettingsCategory.tsx)
+                let label = match pn {
+                  "compas" => "Compás"
+                  "luciernaga" => "Luciérnaga"
+                  "" => ""
+                  _ => ascii_upper_first(pn)
+                }
+                out.push(("preset:" + pn, label))
               }
               if vv.custom_voice_name != "" || vv.custom_voice_desc != "" {
                 let cname = if vv.custom_voice_name != "" { vv.custom_voice_name } else { msg("settings_voice_voice_custom") }
@@ -2097,15 +2110,36 @@ fn voice_category(c : view::View, f : Frame) -> Unit {
             for i, n in vv.numbers {
               let e164 = n.0
               let has_pin = n.2
-              let pin_busy = busy_keys.contains("voice:pin:" + e164)
-              let rm_busy = busy_keys.contains("voice:" + e164)
+              let row_busy = busy_keys.contains("voice:pin:" + e164) || busy_keys.contains("voice:" + e164)
               row(card, e164, if has_pin { msg("settings_voice_pin_set") } else { msg("settings_voice_pin_not_set") }, fn(x : view::View) {
                 let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
                 let _ = comma_ui::badge_node(x, fn() { if n.1 { msg("settings_voice_status_verified") } else { msg("settings_voice_status_locked") } }, tone=if n.1 { comma_ui::Tone::Success } else { comma_ui::Tone::Warning })
-                row_button(x, fn() { if has_pin { msg("settings_voice_change_pin") } else { msg("settings_voice_set_pin") } }, fn() {
-                  open_dialog(m, comma_app_state::SettingsDialog::VoiceSetPin(e164))
-                }, busy=fn() { pin_busy })
-                row_button(x, fn() { msg("settings_voice_remove_number") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::VoiceRemoveNumber(e164)) }, busy=fn() { rm_busy })
+                let menu_open = signals::signal(false)
+                let trigger = comma_ui::button_node(x, fn() { msg("settings_voice_number_actions") }, fn() {
+                  comma_ui::cause(fn() { menu_open.set(!menu_open.untracked()) })
+                }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=fn() { row_busy })
+                let made = [false]
+                trigger.reacts(fn() { menu_open.get() }, fn(on : Bool) {
+                  if on && !made[0] {
+                    made[0] = true
+                    comma_ui::menu_node(f.layer, trigger, menu_open, fn() {
+                      let rows : Array[comma_ui::MenuRow] = [
+                        comma_ui::menu_item(if has_pin { msg("settings_voice_change_pin") } else { msg("settings_voice_set_pin") }, fn() {
+                          open_dialog(m, comma_app_state::SettingsDialog::VoiceSetPin(e164))
+                        }),
+                      ]
+                      if has_pin {
+                        rows.push(comma_ui::menu_item(msg("settings_voice_clear_pin"), fn() {
+                          act_do(m, comma_app_state::SettingsCmd::VoiceSetPin(e164, ""))
+                        }))
+                      }
+                      rows.push(comma_ui::menu_item(msg("settings_voice_remove_number"), fn() {
+                        open_dialog(m, comma_app_state::SettingsDialog::VoiceRemoveNumber(e164))
+                      }, danger=true))
+                      rows
+                    }, label=msg("settings_voice_number_actions"), along=view::Along::End, ground_first=true)
+                  }
+                })
               }, last=i == vv.numbers.length() - 1)
             }
           }
@@ -2457,7 +2491,12 @@ fn settings_dialog(
 ) -> Unit {
   let m = f.model
   let open = model_dialog_open(f, which, on_open, cancel)
-  comma_ui::dialog_node(f.layer, open, title, description=description, body=body, actions=fn(a : view::View) {
+  // (Enter runs the confirm action while it is offered, also where it came after the dialog was made (a way in chosen
+  // first): not the action bound as the footer was made)
+  let enter = fn() -> Option[(() -> Unit, () -> Bool)] {
+    if signals::untracked(confirm_shown) { Some((fn() { if !busy() && !disabled() { press() } }, fn() { busy() || disabled() })) } else { None }
+  }
+  comma_ui::dialog_node(f.layer, open, title, description=description, body=body, enter_by=enter, actions=fn(a : view::View) {
     match first {
       Some((label, act, shown)) =>
         a.show(shown, fn(x : view::View) -> Unit {
@@ -2494,6 +2533,9 @@ fn masked_key_input_node(
   placeholder~ : String = "",
   label~ : String = "",
   disabled~ : () -> Bool = fn() { false },
+  size~ : comma_ui::ControlSize = comma_ui::ControlSize::ControlMd,
+  // (Return in it: a page's `onSubmit`)
+  submitted? : (String) -> Unit,
 ) -> Unit {
   let _ = parent.box(fn(row_box : view::View) -> Unit {
     let _ = row_box.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
@@ -2502,7 +2544,7 @@ fn masked_key_input_node(
       let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true))
       slot.switch_by(fn() { revealed.get() }, fn(inner : view::View, shown : Bool) -> Unit {
         let _ = inner.fills_across(view::Live::Is(true))
-        let inp = comma_ui::input_node(inner, field, placeholder~, label~, disabled~, secret=!shown)
+        let inp = comma_ui::input_node(inner, field, placeholder~, label~, disabled~, secret=!shown, size~, submitted?=submitted)
         if shown {
           let _ = inp.reacts(fn() { inp.focused() }, fn(f_on : Bool) {
             if !f_on && signals::untracked(fn() { revealed.get() }) {
@@ -2620,667 +2662,6 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     let _ = comma_ui::text_area_node(b, prompt, placeholder=msg("settings_system_prompt_placeholder"), label=msg("settings_system_prompt"), lines=8)
     failed_words(b, m, "instructions", msg("settings_system_prompt_failed"))
   }, fn() { msg("settings_system_prompt_save") }, fn() { act_do(m, comma_app_state::SettingsCmd::SaveInstructions(prompt.text())) }, on_open=fn() { prompt.set(signals::untracked(held)) }, busy=fn() { m.settings_busy("instructions") }, disabled=fn() { let t = prompt.text(); t.trim(" \t\r\n").to_string() == "" || t == held() }, first=(fn() { msg("settings_system_prompt_reset") }, fn() { act_do(m, comma_app_state::SettingsCmd::SaveInstructions("")) }, fn() { held() != "" }))
-  // (a provider's API key or OAuth subscription sign-in: Model & API's Add provider profile, P1-055 / P1-238 / P1-116).
-  // Opened from a tile of the Add profile page (`models_connect_preset`), it is that provider's connect form
-  // (useModelsCategory.tsx `view.kind === "connect"`): a provider with both a plan and a key asks which first; a key asks
-  // for its address where the provider needs one (an endpoint outside the catalog lists its models first), its protocol
-  // where the source speaks several, and the key (optional where it may be left out).
-  let source = signals::signal("openai")
-  let method = signals::signal("api_key")
-  let key = ui::Field::new()
-  let key_revealed = signals::signal(false)
-  let label = ui::Field::new()
-  let oauth_code = ui::Field::new()
-  let base_url = ui::Field::new()
-  let protocol = signals::signal("")
-  let preset = fn() -> Option[comma_app_state::PresetRow] { preset_by_id(m, models_connect_preset.get()) }
-  let preset_name = fn() -> String { match preset() { Some(e) => preset_title(e); None => provider_display_name(source.get()) } }
-  // (`protocols`: an endpoint outside the catalog speaks its one or any of the three; another own endpoint its source's)
-  let protocols = fn(e : comma_app_state::PresetRow) -> Array[String] {
-    if e.discover {
-      if e.discover_protocol != "" { [e.discover_protocol] } else { ["chat_completions", "responses", "anthropic"] }
-    } else if e.base_url {
-      e.protocols
-    } else {
-      []
-    }
-  }
-  let protocol_now = fn(e : comma_app_state::PresetRow) -> String {
-    let ps = protocols(e)
-    if ps.contains(protocol.get()) { protocol.get() } else if ps.length() > 0 { ps[0] } else { "" }
-  }
-  let add_prov_err = fn() -> String {
-    let fd = m.settings_feed.get()
-    let prov = preset_name()
-    if method.get() == "subscription" {
-      if fd.sign_in_error != "" {
-        return provider_error_words(fd.sign_in_error, prov)
-      }
-      match fd.failed {
-        Some((k, code)) if k == "model:signin" => return provider_error_words(code, prov)
-        _ => ()
-      }
-      ""
-    } else {
-      match fd.failed {
-        // (a key refused on an endpoint that lists its models first: that the models could not be listed)
-        Some((k, code)) if k == "model:profile" =>
-          provider_error_words(if code == "key_rejected" && (match preset() { Some(e) => e.discover; None => false }) { "discover_error" } else { code }, prov)
-        _ => ""
-      }
-    }
-  }
-  let _ = f.layer.node().reacts(fn() { m.settings_dialog.get() == comma_app_state::SettingsDialog::AddProvider }, fn(on : Bool) {
-    if !on {
-      key_revealed.set(false)
-      models_connect_preset.set("")
-      if signals::untracked(fn() { m.settings_feed.get().sign_in.is_some() || m.settings_feed.get().sign_in_error != "" }) {
-        act_do(m, comma_app_state::SettingsCmd::SignInClear)
-      }
-    }
-  }, at_start=false)
-  settings_dialog(
-    f,
-    is_dialog(comma_app_state::SettingsDialog::AddProvider),
-    fn() { if preset() is Some(_) { msg("settings_providers_connect_title", args=[("name", preset_name())]) } else { msg("settings_providers_add_profile") } },
-    fn() {
-      if method.get() == "subscription" {
-        msg("settings_providers_signin_hint")
-      } else if preset() is Some(_) {
-        msg("settings_providers_connect_hint")
-      } else {
-        msg("settings_providers_key_notice")
-      }
-    },
-    fn(b : view::View) {
-      // (its dropdown's menu floats in a layer of the dialog's own, inside it)
-      let menus = comma_ui::Layer::new()
-      // (no tile: the provider is chosen here)
-      b.show(fn() { preset() is None }, fn(pick : view::View) -> Unit {
-        let _ = pick.gap(view::Live::Is(comma_tokens::space_md))
-        let _ = choice(pick, menus, msg("settings_providers_profile_name"), fn() { provider_sources() }, fn() { source.get() }, fn(id : String) {
-          source.set(id)
-          if !provider_supports_api_key(id) {
-            method.set("subscription")
-          } else if !provider_supports_subscription(id) {
-            method.set("api_key")
-          }
-        })
-        pick.show(fn() { provider_supports_subscription(source.get()) && provider_supports_api_key(source.get()) }, fn(ms : view::View) -> Unit {
-          let _ = ms.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-          let _ = comma_ui::button_node(ms, fn() { msg("settings_providers_method_api") }, fn() {
-            comma_ui::cause(fn() { method.set("api_key") })
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { method.get() == "api_key" })
-          let _ = comma_ui::button_node(ms, fn() { msg("settings_providers_signin") }, fn() {
-            comma_ui::cause(fn() { method.set("subscription") })
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { method.get() == "subscription" })
-        })
-      })
-      let _ = b.box(fn(form_slot : view::View) -> Unit {
-        form_slot.switch_by(fn() { (method.get(), m.settings_feed.get().sign_in, preset()) }, fn(body : view::View, st : (String, Option[comma_app_state::SubscriptionSignInView], Option[comma_app_state::PresetRow])) -> Unit {
-          let _ = body.gap(view::Live::Is(comma_tokens::space_md))
-          if st.0 == "" {
-            // (a provider with both: the two ways in, as tiles (`!method`); the plan starts signing in)
-            match st.2 {
-              Some(e) => {
-                let plan = if e.plan != "" { e.plan } else { e.subscription_source }
-                let name = preset_title(e)
-                settings_tile(body, msg("settings_providers_method_subscription_named", args=[("plan", plan)]), msg("settings_providers_method_subscription_hint", args=[("plan", plan)]), fn(t : view::View) { provider_mark(t, e.brand, name) }, fn() {
-                  comma_ui::cause(fn() { method.set("subscription") })
-                  act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
-                })
-                settings_tile(body, msg("settings_providers_method_api"), if e.key_uses_plan { msg("settings_providers_method_api_plan_hint", args=[("plan", plan)]) } else { msg("settings_providers_method_api_hint", args=[("name", name)]) }, fn(t : view::View) { let _ = comma_ui::icon_node(t, ic("KeyIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary }) }, fn() {
-                  comma_ui::cause(fn() { method.set("api_key") })
-                })
-              }
-              None => ()
-            }
-          } else if st.0 == "subscription" {
-            match st.1 {
-              None => {
-                let _ = words_node(body, fn() { msg("settings_providers_callback_hint", args=[("name", preset_name())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-              }
-              Some(si) => {
-                if si.mode == "device" && si.user_code != "" {
-                  let _ = words_node(body, fn() { msg("settings_providers_device_code") + ": " + si.user_code }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-                  let _ = words_node(body, fn() { msg("settings_providers_device_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                }
-                if si.url != "" {
-                  let auth_url = si.url
-                  row_button(body, fn() { msg("settings_providers_open_signin", args=[("name", preset_name())]) }, fn() {
-                    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(auth_url)))
-                  })
-                }
-                if si.mode == "device" {
-                  let _ = words_node(body, fn() { msg("settings_providers_device_waiting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                } else if si.mode == "loopback" {
-                  loopback_waiting(body)
-                } else {
-                  let _ = comma_ui::input_node(body, oauth_code, placeholder=msg("settings_providers_callback_code_hint"), label=msg("settings_providers_callback_code"))
-                }
-              }
-            }
-          } else {
-            match st.2 {
-              Some(e) => {
-                // (its address: where the provider needs one; an endpoint outside the catalog says it must be public)
-                if e.base_url {
-                  let _ = words_node(body, fn() { msg("settings_providers_base_url") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-                  let _ = comma_ui::input_node(body, base_url, placeholder=if e.discover_placeholder != "" { e.discover_placeholder } else { "https://api.example.com/v1" }, label=msg("settings_providers_base_url"))
-                  if e.discover {
-                    let _ = words_node(body, fn() { msg("settings_providers_endpoint_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                  }
-                }
-                // (its protocol, where the source speaks several)
-                let ps = protocols(e)
-                if ps.length() > 1 {
-                  let _ = words_node(body, fn() { msg("settings_providers_protocol") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-                  let _ = choice(body, menus, msg("settings_providers_protocol"), fn() {
-                    let out : Array[(String, String)] = []
-                    for id in ps {
-                      out.push((id, protocol_label(id)))
-                    }
-                    out
-                  }, fn() { protocol_now(e) }, fn(id : String) { protocol.set(id) })
-                }
-                let key_label = if e.key_optional { msg("settings_providers_key_optional") } else { msg("settings_providers_key") }
-                let _ = words_node(body, fn() { key_label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-                masked_key_input_node(body, key, key_revealed, placeholder="sk-…", label=key_label)
-                let _ = words_node(body, fn() { msg("settings_providers_key_notice") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-              }
-              None => {
-                let _ = comma_ui::input_node(body, label, placeholder=msg("settings_providers_profile_name"), label=msg("settings_providers_profile_name"))
-                masked_key_input_node(body, key, key_revealed, placeholder="sk-…", label=msg("settings_providers_key"))
-              }
-            }
-          }
-        })
-      })
-      b.show(fn() { add_prov_err() != "" }, fn(e : view::View) -> Unit {
-        let _ = words_node(e, add_prov_err, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-      })
-      comma_ui::layer_node(b, menus)
-    },
-    fn() {
-      if method.get() == "subscription" {
-        if m.settings_feed.get().sign_in.is_some() { msg("settings_providers_finish_signin") } else { msg("settings_providers_signin") }
-      } else if preset() is Some(_) {
-        if m.settings_busy("model:profile") { msg("settings_providers_connecting") } else { msg("settings_providers_connect") }
-      } else {
-        msg("settings_providers_add_profile")
-      }
-    },
-    fn() {
-      let e_now = signals::untracked(preset)
-      if signals::untracked(fn() { method.get() }) == "subscription" {
-        match signals::untracked(fn() { m.settings_feed.get().sign_in }) {
-          Some(si) => {
-            let c = oauth_code.text().trim(" \t\r\n").to_string()
-            if c != "" {
-              act_do(m, comma_app_state::SettingsCmd::SignInComplete(si.id, c))
-            }
-          }
-          None => {
-            let prov = match e_now { Some(e) => e.subscription_source; None => provider_oauth_source(signals::untracked(fn() { source.get() })) }
-            act_do(m, comma_app_state::SettingsCmd::SignInBegin(prov, "", ""))
-          }
-        }
-      } else {
-        let k = key.text().trim(" \t\r\n").to_string()
-        match e_now {
-          // (a key is named for its provider, and a Custom endpoint (by the core) for its host)
-          Some(e) => {
-            let name = if e.id == "custom" { "" } else { preset_title(e) }
-            if e.base_url {
-              let url = base_url.text().trim(" \t\r\n").to_string()
-              let pr = signals::untracked(fn() { protocol_now(e) })
-              act_do(m, comma_app_state::SettingsCmd::AddEndpointProfile(e.key_source, k, name, url, pr, e.discover && pr != ""))
-            } else if k != "" || e.key_optional {
-              act_do(m, comma_app_state::SettingsCmd::AddProfile(e.key_source, k, name))
-            }
-          }
-          None =>
-            if k != "" {
-              act_do(m, comma_app_state::SettingsCmd::AddProfile(signals::untracked(fn() { source.get() }), k, label.text()))
-            }
-        }
-      }
-    },
-    on_open=fn() {
-      key.set("")
-      label.set("")
-      oauth_code.set("")
-      base_url.set("")
-      protocol.set("")
-      key_revealed.set(false)
-      // (a tile's provider: a key alone or a plan alone is that way at once; one with both asks which)
-      method.set(match signals::untracked(preset) {
-        Some(e) => if e.key_source == "" { "subscription" } else if e.subscription_source == "" { "api_key" } else { "" }
-        None => "api_key"
-      })
-    },
-    busy=fn() { m.settings_busy("model:profile") || m.settings_busy("model:signin") },
-    // (Cancel ends a sign-in the browser was to finish here; the dialog put away otherwise lets it finish: `reset`)
-    cancel=fn() { act_do(m, comma_app_state::SettingsCmd::LoopbackCancel("subscription")) },
-    // (waiting for the browser: no Finish sign-in, useModelsCategory.tsx `actions: waiting ? null`)
-    confirm_shown=fn() { match m.settings_feed.get().sign_in { Some(si) => si.mode != "loopback"; None => true } },
-    disabled=fn() {
-      if method.get() == "" {
-        true
-      } else if method.get() == "subscription" {
-        match m.settings_feed.get().sign_in {
-          Some(si) => si.mode == "device" || si.mode == "loopback" || oauth_code.text().trim(" \t\r\n").to_string() == ""
-          None => false
-        }
-      } else {
-        match preset() {
-          Some(e) => (!e.key_optional && key.text().trim(" \t\r\n").to_string() == "") || (e.base_url && base_url.text().trim(" \t\r\n").to_string() == "")
-          None => key.text().trim(" \t\r\n").to_string() == ""
-        }
-      }
-    },
-  )
-  // (Local model server Connect/Edit & Detail dialogs for Settings › Models (P1-118))
-  let lm_connect_rt = fn() -> String {
-    match m.settings_dialog.get() {
-      comma_app_state::SettingsDialog::LocalModelConnect(rt) => rt
-      _ => ""
-    }
-  }
-  let lm_detail_rt = fn() -> String {
-    match m.settings_dialog.get() {
-      comma_app_state::SettingsDialog::LocalModelDetail(rt) => rt
-      _ => ""
-    }
-  }
-  let lm_find = fn(rt : String) -> Option[comma_app_state::LocalModelRuntimeView] {
-    for r in m.local_models.get().runtimes.to_array() {
-      if r.runtime == rt {
-        return Some(r)
-      }
-    }
-    None
-  }
-  let lm_agent_label = fn(rt : String) -> String { if rt == "claude" { "Claude Code" } else { "Codex" } }
-  let lm_protocol_label = fn(rt : String) -> String { if rt == "claude" { "Anthropic" } else { "OpenAI" } }
-  let lm_url = ui::Field::new()
-  let lm_key = ui::Field::new()
-  let lm_invalid = signals::signal(false)
-  // (the form's Agent: the one it opened on, another chosen in a new server's form (`local_model_agent`); whether it
-  // edits a server already set, and whether the address was typed, so choosing another Agent keeps it)
-  let lm_rt = signals::signal("codex")
-  let lm_editing = signals::signal(false)
-  let lm_typed = signals::signal(false)
-  let lm_models_text = fn(models : ImmArray[String]) -> String {
-    let arr = models.to_array()
-    let mut out = ""
-    for i, name in arr {
-      if i > 0 {
-        out = out + ", "
-      }
-      out = out + name
-    }
-    out
-  }
-  settings_dialog(
-    f,
-    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::LocalModelConnect(_) => true; _ => false } },
-    fn() {
-      if lm_editing.get() { msg("settings_providers_local_model_edit_title") } else { msg("settings_providers_local_model_connect_title") }
-    },
-    fn() {
-      let rt = lm_rt.get()
-      if lm_editing.get() {
-        msg("settings_providers_local_model_edit_hint", args=[("agent", lm_agent_label(rt)), ("protocol", lm_protocol_label(rt))])
-      } else {
-        msg("settings_providers_local_model_connect_hint")
-      }
-    },
-    fn(b : view::View) {
-      let rt = signals::untracked(lm_connect_rt)
-      // (a new server's Agent (`models.local-model.agent`): Codex or Claude Code, each its protocol under its name)
-      b.show(fn() { !lm_editing.get() }, fn(ag : view::View) -> Unit {
-        let _ = ag.gap(view::Live::Is(comma_tokens::space_xs))
-        let menus = comma_ui::Layer::new()
-        let _ = words_node(ag, fn() { msg("settings_providers_local_model_agent") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-        let _ = choice(ag, menus, msg("settings_providers_local_model_agent"), fn() { [("codex", lm_agent_label("codex") + " · " + lm_protocol_label("codex")), ("claude", lm_agent_label("claude") + " · " + lm_protocol_label("claude"))] }, fn() { lm_rt.get() }, fn(id : String) {
-          if id != signals::untracked(fn() { lm_rt.get() }) {
-            lm_rt.set(id)
-            if !signals::untracked(fn() { lm_typed.get() }) {
-              lm_url.set(match signals::untracked(fn() { lm_find(id) }) { Some(r) => match r.local { Some(ep) => ep.base_url; None => "" }; None => "" })
-            }
-          }
-        })
-        let _ = words_node(ag, fn() { msg("settings_providers_local_model_agent_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-        comma_ui::layer_node(ag, menus)
-      })
-      // (a new server for an Agent signed in on this computer replaces that sign-in (`replacesLocalSignIn`))
-      b.show(fn() { !lm_editing.get() && (match lm_find(lm_rt.get()) { Some(r) => r.source == "local"; None => false }) }, fn(bn : view::View) -> Unit {
-        let _ = bn.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-        comma_ui::face(bn, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-        let _ = words_node(bn, fn() { msg("settings_providers_local_model_replaces_local_title", args=[("agent", lm_agent_label(lm_rt.get()))]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
-        let _ = words_node(bn, fn() { msg("settings_providers_local_model_replaces_local_hint", args=[("agent", lm_agent_label(lm_rt.get()))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-      })
-      let _ = words_node(b, fn() { msg("settings_providers_local_model_address") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      let _ = comma_ui::input_node(b, lm_url, placeholder="http://localhost:11434", label=msg("settings_providers_local_model_address"), edited=fn(_s : String) { lm_typed.set(true) })
-      let _ = words_node(b, fn() { msg("settings_providers_local_model_address_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-      let _ = words_node(b, fn() { msg("settings_providers_local_model_key_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-      let key_ph = match signals::untracked(fn() { lm_find(rt) }) {
-        Some(r) if r.source == "endpoint" =>
-          match r.local {
-            Some(ep) if ep.has_api_key => msg("settings_providers_local_model_key_kept")
-            _ => "sk-..."
-          }
-        _ => "sk-..."
-      }
-      let _ = comma_ui::input_node(b, lm_key, placeholder=key_ph, label="API key", secret=true)
-      match signals::untracked(fn() { lm_find(rt) }) {
-        Some(r) if r.source == "endpoint" =>
-          match r.local {
-            Some(ep) if ep.models.length() > 0 => {
-              let discovered = lm_models_text(ep.models)
-              let _ = words_node(b, fn() { "Models: " + discovered }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-            }
-            _ => ()
-          }
-        _ => ()
-      }
-      b.show(fn() { lm_invalid.get() || m.local_models.get().action_error != "" }, fn(eb : view::View) -> Unit {
-        let _ = words_node(eb, fn() {
-          if lm_invalid.get() {
-            msg("settings_providers_local_model_invalid")
-          } else {
-            msg("settings_providers_local_model_save_failed")
-          }
-        }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-      })
-    },
-    fn() { if lm_editing.get() { msg("settings_providers_save") } else { msg("settings_providers_connect") } },
-    fn() {
-      let rt = signals::untracked(fn() { lm_rt.get() })
-      let raw_url = lm_url.text().trim(" \t\r\n").to_string()
-      if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
-        lm_invalid.set(true)
-        return
-      }
-      lm_invalid.set(false)
-      act_do(m, comma_app_state::SettingsCmd::SetLocalModelEndpoint(rt, raw_url, lm_key.text().trim(" \t\r\n").to_string()))
-    },
-    on_open=fn() {
-      let rt = signals::untracked(lm_connect_rt)
-      lm_rt.set(rt)
-      lm_typed.set(false)
-      lm_editing.set(match signals::untracked(fn() { lm_find(rt) }) { Some(r) => r.source == "endpoint"; None => false })
-      lm_invalid.set(false)
-      lm_key.set("")
-      match signals::untracked(fn() { lm_find(rt) }) {
-        Some(r) if r.source == "endpoint" =>
-          match r.local {
-            Some(ep) => lm_url.set(ep.base_url)
-            None => lm_url.set("")
-          }
-        _ => lm_url.set("")
-      }
-      act_do(m, comma_app_state::SettingsCmd::ClearLocalModelError)
-    },
-    busy=fn() { m.local_models.get().saving },
-    disabled=fn() { lm_url.text().trim(" \t\r\n").to_string() == "" },
-  )
-  settings_dialog(
-    f,
-    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::LocalModelDetail(_) => true; _ => false } },
-    fn() {
-      let rt = lm_detail_rt()
-      msg("settings_providers_local_model_named", args=[("agent", lm_agent_label(rt))])
-    },
-    fn() {
-      let rt = lm_detail_rt()
-      msg("settings_providers_local_model_detail_subtitle", args=[("protocol", lm_protocol_label(rt))])
-    },
-    fn(b : view::View) {
-      let rt = signals::untracked(lm_detail_rt)
-      match signals::untracked(fn() { lm_find(rt) }) {
-        Some(r) if r.source == "endpoint" =>
-          match r.local {
-            Some(ep) => {
-              let _ = words_node(b, fn() { msg("settings_providers_local_model_row_address", args=[("address", ep.base_url)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
-              if ep.models.length() > 0 {
-                let discovered = lm_models_text(ep.models)
-                let _ = words_node(b, fn() { "Models: " + discovered }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
-              }
-              if ep.has_api_key {
-                let _ = words_node(b, fn() { msg("settings_providers_local_model_key_saved") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-              }
-              if ep.error != "" {
-                let _ = words_node(b, fn() { msg("settings_providers_local_model_failed_detail", args=[("address", ep.base_url), ("detail", ep.error)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-              }
-              let _ = words_node(b, fn() { msg("settings_providers_local_model_runs_here") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-              let _ = words_node(b, fn() { msg("settings_providers_local_model_remove_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-              let _ = b.box(fn(acts : view::View) -> Unit {
-                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-                let _ = comma_ui::button_node(acts, fn() { msg("settings_providers_local_model_edit_address") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::LocalModelConnect(rt)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
-              })
-            }
-            None => ()
-          }
-        _ => ()
-      }
-    },
-    fn() { msg("common_remove") },
-    fn() {
-      let rt = signals::untracked(lm_detail_rt)
-      act_do(m, comma_app_state::SettingsCmd::DisableLocalModel(rt))
-      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-    },
-    destructive=true,
-    busy=fn() { m.local_models.get().saving },
-  )
-  // (a profile's page (useModelsCategory.tsx `view.kind === "profile"`): how it stands or what needs the person, each
-  // window its provider reported (what is left, when it resets), turning it on or off (not while a sign-in lapsed), its
-  // name, a key's replacement, reading it again and removing it (asked again first); a refused change said in it, the
-  // dialog kept; closed once the profile is gone)
-  let managed = fn() -> String { match m.settings_dialog.get() { comma_app_state::SettingsDialog::ManageProfile(id) => id; _ => "" } }
-  // (the profile shown and its change's state, kept apart from the whole feed: the page reads these, the feed one effect)
-  let shown_at : signals::Signal[Option[comma_app_state::ProfileRow]] = signals::signal(None)
-  // (busy, edit_failed from `fd.failed`, quota_failed from `fd.quota_results` — strictly separate error slots)
-  let state_at : signals::Signal[(Bool, String, String)] = signals::signal((false, "", ""))
-  let shown = fn() { shown_at.get() }
-  let pname = ui::Field::new()
-  let pkey = ui::Field::new()
-  let pkey_revealed = signals::signal(false)
-  let preauth_code = ui::Field::new()
-  let removing = signals::signal(false)
-  let mopen = signals::signal(false)
-  let close = fn() { open_dialog(m, comma_app_state::SettingsDialog::NoDialog) }
-  let busy = fn() { state_at.get().0 }
-  let _ = f.layer.node().reacts(fn() {
-    let id = managed()
-    if id == "" {
-      (None, (false, "", ""), false)
-    } else {
-      let fd = m.settings_feed.get()
-      let quota_in_flight = fd.quota_busy.contains(id)
-      let mut quota_err = ""
-      if !quota_in_flight {
-        for r in fd.quota_results {
-          if r.id == id && !r.ok {
-            quota_err = r.err
-          }
-        }
-      }
-      let edit_err = match fd.failed {
-        Some((k, code)) if k == "account:" + id => code
-        _ => ""
-      }
-      (profile_named(m, id), (fd.busy.contains("account:" + id) || quota_in_flight, edit_err, quota_err), fd.models is Some(_))
-    }
-  }, fn(now : (Option[comma_app_state::ProfileRow], (Bool, String, String), Bool)) -> Unit {
-    let (p, st, read) = now
-    shown_at.set(p)
-    state_at.set(st)
-    if p is None && read && signals::untracked(managed) != "" {
-      close()
-    }
-  })
-  let _ = f.layer.node().reacts(fn() { managed() }, fn(id : String) -> Unit {
-    if id != "" {
-      pname.set(match signals::untracked(shown) { Some(p) => p.name; None => "" })
-      pkey.set("")
-      pkey_revealed.set(false)
-      preauth_code.set("")
-      removing.set(false)
-    } else {
-      pkey_revealed.set(false)
-    }
-    mopen.set(id != "")
-  })
-  let _ = f.layer.node().reacts(fn() { mopen.get() }, fn(on : Bool) -> Unit { if !on && signals::untracked(managed) != "" { close() } }, at_start=false)
-  let api_key = fn() { match shown() { Some(p) => !p.subscription; None => false } }
-  let expired = fn() { match shown() { Some(p) => p.subscription && !profile_ok(p) && p.status != "checking"; None => false } }
-  comma_ui::dialog_node(f.layer, mopen, fn() { match shown() { Some(p) => p.name; None => "" } }, description=fn() { match shown() { Some(p) => profile_line(p, true); None => "" } }, body=fn(b : view::View) {
-    let _ = b.gap(view::Live::Is(comma_tokens::space_md))
-    let _ = words_node(b, fn() { match shown() { Some(p) => { let x = profile_problem(p); if x != "" { x } else { profile_state(p) } }; None => "" } }, comma_tokens::type_small, fn() { if (match shown() { Some(p) => profile_problem(p) != ""; None => false }) { comma_ui::colors().text_warning_primary } else { comma_ui::colors().text_tertiary } }, wrap=true)
-    // (each window as its provider reported it)
-    b.switch_by(fn() { match shown() { Some(p) => p.windows; None => [] } }, fn(w : view::View, windows : Array[comma_app_state::QuotaRow]) -> Unit {
-      let _ = w.gap(view::Live::Is(comma_tokens::space_xs))
-      for q in windows {
-        let left = if q.percent >= 0 { q.percent.to_string() + "%" } else { "—" }
-        let when = if q.reset_at.length() >= 16 { q.reset_at.slice(5, 10) + " " + q.reset_at.slice(11, 16) } else { q.reset_at }
-        let _ = words_node(w, fn() { window_label(q) + " · " + left + (if when == "" { "" } else { " · " + msg("settings_providers_window_resets", args=[("time", when)]) }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
-      }
-    })
-    // (a Codex or Claude plan's resets (`models.profile.quota.reset`): each kind's words, and Reset quota while one is
-    // left (a pending one stays open so it can be confirmed); a ChatGPT plan's credits (`models.profile.credits`): its
-    // owner's choice, its balance beside it. Made again as the profile changes: one reader of it for both)
-    b.switch_by(fn() { shown() }, fn(v : view::View, po : Option[comma_app_state::ProfileRow]) -> Unit {
-      let p = match po { Some(p) => p; None => return }
-      let _ = v.gap(view::Live::Is(comma_tokens::space_md))
-      if reset_row_shown(p) {
-        let _ = v.box(fn(r : view::View) -> Unit {
-          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-          let words = reset_row_words(p)
-          let _ = r.box(fn(w : view::View) -> Unit {
-            let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = words_node(w, fn() { msg("settings_providers_reset_row") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-            let _ = words_node(w, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-          })
-          let label = reset_button_words(p)
-          let off = reset_row_disabled(p)
-          let id = p.id
-          let _ = comma_ui::button_node(r, fn() { label }, fn() { open_dialog(m, comma_app_state::SettingsDialog::ResetQuota(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { off })
-        })
-      }
-      if p.subscription && p.source == "codex" {
-        let _ = v.box(fn(cr : view::View) -> Unit {
-          let _ = cr.gap(view::Live::Is(comma_tokens::space_xxs))
-          let on = p.use_credits
-          let id = p.id
-          let st = credits_state(p)
-          let hint = msg("settings_providers_use_credits_hint") + (if st == "" { "" } else { " " + st })
-          let _ = words_node(cr, fn() { msg("settings_providers_credits") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
-          let _ = comma_ui::toggle_node(cr, fn() { on }, fn(now : Bool) {
-            act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "use_credits", if now { "true" } else { "false" }))
-          }, fn() { msg("settings_providers_use_credits") }, show_label=true)
-          let _ = words_node(cr, fn() { hint }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-        })
-      }
-    })
-    // (the models it serves (`models.profile.models`))
-    profile_models_part(b, m, shown)
-    let _ = comma_ui::toggle_node(b, fn() { match shown() { Some(p) => !p.disabled && !expired(); None => false } }, fn(on : Bool) {
-      if !signals::untracked(expired) {
-        act_do(m, comma_app_state::SettingsCmd::ChangeProfile(signals::untracked(managed), "disabled", if on { "false" } else { "true" }))
-      }
-    }, fn() { msg("settings_providers_enabled") }, show_label=true, disabled=expired)
-    let _ = comma_ui::input_node(b, pname, placeholder=msg("settings_providers_profile_name"), label=msg("settings_providers_profile_name"))
-    row_button(b, fn() { msg("settings_providers_rename") }, fn() {
-      let n = pname.text().trim(" ").to_string()
-      match signals::untracked(shown) {
-        Some(p) => if n != "" && n != p.name { act_do(m, comma_app_state::SettingsCmd::ChangeProfile(p.id, "name", n)) }
-        None => ()
-      }
-    }, busy~)
-    // (a key's replacement; a plan signs in again instead)
-    b.show(api_key, fn(k : view::View) -> Unit {
-      let _ = k.gap(view::Live::Is(comma_tokens::space_md))
-      masked_key_input_node(k, pkey, pkey_revealed, placeholder="sk-…", label=msg("settings_providers_key"))
-      row_button(k, fn() { msg("settings_providers_replace_key") }, fn() { if pkey.text().trim(" ").to_string() != "" { act_do(m, comma_app_state::SettingsCmd::ChangeProfile(signals::untracked(managed), "api_key", pkey.text())) } }, busy~)
-    })
-    // (an expired subscription can re-authorize via OAuth sign-in, P1-116)
-    b.show(expired, fn(re : view::View) -> Unit {
-      let _ = re.gap(view::Live::Is(comma_tokens::space_md))
-      let _ = re.box(fn(re_slot : view::View) -> Unit {
-        re_slot.switch_by(fn() { m.settings_feed.get().sign_in }, fn(inner : view::View, si_opt : Option[comma_app_state::SubscriptionSignInView]) -> Unit {
-          let _ = inner.gap(view::Live::Is(comma_tokens::space_sm))
-          match si_opt {
-            None => {
-              row_button(inner, fn() { msg("settings_providers_signin") }, fn() {
-                match signals::untracked(shown) {
-                  Some(p) => act_do(m, comma_app_state::SettingsCmd::SignInBegin(provider_oauth_source(p.source), p.id, ""))
-                  None => ()
-                }
-              }, busy=fn() { m.settings_busy("model:signin") }, hierarchy=comma_ui::Hierarchy::Primary)
-            }
-            Some(si) => {
-              if si.mode == "device" && si.user_code != "" {
-                let _ = words_node(inner, fn() { msg("settings_providers_device_code") + ": " + si.user_code }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-                let _ = words_node(inner, fn() { msg("settings_providers_device_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-              }
-              if si.url != "" {
-                let auth_url = si.url
-                row_button(inner, fn() { msg("settings_providers_open_signin", args=[("name", match shown() { Some(p) => p.provider; None => "" })]) }, fn() {
-                  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(auth_url)))
-                })
-              }
-              if si.mode == "device" {
-                let _ = words_node(inner, fn() { msg("settings_providers_device_waiting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-              } else if si.mode == "loopback" {
-                loopback_waiting(inner)
-                // (Cancel ends the sign-in the browser was to finish here: `signIn.reset`)
-                row_button(inner, fn() { msg("settings_profile_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::LoopbackCancel("subscription")) })
-              } else {
-                let _ = comma_ui::input_node(inner, preauth_code, placeholder=msg("settings_providers_callback_code_hint"), label=msg("settings_providers_callback_code"))
-                row_button(inner, fn() { msg("settings_providers_signin") }, fn() {
-                  let c = preauth_code.text().trim(" \t\r\n").to_string()
-                  if c != "" {
-                    act_do(m, comma_app_state::SettingsCmd::SignInComplete(si.id, c))
-                  }
-                }, busy=fn() { m.settings_busy("model:signin") }, hierarchy=comma_ui::Hierarchy::Primary)
-              }
-            }
-          }
-        })
-      })
-    })
-    b.show(fn() { state_at.get().1 != "" }, fn(e : view::View) -> Unit {
-      let _ = words_node(e, fn() {
-        let prov = match shown() { Some(p) => p.provider; None => "" }
-        provider_error_words(state_at.get().1, prov)
-      }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-    })
-    b.show(fn() { state_at.get().2 != "" && state_at.get().2 != state_at.get().1 }, fn(e : view::View) -> Unit {
-      let _ = words_node(e, fn() {
-        let prov = match shown() { Some(p) => p.provider; None => "" }
-        provider_error_words(state_at.get().2, prov)
-      }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-    })
-    b.show(fn() { m.settings_feed.get().sign_in_error != "" }, fn(e : view::View) -> Unit {
-      let _ = words_node(e, fn() {
-        let prov = match shown() { Some(p) => p.provider; None => "" }
-        provider_error_words(m.settings_feed.get().sign_in_error, prov)
-      }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-    })
-  }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_providers_check_now") }, fn() { act_do(m, comma_app_state::SettingsCmd::CheckProfile(signals::untracked(managed))) }, disabled=busy)
-    let _ = comma_ui::dialog_action_node(a, fn() { if removing.get() { msg("settings_providers_remove_title", args=[("name", match shown() { Some(p) => p.name; None => "" })]) } else { msg("settings_providers_remove") } }, fn() {
-      if signals::untracked(fn() { removing.get() }) {
-        act_do(m, comma_app_state::SettingsCmd::DeleteProfile(signals::untracked(managed)))
-      } else {
-        comma_ui::cause(fn() { removing.set(true) })
-      }
-    }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=busy)
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("common_close") }, close, hierarchy=comma_ui::Hierarchy::Primary)
-  })
   // (a label, new or changed: its name, colour and description)
   let lname = ui::Field::new()
   let ldesc = ui::Field::new()
@@ -3288,7 +2669,9 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   // (a custom colour typed as `#rrggbb`: taken as soon as it is one)
   let lhex = ui::Field::new()
   let editing = fn() -> String { match m.settings_dialog.get() { comma_app_state::SettingsDialog::EditLabel(id) => id; _ => "" } }
-  settings_dialog(f, fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::NewLabel | comma_app_state::SettingsDialog::EditLabel(_) => true; _ => false } }, fn() { if editing() == "" { msg("settings_labels_new") } else { msg("settings_labels_rename") } }, fn() { msg("settings_labels_description") }, fn(b : view::View) {
+  // (whether it was opened to rename a label, kept while it leaves: closed, Rename label never flashes New label)
+  let shown_editing = signals::signal("")
+  settings_dialog(f, fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::NewLabel | comma_app_state::SettingsDialog::EditLabel(_) => true; _ => false } }, fn() { if shown_editing.get() == "" { msg("settings_labels_new") } else { msg("settings_labels_rename") } }, fn() { msg("settings_labels_description") }, fn(b : view::View) {
     let _ = comma_ui::input_node(b, lname, placeholder=msg("settings_labels_name_placeholder"), label=msg("settings_labels_column_name"))
     let _ = comma_ui::input_node(b, ldesc, placeholder=msg("settings_labels_description_placeholder"), label=msg("settings_labels_column_description"))
     let _ = b.box(fn(sw : view::View) -> Unit {
@@ -3334,6 +2717,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     }
   }, on_open=fn() {
     let id = signals::untracked(editing)
+    shown_editing.set(id)
     let mut n = ""
     let mut d = ""
     lcolor.set("#3B82F6")
@@ -3372,6 +2756,8 @@ pub fn settings_dialogs(f : Frame) -> Unit {
           add_dev_open,
           fn() { msg("settings_devices_add") },
           description=fn() { msg("settings_devices_install_description") },
+          close_button=true,
+          close_label=fn() { msg("common_close") },
           body=fn(b : view::View) {
             let _ = b.gap(view::Live::Is(comma_tokens::space_md))
             b.switch_by(fn() { let sf = m.settings_feed.get(); (sf.enrollment, sf.enrollment_failed, m.settings_busy("devices:enroll")) }, fn(v : view::View, k : (Option[comma_app_state::DeviceEnrollmentView], Bool, Bool)) -> Unit {
@@ -3393,8 +2779,9 @@ pub fn settings_dialogs(f : Frame) -> Unit {
           },
           actions=fn(a : view::View) {
             // (help from the Router where one can be asked, leading, opposite Close (DeviceSettings.tsx `onGuided`, the
-            // action's `leading: true`): no dead button where none can; held while the last ask waits)
-            a.show(fn() { m.can_ask_router() }, fn(g : view::View) -> Unit {
+            // action's `leading: true`): no dead button where none can; held while the last ask waits; only over
+            // Settings, as the Router's answer closes Settings for Home's composer: from the New task window, none)
+            a.show(fn() { m.can_ask_router() && m.settings.get() is Some(_) }, fn(g : view::View) -> Unit {
               let _ = comma_ui::dialog_action_node(g, fn() { msg("settings_devices_router_help") }, fn() {
                 comma_ui::cause(fn() { add_dev_open.set(false) })
                 open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
@@ -3403,11 +2790,6 @@ pub fn settings_dialogs(f : Frame) -> Unit {
               }, hierarchy=comma_ui::Hierarchy::TertiaryGray, shortcut=None, disabled=fn() { m.router_ask_pending() })
             })
             let _ = a.box(fn(gap : view::View) -> Unit { let _ = gap.grow(view::Live::Is(1.0)) })
-            let _ = comma_ui::dialog_action_node(a, fn() { msg("common_close") }, fn() {
-              comma_ui::cause(fn() { add_dev_open.set(false) })
-              open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-              act_do(m, comma_app_state::SettingsCmd::ClearEnrollment)
-            })
           },
         )
       }
@@ -3425,127 +2807,6 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     if !on && signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::AddDevice {
       open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
       act_do(m, comma_app_state::SettingsCmd::ClearEnrollment)
-    }
-  }, at_start=false)
-  // Condensed Workspace Add/Edit statement dialog (mounted once on f.layer like AddDevice).
-  let cond_open = signals::signal(false)
-  let cond_edit_id = signals::signal("")
-  let cond_saving = signals::signal(false)
-  let cond_save_error = signals::signal(false)
-  let cond_saw_busy = [false]
-  let cond_base_cw : Array[Option[comma_app_state::CondensedView]] = [None]
-  let cond_field = ui::Field::new()
-  let has_condensed_busy = fn(keys : Array[String]) -> Bool {
-    for bk in keys {
-      if bk.starts_with("condensed:") {
-        return true
-      }
-    }
-    false
-  }
-  let cond_made = [false]
-  f.layer.node().reacts(fn() {
-    match m.settings_dialog.get() {
-      comma_app_state::SettingsDialog::CondensedStatement(id) => Some(id)
-      _ => None
-    }
-  }, fn(which : Option[String]) {
-    match which {
-      Some(id) => {
-        cond_edit_id.set(id)
-        let mut init_text = ""
-        if id != "" {
-          match signals::untracked(fn() { m.settings_feed.get().condensed }) {
-            Some(cw) => {
-              for st in cw.statements {
-                if st.id == id {
-                  init_text = st.text
-                }
-              }
-            }
-            None => ()
-          }
-        }
-        cond_field.set(init_text)
-        cond_saw_busy[0] = false
-        cond_saving.set(false)
-        cond_save_error.set(false)
-        if !cond_made[0] {
-          cond_made[0] = true
-          comma_ui::dialog_node(
-            f.layer,
-            cond_open,
-            fn() { if cond_edit_id.get() == "" { msg("settings_condensed_workspace_add") } else { msg("settings_condensed_workspace_edit") } },
-            description=fn() { if cond_save_error.get() { msg("settings_condensed_workspace_failed") } else { msg("settings_condensed_workspace_editor_hint") } },
-            body=fn(b : view::View) {
-              let _ = comma_ui::input_field_node(b, cond_field, label=msg("settings_condensed_workspace_statement"), placeholder=msg("settings_condensed_workspace_statement"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
-            },
-            actions=fn(a : view::View) {
-              let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() {
-                cond_saw_busy[0] = false
-                cond_saving.set(false)
-                cond_save_error.set(false)
-                comma_ui::cause(fn() { cond_open.set(false) })
-                open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-              })
-              let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_condensed_workspace_save") }, fn() {
-                let txt = cond_field.text().trim(" \t\r\n").to_string()
-                if txt != "" {
-                  let sid = signals::untracked(fn() { cond_edit_id.get() })
-                  cond_saw_busy[0] = false
-                  cond_base_cw[0] = signals::untracked(fn() { m.settings_feed.get().condensed })
-                  cond_save_error.set(false)
-                  cond_saving.set(true)
-                  if sid == "" {
-                    act_do(m, comma_app_state::SettingsCmd::AddCondensed(txt))
-                  } else {
-                    act_do(m, comma_app_state::SettingsCmd::ReplaceCondensed(sid, txt))
-                  }
-                }
-              }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { cond_saving.get() || cond_field.text().trim(" \t\r\n").to_string() == "" })
-            },
-          )
-        }
-        comma_ui::cause(fn() { cond_open.set(true) })
-      }
-      None =>
-        if signals::untracked(fn() { cond_open.get() }) {
-          comma_ui::cause(fn() { cond_open.set(false) })
-        }
-    }
-  })
-  f.layer.node().reacts(fn() { cond_open.get() }, fn(on : Bool) {
-    if !on {
-      match signals::untracked(fn() { m.settings_dialog.get() }) {
-        comma_app_state::SettingsDialog::CondensedStatement(_) => open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-        _ => ()
-      }
-    }
-  }, at_start=false)
-  // Settle a pending statement save only after the request entered busy and settled (or cw updated),
-  // avoiding a stale prior `sf.failed` from immediately failing a retry before bridge sync.
-  f.layer.node().reacts(fn() { let sf = m.settings_feed.get(); (cond_saving.get(), has_condensed_busy(sf.busy), sf.condensed, sf.failed) }, fn(st : (Bool, Bool, Option[comma_app_state::CondensedView], Option[(String, String)])) {
-    let (is_saving, is_busy, cw_now, last_failed) = st
-    if !is_saving {
-      return
-    }
-    if is_busy {
-      cond_saw_busy[0] = true
-      return
-    }
-    let failed_save = match last_failed { Some((fk, _)) => fk.starts_with("condensed:"); None => false }
-    let cw_changed = cw_now != cond_base_cw[0]
-    if cond_saw_busy[0] || cw_changed {
-      cond_saw_busy[0] = false
-      cond_saving.set(false)
-      if failed_save && !cw_changed {
-        cond_save_error.set(true)
-      } else {
-        cond_save_error.set(false)
-        cond_field.set("")
-        comma_ui::cause(fn() { cond_open.set(false) })
-        open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
-      }
     }
   }, at_start=false)
   // --- Voice Settings dialogs (Custom Voice, Add Phone Number 2-step SMS, Set PIN, New Voice API Key) ---
@@ -3592,6 +2853,10 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   let vk_copied = signals::signal(false)
   let vk_cmd_copied = signals::signal(false)
   let vk_made = [false]
+  // (the key made and its readiness address as the dialog shows them: kept while it leaves once Done closed it, the
+  // model's cleared at once; emptied as it opens again)
+  let vk_secret = signals::signal("")
+  let vk_readiness = signals::signal("")
   // Single subscriber on `m.settings_feed` for all four Voice dialogs & their settle transitions.
   f.layer.node().reacts(fn() { m.settings_feed.get() }, fn(sf : comma_app_state::SettingsFeed) {
     let sent_now = match sf.voice { Some(vv) => vv.verify_sent_e164; None => "" }
@@ -3867,16 +3132,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
               let _ = comma_ui::input_field_node(b, vp_pin, label=msg("settings_voice_pin_label"), placeholder="1234", width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl, invalid=fn() { let p = vp_pin.text().trim(" \t\r\n").to_string(); p != "" && !voice_is_digits(p, 4, 8) })
             },
             actions=fn(a : view::View) {
-              let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_voice_clear_pin") }, fn() {
-                let target = signals::untracked(fn() { vp_e164.get() })
-                if target != "" {
-                  vp_saw_busy[0] = false
-                  vp_base[0] = signals::untracked(fn() { m.settings_feed.get().voice })
-                  vp_error.set("")
-                  vp_saving.set(true)
-                  act_do(m, comma_app_state::SettingsCmd::VoiceSetPin(target, ""))
-                }
-              }, disabled=fn() { vp_saving.get() })
+              let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { vp_open.set(false) }) }, disabled=fn() { vp_saving.get() })
               let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_voice_save_pin") }, fn() {
                 let target = signals::untracked(fn() { vp_e164.get() })
                 let pin = vp_pin.text().trim(" \t\r\n").to_string()
@@ -3911,8 +3167,16 @@ pub fn settings_dialogs(f : Frame) -> Unit {
       }
     }
   }, at_start=false)
+  f.layer.node().reacts(fn() { (v_created_secret.get(), v_created_readiness.get()) }, fn(now : (String, String)) {
+    if now.0 != "" {
+      vk_secret.set(now.0)
+      vk_readiness.set(now.1)
+    }
+  })
   f.layer.node().reacts(fn() { m.settings_dialog.get() == comma_app_state::SettingsDialog::VoiceNewKey }, fn(on : Bool) {
     if on {
+      vk_secret.set(signals::untracked(fn() { v_created_secret.get() }))
+      vk_readiness.set(signals::untracked(fn() { v_created_readiness.get() }))
       vk_name.set("")
       vk_copied.set(false)
       vk_cmd_copied.set(false)
@@ -3921,9 +3185,9 @@ pub fn settings_dialogs(f : Frame) -> Unit {
         comma_ui::dialog_node(
           f.layer,
           vk_open,
-          fn() { if v_created_secret.get() != "" { msg("settings_voice_key_created_title") } else { msg("settings_voice_new_key") } },
+          fn() { if vk_secret.get() != "" { msg("settings_voice_key_created_title") } else { msg("settings_voice_new_key") } },
           description=fn() {
-            if v_created_secret.get() != "" {
+            if vk_secret.get() != "" {
               msg("settings_voice_key_created_description")
             } else if v_failed_newkey.get() {
               msg("settings_voice_save_failed")
@@ -3932,7 +3196,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
             }
           },
           body=fn(b : view::View) {
-            b.switch_by(fn() { (v_created_secret.get(), v_created_readiness.get(), vk_copied.get(), vk_cmd_copied.get()) }, fn(bv : view::View, st : (String, String, Bool, Bool)) -> Unit {
+            b.switch_by(fn() { (vk_secret.get(), vk_readiness.get(), vk_copied.get(), vk_cmd_copied.get()) }, fn(bv : view::View, st : (String, String, Bool, Bool)) -> Unit {
               let (sec, rurl, copied, cmd_copied) = st
               let _ = bv.gap(view::Live::Is(comma_tokens::space_md))
               if sec == "" {
@@ -3972,12 +3236,12 @@ pub fn settings_dialogs(f : Frame) -> Unit {
             })
           },
           actions=fn(a : view::View) {
-            let _ = comma_ui::dialog_action_node(a, fn() { if v_created_secret.get() != "" { msg("settings_inbound_api_done") } else { msg("common_close") } }, fn() {
+            let _ = comma_ui::dialog_action_node(a, fn() { if vk_secret.get() != "" { msg("settings_inbound_api_done") } else { msg("common_close") } }, fn() {
               comma_ui::cause(fn() { vk_open.set(false) })
               open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
               act_do(m, comma_app_state::SettingsCmd::ClearVoiceCreatedKey)
             })
-            a.show(fn() { v_created_secret.get() == "" }, fn(ca : view::View) -> Unit {
+            a.show(fn() { vk_secret.get() == "" }, fn(ca : view::View) -> Unit {
               let _ = comma_ui::dialog_action_node(ca, fn() { msg("settings_voice_new_key") }, fn() {
                 let n = vk_name.text().trim(" \t\r\n").to_string()
                 if n != "" {
@@ -4089,71 +3353,159 @@ pub fn settings_dialogs(f : Frame) -> Unit {
 }
 
 // Condensed Workspace category (useCondensedWorkspaceCategory.tsx).
-fn condensed_workspace_category(c : view::View, f : Frame) -> Unit {
-  let m = f.model
-  let has_condensed_busy = fn(keys : Array[String]) -> Bool {
-    for bk in keys {
-      if bk.starts_with("condensed:") {
-        return true
-      }
+fn condensed_has_busy(keys : Array[String]) -> Bool {
+  for bk in keys {
+    if bk.starts_with("condensed:") {
+      return true
     }
-    false
   }
-  let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let sf = m.settings_feed.get(); (sf.condensed, sf.condensed_failed, sf.busy, sf.failed) }, fn(s : view::View, k : (Option[comma_app_state::CondensedView], Bool, Array[String], Option[(String, String)])) -> Unit {
-      let (cw, failed, busy_keys, last_failed) = k
-      let busy = has_condensed_busy(busy_keys)
-      let write_failed = match last_failed { Some((fk, _)) => fk.starts_with("condensed:"); None => false }
-      let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
-      section(s, msg("settings_condensed_workspace"), fn(card : view::View) {
-        row_by(card, msg("settings_condensed_workspace_enabled"), fn() {
-          if failed || write_failed { msg("settings_condensed_workspace_failed") } else { msg("settings_condensed_workspace_description") }
-        }, fn(x : view::View) {
-          let is_on = match cw { Some(v) => v.enabled; None => false }
-          let _ = comma_ui::toggle_node(x, fn() { is_on }, fn(on : Bool) {
-            act_do(m, comma_app_state::SettingsCmd::SetCondensedEnabled(on))
-          }, fn() { msg("settings_condensed_workspace_enabled") }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=fn() { cw.is_none() || busy })
-        }, last=true)
-      })
-      section_with(s, msg("settings_condensed_workspace_statements"), fn(a : view::View) {
-        let _ = comma_ui::button_node(a, fn() { msg("settings_condensed_workspace_add") }, fn() {
-          open_dialog(m, comma_app_state::SettingsDialog::CondensedStatement(""))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=fn() { cw.is_none() || busy })
-      }, fn(card : view::View) {
-        match cw {
-          None =>
-            if failed {
-              note_row(card, msg("settings_condensed_workspace_failed"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("condensed")) })
-            } else {
-              note_row(card, msg("common_loading"))
+  false
+}
+
+fn condensed_workspace_editor_page(page : view::View, m : comma_app_state::AppModel, edit_id : Option[String]) -> Unit {
+  let mut init_text = ""
+  match edit_id {
+    Some(id) =>
+      match signals::untracked(fn() { m.settings_feed.get().condensed }) {
+        Some(cw) => {
+          for st in cw.statements {
+            if st.id == id {
+              init_text = st.text
             }
-          Some(v) => {
-            if v.statements.length() == 0 {
-              note_row(card, msg("settings_condensed_workspace_empty"))
-            } else {
-              for st in v.statements {
-                let sid = st.id
-                let stext = st.text
-                row(card, stext, "", fn(x : view::View) {
-                  let _ = x.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-                  row_button(x, fn() { msg("settings_condensed_workspace_edit") }, fn() {
-                    open_dialog(m, comma_app_state::SettingsDialog::CondensedStatement(sid))
-                  }, busy=fn() { busy })
-                  row_button(x, fn() { msg("settings_condensed_workspace_remove") }, fn() {
-                    act_do(m, comma_app_state::SettingsCmd::RemoveCondensed(sid))
-                  }, busy=fn() { busy })
-                })
-              }
-            }
-            row(card, msg("settings_condensed_workspace_size", args=[("bytes", v.bytes.to_string()), ("recommended", v.recommended_max_bytes.to_string())]), "", fn(_x : view::View) { () }, last=true)
           }
         }
+        None => ()
+      }
+    None => ()
+  }
+  let field = ui::Field::new(text=init_text)
+  let saving = signals::signal(false)
+  let save_error = signals::signal(false)
+  let saw_busy = [false]
+  let base_cw : Array[Option[comma_app_state::CondensedView]] = [None]
+  let back = fn() {
+    saw_busy[0] = false
+    saving.set(false)
+    save_error.set(false)
+    field.set("")
+    let _ = settings_pop_subpage()
+  }
+  let submit = fn() {
+    let txt = field.text().trim(" \t\r\n").to_string()
+    if signals::untracked(fn() { saving.get() }) || txt == "" {
+      return
+    }
+    saw_busy[0] = false
+    base_cw[0] = signals::untracked(fn() { m.settings_feed.get().condensed })
+    save_error.set(false)
+    saving.set(true)
+    match edit_id {
+      None => act_do(m, comma_app_state::SettingsCmd::AddCondensed(txt))
+      Some(sid) => act_do(m, comma_app_state::SettingsCmd::ReplaceCondensed(sid, txt))
+    }
+  }
+  // Settle a pending statement save only after the request entered busy and settled (or cw updated),
+  // avoiding a stale prior `sf.failed` from immediately failing a retry before bridge sync.
+  page.reacts(fn() { let sf = m.settings_feed.get(); (saving.get(), condensed_has_busy(sf.busy), sf.condensed, sf.failed) }, fn(st : (Bool, Bool, Option[comma_app_state::CondensedView], Option[(String, String)])) {
+    let (is_saving, is_busy, cw_now, last_failed) = st
+    if !is_saving {
+      return
+    }
+    if is_busy {
+      saw_busy[0] = true
+      return
+    }
+    let failed_save = match last_failed { Some((fk, _)) => fk.starts_with("condensed:"); None => false }
+    let cw_changed = cw_now != base_cw[0]
+    if saw_busy[0] || cw_changed {
+      saw_busy[0] = false
+      saving.set(false)
+      if failed_save && !cw_changed {
+        save_error.set(true)
+      } else {
+        back()
+      }
+    }
+  }, at_start=false)
+  let title = if edit_id is None { msg("settings_condensed_workspace_add") } else { msg("settings_condensed_workspace_edit") }
+  let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
+  settings_subpage_head(page, msg("settings_condensed_workspace"), title, description=msg("settings_condensed_workspace_editor_hint"), back=back)
+  section(page, "", fn(card : view::View) {
+    field_row(card, msg("settings_condensed_workspace_statement"), "", fn(c : view::View) {
+      let _ = comma_ui::input_node(c, field, label=msg("settings_condensed_workspace_statement"), placeholder=msg("settings_condensed_workspace_statement"), invalid=fn() { save_error.get() }, submitted=fn(_s : String) { submit() })
+    }, error=fn() { if save_error.get() { msg("settings_condensed_workspace_failed") } else { "" } }, last=true)
+  })
+  models_actions(page, fn(acts : view::View) {
+    let _ = comma_ui::button_node(acts, fn() { msg("settings_condensed_workspace_save") }, submit, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { saving.get() || field.text().trim(" \t\r\n").to_string() == "" })
+  })
+}
+
+fn condensed_workspace_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::CondensedWorkspace), locale()) }, fn(page : view::View, k : (Option[SettingsSubpage], comma_i18n::Locale)) -> Unit {
+    match k.0 {
+      Some(SettingsSubpage::CondensedWorkspaceEditor(edit_id)) => {
+        condensed_workspace_editor_page(page, m, edit_id)
+        return
+      }
+      _ => ()
+    }
+    let _ = page.box(fn(col : view::View) -> Unit {
+      col.switch_by(fn() { let sf = m.settings_feed.get(); (sf.condensed, sf.condensed_failed, sf.busy, sf.failed) }, fn(s : view::View, k : (Option[comma_app_state::CondensedView], Bool, Array[String], Option[(String, String)])) -> Unit {
+        let (cw, failed, busy_keys, last_failed) = k
+        let busy = condensed_has_busy(busy_keys)
+        let write_failed = match last_failed { Some((fk, _)) => fk.starts_with("condensed:"); None => false }
+        let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
+        section(s, msg("settings_condensed_workspace"), fn(card : view::View) {
+          row_by(card, msg("settings_condensed_workspace_enabled"), fn() {
+            if failed || write_failed { msg("settings_condensed_workspace_failed") } else { msg("settings_condensed_workspace_description") }
+          }, fn(x : view::View) {
+            let is_on = match cw { Some(v) => v.enabled; None => false }
+            let _ = comma_ui::toggle_node(x, fn() { is_on }, fn(on : Bool) {
+              act_do(m, comma_app_state::SettingsCmd::SetCondensedEnabled(on))
+            }, fn() { msg("settings_condensed_workspace_enabled") }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=fn() { cw.is_none() || busy })
+          }, last=true)
+        })
+        section_with(s, msg("settings_condensed_workspace_statements"), fn(a : view::View) {
+          let _ = comma_ui::button_node(a, fn() { msg("settings_condensed_workspace_add") }, fn() {
+            settings_push_subpage(comma_app_state::SettingsTab::CondensedWorkspace, SettingsSubpage::CondensedWorkspaceEditor(None))
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), disabled=fn() { cw.is_none() || busy })
+        }, fn(card : view::View) {
+          match cw {
+            None =>
+              if failed {
+                note_row(card, msg("settings_condensed_workspace_failed"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("condensed")) })
+              } else {
+                note_row(card, msg("common_loading"))
+              }
+            Some(v) => {
+              if v.statements.length() == 0 {
+                note_row(card, msg("settings_condensed_workspace_empty"))
+              } else {
+                for st in v.statements {
+                  let sid = st.id
+                  let stext = st.text
+                  row(card, stext, "", fn(x : view::View) {
+                    let _ = x.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+                    row_button(x, fn() { msg("settings_condensed_workspace_edit") }, fn() {
+                      settings_push_subpage(comma_app_state::SettingsTab::CondensedWorkspace, SettingsSubpage::CondensedWorkspaceEditor(Some(sid)))
+                    }, busy=fn() { busy })
+                    row_button(x, fn() { msg("settings_condensed_workspace_remove") }, fn() {
+                      act_do(m, comma_app_state::SettingsCmd::RemoveCondensed(sid))
+                    }, busy=fn() { busy })
+                  })
+                }
+              }
+              row(card, msg("settings_condensed_workspace_size", args=[("bytes", v.bytes.to_string()), ("recommended", v.recommended_max_bytes.to_string())]), "", fn(_x : view::View) { () }, last=true)
+            }
+          }
+        })
       })
     })
   })
 }
 
-// (the providers offered in AddProvider: model-view.ts knownPresets)
+// (the providers model-view.ts knownPresets names: their display names)
 fn provider_sources() -> Array[(String, String)] {
   [
     ("openai", "OpenAI"), ("anthropic", "Anthropic"), ("google", "Google"), ("xai", "xAI"), ("mistral", "Mistral"),
@@ -4825,7 +4177,6 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
   if m.platform == comma_app_state::Platform::MacOS && signals::untracked(fn() { m.can("quick_chat") }) {
     switches.push(("settings_debug_quick_control_computer_title", "settings_debug_quick_control_computer", "settings_debug_quick_control_computer_description", comma_app_state::quick_cua_pref, false))
   }
-  switches.push(("settings_debug_personal_meeting_bot_title", "settings_debug_personal_meeting_bot", "settings_debug_personal_meeting_bot_description", "personalMeetingBotEnabled", false))
   for sw in switches {
     let (head, title, about, key, default) = sw
     section(c, msg(head), fn(card : view::View) {
@@ -4836,7 +4187,6 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
     let _ = slot.gap(view::Live::Is(comma_tokens::space_3xl))
     let flags = [
       ("settings_debug_proactivity_title", "settings_debug_proactivity", "settings_debug_proactivity_description", "proactivity_enabled"),
-      ("settings_debug_point_to_ask_title", "settings_debug_point_to_ask", "settings_debug_point_to_ask_description", "point_to_ask_enabled"),
     ]
     for flag in flags {
       let (head, title, about, key) = flag

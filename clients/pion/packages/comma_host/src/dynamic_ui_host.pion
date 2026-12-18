@@ -9,6 +9,7 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_i18n"
 import "comma_net"
 import "comma_protocol"
 import "json"
@@ -16,7 +17,7 @@ import "signals"
 import "ui"
 import "view"
 
-let DYNAMIC_UI_HOST_JS : String = include_str("dynamic_ui_host.js")
+pub let DYNAMIC_UI_HOST_JS : String = include_str("dynamic_ui_host.js")
 
 ///|
 /// The shell's policy: its own script, and what the runtime's frame (a `blob:` document, which inherits it) needs:
@@ -211,9 +212,59 @@ pub fn dynamic_ui_admit(pages : DynamicUiPages, slot : view::View, mount : comma
 }
 
 ///|
+/// Localized template chrome for `comma.card` and `partFailed` (DynamicUiWidget.tsx `cardCopy` + `chat_ui_part_failed`),
+/// placeholders kept intact for the sandboxed runtime to fill.
+pub fn dynamic_ui_copy(locale_tag : String) -> json::Json {
+  let loc = comma_i18n::locale_of(locale_tag)
+  let t = fn(k : comma_i18n::Key) -> json::Json { json::Json::Str(comma_i18n::text(loc, k)) }
+  comma_protocol::jobj([
+    ("recommended", t(comma_i18n::require_key("chat_ui_card_recommended"))),
+    ("alternatives", t(comma_i18n::require_key("chat_ui_card_alternatives"))),
+    ("high", t(comma_i18n::require_key("chat_ui_card_high"))),
+    ("low", t(comma_i18n::require_key("chat_ui_card_low"))),
+    ("feelsLike", t(comma_i18n::require_key("chat_ui_card_feels_like"))),
+    ("humidity", t(comma_i18n::require_key("chat_ui_card_humidity"))),
+    ("ongoing", t(comma_i18n::require_key("chat_ui_card_ongoing"))),
+    ("directions", t(comma_i18n::require_key("chat_ui_card_directions"))),
+    ("range", t(comma_i18n::require_key("chat_ui_card_range"))),
+    ("days", t(comma_i18n::require_key("chat_ui_card_days"))),
+    ("attribute", t(comma_i18n::require_key("chat_ui_card_attribute"))),
+    ("option", t(comma_i18n::require_key("chat_ui_card_option"))),
+    ("versus", t(comma_i18n::require_key("chat_ui_card_versus"))),
+    ("checklistProgress", t(comma_i18n::require_key("chat_ui_card_checklist_progress"))),
+    ("focus", t(comma_i18n::require_key("chat_ui_card_focus"))),
+    ("rest", t(comma_i18n::require_key("chat_ui_card_rest"))),
+    ("paused", t(comma_i18n::require_key("chat_ui_card_paused"))),
+    ("timeUp", t(comma_i18n::require_key("chat_ui_card_time_up"))),
+    ("timerCycle", t(comma_i18n::require_key("chat_ui_card_timer_cycle"))),
+    ("arrivesBy", t(comma_i18n::require_key("chat_ui_card_arrives_by"))),
+    ("orderHeadline", t(comma_i18n::require_key("chat_ui_card_order_headline"))),
+    ("offline", t(comma_i18n::require_key("chat_ui_card_offline"))),
+    ("upNext", t(comma_i18n::require_key("chat_ui_card_up_next"))),
+    ("partFailed", t(comma_i18n::require_key("chat_ui_part_failed"))),
+  ])
+}
+
+///|
+/// Normalizes an IANA timezone string (stripping optional POSIX leading `:`), capped at 64 chars (`runtime.ts`).
+pub fn dynamic_ui_normalize_timezone(raw : String) -> String {
+  let trimmed = raw.trim(" \t\r\n").to_string()
+  let clean = if trimmed.starts_with(":") { trimmed.slice(1, trimmed.length()).to_string() } else { trimmed }
+  if clean.length() > 64 { clean.slice(0, 64).to_string() } else { clean }
+}
+
+fn dynamic_ui_host_timezone(mount_tz : String) -> String {
+  let explicit = dynamic_ui_normalize_timezone(mount_tz)
+  if explicit != "" {
+    return explicit
+  }
+  dynamic_ui_normalize_timezone(ui::env("TZ"))
+}
+
+///|
 /// The JSON a page starts with (PhoneDynamicUIView's `init`, DynamicUiWidget.tsx `comma-ui:init`): the widget, what it
-/// saved (`{}` none), its scheme and locale; Err when what it saved is not JSON.
-pub fn dynamic_ui_init(mount : comma_app::DynamicUiMount, scheme : String) -> Result[String, String] {
+/// saved (`{}` none), its scheme, locale, timeZone and localized card `copy`; Err when what it saved is not JSON.
+pub fn dynamic_ui_init(mount : comma_app::DynamicUiMount, scheme : String, time_zone~ : String = "") -> Result[String, String] {
   let (state, cards) = signals::untracked(mount.saved)
   let parsed = fn(t : String) -> Option[json::Json] {
     if t == "" {
@@ -224,6 +275,7 @@ pub fn dynamic_ui_init(mount : comma_app::DynamicUiMount, scheme : String) -> Re
       Err(_) => None
     }
   }
+  let tz = dynamic_ui_normalize_timezone(if time_zone != "" { time_zone } else { mount.time_zone })
   match (parsed(state), parsed(cards)) {
     (Some(s), Some(c)) =>
       Ok(dynamic_ui_js(comma_protocol::encode(comma_protocol::jobj([
@@ -233,6 +285,8 @@ pub fn dynamic_ui_init(mount : comma_app::DynamicUiMount, scheme : String) -> Re
         ("seed", json::Json::Str(mount.widget.content_id)),
         ("theme", comma_protocol::jobj([("scheme", json::Json::Str(scheme))])),
         ("locale", json::Json::Str(mount.locale)),
+        ("timeZone", json::Json::Str(tz)),
+        ("copy", dynamic_ui_copy(mount.locale)),
       ]))))
     _ => Err("Saved UI state could not be read")
   }
@@ -309,7 +363,7 @@ pub fn mount_dynamic_ui(slot : view::View, mount : comma_app::DynamicUiMount) ->
   seen[0] = state0
   seen[1] = cards0
   start[0] = fn() {
-    match dynamic_ui_init(mount, signals::untracked(mount.scheme)) {
+    match dynamic_ui_init(mount, signals::untracked(mount.scheme), time_zone=dynamic_ui_host_timezone(mount.time_zone)) {
       Ok(init) => view.script("commaDynamicUiHost.start(" + init + ")")
       Err(why) => tell_later(comma_app::DynamicUiTold::UiError(why))
     }

@@ -303,17 +303,19 @@ defmodule SalixAgent.SubscriptionWorkerTest do
 
   setup_all do
     source = Path.expand("../../../account-proxy", __DIR__)
+    binary = Path.join(:code.priv_dir(:salix_agent), "subscription_worker_test")
+    key = {__MODULE__, :subscription_worker_test_built, binary}
 
-    dir =
-      Path.join(
-        System.tmp_dir!(),
-        "subscription-wire-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-      )
+    unless SystemsRuntime.PersistentTerm.get(key, false) and File.exists?(binary) do
+      {output, status} =
+        System.cmd("make", ["-s", "-C", source, "testbin", "TESTBIN=" <> binary],
+          stderr_to_stdout: true
+        )
 
-    File.mkdir_p!(dir)
-    binary = Path.join(dir, "worker-test")
-    {_, 0} = System.cmd("go", ["test", "-c", "-o", binary], cd: source, stderr_to_stdout: true)
-    on_exit(fn -> File.rm_rf!(dir) end)
+      assert status == 0, output
+      SystemsRuntime.PersistentTerm.put(key, true)
+    end
+
     background = start_supervised!(BackgroundClient)
     {:ok, binary: binary, background: background, outside_worker: SubscriptionWorker.server()}
   end

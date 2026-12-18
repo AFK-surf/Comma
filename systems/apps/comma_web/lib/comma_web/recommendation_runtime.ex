@@ -200,6 +200,15 @@ defmodule CommaWeb.RecommendationRuntime do
             )
         )
 
+        if outcome == :published and run.trigger == "schedule" do
+          _ =
+            CommaWeb.ProactiveMorningBrief.maybe_enqueue(
+              profile,
+              run,
+              locale
+            )
+        end
+
         :ok
       else
         false -> {:error, :recommendation_run_timed_out}

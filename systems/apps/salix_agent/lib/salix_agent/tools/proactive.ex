@@ -66,11 +66,16 @@ defmodule SalixAgent.Tools.Proactive do
       ),
       tool(
         "act",
-        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume or source. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify records that you alerted the user about the matter, quiet records why you stay quiet (when evidence screening did not have shows the matter is already resolved or answered), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
+        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume, source or scope_rule. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify records that you alerted the user about the matter, quiet records why you stay quiet (when evidence screening did not have shows the matter is already resolved or answered), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. Use scope_rule with key (`slack_channel:<id>`, `github_repo:<owner/repo>`, or `mail_sender:<email>`) and scope_mode (`muted`, `brief_only`, or `clear`) when the owner asks to mute, downgrade to daily brief, or unmute a channel, repository, or sender (inspect active keys via proactive.state `scope_rules`). If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
         %{
           "action" => %{
             "type" => "string",
-            "enum" => ~w(track remind notify quiet handled snooze draft link_task resume source)
+            "enum" =>
+              ~w(track remind notify quiet handled snooze draft link_task resume source scope_rule)
+          },
+          "scope_mode" => %{
+            "type" => "string",
+            "enum" => ~w(muted brief_only clear)
           },
           "source_ref" => string(),
           "observation_id" => string(),

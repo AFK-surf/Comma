@@ -58,12 +58,11 @@ struct PhoneActiveMeetingBar: View {
 struct PhoneActiveMeetingFollow: ViewModifier {
     let store: CommaStore
     @Binding var model: PhonePersonalMeetingsModel?
-    @AppStorage(DebugFeatureFlags.personalMeetingBotKey) private var personalMeetingBotEnabled = false
 
     func body(content: Content) -> some View {
-        let key = "\(store.boundaryToken)-\(store.workspace?.id ?? "")-\(personalMeetingBotEnabled)-\(store.workspace?.offersPersonalMeetingBot == true)"
+        let key = "\(store.boundaryToken)-\(store.workspace?.id ?? "")-\(store.workspace?.offersPersonalMeetingBot == true)"
         content.task(whileShowing: .home, id: key) {
-            guard personalMeetingBotEnabled, let workspace = store.workspace, workspace.offersPersonalMeetingBot, store.session != nil else {
+            guard let workspace = store.workspace, workspace.offersPersonalMeetingBot, store.session != nil else {
                 model = nil
                 return
             }

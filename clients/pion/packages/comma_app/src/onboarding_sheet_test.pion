@@ -1,5 +1,5 @@
 // The desktop onboarding's light and sound (OnboardingLightField.tsx, OnboardingSound.tsx), over the product and in the
-// host's sheet over the desktop (onboarding-window.ts): run at 120 Hz under MBUI_TEST_MOTION=judge as well.
+// host's sheet over the desktop (onboarding-window.ts): run at 120 Hz under INVAR_TEST_MOTION=judge as well.
 
 import "comma_app_state"
 import "comma_i18n"

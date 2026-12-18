@@ -60,7 +60,7 @@ export function SelectFieldTrigger({
       {...(ariaLabel ? { "aria-label": ariaLabel } : {})}
       className={({ isFocusVisible, isDisabled: disabled }) =>
         cx(
-          "-ms-sm flex h-[calc(var(--spacing-3xl)+var(--spacing-xs))] max-w-[calc(100%+var(--spacing-sm))] min-w-0 items-center gap-sm rounded-md px-sm text-left text-sm text-primary outline-none transition-colors duration-[var(--motion-duration-state-change)] ease-[var(--motion-easing-smooth-out)] hover:bg-quaternary aria-expanded:bg-quaternary",
+          "-ms-sm flex h-[calc(var(--spacing-3xl)+var(--spacing-xs))] max-w-[calc(100%+var(--spacing-sm))] min-w-0 items-center gap-xs rounded-md ps-sm pe-xs text-left text-sm text-primary outline-none transition-colors duration-[var(--motion-duration-state-change)] ease-[var(--motion-easing-smooth-out)] hover:bg-quaternary aria-expanded:bg-quaternary",
           title && "font-semibold",
           isFocusVisible && "shadow-focus-brand-shadow-xs",
           disabled && "cursor-not-allowed text-disabled hover:bg-transparent"

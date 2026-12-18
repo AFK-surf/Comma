@@ -1,0 +1,909 @@
+// Settings › Model & API's pages of their own (useModelsCategory.tsx `detailView`), each in the category's place as
+// SettingsDetailView shows a page: its head (the way back, the subject's mark, name, state and what it is, its action
+// opposite), what needs the person (SettingsBanner), its sections, what went wrong, and its actions at its foot.
+//
+// - A profile's page (`view.kind === "profile"`): its quota and usage, a ChatGPT plan's credits, the models it serves,
+//   and Manage (Enabled, Rename, its sign-in renewed or key replaced, Remove); Check now at its head.
+// - A tile's connect page (`"connect"`): a provider with both a plan and a key asks which way in (two tiles); a plan's
+//   sign-in in the browser (its page to open, its code to paste, a device code, or the browser coming back here); a
+//   key's form (its address, its protocol, the key).
+// - A local model server's page (`"local-model"`) and its form (`"local-model-connect"`, new or edited).
+// - A key's replacement (`"replace-key"`).
+//
+// Which page shows is the model's (`comma_app_state::ModelsPage`); a page whose subject is gone shows the rows, as
+// `detailView` returning nothing does.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// --- Steps between the pages -------------------------------------------------------------------------------------
+
+///|
+/// Shows Model & API's page `p` (`setView`), as a person's step.
+pub fn models_go(m : comma_app_state::AppModel, p : comma_app_state::ModelsPage) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(p)))
+}
+
+///|
+/// Model & API's page one step back (a page's Back, Escape, ⌘[): false where it shows its rows already.
+pub fn models_step_back(m : comma_app_state::AppModel) -> Bool {
+  let p = signals::untracked(fn() { m.models_page.get() })
+  if p == comma_app_state::ModelsPage::ModelsRoot || signals::untracked(fn() { m.settings.get() }) != Some(comma_app_state::SettingsTab::Models) {
+    return false
+  }
+  models_go(m, p.back())
+  true
+}
+
+// --- A page's parts (SettingsDetailView) -----------------------------------------------------------------------------
+
+///|
+/// A page's head (SettingsDetailHeader): the way back (`link-gray sm`, its chevron hung into `-ml-xs`), then the
+/// subject's mark in its `size-5xl rounded-lg` tile (a media head: the mark centred on the name and its line), its name
+/// (`text-md leading-5 font-medium`) with its state beside it (SettingsStatusText: label, tone, loading; "" none), what
+/// it is (`text-xs text-tertiary`), and its action opposite (`flex shrink-0 items-center gap-md`), the head `px-xl`.
+fn models_head(
+  page : view::View,
+  back_label : String,
+  back : () -> Unit,
+  title : () -> String,
+  description~ : () -> String = fn() { "" },
+  mark? : (view::View) -> Unit,
+  status~ : () -> (String, String, Bool) = fn() { ("", "", false) },
+  action? : (view::View) -> Unit,
+) -> Unit {
+  let _ = page.box(fn(h : view::View) -> Unit {
+    let _ = h.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = h.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+      let _ = comma_ui::button_node(b, fn() { back_label }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+    })
+    let _ = h.box(fn(t : view::View) -> Unit {
+      // (`flex flex-wrap gap-lg`, centred with a mark, else on the name's first line)
+      let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(if mark is Some(_) { view::Along::Middle } else { view::Along::Start }))).gap(view::Live::Is(comma_tokens::space_lg)).wraps(view::Live::Is(Some(comma_tokens::space_lg)))
+      match mark {
+        Some(draw) => device_tile(t, comma_tokens::space_5xl, comma_tokens::radius_lg, fn(v : view::View, _ink : () -> Int64) { draw(v) })
+        None => ()
+      }
+      let _ = t.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = w.box(fn(n : view::View) -> Unit {
+          // (`flex flex-wrap items-center gap-x-md gap-y-xxs`)
+          let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+          let _ = words_node(n, title, role_of(comma_tokens::type_scale_text_md.size, comma_tokens::type_small.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+          n.show(fn() { status().0 != "" }, fn(s : view::View) -> Unit {
+            s.switch_by(status, fn(x : view::View, st : (String, String, Bool)) -> Unit { device_state_words(x, st.0, st.1, pending=st.2) })
+          })
+        })
+        w.show(fn() { description() != "" }, fn(d : view::View) -> Unit {
+          let _ = words_node(d, description, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      })
+      match action {
+        Some(act) => {
+          let _ = t.box(fn(x : view::View) -> Unit {
+            let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+            act(x)
+          })
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+///|
+/// What needs the person on a page before anything else (SettingsBanner): the warning badge's warm wash and hairline
+/// (`rounded-2xl px-xl py-lg`), its triangle (`size-5 text-fg-warning-primary`), its title (`text-sm font-medium`) over
+/// its words (`text-xs text-secondary`), and the one action that fixes it at their end (moving under them where the card
+/// is narrow: `flex-wrap gap-x-lg gap-y-md`, the words `basis-48`).
+fn models_banner(page : view::View, title : String, description : String, action? : (view::View) -> Unit) -> Unit {
+  let _ = page.box(fn(bn : view::View) -> Unit {
+    let _ = bn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Status, label=title))))
+    comma_ui::face(bn, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::css_comma_badge_warning_border(comma_ui::is_dark())) })
+    let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_warning_primary })
+    let _ = bn.box(fn(body : view::View) -> Unit {
+      let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
+      let _ = body.box(fn(w : view::View) -> Unit {
+        // (`flex-1 basis-48`)
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(comma_ui::tw(48.0)))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+        if description != "" {
+          let _ = words_node(w, fn() { description }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        }
+      })
+      match action {
+        Some(act) => {
+          let _ = body.box(fn(a : view::View) -> Unit {
+            let _ = a.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+            act(a)
+          })
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+///|
+/// What went wrong on a page, where the person made it (`content`: `px-xl`, `role=alert text-sm text-error-primary`),
+/// shown while it says something.
+fn models_error(page : view::View, words : () -> String) -> Unit {
+  page.show(fn() { words() != "" }, fn(e : view::View) -> Unit {
+    let _ = e.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=words())) }))
+    let _ = words_node(e, words, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+  })
+}
+
+///|
+/// A page's actions at the trailing edge of its content (`flex flex-wrap justify-end gap-md`; `px-xl` with no section
+/// over them).
+fn models_actions(page : view::View, body : (view::View) -> Unit, inset~ : Bool = false) -> Unit {
+  let _ = page.box(fn(a : view::View) -> Unit {
+    let _ = a.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
+    if inset {
+      let _ = a.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    }
+    body(a)
+  })
+}
+
+///|
+/// A field's row (SettingsPanel's `layout: "field"`): `flex-col gap-md px-xl py-xl`, its title (`text-sm font-medium`)
+/// over its words (`text-sm text-tertiary`), the field the row's width, a refusal under it (`text-xs
+/// text-error-primary`, role alert), the 0.5px rule under all but the last.
+fn field_row(card : view::View, title : String, description : String, control : (view::View) -> Unit, error~ : () -> String = fn() { "" }, last~ : Bool = false) -> Unit {
+  let _ = card.box(fn(r : view::View) -> Unit {
+    let _ = r.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+    let _ = r.box(fn(copy : view::View) -> Unit {
+      let _ = copy.gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      if description != "" {
+        let _ = words_node(copy, fn() { description }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      }
+    })
+    let _ = r.box(fn(c : view::View) -> Unit {
+      let _ = c.fills_across(view::Live::Is(true))
+      control(c)
+    })
+    r.show(fn() { error() != "" }, fn(e : view::View) -> Unit {
+      let _ = e.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=error())) }))
+      let _ = words_node(e, error, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+    if !last {
+      let _ = r.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    }
+  })
+}
+
+///|
+/// How much of a quota window is left (`QuotaBar`): a `h-1.5 w-11xl` rounded track (`bg-fg-senary`) filled to it
+/// (`bg-brand-solid`, `bg-fg-warning-secondary` at 10% or less), and "62% left" in tabular figures (`min-w-[9ch]
+/// text-sm text-secondary`); a window that reports none shows a dash. `percent` -1 none.
+fn quota_bar(parent : view::View, percent : Int) -> Unit {
+  let p = if percent < 0 { -1 } else if percent > 100 { 100 } else { percent }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+    let _ = b.box(fn(track : view::View) -> Unit {
+      let _ = track.width(view::Live::Is(Some(comma_tokens::space_11xl))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().fg_senary }))
+      let _ = track.box(fn(fill : view::View) -> Unit {
+        let shown = if p < 0 { 0.0 } else { p.to_double() / 100.0 }
+        let _ = fill.width(view::Live::Is(Some(comma_tokens::space_11xl * shown))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if p >= 0 && p <= 10 { comma_ui::colors().fg_warning_secondary } else { comma_ui::colors().bg_brand_solid } }))
+      })
+    })
+    let _ = b.box(fn(w : view::View) -> Unit {
+      // (`min-w-[9ch]`: nine of the figures' widths, Inter's tabular 0 being 0.62 of its size)
+      let _ = w.min_width(view::Live::Is(Some(comma_tokens::type_small.size * 0.62 * 9.0)))
+      let look = view::WordsLook::{ ..comma_ui::words_in(comma_tokens::type_small, max_lines=1), tabular: Some(true) }
+      let _ = w.words(view::Live::By(fn() { if p < 0 { "—" } else { msg("settings_providers_quota_left", args=[("percent", p.to_string())]) } }), look~).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+    })
+  })
+}
+
+// (a compact button on a page's head or banner (`settingsCompactButtonClassName`: `h-auto px-lg py-xs text-xs`))
+fn compact_button(parent : view::View, label : () -> String, press : () -> Unit, leading? : comma_icons::Icon, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  match leading {
+    Some(icon) => comma_ui::button_node(parent, label, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=icon, compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled~)
+    None => comma_ui::button_node(parent, label, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled~)
+  }
+}
+
+// --- A profile's page ----------------------------------------------------------------------------------------------
+
+///|
+/// What needs the person on a profile (`profileProblem`): its title, its words, and whether one action answers it
+/// (`fix`): a plan only a Station serves, a lapsed sign-in, a key the provider refused, a quota used up; None nothing.
+fn profile_problem_detail(p : comma_app_state::ProfileRow, checking : Bool) -> Option[(String, String, Bool)] {
+  if p.subscription && p.source == "gemini" {
+    return Some((msg("settings_providers_problem_station_only"), msg("settings_providers_problem_station_only_hint"), false))
+  }
+  if p.disabled {
+    return None
+  }
+  let settled = p.status != "checking" && !checking && !profile_ok(p)
+  if p.subscription && settled {
+    Some((msg("settings_providers_problem_expired"), msg("settings_providers_problem_expired_hint"), true))
+  } else if !p.subscription && settled {
+    Some((msg("settings_providers_problem_key"), msg("settings_providers_problem_key_hint"), true))
+  } else if p.subscription && meters_at_most(profile_meters(p), 0) {
+    Some((msg("settings_providers_problem_quota"), msg("settings_providers_problem_quota_hint"), false))
+  } else {
+    None
+  }
+}
+
+// (`fixLabel`: a plan signs in again, a key is replaced)
+fn profile_fix_label(p : comma_app_state::ProfileRow) -> String {
+  if p.subscription { msg("settings_providers_reauth") } else { msg("settings_providers_replace_key") }
+}
+
+// (`fixProfile`: a plan's sign-in renewed here, on its page; a key's replacement its own page)
+fn profile_fix(m : comma_app_state::AppModel, p : comma_app_state::ProfileRow) -> Unit {
+  if p.subscription {
+    act_do(m, comma_app_state::SettingsCmd::SignInBegin(provider_oauth_source(p.source), p.id, ""))
+  } else {
+    models_go(m, comma_app_state::ModelsPage::ModelsReplaceKey(p.id))
+  }
+}
+
+///|
+/// A profile's page (useModelsCategory.tsx `view.kind === "profile"`): back to Model & API; its mark, name, state and
+/// line, Check now opposite (when it was last read its tooltip); what needs the person in a banner with its fix; its
+/// quota and usage (each window's bar and when it resets, a plan's resets; when it was read under it), a ChatGPT plan's
+/// credits, the models it serves, and Manage; a renewal's sign-in under its banner while it runs; a refused change said
+/// at its foot. Shows the rows where its profile is gone.
+fn models_profile_page(v : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  v.switch_by(fn() { profile_named(m, id) is Some(_) }, fn(c : view::View, here : Bool) -> Unit {
+    let _ = c.gap(view::Live::Is(comma_tokens::space_3xl))
+    if here {
+      profile_page_body(c, f, id)
+    } else {
+      models_page(c, f)
+    }
+  })
+}
+
+fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  // (the profile and its changes' state, kept apart from the whole feed: busy (its change or its quota read on its
+  // way), its change's refusal (`account:<id>`), its quota read's (strictly apart))
+  let shown_at : signals::Signal[Option[comma_app_state::ProfileRow]] = signals::signal(signals::untracked(fn() { profile_named(m, id) }))
+  let state_at : signals::Signal[(Bool, String, String)] = signals::signal((false, "", ""))
+  c.reacts(fn() {
+    let fd = m.settings_feed.get()
+    let quota_in_flight = fd.quota_busy.contains(id)
+    let mut quota_err = ""
+    if !quota_in_flight {
+      for r in fd.quota_results {
+        if r.id == id && !r.ok {
+          quota_err = r.err
+        }
+      }
+    }
+    let edit_err = match fd.failed {
+      Some((k, code)) if k == "account:" + id => code
+      _ => ""
+    }
+    (profile_named(m, id), (fd.busy.contains("account:" + id) || quota_in_flight, edit_err, quota_err))
+  }, fn(now : (Option[comma_app_state::ProfileRow], (Bool, String, String))) -> Unit {
+    if now.0 is Some(_) {
+      shown_at.set(now.0)
+    }
+    state_at.set(now.1)
+  })
+  let busy = fn() { state_at.get().0 }
+  // (a renewal's sign-in under way and its refusal: read apart from the feed, as the rest of the page is)
+  let signin_busy = followed(c, fn() { m.settings_busy("model:signin") })
+  let signin_error = followed(c, fn() { m.settings_feed.get().sign_in_error })
+  // (the models' checklist open or not: the page's, kept while the profile changes)
+  let models_open = signals::signal(false)
+  let _ = c.box(fn(page : view::View) -> Unit {
+    let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
+    page.switch_by(fn() { shown_at.get() }, fn(pg : view::View, po : Option[comma_app_state::ProfileRow]) -> Unit {
+      let p = match po { Some(p) => p; None => return }
+      let _ = pg.gap(view::Live::Is(comma_tokens::space_3xl))
+      let brand = signals::untracked(fn() { profile_brand(m, p) })
+      let checking = p.status == "checking"
+      let problem = profile_problem_detail(p, signals::untracked(busy))
+      let checked_at = if p.observed_at != "" { msg("settings_providers_checked_at", args=[("time", iso_short(p.observed_at))]) } else { "" }
+      // (how it stands, beside its name, where nothing needs the person (`profileStatus`))
+      let status = fn() -> (String, String, Bool) {
+        if problem is Some(_) {
+          ("", "", false)
+        } else if p.disabled {
+          (msg("settings_providers_off"), "neutral", false)
+        } else if checking || busy() {
+          (msg("settings_providers_checking"), "neutral", true)
+        } else if profile_ok(p) {
+          (msg("settings_providers_connected"), "good", false)
+        } else {
+          (msg("settings_providers_failed"), "warning", false)
+        }
+      }
+      models_head(pg, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { p.name }, description=fn() { profile_line(p, true) }, mark=fn(t : view::View) { provider_mark(t, brand, p.provider, side=comma_ui::tw(5.0)) }, status~, action=fn(x : view::View) {
+        let check = compact_button(x, fn() { msg("settings_providers_check_now") }, fn() { act_do(m, comma_app_state::SettingsCmd::CheckProfile(id)) }, leading=ic("ReloadIcon"), disabled=busy)
+        if checked_at != "" {
+          comma_ui::tooltip_node(f.layer, check, fn() { checked_at })
+        }
+      })
+      match problem {
+        Some((title, words, fix)) =>
+          if fix {
+            models_banner(pg, title, words, action=fn(a : view::View) {
+              let _ = compact_button(a, fn() { profile_fix_label(p) }, fn() { profile_fix(m, p) }, disabled=fn() { signin_busy.get() })
+            })
+          } else {
+            models_banner(pg, title, words)
+          }
+        None => ()
+      }
+      // (a renewal's sign-in on its way: the browser's page to open, the code to paste, a device code, or the browser
+      // coming back here)
+      profile_sign_in(pg, m, p)
+      // (Quota & usage: each window as its provider reported it, a plan's resets; when it was read under it)
+      if p.windows.length() > 0 || reset_row_shown(p) {
+        section(pg, msg("settings_providers_quota_usage"), note=checked_at, fn(card : view::View) {
+          let resets = reset_row_shown(p)
+          for i, q in p.windows {
+            let when = if q.reset_at != "" { msg("settings_providers_window_resets", args=[("time", iso_short(q.reset_at))]) } else { "" }
+            row(card, window_label(q), when, fn(x : view::View) { quota_bar(x, q.percent) }, last=i + 1 == p.windows.length() && !resets)
+          }
+          if resets {
+            let offers = reset_offers(p)
+            let words = if offers.length() == 0 { msg("settings_providers_reset_menu_unknown") } else {
+              let parts : Array[String] = []
+              for o in offers {
+                parts.push(reset_offer_label(o).0 + ": " + reset_offer_detail(o))
+              }
+              parts.join(" ")
+            }
+            let off = reset_row_disabled(p)
+            row(card, msg("settings_providers_reset_row"), words, fn(x : view::View) {
+              row_button(x, fn() { reset_button_words(p) }, fn() { open_dialog(m, comma_app_state::SettingsDialog::ResetQuota(id)) }, busy=fn() { off })
+            }, last=true)
+          }
+        })
+      }
+      // (Credits: a ChatGPT plan goes on with its credits once its quota runs out, its owner's choice)
+      if p.subscription && p.source == "codex" {
+        let st = credits_state(p)
+        section(pg, msg("settings_providers_credits"), fn(card : view::View) {
+          row(card, msg("settings_providers_use_credits"), msg("settings_providers_use_credits_hint") + (if st == "" { "" } else { " " + st }), fn(x : view::View) {
+            let _ = comma_ui::toggle_node(x, fn() { p.use_credits }, fn(now : Bool) {
+              act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "use_credits", if now { "true" } else { "false" }))
+            }, fn() { msg("settings_providers_use_credits") })
+          }, last=true)
+        })
+      }
+      // (Available models)
+      profile_models_section(pg, m, p, models_open)
+      // (Manage: turning it on or off, its name, its sign-in or key (in the banner while there is something to fix),
+      // and removing it)
+      let expired = p.subscription && !profile_ok(p) && !checking && !signals::untracked(busy)
+      let entry = preset_by_id(m, p.preset)
+      let fixable = (!p.subscription || (match entry { Some(e) => e.subscription_source != ""; None => provider_supports_subscription(p.source) })) && !(match problem { Some((_, _, fix)) => fix; None => false })
+      section(pg, msg("settings_providers_manage"), fn(card : view::View) {
+        row(card, msg("settings_providers_enabled"), msg("settings_providers_enabled_hint"), fn(x : view::View) {
+          let _ = comma_ui::toggle_node(x, fn() { !p.disabled && !expired }, fn(on : Bool) {
+            if !expired {
+              act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "disabled", if on { "false" } else { "true" }))
+            }
+          }, fn() { msg("settings_providers_enabled") }, disabled=fn() { expired })
+        })
+        row(card, msg("settings_providers_rename"), p.name, fn(x : view::View) {
+          row_button(x, fn() { msg("settings_providers_rename") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameProfile(id)) })
+        })
+        if fixable {
+          row(card, profile_fix_label(p), if p.subscription { msg("settings_providers_reauth_hint") } else { msg("settings_providers_key_notice") }, fn(x : view::View) {
+            row_button(x, fn() { profile_fix_label(p) }, fn() { profile_fix(m, p) }, busy=fn() { signin_busy.get() })
+          })
+        }
+        row(card, msg("settings_providers_remove"), msg("settings_providers_remove_hint"), fn(x : view::View) {
+          row_button(x, fn() { msg("settings_providers_remove") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RemoveProfileConfirm(id)) }, hierarchy=comma_ui::Hierarchy::Destructive)
+        }, last=true)
+      })
+    })
+  })
+  // (a save that failed says so where it was made: its change's refusal, its quota read's, a renewal's)
+  let provider = fn() { match shown_at.get() { Some(p) => p.provider; None => "" } }
+  models_error(c, fn() { provider_error_words(state_at.get().1, provider()) })
+  models_error(c, fn() { let st = state_at.get(); if st.2 != st.1 { provider_error_words(st.2, provider()) } else { "" } })
+  models_error(c, fn() { provider_error_words(signin_error.get(), provider()) })
+}
+
+///|
+/// A plan's renewal signing in on its page (useSubscriptionSignIn.ts's attempt): the browser's page and the code it
+/// hands back, one row each; a device code with Copy and open; or the browser coming back to this computer, its page
+/// to open again and Cancel. Nothing while none runs.
+fn profile_sign_in(page : view::View, m : comma_app_state::AppModel, p : comma_app_state::ProfileRow) -> Unit {
+  let code = ui::Field::new()
+  let sign_in = followed(page, fn() { m.settings_feed.get().sign_in })
+  let _ = page.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { sign_in.get() }, fn(s : view::View, si_opt : Option[comma_app_state::SubscriptionSignInView]) -> Unit {
+      let si = match si_opt { Some(si) => si; None => return }
+      section(s, "", fn(card : view::View) {
+        sign_in_rows(card, m, si, p.provider, code, fn() {
+          let c = code.text().trim(" \t\r\n").to_string()
+          if c != "" {
+            act_do(m, comma_app_state::SettingsCmd::SignInComplete(si.id, c))
+          }
+        }, finish=true)
+      })
+    })
+  })
+}
+
+///|
+/// A browser sign-in's rows (useModelsCategory.tsx's `models.connect.signin`): where it hands back a code, its page to
+/// open (`callback_step`) and the code to paste (a `field`); a device code (`text-2xl` mono, Copy and open, waiting); the
+/// browser coming back to this computer (waiting, its page to open again, and, where `finish`, Cancel ending it). With
+/// `finish`, the code's row has its own Finish sign-in (the page has no foot of its own for it).
+fn sign_in_rows(card : view::View, m : comma_app_state::AppModel, si : comma_app_state::SubscriptionSignInView, name : String, code : ui::Field, complete : () -> Unit, finish~ : Bool = false) -> Unit {
+  let open_url = fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(si.url))) }
+  if si.mode != "device" && si.mode != "loopback" {
+    let signing = followed(card, fn() { m.settings_busy("model:signin") })
+    row(card, msg("settings_providers_callback_step", args=[("name", name)]), msg("settings_providers_callback_hint", args=[("name", name)]), fn(x : view::View) {
+      row_button(x, fn() { msg("settings_providers_open_signin", args=[("name", name)]) }, open_url)
+    })
+    field_row(card, msg("settings_providers_callback_code"), msg("settings_providers_callback_code_hint"), fn(c : view::View) {
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = c.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = comma_ui::input_node(w, code, label=msg("settings_providers_callback_code"), size=comma_ui::ControlSize::ControlSm, secret=true, submitted=fn(_s : String) { complete() })
+      })
+      if finish {
+        row_button(c, fn() { msg("settings_providers_finish_signin") }, complete, busy=fn() { signing.get() || code.text().trim(" \t\r\n").to_string() == "" }, hierarchy=comma_ui::Hierarchy::Primary)
+      }
+    }, last=true)
+    return
+  }
+  // (`layout: "stack"`: the title over what it waits for)
+  field_row(card, if si.mode == "device" { msg("settings_providers_device_code") } else { msg("settings_providers_signin_waiting") }, "", fn(c : view::View) {
+    let _ = c.gap(view::Live::Is(comma_tokens::space_md))
+    if si.mode == "device" {
+      let _ = words_node(c, fn() { msg("settings_providers_device_hint") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      // (`select-all font-mono text-2xl font-semibold tracking-widest`: 1.5rem over 2rem)
+      let user_code = si.user_code
+      let _ = c.box(fn(w : view::View) -> Unit {
+        let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(user_code), mono: true }]), look=comma_ui::words_in(role_of(comma_ui::tw(6.0), comma_ui::tw(8.0), tracking=0.1), weight=comma_tokens::weight_semibold, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).says(view::Live::Is(Some(view::said(view::Role::Text, label=msg("settings_providers_device_code") + ": " + user_code))))
+      })
+      let _ = c.box(fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true))
+        let _ = comma_ui::button_node(b, fn() { msg("settings_providers_copy_and_open", args=[("name", name)]) }, fn() {
+          ui::clipboard_set(user_code)
+          open_url()
+        }, size=comma_ui::Size::Sm)
+      })
+      let _ = words_node(c, fn() { msg("settings_providers_device_waiting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    } else {
+      let _ = words_node(c, fn() { msg("settings_providers_callback_wait") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      // (the browser closed before it came back: its page opened again; Cancel ends the sign-in (`signIn.reset`))
+      let _ = c.box(fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
+        row_button(b, fn() { msg("settings_providers_open_signin", args=[("name", name)]) }, open_url)
+        if finish {
+          row_button(b, fn() { msg("settings_profile_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::LoopbackCancel("subscription")) })
+        }
+      })
+    }
+  }, last=true)
+}
+
+// --- A tile's connect page -------------------------------------------------------------------------------------------
+
+// (`protocols`: an endpoint outside the catalog speaks its one or any of the three; another own endpoint its source's)
+fn preset_protocols(e : comma_app_state::PresetRow) -> Array[String] {
+  if e.discover {
+    if e.discover_protocol != "" { [e.discover_protocol] } else { ["chat_completions", "responses", "anthropic"] }
+  } else if e.base_url {
+    e.protocols
+  } else {
+    []
+  }
+}
+
+///|
+/// A tile's connect page (useModelsCategory.tsx `view.kind === "connect"`). A provider with both a plan and a key asks
+/// which way in first: its two tiles, nothing to press under them. A plan signs in in the browser: its page, its code, a
+/// device code, or the browser coming back here, Sign in / Finish sign-in at its foot (none while the browser is to
+/// finish it); a refusal said under it. A key's form: its address where the provider needs one (an endpoint outside the
+/// catalog lists its models first), its protocol where the source speaks several, the key (Return connects), Connect at
+/// its foot. Back steps to the ways in where there were two, else to Choose a provider; a sign-in the browser was to
+/// finish ends with it (the model's). Shows the rows where its tile is not in the catalog.
+fn models_connect_page(v : view::View, f : Frame, id : String, way : String) -> Unit {
+  let m = f.model
+  v.switch_by(fn() { preset_by_id(m, id) }, fn(c : view::View, eo : Option[comma_app_state::PresetRow]) -> Unit {
+    let _ = c.gap(view::Live::Is(comma_tokens::space_3xl))
+    match eo {
+      Some(e) => connect_page_body(c, f, e, way)
+      None => models_page(c, f)
+    }
+  })
+}
+
+fn connect_page_body(c : view::View, f : Frame, e : comma_app_state::PresetRow, way : String) -> Unit {
+  let m = f.model
+  let name = preset_title(e)
+  let both = e.key_source != "" && e.subscription_source != ""
+  let method = if e.key_source == "" { "subscription" } else if e.subscription_source == "" { "api_key" } else { way }
+  let back = fn() { let _ = models_step_back(m) }
+  let back_label = if both && method != "" { msg("settings_providers_connect_title", args=[("name", name)]) } else { msg("settings_providers_pick") }
+  let title = fn() { msg("settings_providers_connect_title", args=[("name", name)]) }
+  if method == "" {
+    // (the two ways in, as the same tiles as the providers on the page before; the plan starts signing in)
+    let plan = if e.plan != "" { e.plan } else { e.subscription_source }
+    models_head(c, back_label, back, title)
+    tile_shelf(c, "", [
+      (msg("settings_providers_method_subscription_named", args=[("plan", plan)]), msg("settings_providers_method_subscription_hint", args=[("plan", plan)]), fn(t : view::View) { provider_mark(t, e.brand, name) }, fn() {
+        models_go(m, comma_app_state::ModelsPage::ModelsConnect(e.id, "subscription"))
+        act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
+      }),
+      (msg("settings_providers_method_api"), if e.key_uses_plan { msg("settings_providers_method_api_plan_hint", args=[("plan", plan)]) } else { msg("settings_providers_method_api_hint", args=[("name", name)]) }, fn(t : view::View) { let _ = comma_ui::icon_node(t, ic("SignInKeyIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary }) }, fn() {
+        models_go(m, comma_app_state::ModelsPage::ModelsConnect(e.id, "api_key"))
+      }),
+    ])
+    return
+  }
+  if method == "subscription" {
+    connect_sign_in(c, m, e, name, back_label, back, title)
+  } else {
+    connect_key_form(c, f, e, name, back_label, back, title)
+  }
+}
+
+// (a plan's way in: its browser sign-in's rows, Sign in / Finish sign-in at the foot, its refusal under it)
+fn connect_sign_in(c : view::View, m : comma_app_state::AppModel, e : comma_app_state::PresetRow, name : String, back_label : String, back : () -> Unit, title : () -> String) -> Unit {
+  let code = ui::Field::new()
+  // (the feed's parts the form shows, read apart from it)
+  let busy_now = followed(c, fn() { m.settings_busy("model:signin") || m.settings_busy("model:profile") })
+  let sign_in = followed(c, fn() { m.settings_feed.get().sign_in })
+  let refusal = followed(c, fn() {
+    let fd = m.settings_feed.get()
+    if fd.sign_in_error != "" { fd.sign_in_error } else { match fd.failed { Some((k, code)) if k == "model:signin" => code; _ => "" } }
+  })
+  let busy = fn() { busy_now.get() }
+  models_head(c, back_label, back, title, description=fn() { msg("settings_providers_signin_hint") })
+  let submit = fn() {
+    if signals::untracked(busy) {
+      return
+    }
+    match signals::untracked(fn() { sign_in.get() }) {
+      Some(si) => {
+        let k = code.text().trim(" \t\r\n").to_string()
+        if si.mode != "device" && si.mode != "loopback" && k != "" {
+          act_do(m, comma_app_state::SettingsCmd::SignInComplete(si.id, k))
+        }
+      }
+      None => act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
+    }
+  }
+  let _ = c.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { sign_in.get() }, fn(s : view::View, si_opt : Option[comma_app_state::SubscriptionSignInView]) -> Unit {
+      let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
+      match si_opt {
+        Some(si) => section(s, "", fn(card : view::View) { sign_in_rows(card, m, si, name, code, submit) })
+        None => ()
+      }
+      // (waiting for the browser: no action, `actions: waiting ? null`)
+      let waiting = match si_opt { Some(si) => si.mode == "device" || si.mode == "loopback"; None => false }
+      if !waiting {
+        models_actions(s, fn(a : view::View) {
+          let _ = comma_ui::button_node(a, fn() {
+            if busy() { msg("settings_providers_connecting") } else if si_opt is Some(_) { msg("settings_providers_finish_signin") } else { msg("settings_providers_signin") }
+          }, submit, size=comma_ui::Size::Sm, disabled=fn() { busy() || (si_opt is Some(_) && code.text().trim(" \t\r\n").to_string() == "") })
+        }, inset=si_opt is None)
+      }
+    })
+  })
+  models_error(c, fn() { provider_error_words(refusal.get(), name) })
+}
+
+// (a key's way in: its address, its protocol and the key; Connect at the foot, Return connecting from a field)
+fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, name : String, back_label : String, back : () -> Unit, title : () -> String) -> Unit {
+  let m = f.model
+  let key = ui::Field::new()
+  let key_revealed = signals::signal(false)
+  let base_url = ui::Field::new()
+  let protocol = signals::signal("")
+  let protocols = preset_protocols(e)
+  let protocol_now = fn() -> String {
+    if protocols.contains(protocol.get()) { protocol.get() } else if protocols.length() > 0 { protocols[0] } else { "" }
+  }
+  // (the feed's parts the form shows, read apart from it: its save under way, its refusal)
+  let busy_now = followed(c, fn() { m.settings_busy("model:profile") })
+  let refused = followed(c, fn() { match m.settings_feed.get().failed { Some((k, code)) if k == "model:profile" => code; _ => "" } })
+  let busy = fn() { busy_now.get() }
+  let can_submit = fn() {
+    !busy() && (e.key_optional || key.text().trim(" \t\r\n").to_string() != "") && (!e.base_url || base_url.text().trim(" \t\r\n").to_string() != "")
+  }
+  let submit = fn() {
+    if !signals::untracked(can_submit) {
+      return
+    }
+    let k = key.text().trim(" \t\r\n").to_string()
+    // (a key is named for its provider, and a Custom endpoint (by the core) for its host)
+    let label = if e.id == "custom" { "" } else { name }
+    if e.base_url {
+      let url = base_url.text().trim(" \t\r\n").to_string()
+      let pr = signals::untracked(protocol_now)
+      act_do(m, comma_app_state::SettingsCmd::AddEndpointProfile(e.key_source, k, label, url, pr, e.discover && pr != ""))
+    } else {
+      act_do(m, comma_app_state::SettingsCmd::AddProfile(e.key_source, k, label))
+    }
+  }
+  // (a key refused on an endpoint that lists its models first: that the models could not be listed)
+  let key_error = fn() -> String {
+    let code = refused.get()
+    if code == "" { "" } else { provider_error_words(if code == "key_rejected" && e.discover { "discover_error" } else { code }, name) }
+  }
+  models_head(c, back_label, back, title, description=fn() { msg("settings_providers_connect_hint") })
+  section(c, "", fn(card : view::View) {
+    if e.base_url {
+      field_row(card, msg("settings_providers_base_url"), if e.discover { msg("settings_providers_endpoint_hint") } else { "" }, fn(x : view::View) {
+        let _ = comma_ui::input_node(x, base_url, placeholder=if e.discover_placeholder != "" { e.discover_placeholder } else { "https://api.example.com/v1" }, label=msg("settings_providers_base_url"), size=comma_ui::ControlSize::ControlSm, disabled=busy, submitted=fn(_s : String) { submit() })
+      })
+    }
+    // (its protocol, where the source speaks several: a row's dropdown)
+    if protocols.length() > 1 {
+      row(card, msg("settings_providers_protocol"), "", fn(x : view::View) {
+        let _ = choice(x, f.layer, msg("settings_providers_protocol"), fn() {
+          let out : Array[(String, String)] = []
+          for id in protocols {
+            out.push((id, protocol_label(id)))
+          }
+          out
+        }, protocol_now, fn(id : String) { protocol.set(id) }, disabled=busy)
+      })
+    }
+    let key_label = if e.key_optional { msg("settings_providers_key_optional") } else { msg("settings_providers_key") }
+    field_row(card, key_label, msg("settings_providers_key_notice"), fn(x : view::View) {
+      masked_key_input_node(x, key, key_revealed, placeholder="sk-…", label=key_label, disabled=busy, size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { submit() })
+    }, error=key_error, last=true)
+  })
+  models_actions(c, fn(a : view::View) {
+    let _ = comma_ui::button_node(a, fn() { if busy() { msg("settings_providers_connecting") } else { msg("settings_providers_connect") } }, submit, size=comma_ui::Size::Sm, disabled=fn() { !can_submit() })
+  })
+}
+
+// --- A local model server's page and form ---------------------------------------------------------------------------
+
+fn local_runtime(m : comma_app_state::AppModel, rt : String) -> Option[comma_app_state::LocalModelRuntimeView] {
+  for r in m.local_models.get().runtimes.to_array() {
+    if r.runtime == rt {
+      return Some(r)
+    }
+  }
+  None
+}
+
+// (`localModelProblem`: what needs the person on a server's page, its title and words; None nothing)
+fn local_problem_detail(r : comma_app_state::LocalModelRuntimeView) -> Option[(String, String)] {
+  match r.local {
+    Some(ep) if ep.base_url != "" =>
+      if ep.status == "" || ep.status == "unknown" {
+        Some((msg("settings_providers_local_model_unverified"), msg("settings_providers_local_model_unverified_hint", args=[("address", ep.base_url)])))
+      } else if ep.status == "checking" {
+        None
+      } else if ep.status != "ok" && ep.status != "connected" {
+        let detail = ep.error.trim(" ").to_string()
+        Some((msg("settings_providers_local_model_unreachable"), if detail != "" { msg("settings_providers_local_model_failed_detail", args=[("address", ep.base_url), ("detail", detail)]) } else { msg("settings_providers_local_model_failed", args=[("address", ep.base_url)]) }))
+      } else if ep.models.length() == 0 {
+        Some((msg("settings_providers_local_model_no_models"), msg("settings_providers_local_model_no_models_hint", args=[("address", ep.base_url)])))
+      } else {
+        None
+      }
+    _ => Some((msg("settings_providers_local_model_missing"), msg("settings_providers_local_model_missing_hint")))
+  }
+}
+
+///|
+/// A local model server's page (useModelsCategory.tsx `view.kind === "local-model"`): back to Model & API; its mark,
+/// its Agent's name, its protocol, Connected or Checking where nothing needs the person, Check now opposite (it is read
+/// again); what needs the person in a banner with Edit address; the models it lists (each a chip) and Manage (its
+/// address, Edit; Remove, asked again). Shows the rows where the runtime no longer runs on a server.
+fn models_local_page(v : view::View, f : Frame, rt : String) -> Unit {
+  let m = f.model
+  v.switch_by(fn() { match local_runtime(m, rt) { Some(r) if r.source == "endpoint" => Some(r); _ => None } }, fn(c : view::View, ro : Option[comma_app_state::LocalModelRuntimeView]) -> Unit {
+    let _ = c.gap(view::Live::Is(comma_tokens::space_3xl))
+    let r = match ro { Some(r) => r; None => { models_page(c, f); return } }
+    let title = local_model_title(rt)
+    let busy = fn() { m.local_models.get().saving || (match r.local { Some(ep) => ep.status == "checking"; None => false }) }
+    let problem = local_problem_detail(r)
+    let address = match r.local { Some(ep) => ep.base_url; None => "" }
+    let status = fn() -> (String, String, Bool) {
+      if problem is Some(_) { ("", "", false) } else if busy() { (msg("settings_providers_checking"), "neutral", true) } else { (msg("settings_providers_connected"), "good", false) }
+    }
+    if address != "" {
+      models_head(c, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { title }, description=fn() { msg("settings_providers_local_model_detail_subtitle", args=[("protocol", local_protocol_name(rt))]) }, mark=fn(t : view::View) { provider_mark(t, "local-model", title, side=comma_ui::tw(5.0)) }, status~, action=fn(x : view::View) {
+        let _ = compact_button(x, fn() { msg("settings_providers_check_now") }, fn() { act_do(m, comma_app_state::SettingsCmd::SetLocalModelEndpoint(rt, address, "")) }, leading=ic("ReloadIcon"), disabled=busy)
+      })
+    } else {
+      models_head(c, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { title }, description=fn() { msg("settings_providers_local_model_detail_subtitle", args=[("protocol", local_protocol_name(rt))]) }, mark=fn(t : view::View) { provider_mark(t, "local-model", title, side=comma_ui::tw(5.0)) }, status~)
+    }
+    let edit = fn() { models_go(m, comma_app_state::ModelsPage::ModelsLocalConnect(rt, true)) }
+    match problem {
+      Some((pt, pd)) => models_banner(c, pt, pd, action=fn(a : view::View) { let _ = compact_button(a, fn() { msg("settings_providers_local_model_edit_address") }, edit) })
+      None => ()
+    }
+    // (Available models: each a chip (`rounded-sm border border-primary bg-secondary px-md py-xxs font-mono text-xs
+    // text-secondary`, `flex-wrap gap-xs`))
+    let models = match r.local { Some(ep) => ep.models.to_array(); None => [] }
+    section(c, msg("settings_providers_available_models"), fn(card : view::View) {
+      if models.length() == 0 {
+        row(card, msg("settings_providers_models"), msg("settings_providers_local_model_no_models_list"), fn(_x : view::View) { () }, last=true)
+        return
+      }
+      let _ = card.box(fn(r2 : view::View) -> Unit {
+        let _ = r2.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+        let count_words = match comma_i18n::key_named("settings_providers_local_model_models_available") { Some(k) => comma_i18n::plural(locale(), k, models.length(), []); None => "" }
+        let _ = r2.box(fn(copy : view::View) -> Unit {
+          let _ = copy.gap(view::Live::Is(comma_tokens::space_xxs)).min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg - 2.0 * comma_tokens::space_xl))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = words_node(copy, fn() { count_words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+          let _ = words_node(copy, fn() { msg("settings_providers_local_model_runs_here") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+        })
+        let _ = r2.box(fn(list : view::View) -> Unit {
+          let _ = list.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, 0.0)))
+          for id in models {
+            let _ = list.box(fn(chip : view::View) -> Unit {
+              let _ = chip.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).shrink(view::Live::Is(0.0))
+              comma_ui::face(chip, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+              let _ = chip.words_runs(view::Live::Is([text::Run::{ ..text::plain(id), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary })).says(view::Live::Is(Some(view::said(view::Role::Text, label=id))))
+            })
+          }
+        })
+      })
+    })
+    // (Manage: its address and Edit; Remove, asked again)
+    let has_key = match r.local { Some(ep) => ep.has_api_key; None => false }
+    let summary = if address != "" { if has_key { address + " · " + msg("settings_providers_local_model_key_saved") } else { address } } else { msg("settings_providers_local_model_missing") }
+    section(c, msg("settings_providers_manage"), fn(card : view::View) {
+      row(card, msg("settings_providers_local_model_address"), summary, fn(x : view::View) {
+        row_button(x, fn() { msg("settings_providers_local_model_edit") }, edit)
+      })
+      row(card, msg("settings_providers_remove"), msg("settings_providers_local_model_remove_hint"), fn(x : view::View) {
+        row_button(x, fn() { msg("settings_providers_remove") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RemoveLocalModelConfirm(rt)) }, hierarchy=comma_ui::Hierarchy::Destructive)
+      }, last=true)
+    })
+    models_error(c, fn() { if m.local_models.get().action_error != "" { msg("settings_providers_local_model_save_failed") } else { "" } })
+  })
+}
+
+///|
+/// A local model server's form (useModelsCategory.tsx `view.kind === "local-model-connect"`), new or edited: back to
+/// Choose a provider, or to the server's page; a new one's Agent (Codex or Claude Code, its protocol beside it; another
+/// chosen keeps a typed address), and that it replaces this computer's sign-in of it (a banner); its address and its
+/// key (kept where one is saved, shown with the eye); Connect or Save at the foot, Return saving from a field; an address
+/// that is not one, or a save refused, said under the key; this computer's station not read, said with Retry.
+fn models_local_connect_page(c : view::View, f : Frame, editing : Bool) -> Unit {
+  let m = f.model
+  let rt_now = fn() -> String { match m.models_page.get() { comma_app_state::ModelsPage::ModelsLocalConnect(rt, _) => rt; _ => "codex" } }
+  let rt0 = signals::untracked(rt_now)
+  let saved_address = fn(rt : String) -> String {
+    match signals::untracked(fn() { local_runtime(m, rt) }) {
+      Some(r) if r.source == "endpoint" => match r.local { Some(ep) => ep.base_url; None => "" }
+      _ => ""
+    }
+  }
+  let url = ui::Field::new()
+  url.set(saved_address(rt0))
+  let key = ui::Field::new()
+  let key_revealed = signals::signal(false)
+  let typed = signals::signal(false)
+  let invalid = signals::signal(false)
+  let busy = fn() { m.local_models.get().saving }
+  let blocked = fn() { m.local_models.get().error != "" }
+  let can_submit = fn() { !busy() && !blocked() && url.text().trim(" \t\r\n").to_string() != "" }
+  let submit = fn() {
+    if !signals::untracked(can_submit) {
+      return
+    }
+    let raw = url.text().trim(" \t\r\n").to_string()
+    if !raw.starts_with("http://") && !raw.starts_with("https://") {
+      invalid.set(true)
+      return
+    }
+    invalid.set(false)
+    act_do(m, comma_app_state::SettingsCmd::SetLocalModelEndpoint(signals::untracked(rt_now), raw, key.text().trim(" \t\r\n").to_string()))
+  }
+  let back = fn() { let _ = models_step_back(m) }
+  let _ = c.box(fn(head : view::View) -> Unit {
+    head.switch_by(rt_now, fn(h : view::View, rt : String) -> Unit {
+      let _ = h.gap(view::Live::Is(comma_tokens::space_3xl))
+      let agent = local_agent_name(rt)
+      models_head(h, if editing { local_model_title(rt) } else { msg("settings_providers_pick") }, back, fn() {
+        if editing { msg("settings_providers_local_model_edit_title") } else { msg("settings_providers_local_model_connect_title") }
+      }, description=fn() {
+        if editing { msg("settings_providers_local_model_edit_hint", args=[("agent", agent), ("protocol", local_protocol_name(rt))]) } else { msg("settings_providers_local_model_connect_hint") }
+      })
+      // (a new server for an Agent signed in on this computer replaces that sign-in (`replacesLocalSignIn`))
+      h.show(fn() { !editing && (match local_runtime(m, rt) { Some(r) => r.source == "local"; None => false }) }, fn(b : view::View) -> Unit {
+        models_banner(b, msg("settings_providers_local_model_replaces_local_title", args=[("agent", agent)]), msg("settings_providers_local_model_replaces_local_hint", args=[("agent", agent)]))
+      })
+    })
+  })
+  section(c, "", fn(card : view::View) {
+    // (a new server's Agent (`models.local-model.agent`): Codex or Claude Code, each its protocol beside its name)
+    if !editing {
+      row(card, msg("settings_providers_local_model_agent"), msg("settings_providers_local_model_agent_hint"), fn(x : view::View) {
+        let _ = choice(x, f.layer, msg("settings_providers_local_model_agent"), fn() { [("codex", local_agent_name("codex") + " · " + local_protocol_name("codex")), ("claude", local_agent_name("claude") + " · " + local_protocol_name("claude"))] }, rt_now, fn(id : String) {
+          if id != signals::untracked(rt_now) {
+            if !signals::untracked(fn() { typed.get() }) {
+              url.set(saved_address(id))
+            }
+            models_go(m, comma_app_state::ModelsPage::ModelsLocalConnect(id, false))
+          }
+        }, disabled=busy)
+      })
+    }
+    field_row(card, msg("settings_providers_local_model_address"), msg("settings_providers_local_model_address_hint"), fn(x : view::View) {
+      let _ = comma_ui::input_node(x, url, placeholder="http://localhost:11434", label=msg("settings_providers_local_model_address"), size=comma_ui::ControlSize::ControlSm, disabled=busy, edited=fn(_s : String) { typed.set(true); invalid.set(false) }, submitted=fn(_s : String) { submit() })
+    })
+    let kept = match signals::untracked(fn() { local_runtime(m, rt0) }) {
+      Some(r) if r.source == "endpoint" => match r.local { Some(ep) => ep.has_api_key; None => false }
+      _ => false
+    }
+    field_row(card, msg("settings_providers_key_optional"), msg("settings_providers_local_model_key_hint"), fn(x : view::View) {
+      masked_key_input_node(x, key, key_revealed, placeholder=if kept { msg("settings_providers_local_model_key_kept") } else { "sk-…" }, label=msg("settings_providers_key_optional"), disabled=busy, size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { submit() })
+    }, error=fn() {
+      if invalid.get() { msg("settings_providers_local_model_invalid") } else if m.local_models.get().action_error != "" { msg("settings_providers_local_model_save_failed") } else { "" }
+    }, last=true)
+  })
+  // (this computer's station not read: said with Retry (`localModels.readFailed`))
+  c.show(blocked, fn(e : view::View) -> Unit {
+    let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = e.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_providers_local_model_station_unavailable")))))
+      let _ = words_node(w, fn() { msg("settings_providers_local_model_station_unavailable") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+    row_button(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::RefreshLocalModels) })
+  })
+  models_actions(c, fn(a : view::View) {
+    let _ = comma_ui::button_node(a, fn() { if busy() { msg("settings_providers_connecting") } else if editing { msg("settings_providers_save") } else { msg("settings_providers_connect") } }, submit, size=comma_ui::Size::Sm, disabled=fn() { !can_submit() })
+  })
+}
+
+// --- A key's replacement -------------------------------------------------------------------------------------------
+
+///|
+/// A key's replacement (useModelsCategory.tsx `view.kind === "replace-key"`): back to its profile's page, its name under
+/// the title; the key (shown with the eye, Return saving), a refusal under it; Save at the foot; saved, its profile's
+/// page again (the model's). Shows the rows where its profile is gone.
+fn models_replace_key_page(v : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  v.switch_by(fn() { match profile_named(m, id) { Some(p) => Some((p.name, p.provider)); None => None } }, fn(c : view::View, k : Option[(String, String)]) -> Unit {
+    let _ = c.gap(view::Live::Is(comma_tokens::space_3xl))
+    let (name, provider) = match k { Some(x) => x; None => { models_page(c, f); return } }
+    let key = ui::Field::new()
+    let revealed = signals::signal(false)
+    let busy_now = followed(c, fn() { m.settings_busy("account:" + id) })
+    let refused = followed(c, fn() { match m.settings_feed.get().failed { Some((k2, code)) if k2 == "account:" + id => code; _ => "" } })
+    let busy = fn() { busy_now.get() }
+    let submit = fn() {
+      let k2 = key.text().trim(" \t\r\n").to_string()
+      if k2 != "" && !signals::untracked(busy) {
+        act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "api_key", k2))
+      }
+    }
+    models_head(c, name, fn() { models_go(m, comma_app_state::ModelsPage::ModelsProfile(id)) }, fn() { msg("settings_providers_replace_key") }, description=fn() { name })
+    section(c, "", fn(card : view::View) {
+      field_row(card, msg("settings_providers_key"), msg("settings_providers_key_notice"), fn(x : view::View) {
+        masked_key_input_node(x, key, revealed, placeholder="sk-…", label=msg("settings_providers_key"), disabled=busy, size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { submit() })
+      }, error=fn() {
+        let code = refused.get()
+        if code == "" { "" } else { provider_error_words(code, provider) }
+      }, last=true)
+    })
+    models_actions(c, fn(a : view::View) {
+      let _ = comma_ui::button_node(a, fn() { msg("settings_providers_save") }, submit, size=comma_ui::Size::Sm, disabled=fn() { busy() || key.text().trim(" \t\r\n").to_string() == "" })
+    })
+  })
+}

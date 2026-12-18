@@ -205,7 +205,7 @@ try {
   Start-Sleep -Milliseconds 500
   $setupArgs = if ($wait) { "--updated /S --force-run --wait-pid $($wait.Id) /D=$Dir" } elseif ($Case -eq 8) { "/S /D=$Dir" } else { "--updated /S /D=$Dir" }
   # (a second Comma.exe runs beside another case's: the app's own one-at-a-time handover is off for this test)
-  $env:MBUI_NO_SINGLE_INSTANCE = "1"
+  $env:INVAR_NO_SINGLE_INSTANCE = "1"
   $setupStart = Get-Date
   $t = [Diagnostics.Stopwatch]::StartNew()
   $p = Start-Process -FilePath $Setup -ArgumentList $setupArgs -PassThru

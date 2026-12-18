@@ -38,29 +38,11 @@ test("a first sign-in on the web shows the intro card, not the onboarding, until
         element.getAnimations().map((animation) => animation.finished)
       );
     });
-    expect(
-      await card.evaluate(
-        (element) =>
-          new Promise<[number, number]>((done) => {
-            const read = (): [number, number] => {
-              const rect = element.getBoundingClientRect();
-              return [rect.x, 800 - (rect.y + rect.height)];
-            };
-            const check = () => {
-              const pos = read();
-              if (pos[0] !== 88 || pos[1] !== 24) return false;
-              observer.disconnect();
-              done(pos);
-              return true;
-            };
-            const observer = new ResizeObserver(() => {
-              check();
-            });
-            observer.observe(element);
-            check();
-          })
-      )
-    ).toEqual([88, 24]);
+    const railBox = (await page.getByTestId("comma-sidebar-slot").boundingBox())!;
+    const cardBox = (await card.boundingBox())!;
+    const viewport = page.viewportSize()!;
+    expect(Math.round(cardBox.x - (railBox.x + railBox.width))).toBe(20);
+    expect(Math.round(viewport.height - (cardBox.y + cardBox.height))).toBe(24);
     // At a narrower width, the bottom-left intro card stays clear of the
     // Home composer and its send button remains reachable.
     await page.setViewportSize({ width: 1024, height: 768 });

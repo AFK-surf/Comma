@@ -492,10 +492,6 @@ final class AccessibilityTreeWalkTests: XCTestCase {
         XCTAssertFalse(ComputerUseAction.shouldUseAXPress(node: buttonNode, button: .middle, clicks: 1, modifiers: []))
         XCTAssertFalse(ComputerUseAction.shouldUseAXPress(node: buttonNode, button: .left, clicks: 2, modifiers: []))
         XCTAssertFalse(ComputerUseAction.shouldUseAXPress(node: buttonNode, button: .left, clicks: 1, modifiers: ["cmd"]))
-
-        // NotchActivityText describes hover cleanly.
-        let target = NotchActivityText.Target(appName: "Finder", elements: [])
-        XCTAssertEqual(NotchActivityText.describe(.hover(snapshotID: "s1", elementIndex: nil, x: 10, y: 20), target: target), "Hovering in Finder")
     }
 
     @MainActor
@@ -1458,5 +1454,12 @@ final class AccessibilityTreeWalkTests: XCTestCase {
         ))
         XCTAssertTrue(noiseDiff.contains("(no accessibility tree changes)"))
         XCTAssertFalse(noiseDiff.contains("[edited beyond truncation]"))
+    }
+
+    func testAXRoleSkipListsPreserveNativeSettableScrollBar() {
+        XCTAssertTrue(ComputerUseCore.shouldQueryValueSettable(forRole: "AXScrollBar", enabled: true))
+        XCTAssertTrue(ComputerUseCore.shouldQueryActions(forRole: "AXScrollBar"))
+        XCTAssertFalse(ComputerUseCore.shouldQueryValueSettable(forRole: "AXStaticText", enabled: true))
+        XCTAssertFalse(ComputerUseCore.shouldQueryActions(forRole: "AXImage"))
     }
 }

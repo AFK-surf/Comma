@@ -441,6 +441,7 @@ defmodule SalixIM.TestSupport.BanditServer do
       opts
       |> Keyword.get(:thousand_island_options, [])
       |> Keyword.put_new(:num_acceptors, default_acceptors)
+      |> Keyword.put_new(:shutdown_timeout, 0)
 
     opts
     |> Keyword.put(:ip, {127, 0, 0, 1})

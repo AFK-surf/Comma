@@ -41,6 +41,7 @@ defmodule BridgeForTeams.Application do
     SystemsRuntime.put_env(:salix_im, :organizations, BridgeForTeams.Orgs)
     SystemsRuntime.put_env(:salix_im, :group_triage_scope, BridgeForTeams.Triage)
     SystemsRuntime.put_env(:salix_agent, :owner_alerts, BridgeForTeams.OwnerNotifications)
+    SystemsRuntime.put_env(:salix_agent, :workspace_knowledge_scope, BridgeForTeams.Triage)
 
     SystemsRuntime.put_env(
       :salix_web,

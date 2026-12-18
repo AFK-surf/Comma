@@ -51,8 +51,8 @@ export function TeamWorkspaceAvatar({
   size,
 }: {
   workspace: Pick<WorkspaceSummary, "id" | "kind" | "name" | "orgName" | "orgIconHash">;
-  /** `compact`: in a menu or dropdown row (20 px); `sm`: on the rail. */
-  size: "compact" | "sm";
+  /** `compact`: in a menu or dropdown row (20 px); `xs`: on the rail (24 px). */
+  size: "compact" | "xs";
 }) {
   const team = workspace.kind === "team";
   const iconUrl = useAvatarUrl(
@@ -66,7 +66,7 @@ export function TeamWorkspaceAvatar({
       alt={name}
       name={name}
       shape="square"
-      size={size === "compact" ? "xs" : "sm"}
+      size="xs"
       {...(size === "compact" ? { className: menuFaceClasses } : {})}
       {...(iconUrl ? { src: iconUrl } : {})}
       {...(team ? { tint: workspaceTint(name) } : {})}

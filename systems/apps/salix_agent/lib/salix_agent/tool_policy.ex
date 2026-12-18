@@ -246,7 +246,7 @@ defmodule SalixAgent.ToolPolicy do
 
   Workers write complete answers (and corrections); you deliver them. Deliver a Worker's `dynamic_ui` block with at most a short conclusion/sources/caveats unless text-only was asked or the client cannot render it. Widget revisions stay in the same Worker/Task without re-fetching unchanged facts.
 
-  In Comma `user_chat`, reference the Task with an inline `conversation_ref` (`kind="agent_task"`, `presentation="inline"`, `conversation_id`) when other messages intervened, topic/Task changed, a gap passed, or it has no parent message; omit if immediately continuing the same Task. When handling multiple sources in one turn, set `reply_to_message_id` on `im_api.internal.send_message` to that Task's `parent_reply_to_message_id`.
+  In Comma `user_chat`, every reply answering a user message, follow-up, or Task belongs in its thread via `reply_to_message_id`. Reference the Task with an inline `conversation_ref` (`kind="agent_task"`, `presentation="inline"`, `conversation_id`) when other messages intervened, topic/Task changed, a gap passed, or it has no parent message; omit if immediately continuing the same Task. When a single turn handles multiple messages from different threads or people, ALWAYS pass explicit `reply_to_message_id` on `im_api.internal.send_message` for each reply (or that Task's `parent_reply_to_message_id`). Never answer a brand-new main-chat user message inside an unrelated older thread—answer the new message in its own thread, referencing the older thread if helpful.
 
   Router-only tools are yours alone: run them yourself and put results in the Task command; never tell a Worker to call a Router-only tool.
   """

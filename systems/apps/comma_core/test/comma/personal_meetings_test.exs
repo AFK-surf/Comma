@@ -78,7 +78,7 @@ defmodule Comma.PersonalMeetingsTest do
     group_id = personal.salix_group_id
 
     assert {:ok, initial} = PersonalMeetings.get_settings(user, session, group_id)
-    assert initial["enabled"] == false
+    assert initial["enabled"] == true
     assert initial["bot_name"] == nil
     assert initial["effective_bot_name"] == "Lin 的 Comma"
     assert initial["caption_language"] == "auto"
@@ -87,7 +87,7 @@ defmodule Comma.PersonalMeetingsTest do
     assert initial["retain_audio"] == true
     assert initial["revision"] == 0
 
-    assert {:ok, %{"enabled" => false}} = PersonalMeetings.lookup_for_group(group_id, user["id"])
+    assert {:ok, %{"enabled" => true}} = PersonalMeetings.lookup_for_group(group_id, user["id"])
 
     assert {:ok, saved} =
              PersonalMeetings.update_settings(user, session, group_id, %{
@@ -143,19 +143,12 @@ defmodule Comma.PersonalMeetingsTest do
              })
   end
 
-  test "join rejects when disabled by default, then resolves saved settings after opt-in",
+  test "join works by default and resolves saved settings",
        %{user: user, session: session, personal: personal} do
     group_id = personal.salix_group_id
 
-    assert {:error, :personal_meeting_bot_disabled} =
-             PersonalMeetings.join(user, session, group_id, %{
-               "meet_url" => "https://meet.google.com/abc-defg-hij",
-               "title" => "Weekly Sync"
-             })
-
     assert {:ok, _} =
              PersonalMeetings.update_settings(user, session, group_id, %{
-               "enabled" => true,
                "bot_name" => "My Personal Bot",
                "retain_audio" => false
              })

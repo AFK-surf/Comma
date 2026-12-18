@@ -191,18 +191,32 @@ test "release: Velopack's lifecycle hooks are answered before anything starts" {
 }
 
 test "release: what the program was packed as, from its own settings, for the packaging scripts" {
-  // (a Windows program's MBUI_ENV, CRLF as Windows may keep it; a Mac app's identifier alone; a program with none)
-  let win = "MBUI_APP_ID=surf.comma.desktop.staging\r\nMBUI_APP_NAME=Comma Staging\r\nMBUI_SINGLE_INSTANCE=gui\r\nMBUI_SHADERS=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\shaders\r\n"
+  // (a Windows program's INVAR_ENV, CRLF as Windows may keep it; a Mac app's identifier alone; a program with none)
+  let win = "INVAR_APP_ID=surf.comma.desktop.staging\r\nINVAR_APP_NAME=Comma Staging\r\nINVAR_SINGLE_INSTANCE=gui\r\nINVAR_SHADERS=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\shaders\r\n"
   debug_assert(packed_identity_report(win) == "app_id=surf.comma.desktop.staging\nshaders=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\shaders\n", "Windows")
-  debug_assert(packed_identity_report("MBUI_APP_ID=surf.comma.desktop.pion\n") == "app_id=surf.comma.desktop.pion\n", "macOS")
+  debug_assert(packed_identity_report("INVAR_APP_ID=surf.comma.desktop.pion\n") == "app_id=surf.comma.desktop.pion\n", "macOS")
   debug_assert(packed_identity_report("") == "app_id=\n", "none")
-  debug_assert(packed_identity_report("MBUI_APP_NAME=x=y\n=surf.comma.desktop\n") == "app_id=\n", "no MBUI_APP_ID line")
+  debug_assert(packed_identity_report("INVAR_APP_NAME=x=y\n=surf.comma.desktop\n") == "app_id=\n", "no INVAR_APP_ID line")
+  // (a program packed before the rename: its MBUI_ENV, read by the old names)
+  let old = "MBUI_APP_ID=surf.comma.desktop.staging\r\nMBUI_APP_NAME=Comma Staging\r\nMBUI_SINGLE_INSTANCE=gui\r\nMBUI_SHADERS=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\shaders\r\n"
+  debug_assert(packed_identity_report(old) == packed_identity_report(win), "MBUI_* of an older program")
+  debug_assert(packed_identity_report("MBUI_APP_ID=surf.comma.desktop.pion\n") == "app_id=surf.comma.desktop.pion\n", "macOS, older")
+  // (the new name wins over the old one, in either order)
+  debug_assert(packed_identity_report("MBUI_APP_ID=old.id\nINVAR_APP_ID=new.id\n") == "app_id=new.id\n", "INVAR_APP_ID over MBUI_APP_ID")
+  debug_assert(packed_identity_report("INVAR_SHADERS=C:\\new\nMBUI_SHADERS=C:\\old\nINVAR_APP_ID=a\n") == "app_id=a\nshaders=C:\\new\n", "INVAR_SHADERS over MBUI_SHADERS")
+  debug_assert(packed_invar_setting("MBUI_BUILD=7\nINVAR_BUILD=8\n", "BUILD") == "8", "packed_invar_setting: the new name")
+  debug_assert(packed_invar_setting("MBUI_BUILD=7\n", "BUILD") == "7", "packed_invar_setting: the old name")
+  debug_assert(packed_invar_setting("INVAR_APP_ID=a\n", "BUILD") == "", "packed_invar_setting: neither")
 }
 
 test "release: an inheriting program's report says the data folder it is packed with" {
-  let settings = "MBUI_APP_ID=surf.comma.desktop.staging\r\nMBUI_DATA_DIR=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\r\n"
+  let settings = "INVAR_APP_ID=surf.comma.desktop.staging\r\nINVAR_DATA_DIR=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\r\n"
   debug_assert(packed_identity_report(settings) == "app_id=surf.comma.desktop.staging\ndata_dir=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\n", "the report says the data folder")
-  debug_assert(packed_setting_of(settings, "MBUI_DATA_DIR") == "%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host", "one setting read")
+  debug_assert(packed_setting_of(settings, "INVAR_DATA_DIR") == "%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host", "one setting read")
+  // (a program packed before the rename names its folder by the old name; the new name wins where both are)
+  let older = "MBUI_APP_ID=surf.comma.desktop.staging\r\nMBUI_DATA_DIR=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\r\n"
+  debug_assert(packed_identity_report(older) == packed_identity_report(settings), "MBUI_DATA_DIR of an older program")
+  debug_assert(packed_invar_setting("MBUI_DATA_DIR=C:\\old\r\nINVAR_DATA_DIR=C:\\new\r\n", "DATA_DIR") == "C:\\new", "INVAR_DATA_DIR over MBUI_DATA_DIR")
   // (Invar's strict mode, by its name or its old one; none said where it is not packed)
   let dir = "data_dir=%LOCALAPPDATA%\\Comma\\surf.comma.desktop.staging\\staging\\host\n"
   debug_assert(packed_identity_report(settings + "INVAR_DATA_DIR_ONLY=1\r\n") == "app_id=surf.comma.desktop.staging\n" + dir + "data_dir_only=1\n", "INVAR_DATA_DIR_ONLY")

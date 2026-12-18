@@ -45,6 +45,48 @@ defmodule SalixAgent.Browser.Commands do
   def execute(state, "storage_restore", snapshot),
     do: SalixAgent.Browser.Storage.restore(state, snapshot)
 
+  def execute(state, "asc_provision", args) when is_map(args) do
+    alias SalixAgent.AppStoreConnect.BrowserScript
+    {session, state} = resolve_asc_tab_session(state, args)
+
+    params = %{
+      expression: BrowserScript.provision_js(args["key_name"]),
+      returnByValue: true,
+      awaitPromise: true
+    }
+
+    case value(cdp(state, "Runtime.evaluate", params, session)) do
+      %{} = result ->
+        {result, state}
+
+      _ ->
+        {%{"status" => "browser_session_fallback", "reason" => "unexpected_browser_response"},
+         state}
+    end
+  end
+
+  def execute(state, "asc_revoke_key", args) when is_map(args) do
+    alias SalixAgent.AppStoreConnect.BrowserScript
+    key_id = args["key_id"]
+
+    if is_binary(key_id) and String.trim(key_id) != "" do
+      {session, state} = resolve_asc_tab_session(state, args)
+
+      params = %{
+        expression: BrowserScript.revoke_key_js(key_id),
+        returnByValue: true,
+        awaitPromise: true
+      }
+
+      case value(cdp(state, "Runtime.evaluate", params, session)) do
+        %{} = result -> {result, state}
+        _ -> {%{"status" => "revoke_failed"}, state}
+      end
+    else
+      {%{"status" => "invalid_key_id"}, state}
+    end
+  end
+
   def execute(state, "tabs", _) do
     infos = cdp(state, "Target.getTargets")["targetInfos"] |> Enum.filter(&(&1["type"] == "page"))
     selected = Enum.take(infos, 32)
@@ -1300,6 +1342,25 @@ defmodule SalixAgent.Browser.Commands do
   defp poll_delay_ms(0), do: 20
   defp poll_delay_ms(1), do: 50
   defp poll_delay_ms(_), do: 100
+
+  defp resolve_asc_tab_session(state, args) do
+    alias SalixAgent.AppStoreConnect.BrowserScript
+    {tabs_result, state} = execute(state, "tabs", %{})
+    tabs = tabs_result["tabs"] || []
+
+    target_tab =
+      case args["tab_id"] do
+        id when is_binary(id) and id != "" ->
+          Enum.find(tabs, &(&1["tab_id"] == id)) || fail("tab_not_found")
+
+        _ ->
+          Enum.find(tabs, &BrowserScript.asc_tab?/1) || fail("not_on_app_store_connect")
+      end
+
+    unless BrowserScript.asc_tab?(target_tab), do: fail("not_on_app_store_connect")
+    session = state.tabs[target_tab["tab_id"]] || fail("tab_not_found")
+    {session, state}
+  end
 
   defp fail(reason), do: throw({:browser_error, reason})
   defp fail(reason, details) when details == %{}, do: throw({:browser_error, reason})

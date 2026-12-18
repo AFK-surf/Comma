@@ -60,9 +60,11 @@ public enum LiveControlPrivacyFilter {
 }
 public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     internal struct FrameSnapshot: @unchecked Sendable { let buffer: CVPixelBuffer; let tsMs: Int64; let seq: UInt64; let cfgGen: UInt64; let complete: Bool }
+    private struct ObservedBuffer: @unchecked Sendable { let buffer: CVPixelBuffer; let rect: CGRect; let seq: UInt64; let cfgGen: UInt64 }
     internal enum WaitOutcome: @unchecked Sendable { case complete(FrameSnapshot); case idleAt(Int64) }
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
     private let queue = DispatchQueue(label: "CommaComputerUse.LiveControlCapture", qos: .userInteractive)
-    private let lock = NSLock(); private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let lock = NSLock()
     private let captureStill: @Sendable (SCContentFilter?, SCStreamConfiguration?) async throws -> (CVPixelBuffer, Int64)
     internal var onWaiterRegistered: (() -> Void)?
     internal var nowMs: @Sendable () -> Int64 = { HostClock.now() / 1000 }
@@ -71,7 +73,7 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
     private(set) var currentGeometry: CaptureGeometry?
     private var currentExcludedPIDs: Set<pid_t> = [], lastCheckedExcludedPIDs: Set<pid_t> = []
     private(set) var filterValidFromMs: Int64 = 0
-    private var configGen: UInt64 = 0; private var nextSeq: UInt64 = 0; private var latest: FrameSnapshot?; private var stopped = false
+    private var configGen: UInt64 = 0; private var nextSeq: UInt64 = 0; private var latest: FrameSnapshot?; private var observed: ObservedBuffer?; private var stopped = false
     private var waiter: (minSeq: UInt64?, minTsMs: Int64?, cfgGen: UInt64, minIdleTsMs: Int64?, idleTsMs: Int64?, sem: DispatchSemaphore)?
     public init(captureStill: @escaping @Sendable (SCContentFilter?, SCStreamConfiguration?) async throws -> (CVPixelBuffer, Int64) = {
         guard let f = $0, let c = $1 else { throw LiveControlRejectedError("capture_failed") }
@@ -110,13 +112,16 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
         let streamWaitMs = Self.streamWaitBudget(budgetMs, idleGraceMs: grace)
         let outcome = try waitForFrame(minSeq: minFrameSeq, minTsMs: minTs, minIdleTsMs: minIdleTs, expectedGen: expectedGen,
                                        deadline: .now() + .milliseconds(streamWaitMs), allowStillOnTimeout: allowStill)
-        let frame = try await encodeOutcome(outcome, geometry: geometry, quality: quality, expectedGen: expectedGen,
-                                            minSeq: minFrameSeq, minTsMs: minTs, deadlineMs: totalDeadlineMs, requireComplete: grace > 0)
+        let (frame, snap) = try await encodeOutcomeWithSnapshot(
+            outcome, geometry: geometry, quality: quality, expectedGen: expectedGen,
+            minSeq: minFrameSeq, minTsMs: minTs, deadlineMs: totalDeadlineMs, requireComplete: grace > 0
+        )
         let visible = try LiveControlPrivacyFilter.onScreenExcludedPIDs()
         try lock.withLock {
             guard !stopped else { throw LiveControlRejectedError("user_takeover") }
             try LiveControlPrivacyFilter.requireCoverage(of: visible, by: currentExcludedPIDs)
             guard currentGeometry == geometry, configGen == expectedGen, frame.captureTsMs >= filterValidFromMs else { throw LiveControlRejectedError("capture_failed") }
+            observed = ObservedBuffer(buffer: snap.buffer, rect: geometry.effectiveRect, seq: snap.seq, cfgGen: expectedGen)
         }
         return frame
     }
@@ -124,6 +129,15 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
         _ outcome: WaitOutcome, geometry: CaptureGeometry, quality: Double, expectedGen: UInt64 = 0,
         minSeq: UInt64? = nil, minTsMs: Int64? = nil, deadlineMs: Int64? = nil, requireComplete: Bool = false
     ) async throws -> LiveControlFrame {
+        try await encodeOutcomeWithSnapshot(
+            outcome, geometry: geometry, quality: quality, expectedGen: expectedGen,
+            minSeq: minSeq, minTsMs: minTsMs, deadlineMs: deadlineMs, requireComplete: requireComplete
+        ).frame
+    }
+    private func encodeOutcomeWithSnapshot(
+        _ outcome: WaitOutcome, geometry: CaptureGeometry, quality: Double, expectedGen: UInt64 = 0,
+        minSeq: UInt64? = nil, minTsMs: Int64? = nil, deadlineMs: Int64? = nil, requireComplete: Bool = false
+    ) async throws -> (frame: LiveControlFrame, snapshot: FrameSnapshot) {
         let qKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         let s: FrameSnapshot
         switch outcome {
@@ -153,9 +167,61 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
         }
         let ci = CIImage(cvPixelBuffer: s.buffer), w = CVPixelBufferGetWidth(s.buffer), h = CVPixelBufferGetHeight(s.buffer)
         guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
-              let jpeg = ciContext.jpegRepresentation(of: ci, colorSpace: srgb, options: [qKey: quality]) else { throw LiveControlRejectedError("capture_failed") }
-        return LiveControlFrame(jpegData: jpeg, imageWidth: w, imageHeight: h, captureTsMs: s.tsMs, frameSeq: s.seq,
-                                displayID: geometry.displayID, cropOriginPt: geometry.effectiveRect.origin, cropSizePt: geometry.effectiveRect.size)
+              let jpeg = Self.sharedCIContext.jpegRepresentation(of: ci, colorSpace: srgb, options: [qKey: quality]) else { throw LiveControlRejectedError("capture_failed") }
+        let frame = LiveControlFrame(jpegData: jpeg, imageWidth: w, imageHeight: h, captureTsMs: s.tsMs, frameSeq: s.seq,
+                                     displayID: geometry.displayID, cropOriginPt: geometry.effectiveRect.origin, cropSizePt: geometry.effectiveRect.size)
+        return (frame, s)
+    }
+    static func sampleGrayscalePatch(in buffer: CVPixelBuffer, around screenPt: CGPoint, geometry: CaptureGeometry, size: Int = 16) -> [UInt8]? {
+        sampleGrayscalePatch(in: buffer, around: screenPt, rect: geometry.effectiveRect, size: size)
+    }
+    static func sampleGrayscalePatch(in buffer: CVPixelBuffer, around screenPt: CGPoint, rect: CGRect, size: Int = 16) -> [UInt8]? {
+        guard size > 0, rect.width > 0, rect.height > 0, screenPt.x.isFinite, screenPt.y.isFinite, rect.contains(screenPt),
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        guard w > 0, h > 0, CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let bpr = CVPixelBufferGetBytesPerRow(buffer)
+        guard bpr >= w * 4 else { return nil }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let cx = min(w - 1, max(0, Int(((screenPt.x - rect.minX) / rect.width * CGFloat(w)).rounded())))
+        let cy = min(h - 1, max(0, Int(((screenPt.y - rect.minY) / rect.height * CGFloat(h)).rounded())))
+        let half = size / 2
+        var patch = [UInt8](repeating: 0, count: size * size)
+        var idx = 0
+        for row in 0 ..< size {
+            let py = min(h - 1, max(0, cy - half + row)), rowOff = py * bpr
+            for col in 0 ..< size {
+                let px = min(w - 1, max(0, cx - half + col)), off = rowOff + px * 4
+                let b = Int(ptr[off]), g = Int(ptr[off + 1]), r = Int(ptr[off + 2])
+                patch[idx] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
+                idx += 1
+            }
+        }
+        return patch
+    }
+    public func sampleObservedPatch(around screenPt: CGPoint, size: Int) -> [UInt8]? {
+        guard let snap = lock.withLock({ stopped ? nil : observed }) else { return nil }
+        return Self.sampleGrayscalePatch(in: snap.buffer, around: screenPt, rect: snap.rect, size: size)
+    }
+    public func compareObservedAndLatestPatch(observedPt: CGPoint, currentPt: CGPoint) -> Double? {
+        let state: (ObservedBuffer, FrameSnapshot, CaptureGeometry)? = lock.withLock {
+            guard !stopped, let obs = observed, let cur = latest, let geom = currentGeometry, cur.cfgGen == obs.cfgGen else { return nil }
+            return (obs, cur, geom)
+        }
+        guard let (obs, cur, geom) = state else { return nil }
+        if cur.seq == obs.seq { return observedPt == currentPt ? 0.0 : nil }
+        guard let p1 = Self.sampleGrayscalePatch(in: obs.buffer, around: observedPt, rect: obs.rect),
+              let p2 = Self.sampleGrayscalePatch(in: cur.buffer, around: currentPt, rect: geom.effectiveRect) else { return nil }
+        return LiveControlExecutor.patchMAD(p1, p2)
+    }
+    public func invalidateObservedPatch() { lock.withLock { observed = nil } }
+    internal func seedObservedForTesting(buffer: CVPixelBuffer, geometry: CaptureGeometry, seq: UInt64, cfgGen: UInt64 = 0) {
+        lock.withLock {
+            currentGeometry = geometry; configGen = cfgGen
+            observed = ObservedBuffer(buffer: buffer, rect: geometry.effectiveRect, seq: seq, cfgGen: cfgGen)
+        }
     }
     private static func frameInfo(_ sb: CMSampleBuffer) -> [SCStreamFrameInfo: Any]? {
         (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
@@ -232,7 +298,7 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
             if let sender, stream !== sender { return nil }
             if sender == nil { stopped = true; warming?.cancel(); warming = nil }
             let old = stream
-            stream = nil; streamID = nil; latest = nil; activeFilter = nil; activeCfg = nil; currentGeometry = nil
+            stream = nil; streamID = nil; latest = nil; observed = nil; activeFilter = nil; activeCfg = nil; currentGeometry = nil
             configGen &+= 1
             waiter?.sem.signal(); waiter = nil
             return old
@@ -246,7 +312,7 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
             guard !stopped else { throw LiveControlRejectedError("user_takeover") }
             guard stream === running else { throw LiveControlRejectedError("capture_failed") }
             if !actual.isSubset(of: currentExcludedPIDs) {
-                latest = nil; configGen &+= 1; filterValidFromMs = HostClock.now() / 1000 + 1
+                latest = nil; observed = nil; configGen &+= 1; filterValidFromMs = HostClock.now() / 1000 + 1
             }
             activeFilter = filter
             (currentExcludedPIDs, lastCheckedExcludedPIDs) = (actual, checked)
@@ -259,7 +325,7 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
         cfg.scalesToFit = true; cfg.preservesAspectRatio = false
         (cfg.width, cfg.height) = (geometry.pixelWidth, geometry.pixelHeight)
         cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = CGColorSpace.sRGB
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60); cfg.queueDepth = 3
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60); cfg.queueDepth = 5
         return cfg
     }
     func applyInPlaceConfigUpdate(_ cfg: SCStreamConfiguration?, to running: SCStream?, geometry: CaptureGeometry) async throws -> UInt64 {
@@ -268,7 +334,7 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
         return try lock.withLock {
             guard !stopped else { throw LiveControlRejectedError("user_takeover") }
             guard stream === running else { throw LiveControlRejectedError("capture_failed") }
-            latest = nil; configGen &+= 1; filterValidFromMs = HostClock.now() / 1000 + 1
+            latest = nil; observed = nil; configGen &+= 1; filterValidFromMs = HostClock.now() / 1000 + 1
             activeCfg = cfg; currentGeometry = geometry
             return configGen
         }
@@ -301,7 +367,7 @@ public final class LiveControlSCKFrameSource: NSObject, LiveControlFrameSource, 
         let next = SCStream(filter: filter, configuration: cfg, delegate: self); try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         let (existing, nextGen): (SCStream?, UInt64) = try lock.withLock {
             guard !stopped else { throw LiveControlRejectedError("user_takeover") }
-            let old = stream; configGen &+= 1; latest = nil; stream = next; streamID = ObjectIdentifier(next); activeFilter = filter; activeCfg = cfg
+            let old = stream; configGen &+= 1; latest = nil; observed = nil; stream = next; streamID = ObjectIdentifier(next); activeFilter = filter; activeCfg = cfg
             currentGeometry = nil
             (currentExcludedPIDs, lastCheckedExcludedPIDs) = (actual, pids)
             filterValidFromMs = 0

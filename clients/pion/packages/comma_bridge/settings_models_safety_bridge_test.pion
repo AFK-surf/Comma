@@ -11,14 +11,14 @@ import "signals"
 import "ui"
 import "view"
 
-test "bridge round-trip: AddProfile 422 keeps dialog open, device-code polling completes, and re-auth sends account_id + version" {
+test "bridge round-trip: AddProfile 422 keeps the connect page, device-code polling completes, and re-auth sends account_id + version" {
   let r = ms_loaded()
-  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsConnect("openai", "api_key"))))
   r.settle()
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AddProfile("openai", "sk-bad", "Bad"))))
   r.settle()
   r.answer("POST", MS_WS + "/subscription-accounts", 422, "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Key rejected\"}}")
-  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::AddProvider, "dialog stays open on 422")
+  debug_assert(r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsConnect("openai", "api_key"), "the connect page stays on 422")
   debug_assert(r.b.model.settings_feed.get().failed == Some(("model:profile", "invalid_api_key")), "server error code preserved")
 
   // Device-code OAuth sign-in (codex): sends mode=device and polls automatically by interval until complete.

@@ -2260,6 +2260,8 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
             }
             None => self.work.joined = None
           }
+          // (`memberships()` is read by version)
+          self.bump_work()
           self.read_memberships(force=true)
         }
         // Bump mutation epoch so any older in-flight GET /collaborations cannot restore a left/declined row (#7080).

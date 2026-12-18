@@ -1061,7 +1061,6 @@ export const commaClientAppShortcutIds = [
   "go-tasks",
   "go-plugins",
   "new-task",
-  "toggle-left-sidebar",
   "history-back",
   "history-forward",
   "toggle-right-sidebar",
@@ -1165,7 +1164,6 @@ export const commaClientAppShortcutOverridesSchema = z
     "go-tasks": commaClientAppKeybindingSchema.nullable().optional(),
     "go-plugins": commaClientAppKeybindingSchema.nullable().optional(),
     "new-task": commaClientAppKeybindingSchema.nullable().optional(),
-    "toggle-left-sidebar": commaClientAppKeybindingSchema.nullable().optional(),
     "history-back": commaClientAppKeybindingSchema.nullable().optional(),
     "history-forward": commaClientAppKeybindingSchema.nullable().optional(),
     "toggle-right-sidebar": commaClientAppKeybindingSchema.nullable().optional(),
@@ -1318,8 +1316,8 @@ export const retiredCommaClientSettings = {
 } as const;
 
 /**
- * Stored client settings without the keys of `retiredCommaClientSettings` and the shortcut of the retired Stations
- * view (`go-stations`), which the strict schema refuses.
+ * Stored client settings without the keys of `retiredCommaClientSettings` and retired app shortcuts
+ * (`go-stations`, `toggle-left-sidebar`), which the strict schema refuses.
  */
 export function withoutRetiredCommaClientSettings(stored: unknown): unknown {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored))
@@ -1332,7 +1330,11 @@ export function withoutRetiredCommaClientSettings(stored: unknown): unknown {
     typeof overrides === "object" &&
     !Array.isArray(overrides)
   ) {
-    const { "go-stations": _stations, ...kept } = overrides as Record<string, unknown>;
+    const {
+      "go-stations": _stations,
+      "toggle-left-sidebar": _toggleLeftSidebar,
+      ...kept
+    } = overrides as Record<string, unknown>;
     settings.appShortcutOverrides = kept;
   }
   return settings;
@@ -1347,6 +1349,7 @@ export function withoutRetiredAppPreferences(
   stored: Record<string, unknown>
 ): Record<string, unknown> {
   const {
+    showComputerUseInNotch: _showComputerUseInNotch,
     sideChatEnabled: _sideChatEnabled,
     stationsEnabled: _stationsEnabled,
     ...preferences
@@ -1470,6 +1473,8 @@ export const commaClientSettingsSchema = z
     // The reader continued past the warning that the Router may use a profile
     // they turn on; later profiles turn on without it.
     routerProfileNoticeSeen: z.boolean().default(false),
+    // Shows Router Chat thread replies inline in the main timeline instead of folded behind thread bars.
+    showThreadRepliesInMain: z.boolean().default(false),
     // Sends this device's product analytics and error reports (PostHog). Read
     // before analytics starts, so a switched-off app sends nothing at launch.
     usageAnalyticsEnabled: z.boolean().default(true),
@@ -1512,6 +1517,7 @@ export const commaClientSettingsPatchSchema = z
     sidebarNavOrder: z.array(z.string()).optional(),
     onboardingCompletedUserIds: z.array(z.string()).optional(),
     routerProfileNoticeSeen: z.boolean().optional(),
+    showThreadRepliesInMain: z.boolean().optional(),
     usageAnalyticsEnabled: z.boolean().optional(),
     proactivity: proactivitySettingsPatchSchema.optional(),
   })
@@ -1545,8 +1551,6 @@ const mutableAppPreferencesSchema = z
     showInAirDrop: z.boolean(),
     showInDock: z.boolean(),
     showInMenuBar: z.boolean(),
-    /** macOS: whether Computer Use runs on a virtual desktop with the top notch island; off falls back to plain background mode. */
-    showComputerUseInNotch: z.boolean(),
     /** macOS: whether Comma shows running Tasks and AirDrop around the notch. */
     showInNotch: z.boolean(),
     /** Whether Quick Chat's shortcut (`clientSettings.quickChatShortcut`) or the menu-bar item opens it. */
@@ -1579,7 +1583,6 @@ export const appPreferencesSchema = mutableAppPreferencesSchema.extend({
   quickChatEnabled: z.boolean().default(true),
   revision: z.number().int().nonnegative().default(0),
   showInAirDrop: z.boolean().default(true),
-  showComputerUseInNotch: z.boolean().default(true),
   showInNotch: z.boolean().default(true),
   systemNotifications: z.boolean().default(true),
   systemNotificationsStatus: systemNotificationsStatusSchema.optional(),
@@ -1637,7 +1640,6 @@ export const defaultAppPreferences = appPreferencesSchema.parse({
   showInAirDrop: true,
   showInDock: true,
   showInMenuBar: true,
-  showComputerUseInNotch: true,
   showInNotch: true,
   systemNotifications: true,
 });
@@ -9284,7 +9286,6 @@ export const applicationMenuCommandSchema = z.enum([
   "new-task",
   "history-back",
   "history-forward",
-  "toggle-left-sidebar",
   "toggle-right-sidebar",
   "toggle-comma-chat",
   "record-start",

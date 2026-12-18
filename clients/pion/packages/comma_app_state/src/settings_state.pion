@@ -1265,22 +1265,21 @@ pub enum SettingsDialog {
   // The avatar's crop (AvatarCropDialog.tsx) over the picture picked: its name and bytes.
   CropAvatar(String, Bytes)
   SystemPrompt
-  AddProvider
-  // A profile's page: its quota, turning it on or off, its name, its key, removing it.
-  ManageProfile(String)
   // A plan's quota reset over its page (useModelsCategory.tsx `resetting`): its kind chosen, confirmed, its outcome said.
   ResetQuota(String)
   // The Router's rename (useModelsCategory.tsx `rename`, an Agent's).
   RenameAgent
-  // Settings › Models › Local model servers: connect/edit endpoint or view detail for a runtime ("codex"|"claude_code").
-  LocalModelConnect(String)
-  LocalModelDetail(String)
+  // Over a profile's page (useModelsCategory.tsx `rename.kind === "profile"`, `removing`): its rename, and its removal
+  // asked again (the profile's id).
+  RenameProfile(String)
+  RemoveProfileConfirm(String)
+  // Over a local model server's page (`removingLocalModel`): its removal asked again (the runtime).
+  RemoveLocalModelConfirm(String)
   NewLabel
   EditLabel(String)
   AddDevice
   // Add device › Comma device: its Bluetooth setup (device_setup.pion).
   SetUpCommaDevice
-  CondensedStatement(String)
   VoiceCustom
   VoiceAddNumber(String)
   VoiceSetPin(String)
@@ -1304,6 +1303,40 @@ pub enum SettingsDialog {
 }
 
 ///|
+/// Settings › Model & API's page (useModelsCategory.tsx `view`): the category's rows, or one of its second-level pages
+/// in their place. One page at a time, kept with the model: Settings put away or another category shown, the rows again.
+#derive(Eq)
+pub enum ModelsPage {
+  ModelsRoot
+  // Add profile's shelves of tiles (`view.kind === "pick"`) and TokenDance's one-click connect (`"tokendance"`).
+  ModelsPick
+  ModelsTokenDance
+  // A tile's connect form (`"connect"`): the preset's id, and the way in chosen where it offers two (`method`:
+  // "subscription" or "api_key"; "" while it asks which, or where it has one way in).
+  ModelsConnect(String, String)
+  // A local model server's form (`"local-model-connect"`): the runtime, and whether it edits one already set.
+  ModelsLocalConnect(String, Bool)
+  // A local model server's page (`"local-model"`): the runtime.
+  ModelsLocalDetail(String)
+  // A profile's page (`"profile"`) and its key's replacement (`"replace-key"`): the profile's id.
+  ModelsProfile(String)
+  ModelsReplaceKey(String)
+}
+
+///|
+/// The page a Model & API page steps back to (Escape, its Back): the rows from a page of its own.
+pub fn ModelsPage::back(self : ModelsPage) -> ModelsPage {
+  match self {
+    ModelsPage::ModelsConnect(id, way) if way != "" => ModelsPage::ModelsConnect(id, "")
+    ModelsPage::ModelsTokenDance | ModelsPage::ModelsConnect(_, _) => ModelsPage::ModelsPick
+    ModelsPage::ModelsLocalConnect(rt, true) => ModelsPage::ModelsLocalDetail(rt)
+    ModelsPage::ModelsLocalConnect(_, false) => ModelsPage::ModelsPick
+    ModelsPage::ModelsReplaceKey(id) => ModelsPage::ModelsProfile(id)
+    _ => ModelsPage::ModelsRoot
+  }
+}
+
+///|
 /// What changes Settings' part of the model.
 #derive(Eq)
 pub enum SettingsAction {
@@ -1318,6 +1351,8 @@ pub enum SettingsAction {
   // The sidebar's search.
   Search(String)
   Dialog(SettingsDialog)
+  // Model & API's page shown (`setView`).
+  ModelsPage(ModelsPage)
   // A command for the host; a preference or a change the model shows at once.
   Do(SettingsCmd)
   // A picture picked for the avatar (its name and bytes): cropped if it is one the server takes, else refused.
@@ -1618,18 +1653,19 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           self.settings_dialog.set(SettingsDialog::NoDialog)
         }
       }
-      // Add provider profile dialog closes only when adding the API key or completing OAuth sign-in succeeds;
-      // on failure it stays open with the typed value and error preserved (P1-238, P1-116).
+      // Model & API's connect form goes back to the rows only when adding the API key or completing OAuth sign-in
+      // succeeds; on failure it stays with the typed value and error preserved (P1-238, P1-116).
       if was.busy.contains("model:profile") && !f.busy.contains("model:profile") && (match f.failed { Some((k, _)) => k != "model:profile"; None => true }) {
-        if signals::untracked(fn() { self.settings_dialog.get() }) == SettingsDialog::AddProvider {
-          self.settings_dialog.set(SettingsDialog::NoDialog)
+        if signals::untracked(fn() { self.models_page.get() }) is ModelsPage::ModelsConnect(_, _) {
+          self.models_page.set(ModelsPage::ModelsRoot)
         }
       }
       if (was.busy.contains("model:signin") && !f.busy.contains("model:signin") || was.sign_in.is_some()) && f.sign_in.is_none() && f.sign_in_error == "" && (match f.failed { Some((k, _)) => k != "model:signin"; None => true }) {
-        if signals::untracked(fn() { self.settings_dialog.get() }) == SettingsDialog::AddProvider {
-          self.settings_dialog.set(SettingsDialog::NoDialog)
+        if signals::untracked(fn() { self.models_page.get() }) is ModelsPage::ModelsConnect(_, _) {
+          self.models_page.set(ModelsPage::ModelsRoot)
         }
       }
+      self.models_profile_settled(was, f)
       // Voice destructive confirmation dialogs close only when DELETE succeeds; failures stay inside the dialog (P1-074, P1-075).
       match signals::untracked(fn() { self.settings_dialog.get() }) {
         SettingsDialog::VoiceRemoveNumber(e164) => {
@@ -1732,7 +1768,9 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       none
     }
     SettingsAction::LocalModelsLoaded(fed) => {
+      let was = signals::untracked(fn() { self.local_models.get() })
       self.local_models.set(fed)
+      self.models_local_settled(was, fed)
       none
     }
     SettingsAction::ProactivityLoaded(fed) => {
@@ -1754,21 +1792,8 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       match d {
         SettingsDialog::ChangeEmail => [Effect::Settings(SettingsCmd::ResetFlow("email"))]
         SettingsDialog::DeleteAccount => [Effect::Settings(SettingsCmd::ResetFlow("deletion"))]
-        SettingsDialog::AddProvider => {
-          let fd = signals::untracked(fn() { self.settings_feed.get() })
-          match fd.failed {
-            Some(("model:profile", _)) => self.settings_feed.set(SettingsFeed::{ ..fd, failed: None })
-            _ => ()
-          }
-          none
-        }
         // (a reset dialog opens on no outcome yet: `resetting` starts over; a rename's last refusal is not said again)
         SettingsDialog::ResetQuota(_) => [Effect::Settings(SettingsCmd::ClearReset)]
-        SettingsDialog::ManageProfile(_) =>
-          match prev {
-            SettingsDialog::ResetQuota(_) => [Effect::Settings(SettingsCmd::ClearReset)]
-            _ => none
-          }
         SettingsDialog::RenameAgent => {
           let fd = signals::untracked(fn() { self.settings_feed.get() })
           match fd.failed {
@@ -1777,15 +1802,20 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           }
           none
         }
+        // (a profile's rename and removal open on no earlier refusal of its changes)
+        SettingsDialog::RenameProfile(id) | SettingsDialog::RemoveProfileConfirm(id) => {
+          self.clear_failed("account:" + id)
+          none
+        }
         SettingsDialog::NoDialog =>
           match prev {
-            SettingsDialog::ManageProfile(_) | SettingsDialog::AddProvider => [Effect::Settings(SettingsCmd::SignInClear)]
             SettingsDialog::ResetQuota(_) => [Effect::Settings(SettingsCmd::ClearReset)]
             _ => none
           }
         _ => none
       }
     }
+    SettingsAction::ModelsPage(p) => self.set_models_page(p)
     SettingsAction::AvatarPicked(name, bytes) =>
       if avatar_accepted(name, bytes) {
         self.avatar_refused.set(false)
@@ -2478,7 +2508,7 @@ pub fn AppModel::quick_chat_shortcut(self : AppModel) -> String {
 ///|
 /// Active Point to Ask global shortcut when the macOS feature is enabled ("" otherwise).
 pub fn AppModel::point_to_ask_shortcut(self : AppModel) -> String {
-  if self.platform == Platform::MacOS && self.settings_feed.get().point_to_ask_enabled {
+  if self.platform == Platform::MacOS {
     self.pref(point_to_ask_pref, point_to_ask_default)
   } else {
     ""

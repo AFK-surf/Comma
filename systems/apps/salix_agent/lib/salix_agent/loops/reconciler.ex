@@ -511,7 +511,8 @@ defmodule SalixAgent.Loops.Reconciler do
       task_conversation_id: record["task_conversation_id"],
       name: record["name"],
       elf_path: record["elf_path"],
-      creator: SalixAgent.Loops.creator(record)
+      creator: SalixAgent.Loops.creator(record),
+      read_only: SalixAgent.Loops.read_only?(record)
     }
   end
 

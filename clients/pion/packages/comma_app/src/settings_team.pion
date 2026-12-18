@@ -334,9 +334,13 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
     }
   })
   c.reacts(fn() { leave_open.get() }, fn(on : Bool) {
-    if on && !leave_made[0] {
-      leave_made[0] = true
-      comma_ui::dialog_node(
+    if on {
+      leave_blocked.set(false)
+      leave_error.set("")
+      leave_submitted.set(false)
+      if !leave_made[0] {
+        leave_made[0] = true
+        comma_ui::dialog_node(
         f.layer,
         leave_open,
         fn() { if leave_blocked.get() { msg("team_settings_sole_owner_title") } else { msg("team_settings_leave_title") } },
@@ -376,6 +380,7 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
           })
         },
       )
+      }
     }
   })
 

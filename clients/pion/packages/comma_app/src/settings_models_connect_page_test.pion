@@ -1,0 +1,81 @@
+// Model & API's connect page for a provider with both a plan and a key (useModelsCategory.tsx's connect view), in the
+// category's place: asking which way in it says no key's words and offers no Connect; Back and Escape step back one
+// page at a time (the key's form, which way in, Choose a provider, the rows).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn cdx_open() -> (comma_app_state::AppModel, ui::Tester, comma_app_state::PresetRow) {
+  let both = comma_app_state::PresetRow::{ id: "anthropic", group: "cloud", brand: "anthropic", name: "Anthropic", key_source: "anthropic", subscription_source: "claude", base_url: false, key_optional: false, key_uses_plan: false, discover: false, discover_protocol: "", discover_placeholder: "", device_sign_in: false, protocols: [], plan: "Claude" }
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, presets: [both] }) })))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  let t = page(m)
+  t.run_for(200.0)
+  (m, t, both)
+}
+
+test "connect page: asking which way in, no key's words and no Connect; a way chosen, its Connect" {
+  let (m, t, both) = cdx_open()
+  choose_preset(m, both)
+  t.run_for(250.0)
+  let title = msg("settings_providers_connect_title", args=[("name", preset_title(both))])
+  debug_assert(shows(t, title) && t.query(view::Role::Dialog, label=title) is None, "the tile's connect page, not a dialog")
+  debug_assert(!shows(t, msg("settings_providers_connect_hint")), "no key's words over the two ways in")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_providers_connect")) is None, "no Connect that could not be pressed")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_providers_pick")) is Some(_), "its way back: Choose a provider")
+  t.click(view::Role::Button, label=msg("settings_providers_method_api"))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("settings_providers_connect_hint")), "the key's words once a key is the way")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_providers_connect")) is Some(_), "and its Connect")
+  debug_assert(t.query(view::Role::Button, label=title) is Some(_), "its way back: which way in")
+  t.dispose()
+}
+
+test "connect page: Back and Escape step back one page at a time, to the rows" {
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  let (m, t, both) = cdx_open()
+  open_models_pick(m)
+  t.run_for(250.0)
+  choose_preset(m, both)
+  t.run_for(250.0)
+  t.click(view::Role::Button, label=msg("settings_providers_method_api"))
+  t.run_for(250.0)
+  let title = msg("settings_providers_connect_title", args=[("name", preset_title(both))])
+  // (the key's form: Back to which way in)
+  t.click(view::Role::Button, label=title)
+  t.run_for(250.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsConnect("anthropic", ""), "Back: which way in")
+  debug_assert(shows(t, msg("settings_providers_method_api")) && !shows(t, msg("settings_providers_connect_hint")), "the two ways in again")
+  // (Escape: Choose a provider, then the rows; Settings stays open)
+  t.key(ui::key_escape)
+  t.run_for(250.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsPick, "Escape: Choose a provider")
+  t.key(ui::key_escape)
+  t.run_for(250.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot && m.settings.get() == Some(comma_app_state::SettingsTab::Models), "Escape: the rows, Settings still open")
+  t.key(ui::key_escape)
+  t.run_for(250.0)
+  debug_assert(m.settings.get() is None, "Escape on the rows puts Settings away")
+  t.dispose()
+  comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
+}
+
+test "connect page: another category or Settings put away, the rows again" {
+  let (m, t, both) = cdx_open()
+  choose_preset(m, both)
+  t.run_for(250.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(200.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  t.run_for(250.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot && !shows(t, msg("settings_providers_method_api")), "another category: the rows")
+  choose_preset(m, both)
+  t.run_for(250.0)
+  m.act(comma_app_state::AppAction::CloseSettings)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  t.run_for(250.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "Settings put away: the rows")
+  t.dispose()
+}

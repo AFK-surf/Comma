@@ -210,6 +210,32 @@ defmodule CommaWeb.Proactive do
 
   def thread(_args, _ctx), do: {:error, :invalid_open_thread}
 
+  def act(%{"action" => "scope_rule"} = args, ctx) do
+    with :ok <- delegated(args, ctx),
+         {:ok, _, owner} <- scope(ctx),
+         {:ok, _, authorized, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
+         true <- authorized.agent_id == ctx.agent_id and authorized.session_id == ctx.session_id,
+         scope_key when is_binary(scope_key) <- args["key"],
+         true <- SalixIM.ProactiveScope.valid_key?(scope_key),
+         mode when mode in ~w(muted brief_only clear) <- args["scope_mode"] do
+      ConversationServer.configure_proactive_scope_rule(
+        ctx.group_id,
+        home,
+        owner,
+        scope_key,
+        mode,
+        args["title"],
+        args["request_id"],
+        ack: false
+      )
+    else
+      false -> {:error, :invalid_proactive_scope}
+      nil -> {:error, :invalid_proactive_scope}
+      {:error, _} = err -> err
+      _ -> {:error, :invalid_proactive_scope}
+    end
+  end
+
   def act(%{"action" => "track"} = args, ctx) do
     with {:ok, _, owner} <- scope(ctx),
          {:ok, _, authorized, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
@@ -316,7 +342,7 @@ defmodule CommaWeb.Proactive do
 
   # A draft starts work in a Task, so only the owner's own message admits it,
   # not a background handoff alone.
-  defp delegated(%{"action" => "draft"}, ctx) do
+  defp delegated(%{"action" => action}, ctx) when action in ~w(draft scope_rule) do
     if SalixAgent.ToolCallProvenance.proactive_handoff_only?(
          SalixAgent.ToolCallProvenance.origins(ctx)
        ),

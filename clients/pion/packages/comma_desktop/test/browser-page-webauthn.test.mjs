@@ -1,7 +1,7 @@
 // node --test clients/pion/packages/comma_desktop/test/browser-page-webauthn.test.mjs
 //
 // The sidebar browser's WebAuthn guard (src/browser_page_webauthn.js) run as its web view runs it: the preload that
-// passkey_host.pion's `browser_passkey_preload` makes, in a realm of its own with the host's `mbuiHost`, before the
+// passkey_host.pion's `browser_passkey_preload` makes, in a realm of its own with the host's `invarHost`, before the
 // page's scripts. As the Electron app's preload/test/browser-page-webauthn.test.ts, its broker on Invar's bridge.
 import assert from "node:assert/strict";
 import { deepEqual as sameValues } from "node:assert";
@@ -39,8 +39,10 @@ let fixedByte = 0;
 function AttestationResponse() {}
 function AssertionResponse() {}
 
-// A tab's page with the host's bridge (`mbuiHost.post`, where `bridged`), the guard run as the preload is.
-function page({ topFrame = true, systemDialog = false, bridged = true, secure = true } = {}) {
+// A tab's page with the host's bridge (`invarHost.post`, where `bridged`), the guard run as the preload is. `bridgeName`:
+// "invarHost" (Invar's), "mbuiHost" (a host that gives only the old name) or "alias" (Invar's `invar_env.h`: `invarHost`
+// with `mbuiHost` an accessor of it until the old name goes).
+function page({ topFrame = true, systemDialog = false, bridged = true, bridgeName = "invarHost", secure = true } = {}) {
   const nativeGet = nativeCall();
   const nativeCreate = nativeCall();
   class FakeCredentialsContainer {
@@ -92,8 +94,8 @@ function page({ topFrame = true, systemDialog = false, bridged = true, secure = 
       listeners[type] = f;
     },
   };
-  // (a host's `post` may need its own `this`, as a method of `mbuiHost`)
-  if (bridged) realm.mbuiHost = { said, post(text) { this.said.push(JSON.parse(String(text))); } };
+  // (a host's `post` may need its own `this`, as a method of the bridge)
+  if (bridged) realm[bridgeName === "mbuiHost" ? "mbuiHost" : "invarHost"] = { said, post(text) { this.said.push(JSON.parse(String(text))); } };
   // (outside a secure context: no WebAuthn, no `crypto.randomUUID`)
   if (!secure) {
     delete realm.PublicKeyCredential;
@@ -109,11 +111,17 @@ function page({ topFrame = true, systemDialog = false, bridged = true, secure = 
   realm.self = realm;
   realm.top = topFrame ? realm : {};
   const context = createContext(realm);
+  if (bridged && bridgeName === "alias") {
+    runInContext(
+      "Object.defineProperty(globalThis,'mbuiHost',{configurable:true,get(){return globalThis.invarHost},set(v){globalThis.invarHost=v}});",
+      context
+    );
+  }
   // (as browser_passkey_preload: the guard called with the tab's waits, Windows' dialog or not)
   runInContext(`"use strict";(${guard}\n)(${JSON.stringify(shortWait)}, undefined, ${systemDialog});\n`, context);
   return {
     broker: runInContext("globalThis.__commaPasskeys", context),
-    hostLeft: runInContext("typeof globalThis.mbuiHost", context),
+    hostLeft: runInContext("typeof globalThis.invarHost + ' ' + typeof globalThis.mbuiHost", context),
     credentialType: FakePublicKeyCredential,
     credentials: new FakeCredentialsContainer(),
     nativeCreate,
@@ -138,7 +146,7 @@ const rejectsWith = async (promise, name) => assert.equal((await promise.then(()
 
 test("takes the host's bridge from the page and says each document's beginning", async () => {
   const p = page();
-  assert.equal(p.hostLeft, "undefined");
+  assert.equal(p.hostLeft, "undefined undefined");
   assert.equal(p.said.length, 1);
   assert.equal(p.said[0].type, "document");
   assert.match(p.said[0].document, /^[0-9a-f-]{36}$/u);
@@ -150,6 +158,15 @@ test("takes the host's bridge from the page and says each document's beginning",
     "use strict";
     p.broker.settle = () => {};
   });
+});
+
+test("speaks through the bridge by either name and leaves the page neither", () => {
+  for (const bridgeName of ["invarHost", "mbuiHost", "alias"]) {
+    const p = page({ bridgeName });
+    assert.equal(p.hostLeft, "undefined undefined", bridgeName);
+    sameValues(p.said.map((e) => e.type), ["document"], bridgeName);
+    assert.notEqual(p.broker, undefined, bridgeName);
+  }
 });
 
 test("reports only what a sidebar tab can do", async () => {
@@ -318,7 +335,7 @@ test("leaves options with a non-buffer value, and options the app leaves to the 
 test("keeps an iframe on the security key path, even with the host's bridge", async () => {
   const p = page({ topFrame: false });
   assert.equal(p.broker, undefined);
-  assert.equal(p.hostLeft, "undefined");
+  assert.equal(p.hostLeft, "undefined undefined");
   sameValues(p.said, []);
   assert.equal((await p.credentialType.getClientCapabilities()).hybridTransport, false);
   await rejectsWith(
@@ -356,7 +373,7 @@ test("leaves password and other non-WebAuthn requests unchanged", async () => {
 
 test("a page with no WebAuthn and no randomUUID (not secure) still takes the bridge and says it began, a UUID v4", () => {
   const p = page({ secure: false });
-  assert.equal(p.hostLeft, "undefined");
+  assert.equal(p.hostLeft, "undefined undefined");
   assert.equal(p.said.length, 1);
   assert.equal(p.said[0].type, "document");
   assert.match(p.said[0].document, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);

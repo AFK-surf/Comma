@@ -9,7 +9,12 @@ export const hierarchyClasses: Record<ButtonHierarchy, string> = {
     "comma-btn-surface-primary bg-button-primary-bg text-button-primary-fg border border-button-primary-border " +
     "hover:bg-button-primary-bg-hover hover:border-button-primary-border-hover " +
     "focus-visible:shadow-focus-brand-shadow-xs " +
-    "disabled:bg-disabled disabled:border-secondary disabled:text-disabled disabled:shadow-none",
+    "disabled:bg-disabled disabled:border-secondary disabled:text-disabled disabled:shadow-none disabled:bg-none",
+  "primary-gray":
+    "comma-btn-surface-primary bg-fg-primary text-[color:var(--color-bg-primary)] border border-transparent " +
+    "hover:bg-[color:color-mix(in_oklab,var(--color-fg-primary)_86%,var(--color-bg-primary))] " +
+    "focus-visible:shadow-focus-gray-shadow-xs " +
+    "disabled:bg-disabled disabled:border-secondary disabled:text-disabled disabled:shadow-none disabled:bg-none",
   "secondary-color":
     "comma-btn-surface-secondary bg-button-secondary-color-bg text-button-secondary-color-fg border border-button-secondary-color-border " +
     "hover:bg-button-secondary-color-bg-hover hover:text-button-secondary-color-fg-hover hover:border-button-secondary-color-border-hover " +
@@ -45,7 +50,7 @@ export const hierarchyClasses: Record<ButtonHierarchy, string> = {
     "comma-btn-surface-primary bg-button-primary-error-bg text-button-primary-error-fg border border-button-primary-error-border " +
     "hover:bg-button-primary-error-bg-hover hover:border-button-primary-error-border-hover " +
     "focus-visible:shadow-focus-error-shadow-xs " +
-    "disabled:bg-error-200 disabled:border-error-200 disabled:text-white/70 disabled:shadow-none",
+    "disabled:bg-error-200 disabled:border-error-200 disabled:text-white/70 disabled:shadow-none disabled:bg-none",
 };
 
 export const sizeClasses: Record<ButtonSize, string> = {
@@ -53,6 +58,26 @@ export const sizeClasses: Record<ButtonSize, string> = {
   sm: "h-9 px-3 text-sm rounded-md",
   md: "h-10 px-[14px] py-2.5 text-sm rounded-md",
   lg: "h-11 px-4 text-md rounded-md",
+};
+
+/**
+ * Optical horizontal padding compensation when a button pairs text with a
+ * leading or trailing icon. Icons carry ~2-4px of internal viewBox inset per
+ * side, so trimming 2px on the icon side keeps left and right visual margins
+ * balanced.
+ */
+export const leadingIconPaddingClasses: Record<ButtonSize, string> = {
+  xs: "ps-sm",
+  sm: "ps-2.5",
+  md: "ps-3",
+  lg: "ps-3.5",
+};
+
+export const trailingIconPaddingClasses: Record<ButtonSize, string> = {
+  xs: "pe-sm",
+  sm: "pe-2.5",
+  md: "pe-3",
+  lg: "pe-3.5",
 };
 
 export const iconOnlySizeClasses: Record<ButtonSize, string> = {

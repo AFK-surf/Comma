@@ -17,8 +17,6 @@ struct SettingsView: View {
     @State private var archivedOpen = false
     /// The hidden backend switch: Version tapped seven times shows it, in TestFlight and development builds.
     @AppStorage("comma.backend-switch-shown") private var backendSwitchShown = false
-    /// Debug feature flag for the personal cloud meeting bot, off by default.
-    @AppStorage(DebugFeatureFlags.personalMeetingBotKey) private var personalMeetingBotEnabled = false
     @State private var versionTaps = 0
     @State private var choosingBackend = false
     @State private var perfShareFile: SharedPerfLog?
@@ -219,8 +217,7 @@ struct SettingsView: View {
                 link(.channels, id: "openChannels") {
                     SettingsRow(Text("Channels"), icon: "central-chain-link-4") { SettingsChevron() }
                 }
-                // The cloud meeting bot is gated behind Settings › Advanced › Debug and is personal-workspace only.
-                if personalMeetingBotEnabled, store.workspace?.offersPersonalMeetingBot == true {
+                if store.workspace?.offersPersonalMeetingBot == true {
                     link(.meetings, id: "openMeetings") {
                         SettingsRow(Text("Meetings"), icon: "central-calendar-days") { SettingsChevron() }
                     }
@@ -542,7 +539,6 @@ private struct PerfLogShareSheet: UIViewControllerRepresentable {
 }
 
 enum DebugFeatureFlags {
-    static let personalMeetingBotKey = "comma.debug.personal-meeting-bot"
     /// Quick Control Computer (`quickControlComputerEnabled` on the desktop): the call's computer screen, typed
     /// commands and the shortcut. Read by `CallController`.
     static let quickControlComputerKey = "comma.debug.quick-control-computer"
@@ -551,18 +547,10 @@ enum DebugFeatureFlags {
 /// Settings › Advanced › Debug: device-local feature flags, matching desktop Settings › Debug. Off by default.
 struct PhoneDebugSettingsView: View {
     let store: CommaStore
-    @AppStorage(DebugFeatureFlags.personalMeetingBotKey) private var personalMeetingBotEnabled = false
     @AppStorage(DebugFeatureFlags.quickControlComputerKey) private var quickControlComputerEnabled = false
 
     var body: some View {
         SettingsPage {
-            SettingsSection(
-                Text("Cloud meeting bot"),
-                footer: Text("Shows personal cloud meeting bot settings and the active bot bar on Home. Off by default.")
-            ) {
-                SettingsToggle(title: Text("Enable cloud meeting bot"), isOn: $personalMeetingBotEnabled)
-                    .accessibilityIdentifier("debugPersonalMeetingBotToggle")
-            }
             SettingsSection(
                 Text("Quick Control Computer"),
                 footer: Text("Shows your computer’s screen during a call, takes typed requests for it, and adds Quick Control Computer to the Call button and Shortcuts. Off by default.")
@@ -572,15 +560,5 @@ struct PhoneDebugSettingsView: View {
             }
         }
         .pageTitle("Debug")
-        .onChange(of: personalMeetingBotEnabled) { _, nextEnabled in
-            guard let workspace = store.workspace, workspace.offersPersonalMeetingBot else { return }
-            let groupID = workspace.groupID
-            Task {
-                _ = try? await store.core.call(
-                    "personalMeetings.updateSettings",
-                    ["groupId": groupID, "enabled": nextEnabled]
-                )
-            }
-        }
     }
 }

@@ -182,7 +182,7 @@ export const Dropdown = ({
               ref={setTriggerRef}
               aria-label={resolvedAriaLabel}
               className={cx(
-                "flex min-w-0 items-center rounded-md border bg-primary px-[calc(var(--spacing-lg)+var(--spacing-xxs))] text-left text-sm shadow-xs outline-none transition-[border-color,background-color,box-shadow] duration-[var(--motion-duration-state-change)] ease-[var(--motion-easing-smooth-out)]",
+                "flex min-w-0 items-center rounded-md border bg-primary ps-[calc(var(--spacing-lg)+var(--spacing-xxs))] pe-2.5 text-left text-sm shadow-xs outline-none transition-[border-color,background-color,box-shadow] duration-[var(--motion-duration-state-change)] ease-[var(--motion-easing-smooth-out)]",
                 width === "content" ? "w-fit max-w-full" : "w-full",
                 selectRowHeightClassName[size],
                 destructive ? "border-error" : "border-primary",

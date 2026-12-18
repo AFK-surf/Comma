@@ -78,6 +78,7 @@ public enum ComputerUseAction {
         x: Double?,
         y: Double?,
         options: ComputerUseOutputOptions,
+        fastSinglePassWhenChanged: Bool = false,
         onNode: (RuntimeAXNode, RuntimeAppSnapshot) throws -> Void,
         onLocalPoint: (CGPoint, RuntimeAppSnapshot) throws -> Void
     ) throws -> ComputerUseCommandOutput {
@@ -102,8 +103,13 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: usedCoordinates),
-            options: options
+            options: options,
+            fastSinglePassWhenChanged: fastSinglePassWhenChanged
         )
+    }
+
+    private static func isNodeValueSettable(_ node: RuntimeAXNode) -> Bool {
+        node.isValueSettable || cuIsAttributeSettable(node.element, name: kAXValueAttribute as String)
     }
 
     public static func typeText(
@@ -125,7 +131,7 @@ public enum ComputerUseAction {
             metadata = resolved.metadata
             current = resolved.snapshot
             fromCache = resolved.fromCache
-            guard resolved.node.isValueSettable else {
+            guard isNodeValueSettable(resolved.node) else {
                 throw ComputerUseError.elementNotSettable(elementIndex)
             }
             node = resolved.node
@@ -158,7 +164,7 @@ public enum ComputerUseAction {
             snapshotID: snapshotID,
             elementIndex: elementIndex
         )
-        guard node.isValueSettable else {
+        guard isNodeValueSettable(node) else {
             throw ComputerUseError.elementNotSettable(elementIndex)
         }
 
@@ -645,7 +651,7 @@ public enum ComputerUseAction {
                     let node: RuntimeAXNode
                     if let elementIndex {
                         let resolved = try resolveBatchNode(elementIndex)
-                        guard resolved.isValueSettable else {
+                        guard isNodeValueSettable(resolved) else {
                             throw ComputerUseError.elementNotSettable(elementIndex)
                         }
                         node = resolved
@@ -657,7 +663,7 @@ public enum ComputerUseAction {
 
                 case let .setValue(elementIndex, value):
                     let node = try resolveBatchNode(elementIndex)
-                    guard node.isValueSettable else {
+                    guard isNodeValueSettable(node) else {
                         throw ComputerUseError.elementNotSettable(elementIndex)
                     }
                     try performSetValue(value, on: node, in: current)
@@ -1087,6 +1093,7 @@ public enum ComputerUseAction {
             windowFrame: snapshot.windowFrame,
             modifierFlags: try BackgroundMouseDispatcher.parseModifierFlags(modifiers)
         )
+        dispatcher.skipPrimerWhenFrontmostFocused = true
         dispatcher.interruption = { interrupted() }
         return dispatcher
     }

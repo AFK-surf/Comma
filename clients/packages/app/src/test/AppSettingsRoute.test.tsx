@@ -344,26 +344,22 @@ describe("AppSettingsRoute", () => {
     core.emit("workspaces", list);
     renderSettings(undefined, undefined, core);
     await user.click(screen.getByRole("button", { name: "Debug" }));
-    const ask = () => setting("debug.point-to-ask.enabled").getByRole("switch");
     const suggest = () => setting("debug.proactivity.enabled").getByRole("switch");
-    expect(ask()).not.toBeChecked();
     expect(suggest()).not.toBeChecked();
-    await user.click(ask());
-    expect(ask()).toBeDisabled();
-    expect(ask()).not.toBeChecked();
-    expect(suggest()).toBeEnabled();
+    await user.click(suggest());
+    expect(suggest()).toBeDisabled();
+    expect(suggest()).not.toBeChecked();
     expect(core.sentTo("workspace.updateDesktopFlags")).toEqual([
-      { point_to_ask_enabled: true },
+      { proactivity_enabled: true },
     ]);
     saving.reject(new Error("forbidden"));
     await flush();
     expect(refused).toHaveBeenCalledOnce();
-    expect(ask()).toBeEnabled();
-    expect(ask()).not.toBeChecked();
+    expect(suggest()).toBeEnabled();
+    expect(suggest()).not.toBeChecked();
     act(() => core.emit("workspaces", { ...list, proactivityEnabled: true }));
     await flush();
     expect(suggest()).toBeChecked();
-    expect(ask()).not.toBeChecked();
     act(() => core.emit("workspaces", list));
     await flush();
     expect(suggest()).not.toBeChecked();
@@ -1485,7 +1481,7 @@ describe("AppSettingsRoute", () => {
     await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
     await flush();
     const appShortcut = screen.getByRole("button", {
-      name: /Toggle left sidebar: (?:Command|Control) \+ B/,
+      name: /Search: (?:Command|Control) \+ K/,
     });
     const appUsesCommand = appShortcut.getAttribute("aria-label")?.includes("Command");
     await user.click(appShortcut);
@@ -1493,7 +1489,7 @@ describe("AppSettingsRoute", () => {
 
     expect(
       screen.getByRole("button", {
-        name: /Toggle left sidebar: (?:Command|Control) \+ B/,
+        name: /Search: (?:Command|Control) \+ K/,
       })
     ).toBeInTheDocument();
     await flush();
@@ -1502,7 +1498,7 @@ describe("AppSettingsRoute", () => {
     ).toHaveAttribute("role", "alert");
 
     await user.click(screen.getByRole("button", { name: "Open Comma: Alt + ," }));
-    await user.keyboard(appUsesCommand ? "{Meta>}b{/Meta}" : "{Control>}b{/Control}");
+    await user.keyboard(appUsesCommand ? "{Meta>}k{/Meta}" : "{Control>}k{/Control}");
     await flush();
 
     expect(
@@ -1554,7 +1550,7 @@ describe("AppSettingsRoute", () => {
 
   it("disables the app default that collides with a stored Open Comma shortcut", async () => {
     const openCommaShortcut = {
-      key: "b",
+      key: "k",
       modifiers: { alt: false, control: false, meta: true, shift: false },
     };
     localStorage.setItem(
@@ -1571,11 +1567,11 @@ describe("AppSettingsRoute", () => {
     await flush();
     expect(
       screen.getByRole("button", {
-        name: "Toggle left sidebar: Not set",
+        name: "Search: Not set",
       })
     ).toBeInTheDocument();
     expect(readStoredClientSettings().appShortcutOverrides).toEqual({
-      "toggle-left-sidebar": null,
+      "go-search": null,
     });
     expect(readStoredClientSettings().openCommaShortcut).toEqual(openCommaShortcut);
   });
@@ -2390,18 +2386,10 @@ describe("AppSettingsRoute", () => {
     expect(showInNotch).not.toBeChecked();
     await flush();
     expect(screen.queryByRole("slider", { name: "Notch width" })).toBeNull();
-    const computerUseNotch = screen.getByRole("switch", {
-      name: "Computer Use in notch",
-    });
-    expect(computerUseNotch).toBeChecked();
-    await user.click(computerUseNotch);
-    await flush();
-    expect(computerUseNotch).not.toBeChecked();
 
     expect(update.mock.calls.map(([patch]) => patch)).toEqual([
       { notchSideWidth: 164 },
       { showInNotch: false },
-      { showComputerUseInNotch: false },
     ]);
   });
 
@@ -3033,13 +3021,13 @@ describe("AppSettingsRoute", () => {
     await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
     await flush();
     const appShortcut = screen.getByRole("button", {
-      name: /Toggle left sidebar: (?:Command|Control) \+ B/,
+      name: /Search: (?:Command|Control) \+ K/,
     });
     await user.click(appShortcut);
     await user.keyboard("{Alt>}[Comma]{/Alt}");
 
     expect(
-      screen.getByRole("button", { name: /^Toggle left sidebar: (?:Alt|Option) \+ ,$/ })
+      screen.getByRole("button", { name: /^Search: (?:Alt|Option) \+ ,$/ })
     ).toBeInTheDocument();
     expect(
       screen.queryByText("This shortcut is already used by another command.")

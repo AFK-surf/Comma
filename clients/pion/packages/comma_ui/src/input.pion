@@ -41,7 +41,7 @@ pub fn input_node(
   flat~ : Bool = false,
   quiet~ : Bool = false,
 ) -> view::View {
-  let in_dialog = dialog_body_making.v
+  let in_dialog = match dialog_enters.try_untracked(parent) { Some(d) => d; None => None }
   let sm = size == ControlSize::ControlSm
   let height = if sm { tw(9.0) } else { tw(10.0) }
   let px = if sm { tw(3.0) } else { tw(3.5) }
@@ -133,11 +133,7 @@ pub fn input_node(
             Some(f) => f(s)
             None =>
               match in_dialog {
-                Some(r) =>
-                  match r.v {
-                    Some((press, off)) => if !signals::untracked(off) { press() }
-                    None => ()
-                  }
+                Some(d) => d.press()
                 None => ()
               }
           }

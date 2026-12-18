@@ -9,6 +9,8 @@ let LC_LIVE_SUFFIX : String = "/live-control/sessions"
 
 fn lc_valid_text(s : String) -> Bool { s.length() <= 4096 && js_trim(s) != "" }
 
+fn lc_valid_cmd_id(s : String) -> Bool { s.length() <= 128 && js_trim(s) != "" }
+
 fn lc_find_byte(s : String, start : Int, target : Int) -> Int {
   for i in start..<s.length() { if s.code_unit_at(i) == target { return i } }
   -1
@@ -38,6 +40,7 @@ pub fn encode_live_control_start(
   environment~ : String = "desktop",
   crop~ : String = "active_window",
   model_override~ : Option[String] = None,
+  audio~ : Bool = false,
 ) -> Option[String] {
   if !lc_valid_text(device_id) || !lc_valid_text(environment) { return None }
   if crop != "active_window" && crop != "display" { return None }
@@ -47,10 +50,28 @@ pub fn encode_live_control_start(
     Some("gpt-6.1-terra") => jstr("gpt-6.1-terra")
     _ => return None
   }
-  Some(encode(jobj([
+  let fields = [
     ("type", jstr("session.start")), ("device_id", jstr(device_id)),
     ("environment", jstr(environment)), ("crop", jstr(crop)), ("model_override", ov),
-  ])))
+  ]
+  if audio { fields.push(("audio", jobj([("format", jstr("pcm16_16k"))]))) }
+  Some(encode(jobj(fields)))
+}
+
+pub fn encode_live_control_audio_begin(cmd_id : String) -> Option[String] {
+  if !lc_valid_cmd_id(cmd_id) { return None }
+  Some(encode(jobj([("type", jstr("audio.begin")), ("command_id", jstr(cmd_id))])))
+}
+pub fn encode_live_control_audio_end(cmd_id : String) -> Option[String] {
+  if !lc_valid_cmd_id(cmd_id) { return None }
+  Some(encode(jobj([("type", jstr("audio.end")), ("command_id", jstr(cmd_id))])))
+}
+pub fn encode_live_control_audio_cancel(cmd_id~ : Option[String] = None) -> Option[String] {
+  match cmd_id {
+    None => Some(encode(jobj([("type", jstr("audio.cancel"))])))
+    Some(id) if lc_valid_cmd_id(id) => Some(encode(jobj([("type", jstr("audio.cancel")), ("command_id", jstr(id))])))
+    _ => None
+  }
 }
 
 pub fn encode_live_control_command(command_id : String, text : String) -> Option[String] {
@@ -81,6 +102,7 @@ pub enum LiveControlServerFrame {
   Status(String, Int, Option[String])
   Step(Int, String, Option[String], Option[String], Option[String], Int)
   Say(String); Done(String, String, Int); Handoff(String, String, String); Error(String, String); Pong
+  TranscriptPartial(String, String); TranscriptFinal(String, String); TranscriptError(String, String)
 }
 
 fn lc_non_neg_int(v : json::Json, key : String) -> Option[Int] {
@@ -112,7 +134,7 @@ fn lc_url_host(url : String) -> Option[String] {
 fn lc_valid_action_type(t : String) -> Bool {
   match t {
     "click" | "double_click" | "right_click" | "drag" | "scroll"
-    | "type" | "key" | "open_app" | "open_url" | "wait" | "zoom" => true
+    | "type" | "key" | "open_app" | "open_url" | "wait" | "zoom" | "system" => true
     _ => false
   }
 }
@@ -267,6 +289,16 @@ fn lc_frame_value(v : json::Json) -> Option[LiveControlServerFrame] {
       let message = match opt_non_empty(v, "message", VOICE_MAX_TEXT, trim=true) { Some(x) => x; None => return None }
       Some(LiveControlServerFrame::Error(code, message))
     }
+    "transcript.partial" | "transcript.final" => {
+      let cid = match v.get_str("command_id") { Some(x) if lc_valid_cmd_id(x) => x; _ => return None }
+      let txt = match v.get_str("text") { Some(x) if lc_valid_text(x) => js_trim(x); _ => return None }
+      Some(if kind == "transcript.partial" { LiveControlServerFrame::TranscriptPartial(cid, txt) } else { LiveControlServerFrame::TranscriptFinal(cid, txt) })
+    }
+    "transcript.error" => {
+      let cid = match v.get_str("command_id") { Some(x) if lc_valid_cmd_id(x) => x; _ => return None }
+      let code = match opt_non_empty(v, "code", VOICE_MAX_STRING, trim=true) { Some(x) => x; None => return None }
+      Some(LiveControlServerFrame::TranscriptError(cid, code))
+    }
     "pong" => Some(LiveControlServerFrame::Pong)
     _ => None
   }
@@ -280,6 +312,6 @@ pub fn live_control_step_label(action_type : String, app_or_label : Option[Strin
     "key" => match app_or_label { Some(k) if k != "" => "Pressing " + k; _ => "Pressing key" }
     "open_app" => match app_or_label { Some(a) if a != "" => "Opening " + a; _ => "Opening app" }
     "open_url" => match app_or_label { Some(u) if u != "" => "Opening " + u; _ => "Opening link" }
-    "wait" => "Waiting"; "zoom" => "Zooming in"; _ => "Working"
+    "wait" => "Waiting"; "zoom" => "Zooming in"; "system" => "System"; _ => "Working"
   }
 }

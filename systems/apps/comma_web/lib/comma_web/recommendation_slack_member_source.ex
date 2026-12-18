@@ -118,7 +118,7 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       matches =
         interleave(lists)
         |> Enum.uniq_by(& &1["permalink"])
-        |> Enum.map(&Map.update(&1, "text", "", fn text -> bounded_message_text(text, user) end))
+        |> Enum.map(&normalize_match_text(&1, user))
 
       {names, bot_ids, avatars} = mention_users(request, team, matches)
       c_names = channel_names(request, team, user, matches)
@@ -127,17 +127,18 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
         Enum.map(matches, fn item ->
           neighbors =
             Map.new(~w(previous_2 previous next next_2), fn key ->
-              message = item[key]
-              {key, if(is_map(message), do: Map.take(message, ~w(text ts user)), else: nil)}
+              {key, compact_neighbor(item[key])}
             end)
 
           # The sender is the handle the search returns, not a looked-up name:
           # a failed lookup would change the item's context and judge it again.
+          # Keep immutable prior neighbors ahead of `next`/`next_2` so later
+          # channel chatter never shifts the prefix or truncates prior context.
           context =
             neighbors
             |> Map.put("sender", item["username"])
             |> CommaWeb.RecommendationSourceContext.attach(
-              ["sender" | Map.keys(neighbors)],
+              ~w(sender previous_2 previous next next_2),
               "search_neighbors"
             )
             |> Map.fetch!("context")
@@ -1190,8 +1191,21 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       {:ok, %{"ok" => true, "messages" => %{"matches" => matches} = body}}
       when is_list(matches) ->
         valid =
-          Enum.filter(matches, fn message ->
-            is_map(message) and is_binary(message["text"]) and is_binary(message["permalink"])
+          Enum.flat_map(matches, fn
+            %{"permalink" => permalink} = message when is_binary(permalink) ->
+              cond do
+                is_binary(message["text"]) ->
+                  [message]
+
+                Comma.ProviderDisplay.slack_attachment_placeholder(message) != "" ->
+                  [Map.put(message, "text", "")]
+
+                true ->
+                  []
+              end
+
+            _ ->
+              []
           end)
 
         merged = Enum.uniq_by(acc ++ valid, & &1["permalink"])
@@ -1235,6 +1249,46 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
         Enum.map(non_empty, &hd/1) ++ interleave(Enum.map(non_empty, &tl/1))
     end
   end
+
+  defp normalize_match_text(item, user) when is_map(item) do
+    bounded = bounded_message_text(item["text"], user)
+    placeholder = Comma.ProviderDisplay.slack_attachment_placeholder(item)
+
+    text =
+      cond do
+        placeholder == "" ->
+          bounded
+
+        String.trim(bounded) == "" ->
+          placeholder
+
+        String.contains?(bounded, placeholder) ->
+          bounded
+
+        true ->
+          max_body = max(@message_chars - String.length(placeholder) - 1, 0)
+          prefix = String.slice(bounded, 0, max_body) |> String.trim_trailing()
+          if prefix == "", do: placeholder, else: prefix <> " " <> placeholder
+      end
+
+    Map.put(item, "text", text)
+  end
+
+  defp compact_neighbor(message) when is_map(message) do
+    compact = Map.take(message, ~w(text ts user))
+    raw_text = if is_binary(compact["text"]), do: compact["text"], else: ""
+
+    if String.trim(raw_text) == "" do
+      case Comma.ProviderDisplay.slack_attachment_placeholder(message) do
+        "" -> compact
+        placeholder -> Map.put(compact, "text", placeholder)
+      end
+    else
+      compact
+    end
+  end
+
+  defp compact_neighbor(_message), do: nil
 
   defp bounded_message_text(text, user) when is_binary(text) do
     if String.length(text) <= @message_chars do

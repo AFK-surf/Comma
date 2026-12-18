@@ -303,8 +303,8 @@ test "alignment gate 3: modal dialogs (New task and People invite)" {
   let t3a = page(m3a)
   t3a.run_for(600.0)
   t3a.assert_audit_with(ag_policy(), label="3a-new-task-dialog")
-  let nt_cloud = ag_role(t3a, view::Role::Button, "Cloud computer")
-  let nt_kind = ag_role(t3a, view::Role::Button, "New task")
+  let nt_task = ag_role(t3a, view::Role::Button, "Task")
+  let nt_more = ag_role(t3a, view::Role::Button, msg("station_task_machine"))
   let mut nt_close : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0)
   for b in t3a.all(view::Role::Button, label=msg("common_close")) {
     if b.rect.2 <= 48.0 && b.rect.3 <= 48.0 {
@@ -316,9 +316,10 @@ test "alignment gate 3: modal dialogs (New task and People invite)" {
   let nt_attach = ag_role(t3a, view::Role::Button, msg("chat_add_attachment"))
   let nt_model = ag_role(t3a, view::Role::Button, "Opus 5.5")
   let nt_create = ag_role(t3a, view::Role::Button, msg("station_task_create"))
-  ag_assert_mid_y_aligned("new-task-header", [("Cloud computer", nt_cloud), ("New task", nt_kind), ("Close", nt_close)])
+  ag_assert_mid_y_aligned("new-task-header", [("Task", nt_task), ("Machine", nt_more), ("Close", nt_close)])
   ag_assert_mid_y_aligned("new-task-footer", [("Attach", nt_attach), ("Opus 5.5", nt_model), ("Create task", nt_create)])
-  ag_assert_left_aligned("new-task-left", [("Cloud computer", nt_cloud), ("Attach", nt_attach)])
+  debug_assert(nt_task.0 < nt_more.0, "new-task-header: Task, More order")
+  debug_assert(nt_attach.0 < nt_model.0 && nt_model.0 < nt_create.0, "new-task-footer: attach and model on left, submit on right")
   t3a.dispose()
 
   // 3b. People invite dialog
@@ -400,6 +401,17 @@ test "alignment gate 4: dropdown and action menus" {
 test "alignment gate 5: Home briefing, HomeReel expanded cards, Tasks detail top bar, and chat cards first-line alignment" {
   // 5a. Home + HomeReel expanded @ 1440x900
   let m5a = comma_app_state::AppModel::new()
+  let tasks5a = m5a.tasks.get().copy()
+  tasks5a.push(comma_app_state::TaskItem::{
+    id: "t-ag-loop",
+    title: "Daily 8am: PR status briefing",
+    state: comma_app_state::TaskState::Loops,
+    assignee: "Lin",
+    priority: 1,
+    updated_ms: comma_app_state::fixture_now_ms,
+    report: "Every day at 8:00 AM",
+  })
+  m5a.act(comma_app_state::AppAction::TasksLoaded(tasks5a))
   ag_setup_home_desk(m5a)
   let t5a = reel_page(m5a)
   t5a.run_for(600.0)
@@ -409,6 +421,7 @@ test "alignment gate 5: Home briefing, HomeReel expanded cards, Tasks detail top
     ("Wed, Jul 3", ag_word(t5a, "Wed, Jul 3")),
     ("Good morning, Lin.", ag_word(t5a, "Good morning, Lin.")),
     ("Meetings", ag_word(t5a, "Meetings")),
+    ("In progress", ag_word(t5a, "In progress")),
     ("Scheduled & Loops", ag_word(t5a, "Scheduled & Loops")),
   ])
   // Open HomeReel from greeting subtitle and audit expanded reel (`first_line` / `line_start` / `words_over` all green).
@@ -447,6 +460,21 @@ test "alignment gate 5: Home briefing, HomeReel expanded cards, Tasks detail top
   let linear_src = ag_word(t5a, "Linear")
   ag_assert_mid_y_aligned("home-reel-linear-head", [("title", linear_title), ("Linear", linear_src)])
   t5a.dispose()
+
+  // 5a-empty. All-clear state when calendar is connected and every daily group is empty.
+  let m5a_empty = comma_app_state::AppModel::new(tasks=[])
+  m5a_empty.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "w",
+    state: "fresh",
+    has_snapshot: true,
+    sources: [comma_app_state::RoutineSource::named("Google Calendar")],
+  }))
+  let t5a_empty = reel_page(m5a_empty)
+  t5a_empty.run_for(600.0)
+  t5a_empty.assert_audit_with(ag_policy(), label="5a-home-all-clear-1440")
+  debug_assert(fr_shows(t5a_empty, msg("home_daily_all_clear_title")), "all-clear title rendered in alignment gate")
+  t5a_empty.dispose()
 
   // 5b. Home + HomeReel expanded @ 1024x700
   let m5b = comma_app_state::AppModel::new()

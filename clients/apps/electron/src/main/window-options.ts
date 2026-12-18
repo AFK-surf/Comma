@@ -37,6 +37,9 @@ export function mainWindowMaterial(
   return null;
 }
 
+export const DEFAULT_MAIN_WINDOW_SIZE = { width: 1440, height: 1024 } as const;
+export const MIN_MAIN_WINDOW_SIZE = { width: 500, height: 640 } as const;
+
 export function createMainWindowOptions({
   bounds,
   darkMode = false,
@@ -45,6 +48,7 @@ export function createMainWindowOptions({
   osRelease = release(),
   preloadPath,
   productName,
+  size,
   windowId,
   windowRole,
 }: {
@@ -57,19 +61,23 @@ export function createMainWindowOptions({
   osRelease?: string;
   preloadPath: string;
   productName: string;
+  /** Restored primary window dimensions; ignored when explicit `bounds` are provided. */
+  size?: { width: number; height: number } | undefined;
 } & RendererWindowIdentityOptions): BrowserWindowConstructorOptions {
   const material = mainWindowMaterial(platform, osRelease);
+  const width = size?.width ?? DEFAULT_MAIN_WINDOW_SIZE.width;
+  const height = size?.height ?? DEFAULT_MAIN_WINDOW_SIZE.height;
   return {
-    width: 1440,
-    height: 1024,
-    minWidth: 500,
-    minHeight: 640,
+    width,
+    height,
+    minWidth: MIN_MAIN_WINDOW_SIZE.width,
+    minHeight: MIN_MAIN_WINDOW_SIZE.height,
     // A window opened in a panel's place is as small as that panel: its minimum allows it.
     ...(bounds
       ? {
           ...bounds,
-          minWidth: Math.min(500, bounds.width),
-          minHeight: Math.min(640, bounds.height),
+          minWidth: Math.min(MIN_MAIN_WINDOW_SIZE.width, bounds.width),
+          minHeight: Math.min(MIN_MAIN_WINDOW_SIZE.height, bounds.height),
         }
       : {}),
     disableAutoHideCursor: true,

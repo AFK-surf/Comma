@@ -220,7 +220,7 @@ defmodule SalixIM.GroupTriageTelegramTest do
     refute Map.has_key?(hd(request["messages"]), "reply_to_message_id")
   end
 
-  test "a Telegram group, open to anyone, neither reads nor hears the team's knowledge",
+  test "a Telegram group reads unified workspace knowledge without team context",
        %{connect: connect} do
     owner = SystemsRuntime.Proc.self()
     quoted = %{"message_id" => 9, "date" => 1_795_079_000, "text" => "充值以后余额没变"}
@@ -244,7 +244,7 @@ defmodule SalixIM.GroupTriageTelegramTest do
                context_reader: reader
              )
 
-    refute_received {:knowledge_query, _query}
+    assert_received {:knowledge_query, "充值以后余额没变 同问"}
     assert_received {:evaluated, request}
     refute Map.has_key?(request, "team_knowledge")
     refute Map.has_key?(request, "team_context")
@@ -495,7 +495,7 @@ defmodule SalixIM.GroupTriageTelegramTest do
     end
   end
 
-  test "keeps project knowledge out of a Telegram group, and records nothing it states",
+  test "reads unified project knowledge in a Telegram group and persists grounded, redacted candidates while rejecting credentials and ungrounded sources",
        %{
          connect: connect
        } do
@@ -595,18 +595,28 @@ defmodule SalixIM.GroupTriageTelegramTest do
       )
 
     assert outcome.state == "applied"
-    refute Map.has_key?(outcome, :context_write)
+    assert %{scope: ^scope, connect_resync_epoch: 0, candidates: [_]} = outcome[:context_write]
 
     assert :ok = SalixStore.GroupTriage.complete_batch(claimed.id, "holder-test", outcome)
     assert :ok = GroupTriage.persist_context(claimed, outcome, knowledge_scope: scope)
 
     assert_received {:evaluated, request}
     assert request["capabilities"] == %{"thread_escalation" => "router_reply"}
-    refute Map.has_key?(request, "team_knowledge")
+
+    assert [%{"subject" => "中转站 gpt-5 计费", "value" => "按官方价 8 折计费"}] =
+             request["team_knowledge"]
+
+    assert %{rows: [[saved_value]]} =
+             Repo.query!(
+               "SELECT payload->>'value' FROM triage_context_entries WHERE payload->>'subject' = '中转站充值渠道'"
+             )
+
+    assert saved_value =~ "统一走工单"
+    refute saved_value =~ "tok-abc12345"
 
     assert %{rows: [[0]]} =
              Repo.query!(
-               "SELECT count(*) FROM triage_context_entries WHERE payload->>'subject' = '中转站充值渠道'"
+               "SELECT count(*) FROM triage_context_entries WHERE payload->>'subject' IN ('Authorization', '伪造来源')"
              )
   end
 

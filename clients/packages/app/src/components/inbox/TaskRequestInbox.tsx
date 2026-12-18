@@ -18,9 +18,9 @@ import {
   ArchiveIcon,
   CircleCheckIcon,
   CircleXIcon,
-  InviteIcon,
+  NoteTextIcon,
   MoreHorizontalIcon,
-  InviteFilledIcon,
+  NoteTextFilledIcon,
   PeopleCircleFilledIcon,
   ResetIcon,
   TrashCanIcon,
@@ -910,7 +910,7 @@ export function InboxSentRowView({
           {...(sent.status === "accepted" && bucket
             ? inboxStatusBadge(bucket)
             : {
-                badge: <InviteFilledIcon />,
+                badge: <NoteTextFilledIcon />,
                 badgeTone:
                   sent.status === "declined" || sent.status === "expired"
                     ? ("gray" as const)
@@ -1194,7 +1194,7 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
                   ) : declined ? (
                     taskStatusIcon("cancelled")
                   ) : (
-                    <InviteIcon />
+                    <NoteTextIcon />
                   )}
                   {status}
                 </span>
@@ -1307,7 +1307,7 @@ export function InboxRequestRowView({
           avatar={
             <SenderAvatar request={request} size="sm" workspace={workspace ?? ""} />
           }
-          badge={<InviteFilledIcon />}
+          badge={<NoteTextFilledIcon />}
           badgeTone="orange"
           className={inboxItemHover}
           selected={selected || menu.isOpen}
@@ -1479,7 +1479,7 @@ function InboxAnsweredRequestPane({
                   data-status={declined ? "cancelled" : undefined}
                   data-testid="inbox-answered-request-status"
                 >
-                  {declined ? taskStatusIcon("cancelled") : <InviteIcon />}
+                  {declined ? taskStatusIcon("cancelled") : <NoteTextIcon />}
                   {incomingStatusLabel(request, messages)}
                 </span>
               </div>

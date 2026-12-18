@@ -489,16 +489,18 @@ test "Rail: its order kept as this device's preference, a drag along it moves a 
   debug_assert(rail_moved(rail_default_order(), 5, 0)[0] == comma_app_state::Nav::Plugins, "moved to the top")
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = fs_page(m)
-  let (hx, hy) = fs_at(t, msg("nav_home"))
-  let (_, ty) = fs_at(t, msg("nav_tasks"))
+  let home_r = t.get(view::Role::Button, label=msg("nav_home")).rect
+  let tasks_r = t.get(view::Role::Button, label=msg("nav_tasks")).rect
+  let (hx, hy) = (home_r.0 + home_r.2 * 0.5, home_r.1 + home_r.3 * 0.5)
+  let ty = tasks_r.1 + tasks_r.3 * 0.5
   t.drag(hx, hy, hx, ty + 2.0)
   t.run_for(300.0)
   debug_assert(rail_order(m.pref(rail_order_pref, "")) == [comma_app_state::Nav::Inbox, comma_app_state::Nav::Tasks, comma_app_state::Nav::Home, comma_app_state::Nav::Drive, comma_app_state::Nav::Apps, comma_app_state::Nav::Plugins], "Home dropped where Tasks was: \{m.pref(rail_order_pref, "")}")
-  let (_, home_y) = fs_at(t, msg("nav_home"))
-  let (_, inbox_y) = fs_at(t, msg("nav_inbox"))
+  let home_y = t.get(view::Role::Button, label=msg("nav_home")).rect.1
+  let inbox_y = t.get(view::Role::Button, label=msg("nav_inbox")).rect.1
   debug_assert(home_y > inbox_y, "the rail drawn in its new order")
   // (a tap is still the place's)
-  t.tap_text(msg("nav_drive"))
+  t.click(view::Role::Button, label=msg("nav_drive"))
   t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "a tap opens it")
   t.dispose()

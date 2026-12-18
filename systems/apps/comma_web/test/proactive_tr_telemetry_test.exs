@@ -740,8 +740,20 @@ defmodule CommaWeb.ProactiveTrTelemetryTest do
             Fake.put(:fail_create_once, false)
             {:error, :transient_create_failure}
           else
-            id = "cnv_task_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-            Fake.put(:tasks, Map.put(Fake.get(:tasks), attrs["client_request_id"], id))
+            req_id = attrs["client_request_id"]
+
+            id =
+              Agent.get_and_update(Fake, fn state ->
+                case state.tasks[req_id] do
+                  nil ->
+                    new_id = "cnv_task_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+                    {new_id, put_in(state, [:tasks, req_id], new_id)}
+
+                  existing ->
+                    {existing, state}
+                end
+              end)
+
             {:ok, %{"conversation_id" => id}}
           end
         end,

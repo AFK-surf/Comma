@@ -904,56 +904,15 @@ test(
         await expect(sidebar).toHaveCount(0);
       }
 
-      // The rail collapses as a whole from its border toggle (⌘B does the
-      // same): its slot closes to the gutter and its controls leave the page,
-      // then the next press brings the full rail back.
-      const railToggle = appWindow.locator(".comma-sidebar-edge-toggle");
+      // The left rail stays visible at 44px.
       const railSlot = appWindow.getByTestId("comma-sidebar-slot");
       const homeLink = appWindow.getByRole("link", { exact: true, name: "Home" });
-      const waitForRailSlotWidth = (expected: number) =>
-        railSlot.evaluate(
-          (slot, target) =>
-            new Promise<number>((done) => {
-              const read = () => Math.round(slot.getBoundingClientRect().width);
-              const check = () => {
-                const width = read();
-                if (width !== target) return;
-                observer.disconnect();
-                done(width);
-              };
-              const observer = new ResizeObserver(check);
-              observer.observe(slot);
-              check();
-            }),
-          expected
-        );
-      await expect(railToggle).toHaveAttribute("aria-expanded", "true");
-      await expect(railSlot).toHaveAttribute("data-collapsed", "false");
-      expect(await waitForRailSlotWidth(68)).toBe(68);
-      await railToggle.click();
-      await expect(railToggle).toHaveAttribute("aria-expanded", "false");
-      await expect(railSlot).toHaveAttribute("data-collapsed", "true");
-      // Collapsed, the slot keeps the window's own gutter; only the rail slides
-      // out from under the content panel.
-      expect(await waitForRailSlotWidth(4)).toBe(4);
-      await expect(homeLink).toBeHidden();
-      await railToggle.click();
-      await expect(railToggle).toHaveAttribute("aria-expanded", "true");
-      await expect(railSlot).toHaveAttribute("data-collapsed", "false");
-      expect(await waitForRailSlotWidth(68)).toBe(68);
       await expect(homeLink).toBeVisible();
-      // The toggle-left-sidebar shortcut drives the same collapse.
-      const railShortcut = process.platform === "darwin" ? "Meta+B" : "Control+B";
-      await appWindow.keyboard.press(railShortcut);
-      await expect(railToggle).toHaveAttribute("aria-expanded", "false");
-      await expect(railSlot).toHaveAttribute("data-collapsed", "true");
-      // Collapsed, the slot keeps the window's own gutter; only the rail slides
-      // out from under the content panel.
-      expect(await waitForRailSlotWidth(4)).toBe(4);
-      await appWindow.keyboard.press(railShortcut);
-      await expect(railToggle).toHaveAttribute("aria-expanded", "true");
-      await expect(railSlot).toHaveAttribute("data-collapsed", "false");
-      expect(await waitForRailSlotWidth(68)).toBe(68);
+      expect(
+        await railSlot.evaluate((slot) =>
+          Math.round(slot.getBoundingClientRect().width)
+        )
+      ).toBe(44);
     }
   }
 );
@@ -1197,8 +1156,8 @@ test(
         await expect(avatar).toHaveAttribute("src", /^blob:/);
         expect((await waitForImageDimensions(avatar)).width).toBe(1);
       }
-      await expect(sidebarAvatar).toHaveCSS("width", "32px");
-      await expect(sidebarAvatar).toHaveCSS("height", "32px");
+      await expect(sidebarAvatar).toHaveCSS("width", "24px");
+      await expect(sidebarAvatar).toHaveCSS("height", "24px");
     }
   }
 );

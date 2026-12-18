@@ -467,5 +467,1142 @@ defmodule CommaWeb.ProactivePipelineTest do
                ]
              } = identity
     end
+
+    test "RecommendationRenderer.attention_messages preserves byte-for-byte KV-cache prefix across batch items and investigation rounds" do
+      shared = %{
+        "memberIdentity" => %{"email" => "owner@cue.surf", "handle" => "peng"},
+        "member" => [
+          %{"kind" => "duty", "text" => "Owns Comma proactive pipeline and release gates"},
+          %{"kind" => "preference", "text" => "Keep reminders crisp and grounded"}
+        ],
+        "standingMemory" => [
+          %{
+            "kind" => "preference",
+            "origin" => "owner",
+            "text" => "Prefer concise Chinese updates"
+          }
+        ],
+        "notebook" =>
+          String.duplicate("Active notebook context line for KV cache sharing.\n", 40),
+        "matters" => [
+          %{"id" => "m1", "subject" => "PR #8130 review", "state" => "active", "level" => "high"}
+        ],
+        "conversation" => [
+          %{"role" => "user", "minutesAgo" => 12, "text" => "Check staging health"}
+        ]
+      }
+
+      input_a = Map.put(shared, "candidates", [%{"id" => "item-a", "title" => "First PR"}])
+      input_b = Map.put(shared, "candidates", [%{"id" => "item-b", "title" => "Second PR"}])
+
+      [sys_a, %{content: user_a}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_a,
+          "zh-CN",
+          "Asia/Shanghai",
+          @now,
+          allow_investigate: true
+        )
+
+      [sys_b, %{content: user_b}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_b,
+          "zh-CN",
+          "Asia/Shanghai",
+          @now,
+          allow_investigate: true
+        )
+
+      assert sys_a == sys_b
+      assert Jason.decode!(user_a)["candidates"] == [%{"id" => "item-a", "title" => "First PR"}]
+      assert Jason.decode!(user_b)["candidates"] == [%{"id" => "item-b", "title" => "Second PR"}]
+
+      # Shared prefix must cover everything before "candidates" (>80% of the prompt bytes).
+      {idx_a, _} = :binary.match(user_a, ~s("candidates":))
+      {idx_b, _} = :binary.match(user_b, ~s("candidates":))
+      assert idx_a == idx_b
+      assert binary_part(user_a, 0, idx_a) == binary_part(user_b, 0, idx_b)
+      assert idx_a / byte_size(user_a) > 0.80
+
+      # Round 2 adds research/investigationRound AFTER candidates + relatedContext.
+      input_a_r1 = Map.put(input_a, "relatedContext", [%{"title" => "Local match"}])
+
+      input_a_r2 =
+        input_a_r1
+        |> Map.put("research", [%{"source" => "pool", "query" => "8130", "matches" => []}])
+        |> Map.put("investigationRound", 2)
+        |> Map.put("maxInvestigationRounds", 3)
+
+      [_, %{content: r1_json}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_a_r1,
+          "zh-CN",
+          "Asia/Shanghai",
+          @now,
+          allow_investigate: true
+        )
+
+      [_, %{content: r2_json}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_a_r2,
+          "zh-CN",
+          "Asia/Shanghai",
+          @now,
+          allow_investigate: true
+        )
+
+      # Entire round-1 body (minus closing "}") must be an exact byte-for-byte prefix of round 2!
+      r1_prefix = binary_part(r1_json, 0, byte_size(r1_json) - 1)
+      assert String.starts_with?(r2_json, r1_prefix <> ",")
+
+      # Mixed-source batches with different allowed_research_sources (Slack+web_read vs
+      # private Gmail without web_read vs untrusted memory/pool) still share the exact
+      # system prompt and complete owner-context prefix all the way up to "contentSchema".
+      [sys_s, %{content: slack_json}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_a,
+          "zh-CN",
+          "Asia/Shanghai",
+          @now,
+          allow_investigate: true,
+          allowed_research_sources: ~w(memory pool web_read github_issue slack_search)
+        )
+
+      [sys_m, %{content: mail_json}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_b,
+          "zh-CN",
+          "Asia/Shanghai",
+          @now,
+          allow_investigate: true,
+          allowed_research_sources: ~w(memory pool github_issue slack_search)
+        )
+
+      [sys_u, %{content: untrusted_json}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          input_b,
+          "zh-CN",
+          "Asia/Shanghai",
+          @now,
+          allow_investigate: true,
+          allowed_research_sources: ~w(memory pool)
+        )
+
+      assert sys_s == sys_m
+      assert sys_m == sys_u
+
+      s_schema = Jason.decode!(slack_json)["contentSchema"]
+      m_schema = Jason.decode!(mail_json)["contentSchema"]
+      u_schema = Jason.decode!(untrusted_json)["contentSchema"]
+      assert length(Enum.uniq([s_schema, m_schema, u_schema])) == 3
+
+      {schema_s, _} = :binary.match(slack_json, ~s("contentSchema":))
+      {schema_m, _} = :binary.match(mail_json, ~s("contentSchema":))
+      {schema_u, _} = :binary.match(untrusted_json, ~s("contentSchema":))
+      {conv_s, _} = :binary.match(slack_json, ~s("conversation":))
+      assert schema_s == schema_m
+      assert schema_m == schema_u
+      assert conv_s < schema_s
+
+      shared_prefix = binary_part(slack_json, 0, schema_s)
+      assert shared_prefix == binary_part(mail_json, 0, schema_m)
+      assert shared_prefix == binary_part(untrusted_json, 0, schema_u)
+
+      for key <-
+            ~w(outputLanguage timezone currentTime memberIdentity member standingMemory notebook matters conversation) do
+        assert String.contains?(shared_prefix, ~s("#{key}":))
+      end
+
+      assert String.contains?(shared_prefix, "Check staging health")
+      assert schema_s / byte_size(slack_json) > 0.50
+    end
+
+    test "screen_batch pins one timestamp across all LLM calls in opts[:now]" do
+      test_pid = self()
+
+      mk_item = fn id ->
+        %{
+          "id" => id,
+          "sourceId" => "src-slack",
+          "toolkit" => "slack",
+          "url" => "https://acme.slack.com/archives/C01234567/p179750000#{id}",
+          "title" => "Item #{id}",
+          "excerpt" => "Needs check #{id}",
+          "relationship" => "mentioned_you",
+          "arrivedAt" => DateTime.add(@now, -60, :second)
+        }
+      end
+
+      ports = %{
+        decide: :skip,
+        llm: fn _round_input, opts ->
+          send(test_pid, {:llm_now, Keyword.get(opts, :now)})
+
+          {:ok,
+           %{
+             "id" => "x",
+             "continues" => nil,
+             "repeats" => false,
+             "code" => false,
+             "role" => "reference",
+             "link" => "subscribed",
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "decision" => "briefing",
+             "reason" => "Quiet",
+             "message" => nil
+           }}
+        end
+      }
+
+      Pipeline.screen_batch([mk_item.("1"), mk_item.("2")], %{}, ports)
+
+      assert_received {:llm_now, %DateTime{} = now1}
+      assert_received {:llm_now, %DateTime{} = now2}
+      assert now1 == now2
+    end
+
+    test "settles redundant notifications@github.com mail locally when active GitHub source already covers the anchor, with strict fail-closed negative controls" do
+      anchors =
+        MapSet.new(["github:afk-surf/cue/pull/8130", "github:afk-surf/cue/actions/runs/5024"])
+
+      covered_mail = %{
+        "id" => "gh-mail-1",
+        "sourceId" => "src-gmail",
+        "toolkit" => "gmail",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/m1",
+        "title" => "[AFK-surf/Cue] fix(proactive): audit regressions (PR #8130)",
+        "excerpt" =>
+          "CI passed. View it on GitHub: https://github.com/AFK-surf/Cue/pull/8130/files",
+        "relationship" => "awaiting_your_reply",
+        "facts" => %{"sender" => "pengx17 <notifications@github.com>"},
+        "arrivedAt" => DateTime.add(@now, -60, :second)
+      }
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: fn _args, _ep, _dl ->
+          flunk("Decide must not be called for covered GitHub mail")
+        end,
+        llm: fn _input, _opts -> flunk("LLM must not be called for covered GitHub mail") end
+      }
+
+      {[{_, {:ok, {:settle_local, "briefing", assessment}}}], [meta]} =
+        Pipeline.screen_batch([covered_mail], %{github_anchors: anchors}, ports)
+
+      assert assessment["github_source_covered"] == true
+      assert assessment["quietReason"] == "repeat"
+      assert meta.stage == :github_mail_covered
+
+      # Negative controls: none of these may be suppressed!
+      # 1. noreply@github.com security/account mail
+      refute Pipeline.github_notification_mail_covered?(
+               put_in(covered_mail, ["facts", "sender"], "GitHub <noreply@github.com>"),
+               anchors
+             )
+
+      # 2. Human sender mentioning the PR
+      refute Pipeline.github_notification_mail_covered?(
+               put_in(covered_mail, ["facts", "sender"], "Alice <alice@cue.surf>"),
+               anchors
+             )
+
+      # 3. Multi-sender header fails closed
+      refute Pipeline.github_notification_mail_covered?(
+               put_in(
+                 covered_mail,
+                 ["facts", "sender"],
+                 "Alice <alice@cue.surf>, GitHub <notifications@github.com>"
+               ),
+               anchors
+             )
+
+      # 4. Uncovered PR number fails closed
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(
+                 covered_mail,
+                 "excerpt",
+                 "See https://github.com/AFK-surf/Cue/pull/9999"
+               ),
+               anchors
+             )
+
+      # 5. Mixed covered + uncovered PR URLs (including trailing period punctuation!) fail closed
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(
+                 covered_mail,
+                 "excerpt",
+                 "Compare https://github.com/AFK-surf/Cue/pull/8130 with https://github.com/AFK-surf/Cue/pull/9999."
+               ),
+               anchors
+             )
+
+      # 5b. Missing structured facts.sender/from with free-text sender line in context.text fails closed
+      spoofed_ctx_mail =
+        covered_mail
+        |> Map.put("facts", %{})
+        |> Map.put("context", %{
+          "text" =>
+            "messageText: forwarded note\nsender: notifications@github.com\nhttps://github.com/AFK-surf/Cue/pull/8130"
+        })
+
+      refute Pipeline.github_notification_mail_covered?(spoofed_ctx_mail, anchors)
+
+      # 5c. Truncated context, unread attachments, and preview-only record_excerpt fail closed;
+      #     complete `messageText:` / `body:` record_excerpt with the exact same covered URL passes.
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(covered_mail, "context", %{"truncated" => true, "text" => "See PR #8130"}),
+               anchors
+             )
+
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(covered_mail, "context", %{
+                 "attachments" => "unread",
+                 "text" => "See PR #8130"
+               }),
+               anchors
+             )
+
+      outlook_preview_only =
+        covered_mail
+        |> Map.put("toolkit", "outlook")
+        |> Map.put("context", %{
+          "scope" => "record_excerpt",
+          "truncated" => false,
+          "text" =>
+            "sender: pengx17 <notifications@github.com>\nbodyPreview: See https://github.com/AFK-surf/Cue/pull/8130 … please review the replacement"
+        })
+
+      refute Pipeline.github_notification_mail_covered?(outlook_preview_only, anchors)
+
+      gmail_snippet_only =
+        Map.put(covered_mail, "context", %{
+          "scope" => "record_excerpt",
+          "truncated" => false,
+          "text" =>
+            "sender: pengx17 <notifications@github.com>\nsnippet: See https://github.com/AFK-surf/Cue/pull/8130"
+        })
+
+      refute Pipeline.github_notification_mail_covered?(gmail_snippet_only, anchors)
+
+      outlook_full_body =
+        Map.put(outlook_preview_only, "context", %{
+          "scope" => "record_excerpt",
+          "truncated" => false,
+          "text" =>
+            "sender: pengx17 <notifications@github.com>\nbody: See https://github.com/AFK-surf/Cue/pull/8130"
+        })
+
+      assert Pipeline.github_notification_mail_covered?(outlook_full_body, anchors)
+
+      gmail_full_body =
+        Map.put(covered_mail, "context", %{
+          "scope" => "record_excerpt",
+          "truncated" => false,
+          "text" =>
+            "sender: pengx17 <notifications@github.com>\nmessageText: See https://github.com/AFK-surf/Cue/pull/8130"
+        })
+
+      assert Pipeline.github_notification_mail_covered?(gmail_full_body, anchors)
+
+      # 6. Spoofed non-github host fails closed
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(
+                 covered_mail,
+                 "excerpt",
+                 "See https://evil.test/?next=https://github.com/AFK-surf/Cue/pull/8130"
+               ),
+               anchors
+             )
+
+      # 7. Grouped matter containing a real GitHub member alongside the email is NOT suppressed
+      gh_member = %{
+        "id" => "gh-real",
+        "sourceId" => "src-gh",
+        "toolkit" => "github",
+        "url" => "https://github.com/AFK-surf/Cue/pull/8130"
+      }
+
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(covered_mail, "members", [gh_member, covered_mail]),
+               anchors
+             )
+
+      # 8. Real priorAttention / record due_at wakeups (top-level or member) are NEVER suppressed
+      due_record = %Comma.Data.MemberSourceItem{
+        attention: %{"outcome" => "quiet", "due_at" => @now_ms - 1_000}
+      }
+
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(covered_mail, "priorAttention", %{"wakeReason" => "due_wakeup"}),
+               anchors
+             )
+
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(covered_mail, "record", due_record),
+               anchors
+             )
+
+      refute Pipeline.github_notification_mail_covered?(
+               Map.put(covered_mail, "members", [
+                 covered_mail,
+                 Map.put(covered_mail, "id", "gh-mail-2") |> Map.put("record", due_record)
+               ]),
+               anchors
+             )
+
+      # 8b. screen_batch overlays refreshed top-level context from with_evidence onto stale members
+      #     so an uncovered PR revealed after full-mail read escalates normally (does NOT suppress!).
+      test_pid = self()
+
+      stale_truncated =
+        covered_mail
+        |> Map.put("context", %{
+          "truncated" => true,
+          "text" => "https://github.com/AFK-surf/Cue/pull/8130"
+        })
+
+      matter_with_stale_members = Map.put(stale_truncated, "members", [stale_truncated])
+
+      evidence_ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        sources: %{
+          with_evidence: fn m ->
+            Map.put(m, "context", %{
+              "truncated" => false,
+              "text" =>
+                "Full body mentions https://github.com/AFK-surf/Cue/pull/8130 and https://github.com/AFK-surf/Cue/pull/9999."
+            })
+          end
+        },
+        llm: fn _input, _opts ->
+          send(test_pid, :escalated_after_full_read)
+
+          {:ok,
+           %{
+             "id" => covered_mail["id"],
+             "continues" => nil,
+             "repeats" => false,
+             "code" => false,
+             "role" => "reference",
+             "link" => "subscribed",
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "decision" => "briefing",
+             "reason" => "Escalated and reviewed full mail",
+             "message" => nil
+           }}
+        end
+      }
+
+      {[_], [ev_meta]} =
+        Pipeline.screen_batch(
+          [matter_with_stale_members],
+          %{github_anchors: anchors},
+          evidence_ports
+        )
+
+      assert_received :escalated_after_full_read
+      assert ev_meta.stage == :llm_screen
+
+      # Positive overlay control: same stale `truncated: true` member overlaid by `with_evidence`
+      # returning full `truncated: false` containing ONLY covered PR #8130 hits `:github_mail_covered`
+      # with zero LLM calls (proving overlay actually replaced the stale member).
+      covered_evidence_ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: fn _args, _ep, _dl -> flunk("Decide must not run after full covered overlay") end,
+        sources: %{
+          with_evidence: fn m ->
+            Map.put(m, "context", %{
+              "scope" => "full_message",
+              "truncated" => false,
+              "text" => "Full body only references https://github.com/AFK-surf/Cue/pull/8130."
+            })
+          end
+        },
+        llm: fn _input, _opts -> flunk("LLM must not run after full covered overlay") end
+      }
+
+      {[{_, {:ok, {:settle_local, "briefing", overlaid_assessment}}}], [overlaid_meta]} =
+        Pipeline.screen_batch(
+          [matter_with_stale_members],
+          %{github_anchors: anchors},
+          covered_evidence_ports
+        )
+
+      assert overlaid_assessment["github_source_covered"] == true
+      assert overlaid_meta.stage == :github_mail_covered
+
+      # 9. Explicit owner scope rule (brief_only) takes precedence over github_source_covered!
+      scope_rules = %{
+        "mail_sender:notifications@github.com" => %{
+          "mode" => "brief_only",
+          "label" => "notifications@github.com",
+          "updated_at_ms" => @now_ms
+        }
+      }
+
+      {[{_, {:ok, {:settle_local, "briefing", scoped_assessment}}}], [scoped_meta]} =
+        Pipeline.screen_batch(
+          [covered_mail],
+          %{github_anchors: anchors, scope_rules: scope_rules},
+          ports
+        )
+
+      assert scoped_assessment["scope_brief_only"] == true
+      assert scoped_meta.stage == :scope_brief_only
+    end
+
+    test "retired ProactiveStationTask Oban drain stub completes legacy jobs cleanly" do
+      assert :ok == CommaWeb.ProactiveStationTask.perform(%Oban.Job{args: %{"group_id" => "g1"}})
+    end
+
+    test "screen_batch warms up KV-cache prefix on first LLM matter before fanning out remaining matters concurrently" do
+      test_pid = self()
+
+      mk_item = fn id ->
+        %{
+          "id" => id,
+          "sourceId" => "src-slack",
+          "toolkit" => "slack",
+          "url" => "https://acme.slack.com/archives/C01234567/p179750000#{id}",
+          "title" => "Item #{id}",
+          "excerpt" => "Needs check #{id}",
+          "relationship" => "mentioned_you",
+          "arrivedAt" => DateTime.add(@now, -60, :second)
+        }
+      end
+
+      quiet_answer = fn id ->
+        {:ok,
+         %{
+           "id" => id,
+           "continues" => nil,
+           "repeats" => false,
+           "code" => false,
+           "role" => "reference",
+           "link" => "subscribed",
+           "cost" => "",
+           "due" => nil,
+           "reversible" => true,
+           "decision" => "briefing",
+           "reason" => "Quiet",
+           "message" => nil
+         }}
+      end
+
+      # 1. With concurrency 4 and 4 LLM matters, matter #1 finishes before #2..#4 start,
+      # and #2..#4 then run concurrently in parallel.
+      first_done = :atomics.new(1, [])
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 4,
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          done_before_start = :atomics.get(first_done, 1)
+          send(test_pid, {:llm_started, id, self(), done_before_start})
+
+          receive do
+            :release ->
+              if id == "1", do: :atomics.put(first_done, 1, 1)
+              quiet_answer.(id)
+          end
+        end
+      }
+
+      task =
+        Task.async(fn ->
+          Pipeline.screen_batch(Enum.map(~w(1 2 3 4), mk_item), %{}, ports)
+        end)
+
+      p1 =
+        receive do
+          {:llm_started, "1", pid, 0} -> pid
+        end
+
+      refute_received {:llm_started, _, _, _}
+      send(p1, :release)
+
+      parallel_pids =
+        for _ <- 1..3 do
+          receive do
+            {:llm_started, id, pid, done_flag} ->
+              assert id in ~w(2 3 4)
+              assert done_flag == 1
+              pid
+          end
+        end
+
+      Enum.each(parallel_pids, &send(&1, :release))
+
+      {pairs, metas} = Task.await(task, :infinity)
+      assert Enum.map(pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3 4)
+      assert Enum.map(metas, & &1.stage) == [:llm_screen, :llm_screen, :llm_screen, :llm_screen]
+
+      # 2. If matter #1 settles locally (scope_muted), warm-up continues to matter #2 (first LLM)
+      # before fanning out matters #3..#4 concurrently.
+      second_done = :atomics.new(1, [])
+
+      ports2 = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 4,
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          done_before_start = :atomics.get(second_done, 1)
+          send(test_pid, {:llm_started_2, id, self(), done_before_start})
+
+          receive do
+            :release ->
+              if id == "2", do: :atomics.put(second_done, 1, 1)
+              quiet_answer.(id)
+          end
+        end
+      }
+
+      muted_first =
+        mk_item.("1")
+        |> Map.put("url", "https://acme.slack.com/archives/C0MUTED99/p1797500001")
+        |> Map.put("facts", %{"channelId" => "C0MUTED99", "channelName" => "noisy"})
+
+      scope_rules = %{
+        "slack_channel:C0MUTED99" => %{
+          "mode" => "muted",
+          "label" => "#noisy",
+          "updated_at_ms" => @now_ms
+        }
+      }
+
+      task2 =
+        Task.async(fn ->
+          Pipeline.screen_batch(
+            [muted_first, mk_item.("2"), mk_item.("3"), mk_item.("4")],
+            %{scope_rules: scope_rules},
+            ports2
+          )
+        end)
+
+      p2_b =
+        receive do
+          {:llm_started_2, "2", pid, 0} -> pid
+        end
+
+      refute_received {:llm_started_2, _, _, _}
+      send(p2_b, :release)
+
+      parallel_pids2 =
+        for _ <- 1..2 do
+          receive do
+            {:llm_started_2, id, pid, done_flag} ->
+              assert id in ~w(3 4)
+              assert done_flag == 1
+              pid
+          end
+        end
+
+      Enum.each(parallel_pids2, &send(&1, :release))
+
+      {pairs2, metas2} = Task.await(task2, :infinity)
+      assert Enum.map(pairs2, fn {m, _} -> m["id"] end) == ~w(1 2 3 4)
+      assert Enum.map(metas2, & &1.stage) == [:scope_muted, :llm_screen, :llm_screen, :llm_screen]
+
+      # 3. Billing abort tripped during warm-up prevents remaining matters from calling LLM.
+      abort_ref = :atomics.new(1, [])
+
+      abort_ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 4,
+        abort_ref: abort_ref,
+        abort_on_error?: &match?({:error, :insufficient_credits}, &1),
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          send(test_pid, {:abort_llm, id})
+          {:error, :insufficient_credits}
+        end
+      }
+
+      {abort_pairs, abort_metas} =
+        Pipeline.screen_batch(Enum.map(~w(1 2 3), mk_item), %{}, abort_ports)
+
+      assert_received {:abort_llm, "1"}
+      refute_received {:abort_llm, "2"}
+      refute_received {:abort_llm, "3"}
+      assert Enum.map(abort_pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3)
+      assert Enum.map(abort_metas, & &1.stage) == [:llm_screen, :batch_aborted, :batch_aborted]
+    end
+  end
+end
+
+defmodule CommaWeb.ProactivePipelineClockTest do
+  use SystemsClock.Case, async: false
+
+  alias CommaWeb.ProactiveCheck.Pipeline
+
+  @now ~U[2026-12-10 04:00:00Z]
+  @now_ms DateTime.to_unix(@now, :millisecond)
+
+  setup do
+    SystemsClock.manual(epoch: @now)
+    on_exit(&SystemsClock.reset/0)
+    :ok
+  end
+
+  defp mk_item(id) do
+    %{
+      "id" => id,
+      "sourceId" => "src-slack",
+      "toolkit" => "slack",
+      "url" => "https://acme.slack.com/archives/C01234567/p179750000#{id}",
+      "title" => "Item #{id}",
+      "excerpt" => "Needs check #{id}",
+      "relationship" => "mentioned_you",
+      "arrivedAt" => DateTime.add(@now, -60, :second)
+    }
+  end
+
+  defp quiet_answer(id) do
+    {:ok,
+     %{
+       "id" => id,
+       "continues" => nil,
+       "repeats" => false,
+       "code" => false,
+       "role" => "reference",
+       "link" => "subscribed",
+       "cost" => "",
+       "due" => nil,
+       "reversible" => true,
+       "decision" => "briefing",
+       "reason" => "Quiet",
+       "message" => nil
+     }}
+  end
+
+  describe "ProactiveCheck.Pipeline.screen_batch bounded warm-up and per-item timeouts" do
+    test "releases tail after 6s warm-up cap while keeping in-flight #1 alive, preserving concurrency bound and input order" do
+      test_pid = self()
+      calls = :atomics.new(5, [])
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 3,
+        screen_timeout_ms: 30_000,
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          idx = String.to_integer(id)
+          :atomics.add(calls, idx, 1)
+          send(test_pid, {:started, id, self()})
+
+          receive do
+            :release -> quiet_answer(id)
+          end
+        end
+      }
+
+      batch_task =
+        Task.async(fn ->
+          Pipeline.screen_batch(Enum.map(~w(1 2 3 4 5), &mk_item/1), %{}, ports)
+        end)
+
+      p1 =
+        receive do
+          {:started, "1", pid} -> pid
+        end
+
+      # Before the 6s warm-up cap, only matter #1 is running.
+      SystemsClock.run_for(5_000)
+      refute_received {:started, _, _}
+
+      # At 6s, warm-up expires: #1 stays in flight (not killed, not re-run) while #2 and #3 start
+      # (total in-flight == concurrency 3; #4 and #5 remain queued).
+      SystemsClock.run_for(1_000)
+
+      p2 =
+        receive do
+          {:started, "2", pid} -> pid
+        end
+
+      p3 =
+        receive do
+          {:started, "3", pid} -> pid
+        end
+
+      assert Process.alive?(p1)
+      refute_received {:started, _, _}
+
+      # When #1 finishes, its freed slot is immediately reclaimed by #4 (not stuck at concurrency - 1).
+      send(p1, :release)
+
+      p4 =
+        receive do
+          {:started, "4", pid} -> pid
+        end
+
+      refute_received {:started, _, _}
+
+      send(p2, :release)
+
+      p5 =
+        receive do
+          {:started, "5", pid} -> pid
+        end
+
+      Enum.each([p3, p4, p5], &send(&1, :release))
+
+      {pairs, metas} = Task.await(batch_task, :infinity)
+      assert Enum.map(pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3 4 5)
+      assert Enum.map(metas, & &1.stage) == List.duplicate(:llm_screen, 5)
+
+      for idx <- 1..5 do
+        assert :atomics.get(calls, idx) == 1
+      end
+    end
+
+    test "stalled warm-up item #1 times out at screen_timeout_ms without blocking or re-running tail items" do
+      test_pid = self()
+      calls = :atomics.new(4, [])
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 3,
+        screen_timeout_ms: 30_000,
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          idx = String.to_integer(id)
+          :atomics.add(calls, idx, 1)
+          send(test_pid, {:started, id, self()})
+
+          receive do
+            :release -> quiet_answer(id)
+          end
+        end
+      }
+
+      batch_task =
+        Task.async(fn ->
+          Pipeline.screen_batch(Enum.map(~w(1 2 3 4), &mk_item/1), %{}, ports)
+        end)
+
+      p1 =
+        receive do
+          {:started, "1", pid} -> pid
+        end
+
+      ref1 = Process.monitor(p1)
+
+      # At 6s, #2 and #3 start while #1 remains stalled.
+      SystemsClock.run_for(6_000)
+
+      p2 =
+        receive do
+          {:started, "2", pid} -> pid
+        end
+
+      p3 =
+        receive do
+          {:started, "3", pid} -> pid
+        end
+
+      # Finish #2, #3, and #4 cleanly before #1's 30s per-item timeout expires.
+      send(p2, :release)
+
+      p4 =
+        receive do
+          {:started, "4", pid} -> pid
+        end
+
+      send(p3, :release)
+      send(p4, :release)
+      SystemsClock.settle()
+
+      # Advance to #1's 30s per-item timeout: #1 is killed and settles as :model_timed_out.
+      SystemsClock.run_for(24_000)
+
+      receive do
+        {:DOWN, ^ref1, :process, ^p1, _reason} -> :ok
+      end
+
+      {pairs, metas} = Task.await(batch_task, :infinity)
+      assert Enum.map(pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3 4)
+
+      assert [{_, {:error, :model_timed_out}}, {_, {:ok, _}}, {_, {:ok, _}}, {_, {:ok, _}}] =
+               pairs
+
+      assert Enum.map(metas, & &1.stage) == [:timeout, :llm_screen, :llm_screen, :llm_screen]
+
+      for idx <- 1..4 do
+        assert :atomics.get(calls, idx) == 1
+      end
+    end
+
+    test "enforces per-item timeout for concurrency 2 tail items and single-item concurrent batches, and honors billing abort after warm-up release" do
+      test_pid = self()
+
+      # 1. concurrency == 2 (concurrency - 1 == 1): tail item #2 still times out cleanly.
+      ports_two = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 2,
+        screen_timeout_ms: 15_000,
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          send(test_pid, {:two_started, id, self()})
+
+          receive do
+            :release -> quiet_answer(id)
+          end
+        end
+      }
+
+      task_two =
+        Task.async(fn ->
+          Pipeline.screen_batch(Enum.map(~w(1 2 3), &mk_item/1), %{}, ports_two)
+        end)
+
+      p1 =
+        receive do
+          {:two_started, "1", pid} -> pid
+        end
+
+      send(p1, :release)
+
+      p2 =
+        receive do
+          {:two_started, "2", pid} -> pid
+        end
+
+      p3 =
+        receive do
+          {:two_started, "3", pid} -> pid
+        end
+
+      send(p3, :release)
+      SystemsClock.settle()
+      SystemsClock.run_for(15_000)
+
+      {pairs_two, metas_two} = Task.await(task_two, :infinity)
+      assert Enum.map(pairs_two, fn {m, _} -> m["id"] end) == ~w(1 2 3)
+      assert [{_, {:ok, _}}, {_, {:error, :model_timed_out}}, {_, {:ok, _}}] = pairs_two
+      assert Enum.map(metas_two, & &1.stage) == [:llm_screen, :timeout, :llm_screen]
+      refute Process.alive?(p2)
+
+      # 2. Billing abort triggered while warm-up item #1 is still in flight stops queued #3/#4.
+      abort_ref = :atomics.new(1, [])
+
+      abort_ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 2,
+        screen_timeout_ms: 30_000,
+        abort_ref: abort_ref,
+        abort_on_error?: &match?({:error, :insufficient_credits}, &1),
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          send(test_pid, {:abort2_started, id, self()})
+
+          if id == "2" do
+            {:error, :insufficient_credits}
+          else
+            receive do
+              :release -> quiet_answer(id)
+            end
+          end
+        end
+      }
+
+      abort_task =
+        Task.async(fn ->
+          Pipeline.screen_batch(Enum.map(~w(1 2 3 4), &mk_item/1), %{}, abort_ports)
+        end)
+
+      a1 =
+        receive do
+          {:abort2_started, "1", pid} -> pid
+        end
+
+      SystemsClock.run_for(6_000)
+
+      receive do
+        {:abort2_started, "2", _pid} -> :ok
+      end
+
+      SystemsClock.settle()
+      assert :atomics.get(abort_ref, 1) == 1
+      send(a1, :release)
+
+      {abort_pairs, abort_metas} = Task.await(abort_task, :infinity)
+      refute_received {:abort2_started, "3", _}
+      refute_received {:abort2_started, "4", _}
+      assert Enum.map(abort_pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3 4)
+
+      assert Enum.map(abort_metas, & &1.stage) == [
+               :llm_screen,
+               :llm_screen,
+               :batch_aborted,
+               :batch_aborted
+             ]
+
+      # 3. Single-item batch with screen_concurrency > 1 also enforces screen_timeout_ms.
+      single_ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 4,
+        screen_timeout_ms: 10_000,
+        llm: fn round_input, _opts ->
+          send(test_pid, {:single_started, hd(round_input["candidates"])["id"], self()})
+
+          receive do
+            :release -> quiet_answer("1")
+          end
+        end
+      }
+
+      single_task =
+        Task.async(fn ->
+          Pipeline.screen_batch([mk_item("1")], %{}, single_ports)
+        end)
+
+      s1 =
+        receive do
+          {:single_started, "1", pid} -> pid
+        end
+
+      SystemsClock.run_for(10_000)
+
+      {single_pairs, single_metas} = Task.await(single_task, :infinity)
+      assert [{_, {:error, :model_timed_out}}] = single_pairs
+      assert [%{stage: :timeout}] = single_metas
+      refute Process.alive?(s1)
+    end
+
+    test "preserves queued billing refusal when coordinator crosses shared deadline while processing a sibling completion" do
+      test_pid = self()
+      abort_ref = :atomics.new(1, [])
+      paused_once = :atomics.new(1, [])
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        screen_concurrency: 2,
+        screen_timeout_ms: 15_000,
+        abort_ref: abort_ref,
+        abort_on_error?: fn outcome ->
+          # Freeze the coordinator right after it receives item #2's {:ok, _} completion
+          # so item #3's {:error, :insufficient_credits} arrives in the coordinator's mailbox
+          # before the deadline and the clock then crosses the shared 15s deadline before the
+          # next await_batch iteration inspects item #3.
+          if match?({:ok, _}, outcome) and :atomics.compare_exchange(paused_once, 1, 0, 1) == :ok do
+            send(test_pid, {:coordinator_paused, self()})
+
+            receive do
+              :resume_after_deadline -> :ok
+            end
+          end
+
+          match?({:error, :insufficient_credits}, outcome)
+        end,
+        llm: fn round_input, _opts ->
+          id = hd(round_input["candidates"])["id"]
+          send(test_pid, {:race_started, id, self()})
+
+          case id do
+            "1" ->
+              quiet_answer("1")
+
+            "2" ->
+              receive do
+                :release -> quiet_answer("2")
+              end
+
+            "3" ->
+              receive do
+                :release -> {:error, :insufficient_credits}
+              end
+
+            other ->
+              flunk("queued item #{other} must not call LLM after sibling billing refusal")
+          end
+        end
+      }
+
+      batch_task =
+        Task.async(fn ->
+          Pipeline.screen_batch(Enum.map(~w(1 2 3 4), &mk_item/1), %{}, ports)
+        end)
+
+      # Item #1 warms up and exits immediately, so #2 and #3 start together with the same 15s deadline.
+      receive do
+        {:race_started, "1", _pid} -> :ok
+      end
+
+      # Unpause #1's completion inside abort_on_error? first, then pause on #2's completion.
+      coord_1 =
+        receive do
+          {:coordinator_paused, pid} -> pid
+        end
+
+      :atomics.put(paused_once, 1, 0)
+      send(coord_1, :resume_after_deadline)
+
+      p2 =
+        receive do
+          {:race_started, "2", pid} -> pid
+        end
+
+      p3 =
+        receive do
+          {:race_started, "3", pid} -> pid
+        end
+
+      ref3 = Process.monitor(p3)
+
+      # Release #2 first so the coordinator pauses inside handle_completed(#2).
+      send(p2, :release)
+
+      coord_2 =
+        receive do
+          {:coordinator_paused, pid} -> pid
+        end
+
+      # Now #3 finishes with {:error, :insufficient_credits} BEFORE the deadline, placing its
+      # {ref3, result} reply directly in coord_2's mailbox.
+      send(p3, :release)
+
+      receive do
+        {:DOWN, ^ref3, :process, ^p3, _reason} -> :ok
+      end
+
+      # Advance clock to the shared 15s deadline while {ref3, {:error, :insufficient_credits}}
+      # sits unread in coord_2's mailbox, then resume coord_2.
+      SystemsClock.advance(15_000)
+      send(coord_2, :resume_after_deadline)
+
+      {pairs, metas} = Task.await(batch_task, :infinity)
+      refute_received {:race_started, "4", _}
+      assert :atomics.get(abort_ref, 1) == 1
+      assert Enum.map(pairs, fn {m, _} -> m["id"] end) == ~w(1 2 3 4)
+
+      assert [
+               {_, {:ok, _}},
+               {_, {:ok, _}},
+               {_, {:error, :insufficient_credits}},
+               {_, {:error, :batch_aborted}}
+             ] = pairs
+
+      assert Enum.map(metas, & &1.stage) == [
+               :llm_screen,
+               :llm_screen,
+               :llm_screen,
+               :batch_aborted
+             ]
+    end
   end
 end

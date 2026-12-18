@@ -170,7 +170,6 @@ const globalSettingsPatchSchema = z
     showInAirDrop: z.boolean().optional(),
     showInDock: z.boolean().optional(),
     showInMenuBar: z.boolean().optional(),
-    showComputerUseInNotch: z.boolean().optional(),
     showInNotch: z.boolean().optional(),
   })
   .strict()
@@ -441,7 +440,6 @@ export function createCommaClientControlRegistry({
             'Items. If the result has keepAwakeWhenLidClosedStatus "requires-approval", ' +
             "tell the user to allow Comma there. Only the user can give that approval. " +
             "showInNotch shows running Tasks and AirDrop around the Mac's notch; " +
-            "showComputerUseInNotch runs Computer Use on a virtual desktop with a top notch island (off falls back to plain background mode); " +
             `notchSideWidth (${notchSideWidthRange.min} to ${notchSideWidthRange.max} points, ` +
             `default ${notchSideWidthRange.default}) is how far it reaches past each side. ` +
             "notifyRouterMessages and notificationSound control the notifications the " +

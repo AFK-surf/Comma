@@ -17,11 +17,11 @@ enum StandaloneApplication {
         guard let identifier = bundle.bundleIdentifier else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let support = try FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask,
+        let applications = try FileManager.default.url(
+            for: .applicationDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true
         )
-        let directory = support.appendingPathComponent("Comma Computer Use")
+        let directory = applications.appendingPathComponent("Comma Computer Use")
             .appendingPathComponent(identifier)
         return try install(source: source, directory: directory)
     }

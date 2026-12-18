@@ -1642,6 +1642,7 @@ defmodule SalixLlm.ProviderTest do
              Provider.complete([%{role: "user", content: "go"}], [], llm)
 
     assert meta["model"] == "resp-model"
+    assert meta["status"] == "incomplete"
   end
 
   @tag :recommendation_output_errors
@@ -1843,6 +1844,7 @@ defmodule SalixLlm.ProviderTest do
              Provider.complete_stream([%{role: "user", content: "go"}], [], fn _ -> :ok end, llm)
 
     assert meta["usage"]["completion_tokens"] == 4
+    assert meta["status"] == "incomplete"
   end
 
   defp responses_events(events),

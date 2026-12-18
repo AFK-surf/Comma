@@ -39,14 +39,9 @@ test "three-column Home keeps both rails at 1440, folds deck at 1024, and folds 
   debug_assert(wide.resize.get().transitions_on(), "a press in the page settles it")
 }
 
-test "the rail keeps its column only while the frame holds it" {
-  debug_assert(rail_fits_frame(68.0 + 425.0, home_content_min_width), "Home at its minimum")
-  debug_assert(!rail_fits_frame(68.0 + 424.0, home_content_min_width), "a pixel less")
-  debug_assert(!rail_fits_frame(68.0 + 425.0 + 320.0 + 7.0, home_content_min_width, chat_sidebar_open=true), "with the sidebar's 320 and the gap's 8")
-  debug_assert(rail_fits_frame(68.0 + 425.0 + 320.0 + 8.0, home_content_min_width, chat_sidebar_open=true), "both held")
-  debug_assert(rail_fits_frame(0.0, home_content_min_width), "an unmeasured frame keeps it")
-  debug_assert(chat_sidebar_max_for_frame(1440.0, 68.0, 425.0) == Some(939.0), "sidebar bound: 1440 - 68 - 425 - 8")
-  debug_assert(chat_sidebar_max_for_frame(700.0, 68.0, 425.0) == Some(320.0), "never under its minimum")
+test "the Chat Sidebar max width accounts for the fixed 44px rail" {
+  debug_assert(chat_sidebar_max_for_frame(1440.0, left_rail_width, 425.0) == Some(963.0), "sidebar bound: 1440 - 44 - 425 - 8")
+  debug_assert(chat_sidebar_max_for_frame(700.0, left_rail_width, 425.0) == Some(320.0), "never under its minimum")
 }
 
 test "the rail fold's spring: time alone, a turn back keeps its velocity, rests at half a pixel" {
@@ -78,8 +73,6 @@ test "shortcuts: chords on ⌘ (Ctrl elsewhere), G-sequences within a second, Es
   debug_assert(d == Some(Shortcut::GoSettings), "⌘,")
   let (e, _) = key_step(keys_idle, key("KeyB", mods="cmd+alt"), 0.0, Platform::MacOS)
   debug_assert(e == Some(Shortcut::ToggleRightSidebar), "⌥⌘B")
-  let (f, _) = key_step(keys_idle, key("KeyB", mods="cmd"), 0.0, Platform::MacOS)
-  debug_assert(f == Some(Shortcut::ToggleLeftSidebar), "⌘B")
   let (g0, s1) = key_step(keys_idle, key("KeyG"), 100.0, Platform::MacOS)
   debug_assert(g0 == None && s1.pending != None, "G waits for its second key")
   for pair in [("KeyC", Shortcut::GoCommaAssistant), ("KeyI", Shortcut::GoInbox), ("KeyT", Shortcut::GoTasks), ("KeyD", Shortcut::GoDrive), ("KeyP", Shortcut::GoPlugins)] {
@@ -124,8 +117,6 @@ test "routes: shortcuts navigate, history goes back and forth, Settings sits ove
   debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None) && m.can_forward(), "forward")
   let search = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 600.0, false))
   debug_assert(search == [Effect::OpenSearch], "⌘K asks the host for the search")
-  let _ = m.dispatch(AppAction::Key(key("KeyB", mods="cmd"), 700.0, false))
-  debug_assert(!m.left_rail_open.get(), "⌘B hides the rail")
   debug_assert(settings_tab_of("models") == SettingsTab::Models && settings_tab_of("nope") == SettingsTab::General, "category ids")
   debug_assert(task_state_of("needs_review") == Some(TaskState::NeedsReview) && task_state_of("archived") == None, "status ids")
 }

@@ -1,5 +1,7 @@
 export type ButtonHierarchy =
   | "primary"
+  /** The primary action in neutral ink (dark on light, light on dark), where brand colour would shout. */
+  | "primary-gray"
   | "secondary-color"
   | "secondary-gray"
   | "tertiary-color"

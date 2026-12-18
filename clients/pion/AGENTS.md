@@ -36,6 +36,10 @@ to this file.
 - Behavior (role, keys, focus, press) comes from Invar's `headless` package; a part adds only Comma's look.
 - What floats (tooltip, menu, dropdown, popup, dialog, toast) is made in the root's `Layer` (`layer_node`). Make the
   layer before the parts that use it.
+- Settings second-level detail views and forms MUST use `SettingsSubpage` / `AppModel` subpages (1:1 with Electron's
+  `SettingsCategoryDetail`), never a modal dialog stacked over Settings; reserve `dialog_node` for two-button
+  confirmations, single-field renames, or surfaces that are `<Dialog>` in Electron. Any dialog whose close path clears
+  backing state MUST latch its displayed snapshot so its 150 ms exit fade never flashes empty or reset UI.
 - Something that enters or leaves by its size keeps its opacity on its scale (`seen_at`, `clients/AGENTS.md`).
 - Invar's `ui::run` moves the window only for a cause: what a `show` makes or lets go outside `view::transition` is
   there or gone at once, its `leave` and its way down a column skipped. A person's act is that cause: through the

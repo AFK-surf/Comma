@@ -165,5 +165,37 @@ defmodule CommaWeb.ProactiveOwnerTest do
                matter
              ) == "Ignore Phish and."
     end
+
+    test "cleans dangling comma and empty parentheses left after stripping an unverified URL" do
+      matter = %{
+        "url" => "https://calendar.google.com/event?eid=abc",
+        "relationship" => "your_recent_inbox_and_upcoming_events",
+        "excerpt" => "Weekly sync at 11:00 Taipei"
+      }
+
+      assert ProactiveCheck.sanitize_message_links(
+               "Sync starts soon (11:00 Taipei, https://unverified.example/meet).",
+               matter
+             ) == "Sync starts soon (11:00 Taipei)."
+
+      assert ProactiveCheck.sanitize_message_links(
+               "Join link (https://unverified.example/meet) ready.",
+               matter
+             ) == "Join link ready."
+
+      # Verified URLs ending with () and normal code identifiers like retry() stay byte-untouched.
+      api_url = "https://docs.example/api/run()"
+      api_matter = Map.put(matter, "url", api_url)
+
+      assert ProactiveCheck.sanitize_message_links(
+               "Call retry() or see [run](#{api_url}).",
+               api_matter
+             ) == "Call retry() or see [run](#{api_url})."
+
+      assert ProactiveCheck.sanitize_message_links(
+               "Call retry() or see [run](#{api_url}) (https://unverified.example/bad).",
+               api_matter
+             ) == "Call retry() or see [run](#{api_url})."
+    end
   end
 end

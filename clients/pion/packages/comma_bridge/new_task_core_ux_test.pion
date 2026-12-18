@@ -181,24 +181,24 @@ test "P1-056 New task: the Machine menu floats over the field; its first row pic
     Some(s) => debug_assert(s.role != view::Role::TextField, "Tab took the keyboard off the message")
     None => ()
   }
-  t.click(view::Role::Button, label="Lab · lab-b")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_machine"))
   t.run_shown(400.0)
   let cloud = comma_app::msg("station_task_cloud")
   let rows = nt_actors(t, cloud)
   debug_assert(rows.length() == 1, "the menu's cloud row: \{nt_sem_list(t)}")
   nt_tap(t, rows[0])
   debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the first row picks Comma's cloud")
-  debug_assert(nt_actors(t, "Lab · lab-a").length() == 0, "the menu closed")
+  debug_assert(nt_actors(t, cloud).length() == 0, "the menu closed")
   match t.focused() {
     Some(s) => debug_assert(s.role != view::Role::TextField, "the field under the menu not focused by the tap")
     None => ()
   }
   // (Escape while the menu is open: the menu goes, the window stays)
-  t.click(view::Role::Button, label=cloud)
+  t.click(view::Role::Button, label=comma_app::msg("station_task_machine"))
   t.run_shown(400.0)
-  debug_assert(nt_actors(t, "Lab · lab-a").length() == 1, "the menu open again")
+  debug_assert(nt_actors(t, cloud).length() == 1, "the menu open again")
   nt_key(t, root, r, ui::key_escape)
-  debug_assert(nt_actors(t, "Lab · lab-a").length() == 0, "Escape closed the menu")
+  debug_assert(nt_actors(t, cloud).length() == 0, "Escape closed the menu")
   debug_assert(nt_draft(m) is Some(_), "and only the menu: the New task window stays")
   nt_key(t, root, r, ui::key_escape)
   debug_assert(nt_draft(m) is None, "a second Escape closes the window")
@@ -217,13 +217,10 @@ test "P1-057 New task: the title's chip offers Task, Request and Together; a req
   let _ = root
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   t.run_shown(400.0)
-  t.click(view::Role::Button, label=comma_app::msg("station_task_new"))
-  t.run_shown(400.0)
-  let request = comma_app::msg("station_task_new_request")
-  debug_assert(nt_actors(t, comma_app::msg("station_task_new")).length() == 2 && nt_actors(t, request).length() == 1 && nt_actors(t, comma_app::msg("people_task_together")).length() == 1, "Task, Request, Together: \{nt_sem_list(t)}")
-  nt_tap(t, nt_actors(t, request)[0])
+  debug_assert(nt_actors(t, "Task").length() == 1 && nt_actors(t, "Request").length() == 1 && nt_actors(t, "Group").length() == 1, "Task, Request, Group: \{nt_sem_list(t)}")
+  nt_tap(t, nt_actors(t, "Request")[0])
   debug_assert(nt_actors(t, "Mia").length() == 1, "the recipient chip names the one who takes requests: \{nt_drawn_list(t)}")
-  let send = comma_app::msg("task_requests_send")
+  let send = comma_app::msg("common_send")
   debug_assert(t.query(view::Role::Button, label=send) is Some(_), "Send in place of Create")
   nt_type(t, "Review the launch deck")
   t.click(view::Role::Button, label=send)
@@ -468,10 +465,6 @@ test "first-time personal meeting bot enables settings before POST join; mobile 
   let r = nt_run(hold, [])
   hold.on = true
   let prefix = "/v1/comma/groups/g_demo/personal-meetings"
-  let before_disabled = r.app.host.sent.length()
-  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Design sync")))
-  debug_assert(r.app.host.sent.length() == before_disabled, "default personalMeetingBotEnabled=false sends 0 personal-meetings requests")
-  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
   let start = r.app.host.sent.length()
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting("https://meet.google.com/abc-defg-hij", "Design sync")))
   let mut enabled = false
@@ -546,19 +539,11 @@ test "personal meeting bot enforces pref+workspace gating, normalizes provisioni
   let event = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:one", title: "Review", start_ms: n + 60000L, end_ms: n + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
   m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [event], loading: false, error: false }))
   t.run_shown(300.0)
-  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_none(), "default personalMeetingBotEnabled=false hides Send bot")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
-  t.run_shown(300.0)
-  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some(), "enabling personalMeetingBotEnabled shows Send bot")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "false"))))
-  t.run_shown(300.0)
-  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_none(), "disabling personalMeetingBotEnabled hides Send bot again")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some(), "Send bot shown by default on personal workspace")
   let put_before = r.app.host.has_request("PUT", prefix + "/settings")
-  debug_assert(!put_before, "0 PUT /settings while disabled")
+  debug_assert(!put_before, "0 PUT /settings before joining")
 
-  // 2. Re-enable -> join -> in_meeting status text -> click Leave disables immediately before HTTP reply -> 200 leaving retains disabled Leave + leaving text.
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
-  t.run_shown(300.0)
+  // 2. Join -> in_meeting status text -> click Leave disables immediately before HTTP reply -> 200 leaving retains disabled Leave + leaving text.
   t.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot"))
   debug_assert(r.app.host.respond("PUT", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}"), "settings enabled")
   let joined = "{\"meeting_id\":\"mtg-1\",\"status\":\"in_meeting\",\"meet_url\":\"https://meet.google.com/abc-defg-hij\",\"task_id\":\"t-smoke\"}"
@@ -700,7 +685,7 @@ test "personal meeting bot: failed leave 503 re-enables retry, stale list GET ca
   let _ = r3.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":false,\"revision\":1}")
   let _ = r3.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
   r3.b.sync()
-  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "false"))))
+  m3.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [], loading: false, error: false }))
   r3.b.sync()
   let mark = r3.app.host.sent.length()
   r3.app.host.advance(30000L)
@@ -812,7 +797,7 @@ test "personal meeting bot: recorder survives reminder unsubscribe, stale GET re
   let _ = r4.app.host.respond("GET", prefix + "?limit=20", 200, "{\"meetings\":[]}")
   r4.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(url, "Late")))
   // Turn off the only subscriber while POST /join is in flight
-  m4.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "false"))))
+  m4.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [], loading: false, error: false }))
   r4.b.sync()
   let before_late = nt_bodies(r4, "GET", prefix + "?limit=20").length()
   debug_assert(r4.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-late\",\"status\":\"already_in_meeting\"}"), "late already_in_meeting delivered")

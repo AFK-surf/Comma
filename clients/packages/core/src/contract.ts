@@ -16,6 +16,7 @@ import type {
   ComputeRecoveredBinding,
 } from "./comma/api-schemas.ts";
 import type {
+  ChatAssistantDraft,
   ChatCommandReceipt,
   ChatDeviceSetupOffer,
   ChatLeasedAttachInput,
@@ -24,6 +25,7 @@ import type {
   ChatLocalPathMode,
   ChatLeasedTarget,
   ChatMessage,
+  ChatPendingSend,
   ChatReadGroupImageInput,
   ChatReleaseInput,
   ChatRetainInput,
@@ -33,6 +35,8 @@ import type {
   ChatTaskAction,
   ChatTaskActivity,
   ChatTaskRunChoice,
+  ChatThreadScope,
+  ChatThreadSummary,
   ChatWorkspaceResolution,
   ChatWorkspaceSkillsInput,
 } from "@comma/chat-contract";
@@ -81,6 +85,34 @@ export const TOPICS = {
   mcpServers: { workspace: ["string", "req"] },
   /** What went wrong with an install the person started, to be said once, by one window (`plugin.notice.claim`). */
   pluginNotices: {},
+  /** The App Store Connect plugin's account in `workspace`: connected or not, its apps and the default app. */
+  ascStatus: { workspace: ["string", "req"] },
+  /**
+   * The launch readiness of the default app of `workspace`'s App Store Connect account: one line per view, each with
+   * how it reads at a glance (`AscSummary`), in `locale` (`en` where empty), read while it shows.
+   */
+  ascSummary: { workspace: ["string", "req"], locale: ["string", "def"] },
+  /**
+   * One App Store Connect view of the sidebar (`AscViewName`) for `app` (the default app where empty), read while it
+   * shows; `country` is the ASO market (`us` where empty).
+   */
+  ascView: {
+    workspace: ["string", "req"],
+    view: ["string", "req"],
+    app: ["string", "def"],
+    country: ["string", "def"],
+  },
+  /**
+   * The App Store screenshots of `app` (the default app where empty) for one version (`version`, the one being
+   * prepared where empty) and language (`locale`), by device: read while they show, and again after an upload or a
+   * removal made from them.
+   */
+  ascScreenshots: {
+    workspace: ["string", "req"],
+    app: ["string", "def"],
+    version: ["string", "def"],
+    locale: ["string", "def"],
+  },
   /**
    * A workspace's tasks and chats (the product inbox): `workspace`, or with none the one in focus (`tasks.focus`),
    * else the first. Kept on the device; read again while it is shown and whenever the server says the list changed.
@@ -487,6 +519,23 @@ export const TOPICS = {
     group: ["string", "req"],
     conversation: ["string", "req"],
     surface: ["string", "req"],
+    scope: ["string", "def"],
+  },
+  /** Active threads in a Router Chat (`user_chat`), sorted by `lastReplyAt DESC, rootMessageId DESC`. */
+  routerThreads: {
+    workspace: ["string", "req"],
+    group: ["string", "req"],
+    conversation: ["string", "req"],
+    unreadOnly: ["string", "def"],
+    platform: ["string", "def"],
+    includeMuted: ["string", "def"],
+  },
+  /** One Router Chat thread's root message, replies, streaming draft, pending sends, and local draft. */
+  routerThreadMessages: {
+    workspace: ["string", "req"],
+    group: ["string", "req"],
+    conversation: ["string", "req"],
+    rootMessageId: ["string", "req"],
   },
   /** The notices for messages conversations gained lately (at most 50), for Electron's Main to show. */
   chatAppended: {},
@@ -839,6 +888,470 @@ export interface McpServer {
   /** How many tools it was last seen to offer. */
   tools: number;
 }
+
+// App Store Connect (`ascStatus`, `ascView`): the server's own shapes, field for field
+// (`/v1/comma/workspaces/:workspace/plugins/app-store-connect/...`), so a view reads what the server said.
+
+/** Why an App Store Connect read gave nothing: the plugin is off, no account is signed in, it must sign in again, or the read failed. */
+export type AscProblem =
+  | "plugin_disabled"
+  | "not_connected"
+  | "reauthorization_required"
+  | "load_failed";
+
+export interface AscApp {
+  id: string;
+  name: string;
+  bundle_id: string;
+  sku?: string | null | undefined;
+  primary_locale?: string | null | undefined;
+  /** The App Store's own icon of the app, where the store lists it. */
+  icon_url?: string | null | undefined;
+}
+
+export interface AscStatus {
+  plugin_enabled: boolean;
+  connected: boolean;
+  needs_reauthorization: boolean;
+  has_vendor_number: boolean;
+  default_app_id: string | null;
+  default_app_name: string | null;
+  default_bundle_id: string | null;
+  default_app_icon_url?: string | null | undefined;
+  apps: AscApp[];
+}
+
+export type AscStatusValue =
+  | { status: "loading" }
+  | { status: "ready"; data: AscStatus }
+  | { status: "error"; problem: AscProblem };
+
+/** How a summary line reads at a glance: needs the person, under way, or fine. */
+export type AscSummaryTone = "attention" | "progress" | "neutral";
+
+/** One view's line of the launch readiness summary, in the person's language. */
+export interface AscSummaryItem {
+  view: AscViewName;
+  text: string;
+  tone: AscSummaryTone;
+}
+
+export interface AscSummary {
+  app_id: string;
+  cached: boolean;
+  generated_at?: string | null | undefined;
+  items: AscSummaryItem[];
+}
+
+export type AscSummaryValue =
+  | { status: "loading" }
+  | { status: "ready"; data: AscSummary; reading: boolean }
+  | { status: "error"; problem: AscProblem };
+
+/** One App Store screenshot: its file, its size in pixels, Apple's processing state and an https thumbnail. */
+export interface AscScreenshot {
+  id: string;
+  file_name: string | null;
+  file_size: number | null;
+  width: number | null;
+  height: number | null;
+  state: string | null;
+  image_url: string | null;
+}
+
+/** The screenshots of one device size (`display_type`, Apple's `APP_IPHONE_67` and so on), in store order. */
+export interface AscScreenshotSet {
+  id: string;
+  display_type: string | null;
+  screenshots: AscScreenshot[];
+}
+
+/** A version's screenshots in one language; `editable` says whether they can change (a version being prepared). */
+export interface AscScreenshots {
+  app_id: string;
+  version_id: string;
+  version_string?: string | null;
+  app_store_state?: string | null;
+  editable: boolean;
+  version_localization_id: string | null;
+  locale: string;
+  max_per_set?: number;
+  sets: AscScreenshotSet[];
+}
+
+/** `uploading`: how many files are on their way up from this window. */
+export type AscScreenshotsValue =
+  | { status: "loading" }
+  | { status: "ready"; data: AscScreenshots; reading: boolean; uploading: number }
+  | { status: "error"; problem: AscProblem };
+
+export interface AscBetaGroupRef {
+  id: string;
+  name: string | null;
+  is_internal_group: boolean;
+}
+
+export interface AscBuild {
+  id: string;
+  app_version: string | null;
+  build_number: string | null;
+  processing_state: string | null;
+  expired: boolean;
+  expiration_date: string | null;
+  expires_in_days: number | null;
+  uploaded_date: string | null;
+  internal_build_state: string | null;
+  external_build_state: string | null;
+  beta_review_state: string | null;
+  beta_groups: AscBetaGroupRef[];
+  what_to_test: { id: string; locale: string | null; whats_new: string | null }[];
+}
+
+export interface AscBetaGroup {
+  id: string;
+  name: string | null;
+  is_internal_group: boolean;
+  has_access_to_all_builds?: boolean | undefined;
+  public_link_enabled: boolean;
+  public_link: string | null;
+  public_link_limit_enabled?: boolean | undefined;
+  public_link_limit?: number | null | undefined;
+  feedback_enabled?: boolean | undefined;
+  created_date?: string | null | undefined;
+  tester_count: number;
+}
+
+export interface AscBetaTester {
+  id: string;
+  email: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  invite_type: string | null;
+  state: string | null;
+  beta_group_ids: string[];
+}
+
+export interface AscTestflight {
+  app_id: string;
+  builds: AscBuild[];
+  beta_groups: AscBetaGroup[];
+  beta_testers: AscBetaTester[];
+}
+
+export interface AscLocalization {
+  id: string;
+  locale: string | null;
+  name?: string | null | undefined;
+  subtitle?: string | null | undefined;
+  description?: string | null | undefined;
+  keywords?: string | null | undefined;
+  promotional_text?: string | null | undefined;
+  whats_new?: string | null | undefined;
+}
+
+export interface AscMetadata {
+  app_id: string;
+  editable_version: {
+    id: string;
+    version_string: string | null;
+    app_store_state: string | null;
+  } | null;
+  live_version: {
+    id: string;
+    version_string: string | null;
+    app_store_state: string | null;
+  } | null;
+  app_infos: { id: string; localizations: AscLocalization[] }[];
+  versions: {
+    id: string;
+    version_string: string | null;
+    app_store_state: string | null;
+    editable: boolean;
+    localizations: AscLocalization[];
+  }[];
+}
+
+export interface AscCustomerReview {
+  id: string;
+  rating: number;
+  title: string | null;
+  body: string | null;
+  reviewer_nickname: string | null;
+  territory: string | null;
+  created_date: string | null;
+  response: {
+    id: string;
+    response_body: string | null;
+    state: string | null;
+    last_modified_date: string | null;
+  } | null;
+}
+
+export interface AscChartPlacement {
+  device: "iphone" | "ipad";
+  rank: number | null;
+  in_top_limit: boolean;
+  chart_size: number;
+}
+
+export interface AscAso {
+  app_id: string;
+  country: string;
+  metadata: AscMetadata | null;
+  reviews: { reviews: AscCustomerReview[] } | null;
+  analytics: { ongoing_enabled: boolean; status: string | null } | null;
+  store_listing: {
+    name: string | null;
+    version: string | null;
+    average_user_rating: number | null;
+    user_rating_count: number | null;
+    primary_genre: string | null;
+  } | null;
+  category_rankings: {
+    country: string;
+    chart: string;
+    limit: number;
+    primary_genre: string | null;
+    checked_at: string;
+    iphone: AscChartPlacement;
+    ipad: AscChartPlacement;
+  } | null;
+  keyword_ranks: {
+    country: string;
+    limit: number;
+    checked_at: string;
+    rankings: {
+      keyword: string;
+      rank: number | null;
+      in_top_limit: boolean;
+      total_results: number;
+    }[];
+  } | null;
+}
+
+export interface AscReviewSubmission {
+  id: string;
+  platform: string | null;
+  state: string | null;
+  submitted_date: string | null;
+  unresolved_issues: boolean;
+  app_store_version: {
+    id: string;
+    version_string: string | null;
+    app_store_state: string | null;
+  } | null;
+  items: {
+    id: string;
+    state: string | null;
+    item_type: string | null;
+    target_id?: string | null | undefined;
+  }[];
+}
+
+export interface AscAppReview {
+  /** The app the submissions are of (its App Store Connect id). */
+  app_id?: string | undefined;
+  submissions: AscReviewSubmission[];
+  review_detail: {
+    id: string;
+    version_id?: string | null | undefined;
+    contact_first_name: string | null;
+    contact_last_name: string | null;
+    contact_email: string | null;
+    contact_phone: string | null;
+    demo_account_required: boolean;
+    demo_account_name: string | null;
+    has_demo_password: boolean;
+    notes: string | null;
+  } | null;
+}
+
+/** With `vendor_available` false (no vendor number yet), only `reason` comes with it. */
+export interface AscSalesReports {
+  vendor_available: boolean;
+  reason?: string | undefined;
+  start_date?: string | undefined;
+  end_date?: string | undefined;
+  last_7_days_units?: number | null | undefined;
+  last_30_days_units?: number | null | undefined;
+  total_units?: number | undefined;
+  proceeds_by_currency?: Record<string, number> | undefined;
+  units_by_country?: Record<string, number> | undefined;
+  daily_series?:
+    | { date: string; units: number; proceeds_by_currency?: Record<string, number> }[]
+    | undefined;
+  recent?:
+    | { date: string; units: number; proceeds_by_currency?: Record<string, number> }[]
+    | undefined;
+}
+
+export interface AscXcodeCloud {
+  configured: boolean;
+  ci_product_name?: string | null | undefined;
+  workflows: {
+    id: string;
+    name: string | null;
+    description?: string | null | undefined;
+    is_enabled: boolean;
+    /** Whether the workflow builds without its cache by default. */
+    clean?: boolean | undefined;
+    last_modified_date?: string | null | undefined;
+  }[];
+  build_runs: AscXcodeCloudRun[];
+  /** The branches and tags a build can start from: branches first, `main`/`master` on top. */
+  git_references?: AscGitReference[] | undefined;
+}
+
+export interface AscGitReference {
+  id: string;
+  name: string | null;
+  canonical_name?: string | null | undefined;
+  kind: "BRANCH" | "TAG" | string | null;
+}
+
+/** What App Store Connect counted wrong in a build run or one of its actions, as it names the counts. */
+export interface AscIssueCounts {
+  errors?: number | null | undefined;
+  warnings?: number | null | undefined;
+  analyzerWarnings?: number | null | undefined;
+  testFailures?: number | null | undefined;
+}
+
+export interface AscXcodeCloudRun {
+  id: string;
+  number: number | null;
+  execution_progress: string | null;
+  completion_status: string | null;
+  start_reason?: string | null | undefined;
+  cancel_reason?: string | null | undefined;
+  is_pull_request_build?: boolean | undefined;
+  workflow_id?: string | null | undefined;
+  workflow_name: string | null;
+  git_reference?: string | null | undefined;
+  git_reference_kind?: string | null | undefined;
+  created_date?: string | null | undefined;
+  started_date?: string | null | undefined;
+  finished_date?: string | null | undefined;
+  issue_counts?: AscIssueCounts | null | undefined;
+  source_commit?:
+    | {
+        sha: string | null;
+        message: string | null;
+        author: string | null;
+        html_url: string | null;
+      }
+    | null
+    | undefined;
+}
+
+/** One Xcode Cloud build run in detail: its actions (build, test, archive), each with its issues and test results. */
+export interface AscXcodeCloudBuild {
+  build_run: AscXcodeCloudRun;
+  actions: {
+    id: string;
+    name: string | null;
+    action_type: string | null;
+    completion_status: string | null;
+    issue_counts?: AscIssueCounts | null | undefined;
+    issues: {
+      id: string;
+      issue_type: string | null;
+      message: string | null;
+      file_path: string | null;
+      line_number: number | null;
+    }[];
+    test_results: {
+      id: string;
+      class_name: string | null;
+      name: string | null;
+      status: string | null;
+      message: string | null;
+      file_path: string | null;
+      line_number: number | null;
+    }[];
+  }[];
+}
+
+export interface AscAppInfo {
+  app_id?: string | undefined;
+  app_infos: {
+    id: string;
+    app_store_state: string | null;
+    primary_category: string | null;
+    secondary_category?: string | null | undefined;
+  }[];
+  availability: {
+    available_in_new_territories: boolean;
+    available_territory_count: number;
+    total_territory_count: number;
+  } | null;
+  price_schedule: { base_territory: string | null; manual_price_count: number } | null;
+}
+
+export interface AscIap {
+  in_app_purchases: {
+    id: string;
+    name: string | null;
+    product_id: string | null;
+    in_app_purchase_type: string | null;
+    state: string | null;
+  }[];
+  subscription_groups: {
+    id: string;
+    reference_name: string | null;
+    subscriptions: {
+      id: string;
+      name: string | null;
+      product_id: string | null;
+      subscription_period: string | null;
+      state: string | null;
+    }[];
+  }[];
+}
+
+export interface AscAppClips {
+  app_clips: {
+    id: string;
+    bundle_id: string | null;
+    default_experiences: {
+      id: string;
+      action: string | null;
+      localizations: { id: string; locale: string | null; subtitle: string | null }[];
+    }[];
+  }[];
+}
+
+/** What each sidebar view reads, by view. */
+export interface AscViewData {
+  testflight: AscTestflight;
+  aso: AscAso;
+  "app-review": AscAppReview;
+  "sales-reports": AscSalesReports;
+  "xcode-cloud": AscXcodeCloud;
+  "app-info": AscAppInfo;
+  iap: AscIap;
+  "app-clips": AscAppClips;
+}
+
+export type AscViewName = keyof AscViewData;
+
+/** One view's read: `loading` before its first answer; `ready` with what the server said; `error` with why nothing shows. */
+export type AscViewValue = {
+  [V in AscViewName]: {
+    view: V;
+    status: "loading" | "ready" | "error";
+    data: AscViewData[V] | null;
+    problem: AscProblem | null;
+    readAt: number | null;
+    /** A read is under way for what shows (`asc.refresh`, or after a change). */
+    reading: boolean;
+    /**
+     * The change being made from it now (`asc.act`), one at a time: its target's id (a build, a review), or its path.
+     * Its read already shows what the change makes of it, and goes back if App Store Connect refuses it.
+     */
+    acting: string | null;
+  };
+}[AscViewName];
 
 export interface McpServersValue {
   /** Null until the first read. */
@@ -5116,6 +5629,10 @@ export interface TopicValues {
   pluginStations: PluginStationsValue;
   mcpServers: McpServersValue;
   pluginNotices: { notices: PluginNotice[] };
+  ascStatus: AscStatusValue;
+  ascSummary: AscSummaryValue;
+  ascView: AscViewValue;
+  ascScreenshots: AscScreenshotsValue;
   /** Null until the first read settles when the device kept nothing: loading, not an empty list. */
   tasks: ProductInboxListResult | null;
   taskFeed: TaskFeedSnapshot;
@@ -5198,6 +5715,8 @@ export interface TopicValues {
   history: SessionHistoryValue;
   chat: { session: ChatSessionIdentity; snapshot: ChatRuntimeSnapshot };
   chatView: ChatViewValue;
+  routerThreads: RouterThreadsValue;
+  routerThreadMessages: RouterThreadMessagesValue;
   chatAppended: { appended: ChatAppendedValue[] };
   chatCommittedFiles: { committed: ChatCommittedFilesValue[] };
   meetingRecorder: MeetingRecorderValue;
@@ -5690,6 +6209,77 @@ export interface Calls {
   };
   "mcpServers.refresh": { params: { workspace: string }; result: null };
   /** Turns one tool group of an installed plugin on or off for the workspace (`pluginToolGroups`). */
+  /**
+   * A change in App Store Connect from a sidebar view, made only after the person confirmed it there: `POST` of the
+   * view's `op` with `body`, for `app` (the default app where not given). The view is read again after it.
+   */
+  "asc.act": {
+    params: {
+      workspace: string;
+      view: AscViewName;
+      op: string;
+      app?: string;
+      body: Record<string, unknown>;
+    };
+    result: null;
+  };
+  /**
+   * Signs the workspace's App Store Connect account in: the server starts a Task whose browser the person signs in
+   * with (`task_started`, the Task to show), or answers `connected` when it already is (its views are read again).
+   */
+  "asc.connect": {
+    params: { workspace: string; locale?: string };
+    result:
+      | { status: "connected" }
+      | { status: "task_started"; groupId: string; conversationId: string };
+  };
+  /**
+   * One Xcode Cloud build run in detail (`xcode-cloud/builds/:id`), read when the person asks why it failed: its
+   * actions with their issues and test results. Nothing is kept: each call reads it again.
+   */
+  "asc.xcodeCloud.build": {
+    params: { workspace: string; build: string };
+    result: AscXcodeCloudBuild;
+  };
+  /**
+   * Uploads one PNG or JPEG (at most 10 MB) as a screenshot of `displayType` for the version and language the
+   * `ascScreenshots` topic of the same `app`, `version` and `locale` shows; that topic counts it as on its way and
+   * reads again once it is in.
+   */
+  "asc.screenshots.upload": {
+    params: {
+      workspace: string;
+      app?: string;
+      version?: string;
+      locale: string;
+      displayType: string;
+      name: string;
+      type: string;
+      bytes: Uint8Array;
+    };
+    result: null;
+  };
+  /**
+   * Removes one screenshot of a version that can still change: it leaves the `ascScreenshots` topic of the same
+   * `app`, `version` and `locale` at once and comes back if App Store Connect refuses.
+   */
+  "asc.screenshots.delete": {
+    params: {
+      workspace: string;
+      app?: string;
+      version?: string;
+      locale: string;
+      screenshot: string;
+    };
+    result: null;
+  };
+  /** The app the sidebar's App Store Connect views show when none is named. */
+  "asc.defaultApp.set": { params: { workspace: string; app: string }; result: null };
+  /** Reads App Store Connect again now: one view (`view`, `app`, `country`), or the account's status. */
+  "asc.refresh": {
+    params: { workspace: string; view?: AscViewName; app?: string; country?: string };
+    result: null;
+  };
   "plugin.toolGroup.set": {
     params: { workspace: string; plugin: string; group: string; enabled: boolean };
     result: null;
@@ -6745,7 +7335,7 @@ export interface Calls {
   "notifications.routerUnread": { params: { group: string }; result: RouterUnread };
   /** Marks the Router chat read up to the message `messageId` shown: its unread replies after. */
   "notifications.readRouter": {
-    params: { group: string; messageId: string };
+    params: { group: string; messageId: string; scope?: ChatThreadScope };
     result: RouterUnread;
   };
   /**
@@ -8746,6 +9336,106 @@ export interface Calls {
   "upcomingMeetings.refresh": { params: { prefer?: string }; result: null };
   /** Dismisses an upcoming meeting reminder occurrence for the current session. */
   "upcomingMeetings.dismiss": { params: { occurrenceKey: string }; result: null };
+  /** Reloads the Router Chat threads list from page 1. */
+  "routerThreads.refresh": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      unreadOnly?: boolean;
+      platform?: string;
+      includeMuted?: boolean;
+    };
+    result: null;
+  };
+  /** Loads the next keyset page of Router Chat threads. */
+  "routerThreads.loadMore": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      unreadOnly?: boolean;
+      platform?: string;
+      includeMuted?: boolean;
+    };
+    result: null;
+  };
+  /** Loads older replies inside a single Router Chat thread. */
+  "routerThreads.loadOlder": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      rootMessageId: string;
+    };
+    result: null;
+  };
+  /** Prefetches up to 2 neighbor threads into the bounded LRU cache, cancelling stale prefetches. */
+  "routerThreads.prefetch": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      rootMessageIds: string[];
+    };
+    result: null;
+  };
+  /** Persists the local per-thread composer draft in memory (bounded to 64 threads). */
+  "routerThreads.setDraft": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      rootMessageId: string;
+      draft: string;
+    };
+    result: null;
+  };
+  /** Sends a reply inside a Router Chat thread, clearing its draft and appending optimistically. */
+  "routerThreads.send": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      rootMessageId: string;
+      text?: string;
+      clientRequestId?: string;
+    };
+    result: { messageId: string };
+  };
+  /** Marks a Router Chat thread read up to `readSeq` or explicitly unread. */
+  "routerThreads.markRead": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      rootMessageId: string;
+      readSeq?: number;
+      unread?: true;
+    };
+    result: RouterThreadStateMutation;
+  };
+  /** Mutes or unmutes a Router Chat thread. */
+  "routerThreads.setMuted": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      rootMessageId: string;
+      muted: boolean;
+    };
+    result: RouterThreadStateMutation;
+  };
+  /** Marks all Router Chat threads read up to `upToSeq` (or current tail). */
+  "routerThreads.markAllRead": {
+    params: {
+      workspace: string;
+      group: string;
+      conversation: string;
+      upToSeq?: number;
+    };
+    result: { threadsReadAllSeq: number; unreadThreadCount: number };
+  };
 }
 
 export type CallName = keyof Calls;
@@ -8766,6 +9456,11 @@ export type KeyedSpec = {
 
 const byIndex = { byIndex: true } as const;
 const byId = { key: ["id"] };
+const THREAD_SUMMARY: KeyedSpec = {
+  fields: {
+    participants: byIndex,
+  },
+};
 /** A chat message's own lists: its parts and attachments, in their order. */
 const MESSAGE: KeyedSpec = {
   fields: {
@@ -8773,6 +9468,7 @@ const MESSAGE: KeyedSpec = {
     refs: byIndex,
     parts: { byIndex: true, item: { fields: { choices: byIndex } } },
     display: { fields: { files: byIndex, texts: byIndex } },
+    threadSummary: THREAD_SUMMARY,
   },
 };
 /** A conversation's state, as `chat` and `chatView` give it. */
@@ -8810,6 +9506,42 @@ export type RouterUnread = {
   latestMessageId: string | null;
   latestSeq: number;
 };
+
+/** Paginated list of active Router Chat threads (`routerThreads`). */
+export interface RouterThreadsValue {
+  status: "loading" | "ready" | "error";
+  items: ChatThreadSummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+  loadingMore: boolean;
+  unreadThreadCount: number;
+  threadsReadAllSeq: number;
+  threadsIndexed: boolean;
+  error?: string;
+}
+
+/** Single Router Chat thread detail (`routerThreadMessages`). */
+export interface RouterThreadMessagesValue {
+  status: "loading" | "ready" | "error" | "not-found";
+  root: ChatMessage | null;
+  summary: ChatThreadSummary | null;
+  messages: ChatMessage[];
+  pending: ChatPendingSend[];
+  assistantDraft?: ChatAssistantDraft;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  draft: string;
+  error?: string;
+}
+
+/** Result of `routerThreads.markRead` or `routerThreads.setMuted`. */
+export interface RouterThreadStateMutation {
+  rootMessageId: string;
+  readSeq: number;
+  unread: boolean;
+  muted: boolean;
+  unreadThreadCount: number;
+}
 
 /** The Tasks a Live Activity follows. */
 export type TaskActivity = {
@@ -8902,6 +9634,15 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
     fields: { page: { fields: { members: { key: ["bft_user_id"] } } } },
   },
   plugins: { fields: { plugins: byId, categories: byId } },
+  ascStatus: { fields: { data: { fields: { apps: byId } } } },
+  ascSummary: { fields: { data: { fields: { items: { key: ["view"] } } } } },
+  ascScreenshots: {
+    fields: {
+      data: {
+        fields: { sets: { key: ["id"], item: { fields: { screenshots: byId } } } },
+      },
+    },
+  },
   onboardingApps: { fields: { rows: byId } },
   onboardingTasks: {
     fields: {
@@ -9064,6 +9805,20 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
     },
   },
   chatView: { fields: { state: CHAT_STATE } },
+  routerThreads: {
+    fields: {
+      items: { key: ["rootMessageId"], item: THREAD_SUMMARY },
+    },
+  },
+  routerThreadMessages: {
+    fields: {
+      root: MESSAGE,
+      summary: THREAD_SUMMARY,
+      messages: { key: ["messageId"], item: MESSAGE },
+      pending: { key: ["clientRequestId"], item: { fields: { uploads: byIndex } } },
+      assistantDraft: { fields: { markdown: byIndex, sourceMessageIds: byIndex } },
+    },
+  },
   chatAppended: { fields: { appended: { key: ["seq"] } } },
   chatCommittedFiles: { fields: { committed: { key: ["seq"] } } },
   history: {

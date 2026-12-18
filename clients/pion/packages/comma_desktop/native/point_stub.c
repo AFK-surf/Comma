@@ -1,5 +1,6 @@
 #include <stdlib.h>
 int comma_point_is_screen_locked(void) { return 1; }
+int comma_point_request_permissions(void) { return 0; }
 void comma_point_begin_session(void) {}
 void comma_point_drop_preview(void) {}
 void comma_point_end_session(void) {}

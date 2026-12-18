@@ -98,25 +98,40 @@ fn linux_compute_command(parent : view::View, m : comma_app_state::AppModel, cop
 }
 
 ///|
-/// A one-time install command (AddComputerCommand.tsx DeviceInstallCommand): its well with Copy, then when it ends.
-/// Copy says Copied while this command (its `kind` and text) is the one of the dialog's copied last (`copied`).
+/// A one-time install command (AddComputerCommand.tsx DeviceInstallCommand): single-line monospace well with a compact
+/// borderless icon Copy button (switches to CheckIcon when copied), then a quiet device + expiry status row beneath.
 fn device_install_command(v : view::View, info : comma_app_state::DeviceEnrollmentView, copied : signals::Signal[String], kind : String) -> Unit {
   let cmd_text = info.command
   let mine = kind + "\n" + cmd_text
   let _ = v.box(fn(well : view::View) -> Unit {
-    let _ = well.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+    let _ = well.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_tokens::space_5xl))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_sm, 0.0)))
     comma_ui::face(well, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
     let _ = well.box(fn(cw : view::View) -> Unit {
-      // (`min-w-0 flex-1`: it gives way to Copy, never Copy to it)
+      // (`min-w-0 flex-1`: single-line monospace command, never wraps awkwardly across lines)
       let _ = cw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      let _ = words_node(cw, fn() { cmd_text }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
+      let _ = cw.words_runs(view::Live::Is([text::Run::{ ..text::plain(cmd_text), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).says(view::Live::Is(Some(view::said(view::Role::Text, label=cmd_text))))
     })
-    let _ = comma_ui::button_node(well, fn() { if copied.get() == mine { msg("common_copied") } else { msg("common_copy") } }, fn() {
+    let side = comma_tokens::space_3xl + comma_tokens::space_xs
+    let _ = plain_button(well, fn() { if copied.get() == mine { msg("common_copied") } else { msg("common_copy") } }, fn() {
       ui::clipboard_set(cmd_text)
       copied.set(mine)
-    }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("CopyIcon"))
+    }, fn(b : view::View) {
+      let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+      let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
+      b.switch_by(fn() { copied.get() == mine }, fn(g : view::View, is_copied : Bool) -> Unit {
+        let _ = comma_ui::icon_node(g, ic(if is_copied { "CheckIcon" } else { "CopyIcon" }), comma_tokens::space_xl, fn() {
+          let c = comma_ui::colors()
+          if is_copied { c.fg_success_primary } else { comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }
+        })
+      })
+    }, hover_ground=false)
   })
-  let _ = words_node(v, fn() { msg("settings_devices_install_expires", args=[("time", time_hm_of(info.expires_at * 1000L))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+  let _ = v.box(fn(meta : view::View) -> Unit {
+    let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, 0.0)))
+    let _ = comma_ui::icon_node(meta, ic("MacbookIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_tertiary })
+    let _ = words_node(meta, fn() { msg("settings_devices_install_expires", args=[("time", time_hm_of(info.expires_at * 1000L))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+  })
 }
 
 // (DeviceSetupStatus: `.comma-device-setup-status` p-xl, a 0.5px border-secondary, rounded-lg, bg-secondary; its 48px

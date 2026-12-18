@@ -213,8 +213,8 @@ test "home desk: two columns at 1440 (greeting + Router Chat); the day's meeting
   t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-run-2")), "the Task opened")
   t.dispose()
-  let m2 = comma_app_state::AppModel::new(tasks~, w=820.0 + 68.0 + 4.0, h=900.0)
-  let t2 = fr_page(m2, w=820.0 + 68.0 + 4.0)
+  let m2 = comma_app_state::AppModel::new(tasks~, w=820.0 + comma_app_state::left_rail_width + 4.0, h=900.0)
+  let t2 = fr_page(m2, w=820.0 + comma_app_state::left_rail_width + 4.0)
   debug_assert(fr_shows(t2, msg("home_daily_meetings")) && fr_composer(t2) && !fr_shows(t2, "To decide"), "narrow route keeps greeting + Router Chat")
   t2.dispose()
 }
@@ -594,6 +594,7 @@ test "home desk: two-column overflow scrolls only the middle reminder lists whil
 test "home desk: People collaborations show under Scheduled & Loops, disjoint from In progress, and open Inbox or Task" {
   let tasks = [
     comma_app_state::TaskItem::{ id: "t-solo", title: "Solo running task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "Working" },
+    comma_app_state::TaskItem::{ id: "t-loop", title: "Daily status digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
     comma_app_state::TaskItem::{ id: "t-host-collab", title: "Launch deck together", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Syncing slides" },
     comma_app_state::TaskItem::{ id: "t-host-done", title: "Finished collab", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms + 1000L, report: "" },
   ]
@@ -717,4 +718,32 @@ test "home desk: a hosted row takes a collaborator's photo from a later collabor
     }
   }
   debug_assert(found, "hosted row present")
+}
+
+test "home desk: empty daily sections stay hidden and all-empty collapses into one quiet all-clear state" {
+  let loop_task = comma_app_state::TaskItem::{ id: "t-loop-only", title: "Daily 8am: PR status briefing", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let m = comma_app_state::AppModel::new(tasks=[loop_task], clock=comma_app_state::fixture_now_ms)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-only"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 8 * * *", "UTC"), next_run_ms: 0L }) },
+  ]))))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..m.recommendations.get(),
+    sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Google Calendar")],
+  }))
+  let t = fr_page(m)
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, msg("home_daily_loops")) && fr_shows(t, "Daily 8am: PR status briefing"), "only populated Scheduled & Loops shows: " + fr_words(t).join(" | "))
+  debug_assert(!fr_shows(t, msg("home_daily_meetings")) && !fr_shows(t, msg("home_daily_todos")) && !fr_shows(t, msg("home_daily_collabs")) && !fr_shows(t, msg("home_daily_all_clear_title")), "empty sections and all-clear hidden while loops exist: " + fr_words(t).join(" | "))
+  // (clear all tasks while upcoming meetings are still loading: stays quiet, no premature all-clear)
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  m.upcoming_meetings.set(comma_app_state::UpcomingMeetingsFeed::{ ..m.upcoming_meetings.get(), calendar_connected: true, loading: true, error: false, meetings: [] })
+  t.run_for(200.0)
+  debug_assert(!fr_shows(t, msg("home_daily_all_clear_title")) && !fr_shows(t, msg("home_daily_meetings")), "quiet while upcoming meetings load: " + fr_words(t).join(" | "))
+  // (once settled with every group empty, one quiet all-clear state appears)
+  m.upcoming_meetings.set(comma_app_state::UpcomingMeetingsFeed::{ ..m.upcoming_meetings.get(), calendar_connected: true, loading: false, error: false, meetings: [] })
+  t.run_for(200.0)
+  debug_assert(fr_shows(t, msg("home_daily_all_clear_title")) && fr_shows(t, msg("home_daily_all_clear_body")), "single all-clear state shown when every group is empty: " + fr_words(t).join(" | "))
+  debug_assert(!fr_shows(t, msg("home_daily_meetings")) && !fr_shows(t, msg("home_daily_todos")) && !fr_shows(t, msg("home_daily_loops")) && !fr_shows(t, msg("home_daily_collabs")), "all four empty headings omitted: " + fr_words(t).join(" | "))
+  t.dispose()
 }

@@ -31,8 +31,9 @@ $Envelope = '{"version":3,"vaultRevision":7,"active":{"audience":"https://salix-
 $Failed = 0
 $ExeHash = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
 
-# The program this checks is an inheriting build: the one given with its own settings (RCDATA "MBUI_ENV", read by
-# src/release.pion packed_identity) copied once, here only, with MBUI_APP_ID the Electron app's. It never leaves this
+# The program this checks is an inheriting build: the one given with its own settings (RCDATA "INVAR_ENV", "MBUI_ENV"
+# in a program packed before the rename, read by src/release.pion packed_identity) copied once, here only, with
+# INVAR_APP_ID the Electron app's. It never leaves this
 # script's temporary folder (removed at the end), and the program given is checked unchanged at the end, so what is
 # packed or uploaded after this step is never it.
 function Fail([string]$Case, [string]$Why) { Write-Host "FAIL $Case`: $Why"; $script:Failed++ }
@@ -44,9 +45,10 @@ function Lap([string]$Next) {
   $script:LapAt = $ms; $script:LapName = $Next; $script:LapLaunches = $script:Launches
 }
 
-# Read RCDATA "MBUI_ENV" and its language ID directly from the PE resource table, and write it back via kernel32's
-# UpdateResourceW bound with Reflection.Emit (no Add-Type / Roslyn compile at check startup).
-function Read-PackedEnv([string]$File, [ref]$Lang) {
+# Read RCDATA "INVAR_ENV" (else its old name "MBUI_ENV", as native/browser_import_native.c comma_packed_identity
+# looks), its name and its language ID directly from the PE resource table, and write it back under that name via
+# kernel32's UpdateResourceW bound with Reflection.Emit (no Add-Type / Roslyn compile at check startup).
+function Read-PackedEnv([string]$File, [ref]$Lang, [ref]$ResName) {
   $fs = [System.IO.File]::OpenRead($File)
   $br = [System.IO.BinaryReader]::new($fs)
   try {
@@ -94,17 +96,22 @@ function Read-PackedEnv([string]$File, [ref]$Lang) {
     $hi = [uint32]2147483648; $mask = [uint32]0x7FFFFFFF
     $rcdata = @(& $readDir $rsrcBase) | Where-Object { ($_.Id -band $hi) -eq 0 -and $_.Id -eq 10 } | Select-Object -First 1
     if (-not $rcdata -or ($rcdata.Data -band $hi) -eq 0) { throw "no RT_RCDATA" }
-    $nameEntry = $null
+    $found = @{}
     foreach ($e in @(& $readDir ($rsrcBase + [int64]($rcdata.Data -band $mask)))) {
       if (($e.Id -band $hi) -eq 0) { continue }
       $fs.Position = $rsrcBase + [int64]($e.Id -band $mask)
       $len = $br.ReadUInt16()
       $name = [System.Text.Encoding]::Unicode.GetString($br.ReadBytes($len * 2))
-      if ([string]::Equals($name, "MBUI_ENV", [System.StringComparison]::OrdinalIgnoreCase)) { $nameEntry = $e; break }
+      foreach ($want in @("INVAR_ENV", "MBUI_ENV")) {
+        if ([string]::Equals($name, $want, [System.StringComparison]::OrdinalIgnoreCase) -and -not $found.ContainsKey($want)) { $found[$want] = $e }
+      }
     }
-    if (-not $nameEntry -or ($nameEntry.Data -band $hi) -eq 0) { throw "no MBUI_ENV" }
+    $picked = if ($found.ContainsKey("INVAR_ENV")) { "INVAR_ENV" } elseif ($found.ContainsKey("MBUI_ENV")) { "MBUI_ENV" } else { $null }
+    if (-not $picked -or ($found[$picked].Data -band $hi) -eq 0) { throw "no INVAR_ENV (nor MBUI_ENV)" }
+    $nameEntry = $found[$picked]
     $langEntry = @(& $readDir ($rsrcBase + [int64]($nameEntry.Data -band $mask))) | Where-Object { ($_.Data -band $hi) -eq 0 } | Select-Object -First 1
-    if (-not $langEntry) { throw "no MBUI_ENV language entry" }
+    if (-not $langEntry) { throw "no $picked language entry" }
+    $ResName.Value = $picked
     $Lang.Value = [uint16]($langEntry.Id -band [uint32]0xFFFF)
     $fs.Position = $rsrcBase + [int64]$langEntry.Data
     $dataRva = $br.ReadUInt32(); $dataSize = $br.ReadUInt32()
@@ -136,11 +143,11 @@ foreach ($sig in @(
   $m.SetCustomAttribute($dllAttr)
 }
 $PackedEnvWin32 = $tb.CreateType()
-function Write-PackedEnv([string]$File, [string]$Text, [uint16]$Lang) {
+function Write-PackedEnv([string]$File, [string]$Text, [uint16]$Lang, [string]$ResName) {
   $h = $PackedEnvWin32::BeginUpdateResourceW($File, $false)
   if ($h -eq [IntPtr]::Zero) { throw "begin $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
   $b = [System.Text.Encoding]::UTF8.GetBytes($Text)
-  if (-not $PackedEnvWin32::UpdateResourceW($h, [IntPtr]10, "MBUI_ENV", $Lang, $b, [uint32]$b.Length)) { throw "update $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+  if (-not $PackedEnvWin32::UpdateResourceW($h, [IntPtr]10, $ResName, $Lang, $b, [uint32]$b.Length)) { throw "update $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
   if (-not $PackedEnvWin32::EndUpdateResourceW($h, $false)) { throw "end $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 }
 Lap "setup-copy"
@@ -156,10 +163,13 @@ New-Item -ItemType Directory -Force -Path $Fixture | Out-Null
 $Inheriting = Join-Path $Fixture "comma-staging.exe"
 Copy-Item -LiteralPath $Exe -Destination $Inheriting
 $lang = [uint16]0
-$settings = Read-PackedEnv $Inheriting ([ref]$lang)
-$lines = @($settings -split "`n" | Where-Object { $_ -notmatch '^MBUI_APP_ID=' })
+$resName = ""
+$settings = Read-PackedEnv $Inheriting ([ref]$lang) ([ref]$resName)
+# (the app id by the resource's own names: INVAR_APP_ID in INVAR_ENV, MBUI_APP_ID in an older program's MBUI_ENV)
+$idKey = if ($resName -eq "MBUI_ENV") { "MBUI_APP_ID" } else { "INVAR_APP_ID" }
+$lines = @($settings -split "`n" | Where-Object { $_ -notmatch '^(INVAR|MBUI)_APP_ID=' })
 $nul = if ($settings.EndsWith([string][char]0)) { [string][char]0 } else { "" }
-Write-PackedEnv $Inheriting (((@("MBUI_APP_ID=$AppId") + @($lines | Where-Object { $_ -ne "" -and $_ -ne [string][char]0 })) -join "`n") + "`n" + $nul) $lang
+Write-PackedEnv $Inheriting (((@("$idKey=$AppId") + @($lines | Where-Object { $_ -ne "" -and $_ -ne [string][char]0 })) -join "`n") + "`n" + $nul) $lang $resName
 Lap "setup-identity"
 # (what the program now says it was packed as: the Electron app's id, or nothing here is a check of the handoff)
 $said = (& $Inheriting --build-identity 2>&1 | Out-String)
@@ -202,7 +212,7 @@ function Start-Handoff($c, [hashtable]$Env = @{}) {
   $psi.FileName = $c.App; $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
   $null = $psi.ArgumentList.Add("--electron-handoff")
   $psi.Environment["APPDATA"] = $c.Roaming; $psi.Environment["LOCALAPPDATA"] = $c.Local; $psi.Environment["USERPROFILE"] = $c.Root
-  foreach ($k in @("COMMA_SYNCH_BIN", "COMMA_HELPER_SYNCH", "MBUI_APP_ID", "COMMA_HANDOFF_PAUSE_DIR", "COMMA_HANDOFF_MAIN_PAUSE_DIR", "COMMA_HANDOFF_STOP_AFTER", "COMMA_HANDOFF_FOLLOW")) { $null = $psi.Environment.Remove($k) }
+  foreach ($k in @("COMMA_SYNCH_BIN", "COMMA_HELPER_SYNCH", "INVAR_APP_ID", "MBUI_APP_ID", "COMMA_HANDOFF_PAUSE_DIR", "COMMA_HANDOFF_MAIN_PAUSE_DIR", "COMMA_HANDOFF_STOP_AFTER", "COMMA_HANDOFF_FOLLOW")) { $null = $psi.Environment.Remove($k) }
   foreach ($k in $Env.Keys) { if ($null -eq $Env[$k]) { $null = $psi.Environment.Remove($k) } else { $psi.Environment[$k] = $Env[$k] } }
   $script:Launches++
   [System.Diagnostics.Process]::Start($psi)

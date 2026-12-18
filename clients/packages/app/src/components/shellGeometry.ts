@@ -156,30 +156,6 @@ export function chatSidebarMaxWidthForFrame({
   );
 }
 
-/**
- * Whether the frame holds the rail beside the route's minimum and, while the
- * Chat Sidebar is open, that sidebar's minimum as well. Below that the rail
- * yields its column, the way the wide sidebar used to auto-collapse in a
- * narrow window. An unmeasured frame keeps the rail.
- */
-export function railFitsFrame({
-  chatSidebarOpen,
-  frameWidth,
-  primaryContentMinWidth,
-}: {
-  chatSidebarOpen: boolean;
-  frameWidth: number;
-  primaryContentMinWidth: number;
-}) {
-  if (frameWidth <= 0) return true;
-  const trailingMinWidth = chatSidebarOpen
-    ? commaChatSidebarMinWidth + commaSplitPanelGap
-    : 0;
-  return (
-    frameWidth >= commaSidebarRailWidth + primaryContentMinWidth + trailingMinWidth
-  );
-}
-
 export const commaInboxConversationRailWidth = 320;
 /** Drive's space rail; the file list keeps the default minimum beside it. */
 export const commaDriveSpaceRailWidth = 320;

@@ -52,6 +52,7 @@ async function openVoice(state: {
   numbers: CallerNumber[];
   keys: VoiceKey[];
   preferences?: VoicePreferences;
+  voices?: string[];
 }) {
   let customVoices = 0;
   let preferences: VoicePreferences = state.preferences ?? {
@@ -72,7 +73,7 @@ async function openVoice(state: {
               sessions_url: sessionsUrl,
               readiness_url: readinessUrl,
               preferences,
-              voices: ["quartz", "gleam"],
+              voices: state.voices ?? ["quartz", "gleam"],
             },
             keys: state.keys,
             integrationError: false,
@@ -448,4 +449,23 @@ it("keeps each voice's sample on the device and plays it on the next visit witho
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("shows localized subtitles and accented labels for added GPT-Live-1.2 preset voices", async () => {
+  const t = await openVoice({
+    numbers: [],
+    keys: [],
+    voices: ["bailin", "tanyang", "compas", "luciernaga", "yomna"],
+  });
+  await t.user.click(within(setting("voice.calls.voice")!).getByRole("button"));
+  const list = within(await screen.findByRole("listbox"));
+  expect(list.getByRole("option", { name: /Bailin/ })).toHaveTextContent(
+    "Chinese · female"
+  );
+  expect(list.getByRole("option", { name: /Tanyang/ })).toHaveTextContent(
+    "Chinese · male"
+  );
+  expect(list.getByRole("option", { name: /Compás/ })).toBeInTheDocument();
+  expect(list.getByRole("option", { name: /Luciérnaga/ })).toBeInTheDocument();
+  expect(list.getByRole("option", { name: /Yomna/ })).toBeInTheDocument();
 });

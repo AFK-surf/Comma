@@ -1,13 +1,5 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  utimes,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach } from "vitest";
@@ -298,7 +290,6 @@ describe("Electron main composition root", () => {
       });
       await app.appPreferences.update({
         notchSideWidth: 96,
-        showComputerUseInNotch: false,
         showInNotch: false,
       });
       expect(notch.setPresentation).toHaveBeenLastCalledWith({
@@ -307,70 +298,6 @@ describe("Electron main composition root", () => {
       });
     } finally {
       await app.close();
-      const prefs = JSON.parse(
-        await readFile(
-          join(connectorRuntimeRoot, "computer-use", "preferences.json"),
-          "utf8"
-        )
-      );
-      expect(prefs).toEqual({ showInNotch: false });
-      await expect(
-        readFile(
-          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
-          "utf8"
-        )
-      ).rejects.toMatchObject({ code: "ENOENT" });
-      await rm(connectorRuntimeRoot, { force: true, recursive: true });
-    }
-  });
-
-  it("writes and cleans up the runtime-scoped notch-bridge pairing file", async () => {
-    let resolvePaired!: (config: unknown) => void;
-    const paired = new Promise<unknown>((resolve) => {
-      resolvePaired = resolve;
-    });
-    const setBridgeConfig = vi.fn((config: unknown) => {
-      if (config !== undefined) resolvePaired(config);
-    });
-    const notch = { ...createNotchProvider(), setBridgeConfig };
-    const connectorRuntimeRoot = await mkdtemp(join(tmpdir(), "comma-cu-bridge-"));
-    const app = await createTestElectronMainContext({ connectorRuntimeRoot, notch });
-
-    try {
-      const configured = await paired;
-      expect(configured).toEqual(
-        expect.objectContaining({
-          socketPath: expect.stringMatching(/\.sock$/),
-          token: expect.stringMatching(/^[0-9a-f]{64}$/),
-        })
-      );
-      const pairing = JSON.parse(
-        await readFile(
-          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
-          "utf8"
-        )
-      );
-      expect(configured).toEqual(pairing);
-
-      // Turning off CU's default preference while Task Notch stays on keeps the bridge
-      // paired so explicit virtual_desktop=true sessions still merge into NotchHost.
-      await app.appPreferences.update({ showComputerUseInNotch: false });
-      const pairingAfterCuDefaultOff = JSON.parse(
-        await readFile(
-          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
-          "utf8"
-        )
-      );
-      expect(pairingAfterCuDefaultOff).toEqual(pairing);
-    } finally {
-      await app.close();
-      expect(setBridgeConfig).toHaveBeenLastCalledWith(undefined);
-      await expect(
-        readFile(
-          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
-          "utf8"
-        )
-      ).rejects.toMatchObject({ code: "ENOENT" });
       await rm(connectorRuntimeRoot, { force: true, recursive: true });
     }
   });

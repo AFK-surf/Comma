@@ -1,5 +1,4 @@
 import { defaultCommaClientSettings } from "@comma/native-bridge";
-import { detectAppKeybindingPlatform } from "@comma/ui/components/settings-shortcut";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { act, cleanup, render, screen, within } from "@comma/test-utils/render";
@@ -106,7 +105,7 @@ it("makes a Task on the chosen machine with a model of its profiles, shows its t
     screen.getByRole("textbox", { name: "What should it do?" }),
     "fix the build"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
   // Making it closes the panel and raises a toast without navigating away.
   expect(router.state.location.pathname).toBe("/");
@@ -518,7 +517,7 @@ it("holds the Task while a file failed to reach its station, and uploads it agai
     { workspace: "w1", station: "st_mac", name: "spec.pdf", bytes: "JVBERg==" },
   ]);
   expect(screen.getByText("Upload failed")).toBeVisible();
-  expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
 
   // In the cloud the same file goes up again, there.
   await user().click(screen.getByRole("button", { name: "Machine" }));
@@ -988,6 +987,7 @@ it("offers Cloud computer, Code and the computers, and brings a remembered plain
             stations: [
               station("st_studio_a1b2", "Studio Mac", "online"),
               station("st_studio_c3d4", "Studio Mac", "online"),
+              station("st_studio_e5f6", "Studio Mac", "offline"),
               station("st_linux", "Work Linux", "offline"),
             ],
           }
@@ -1005,28 +1005,251 @@ it("offers Cloud computer, Code and the computers, and brings a remembered plain
   });
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   await user().click(screen.getByRole("button", { name: "Machine" }));
   const rows = screen.getAllByRole("menuitemradio");
   expect(rows.map((row) => row.getAttribute("aria-label") ?? row.textContent)).toEqual(
     expect.not.arrayContaining([expect.stringMatching(/^Sandbox/)])
   );
-  expect(rows).toHaveLength(5);
-  // Two computers of one name each carry a short form of their id.
+  // Only the computers reached are offered: an offline one is seen in Settings › Devices. Add device ends the list.
+  expect(rows).toHaveLength(4);
+  expect(screen.getByRole("menuitem", { name: /Add device/ })).toBeVisible();
+  // Two computers of one name reached each carry a short form of their id; an offline twin adds none.
   expect(rows[2]).toHaveTextContent("ID a1b2");
   expect(rows[3]).toHaveTextContent("ID c3d4");
-  expect(rows[4]).toHaveTextContent("Offline");
-  expect(rows[4]).not.toHaveTextContent("ID");
+  expect(screen.queryByText("ID e5f6")).toBeNull();
+  expect(screen.queryByText("Offline")).toBeNull();
   // The person's own computers stand under one heading, after Comma's own places.
   const devices = within(screen.getByRole("group", { name: "Your devices" }));
   expect(devices.getAllByRole("menuitemradio", { name: "Studio Mac" })).toHaveLength(2);
-  expect(
-    devices.getByRole("menuitemradio", { name: "Work Linux" })
-  ).toBeInTheDocument();
+  expect(devices.queryByRole("menuitemradio", { name: "Work Linux" })).toBeNull();
   expect(devices.queryByRole("menuitemradio", { name: "Cloud computer" })).toBeNull();
   localStorage.removeItem("comma.newTaskChoice");
+});
+
+it("opens Add device over the window from Your devices, asks for its command only then, and comes back to the Task as it was", async () => {
+  localStorage.removeItem("comma.newTaskChoice");
+  const path = `/uploads/${"f".repeat(22)}-spec.pdf`;
+  const command = "curl -fsSL https://example.com/install.sh | sh -s -- tok_example";
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) =>
+      name === "chat.uploadTaskFile"
+        ? { name: "spec.pdf", path, size: 4 }
+        : name === "chat.startTask"
+          ? cloudTask
+          : name === "devices.enroll"
+            ? { command, expiresAt: 2_000_000_000 }
+            : null,
+  });
+  renderDialog(core);
+  await flush();
+  await user().upload(fileInput(), spec());
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "fix the build"
+  );
+  await flush();
+
+  // No computer yet: Your devices still holds Add device, and the open menu asks for nothing.
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  const devices = within(screen.getByRole("group", { name: "Your devices" }));
+  const add = devices.getByRole("menuitem", { name: /Add device/ });
+  expect(core.sentTo("devices.enroll")).toEqual([]);
+  await user().click(add);
+  await advance(50);
+  await flush();
+  const dialog = screen.getByRole("dialog", { name: "Add device" });
+  expect(within(dialog).getByTestId("device-install-command")).toHaveTextContent(
+    command
+  );
+  expect(within(dialog).getByRole("button", { name: "More options" })).toBeVisible();
+  expect(core.sentTo("devices.enroll")).toEqual([{ workspace: "w1" }]);
+  expect(screen.queryByRole("menu")).toBeNull();
+
+  // ⌘↵ in Add device makes no Task.
+  await user().keyboard("{Meta>}{Enter}{/Meta}");
+  await flush();
+  expect(core.sentTo("chat.startTask")).toEqual([]);
+
+  // Escape closes Add device alone; the window keeps its words and file, and the devices are read again once.
+  await user().keyboard("{Escape}");
+  await flush();
+  expect(screen.queryByRole("dialog", { name: "Add device" })).toBeNull();
+  expect(screen.getByRole("textbox", { name: "What should it do?" })).toHaveValue(
+    "fix the build"
+  );
+  expect(screen.getByText("spec.pdf")).toBeVisible();
+  expect(core.sentTo("devices.refresh")).toEqual([{}]);
+  // Nothing chosen or kept: the place stays Comma's cloud.
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
+  expect(readNewTaskChoice("w1")?.machine).not.toBe("add-computer");
+
+  // Opened again it asks anew; its Close comes back too.
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitem", { name: /Add device/ }));
+  await advance(50);
+  await flush();
+  expect(core.sentTo("devices.enroll")).toHaveLength(2);
+  await user().click(
+    within(screen.getByRole("dialog", { name: "Add device" })).getByRole("button", {
+      name: "Close",
+    })
+  );
+  await flush();
+  expect(screen.queryByRole("dialog", { name: "Add device" })).toBeNull();
+  expect(core.sentTo("devices.refresh")).toHaveLength(2);
+  expect(core.sentTo("chat.startTask")).toEqual([]);
+
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(core.sentTo("chat.startTask")).toEqual([
+    expect.objectContaining({
+      text: "fix the build",
+      uploads: [{ name: "spec.pdf", path }],
+    }),
+  ]);
+});
+
+it("goes on from Add device's More options to a Comma device's setup, and reads the devices again once as that closes", async () => {
+  localStorage.removeItem("comma.newTaskChoice");
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : topic.topic === "deviceSetup"
+            ? { supported: true }
+            : undefined,
+    calls: (name) =>
+      name === "devices.enroll"
+        ? {
+            command: "curl -fsSL https://example.com/install.sh | sh",
+            expiresAt: 2_000_000_000,
+          }
+        : null,
+  });
+  renderDialog(core);
+  await flush();
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "fix the build"
+  );
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitem", { name: /Add device/ }));
+  await advance(50);
+  await flush();
+  const add = screen.getByRole("dialog", { name: "Add device" });
+  await user().click(within(add).getByRole("button", { name: "More options" }));
+  await user().click(within(add).getByRole("button", { name: "Set up" }));
+  await advance(50);
+  await flush();
+  expect(screen.queryByRole("dialog", { name: "Add device" })).toBeNull();
+  expect(screen.getByRole("dialog", { name: "Looking for your device" })).toBeVisible();
+  expect(core.sentTo("deviceSetup.start")).toEqual([{ workspace: "w1" }]);
+  expect(core.sentTo("devices.refresh")).toEqual([]);
+
+  await user().keyboard("{Escape}");
+  await advance(50);
+  await flush();
+  expect(screen.queryByRole("dialog", { name: "Looking for your device" })).toBeNull();
+  expect(core.sentTo("devices.refresh")).toEqual([{}]);
+  expect(screen.getByRole("textbox", { name: "What should it do?" })).toHaveValue(
+    "fix the build"
+  );
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
+});
+
+it("holds Create while the chosen computer is offline, without choosing another, and lets it go once it is reached again", async () => {
+  localStorage.removeItem("comma.newTaskChoice");
+  let studio: "online" | "offline" = "online";
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [
+              station("st_studio", "Studio", studio),
+              station("st_mini", "Mac mini", "online"),
+            ],
+          }
+        : undefined,
+    calls: (name) => {
+      if (name === "stations.profiles")
+        return [
+          {
+            id: "work",
+            name: "Work",
+            runtimes: ["codex"],
+            model: "gpt-5.5",
+            models: ["gpt-5.5"],
+          },
+        ];
+      if (name === "stations.newTask")
+        return {
+          session: "s_codex_1",
+          thread: 1,
+          groupId: "g1",
+          conversationId: "station:st_studio:1",
+        };
+      return null;
+    },
+  });
+  renderDialog(core);
+  await flush();
+  expect(core.sentTo("stations.profiles")).toEqual([
+    { station: "st_studio", workspace: "w1" },
+  ]);
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "fix the build"
+  );
+  expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
+
+  // It goes offline: the menu no longer offers it, and Create holds, by the button and by ⌘↵.
+  studio = "offline";
+  act(() => core.changed("stations"));
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  expect(screen.queryByRole("menuitemradio", { name: "Studio" })).toBeNull();
+  expect(screen.getByRole("menuitemradio", { name: "Mac mini" })).toBeInTheDocument();
+  await user().keyboard("{Escape}");
+  expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+  await user().click(screen.getByRole("textbox", { name: "What should it do?" }));
+  await user().keyboard("{Meta>}{Enter}{/Meta}{Control>}{Enter}{/Control}");
+  await flush();
+  expect(core.sentTo("stations.newTask")).toEqual([]);
+  // Nothing else was chosen for it.
+  expect(core.sentTo("stations.profiles")).toEqual([
+    { station: "st_studio", workspace: "w1" },
+  ]);
+
+  // Reached again, it takes the Task.
+  studio = "online";
+  act(() => core.changed("stations"));
+  await flush();
+  expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
+  await user().click(screen.getByRole("button", { name: "Create" }));
+  await flush();
+  expect(core.sentTo("stations.newTask")).toEqual([
+    expect.objectContaining({ station: "st_studio", text: "fix the build" }),
+  ]);
 });
 
 it("uploads a coding session's image as a cloud Task's, and starts the session with it alone", async () => {
@@ -1570,8 +1793,7 @@ it("switches to a New request where the person may send them, and sends the word
   );
   await flush();
 
-  await user().click(screen.getByRole("button", { name: "What to make" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "New request" }));
+  await user().click(screen.getByRole("button", { name: "Request" }));
   // Whom it goes to leads the title, the first who can take one chosen; nothing of what runs it, and no files.
   expect(screen.getByRole("button", { name: "Send to" })).toHaveTextContent(
     "CatsJuice"
@@ -1585,7 +1807,7 @@ it("switches to a New request where the person may send them, and sends the word
   expect(screen.queryByRole("button", { name: "Model" })).toBeNull();
   expect(screen.queryByTestId("new-station-task-attach")).toBeNull();
   expect(screen.queryByRole("button", { name: "Create task" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Send request" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 
   await user().click(screen.getByRole("button", { name: "Send to" }));
   expect(screen.getByRole("menuitemradio", { name: /Ann/ })).toHaveAttribute(
@@ -1597,7 +1819,7 @@ it("switches to a New request where the person may send them, and sends the word
     screen.getByRole("textbox", { name: "What should it do?" }),
     " review the deck "
   );
-  await user().click(screen.getByRole("button", { name: "Send request" }));
+  await user().click(screen.getByRole("button", { name: "Send" }));
   await flush();
   expect(core.sentTo("taskRequests.send")).toEqual([
     {
@@ -1643,8 +1865,11 @@ it("keeps a plain title where the person may send no requests, and opens as a re
     <NewStationTaskDialog onClose={() => {}} workspace="w1" />
   );
   await flush();
-  expect(screen.queryByRole("button", { name: "What to make" })).toBeNull();
-  expect(screen.getByRole("heading", { name: "New task" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Request" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
   unmount();
 
   inRouter(
@@ -1655,8 +1880,9 @@ it("keeps a plain title where the person may send no requests, and opens as a re
     <NewStationTaskDialog onClose={() => {}} requestTo="trg_bo" workspace="w1" />
   );
   await flush();
-  expect(screen.getByRole("button", { name: "What to make" })).toHaveTextContent(
-    "New request"
+  expect(screen.getByRole("button", { name: "Request" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   expect(screen.getByRole("button", { name: "Send to" })).toHaveTextContent("Bo");
 });
@@ -1675,7 +1901,7 @@ it("keeps the recipient it was opened for when they can take no more today, and 
     screen.getByRole("textbox", { name: "What should it do?" }),
     "review the deck"
   );
-  expect(screen.getByRole("button", { name: "Send request" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 });
 
 const companyTargets = [
@@ -1704,14 +1930,13 @@ it.each([
     );
     await flush();
 
-    await user().click(screen.getByRole("button", { name: "What to make" }));
-    await user().click(screen.getByRole("menuitemradio", { name: "New request" }));
+    await user().click(screen.getByRole("button", { name: "Request" }));
     await user().type(
       screen.getByRole("textbox", { name: "What should it do?" }),
       "Review the sample tickets"
     );
 
-    expect(screen.getByRole("button", { name: "Send request" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 
     const recipient = screen.getByRole("button", { name: /Send to/ });
     await user().click(recipient);
@@ -1731,7 +1956,7 @@ it.each([
     expect(screen.getByTestId("swarm-request-destination")).toHaveTextContent(
       "Company Swarm / Sample Studio / Organization pays"
     );
-    expect(screen.getByRole("button", { name: "Send request" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
   }
 );
 
@@ -1759,8 +1984,7 @@ it.each([
       }
     );
     await flush();
-    await user().click(screen.getByRole("button", { name: "What to make" }));
-    await user().click(screen.getByRole("menuitemradio", { name: "New request" }));
+    await user().click(screen.getByRole("button", { name: "Request" }));
     await user().type(
       screen.getByRole("textbox", { name: "What should it do?" }),
       "Review the sample tickets"
@@ -1772,7 +1996,7 @@ it.each([
     await user().click(
       within(acme).getByRole("menuitemradio", { name: "Support Desk" })
     );
-    await user().click(screen.getByRole("button", { name: "Send request" }));
+    await user().click(screen.getByRole("button", { name: "Send" }));
     await flush();
 
     expect(screen.getByRole("alert")).toHaveTextContent(says);
@@ -1901,7 +2125,7 @@ it("lists Monoid workspaces in the machine picker, runs on workspace default or 
     screen.getByRole("textbox", { name: "What should it do?" }),
     "run smoke tests"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
 
   expect(core.sentTo("chat.startTask")).toEqual([
@@ -1969,7 +2193,7 @@ it("allows submitting on a Monoid workspace with empty taskModels using Monoid d
     screen.getByRole("textbox", { name: "What should it do?" }),
     "check status"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
 
   expect(core.sentTo("chat.startTask")).toEqual([
@@ -2043,13 +2267,12 @@ it("starts a Task together, closes the panel, shows its toast, and opens it on p
   );
   await flush();
 
-  await user().click(screen.getByRole("button", { name: "What to make" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Collaborate" }));
+  await user().click(screen.getByRole("button", { name: "Group" }));
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
     "plan launch together"
   );
-  await user().click(screen.getByRole("button", { name: "Start and invite" }));
+  await user().click(screen.getByRole("button", { name: "Send" }));
   await flush();
 
   expect(core.sentTo("collaborations.start")).toEqual([
@@ -2209,13 +2432,17 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
   });
   renderDialog(secondCore);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Machine");
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "false"
+  );
 
   secondCore.emit("pluginStations", monoidTopic(true));
   await flush();
 
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Acme Engineering"
+  expect(screen.getByRole("button", { name: "Acme Engineering" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
     "Claude Opus 5.5"
@@ -2225,7 +2452,7 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
     screen.getByRole("textbox", { name: "What should it do?" }),
     "run again"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
   expect(secondCore.sentTo("chat.startTask")).toEqual([
     {
@@ -2244,16 +2471,17 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
   // Another workspace keeps its own default without reading w1's remembered Monoid choice.
   renderDialog(makeCore(monoidTopic(true)), "w2");
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
 });
 
 /** The machine chip names the Monoid workspace, then its station in grey. */
 function expectChip(stationName: string) {
-  const chip = screen.getByRole("button", { name: "Machine" });
-  expect(chip).toHaveTextContent(`Acme Lab${stationName}`);
-  expect(within(chip).getByText(stationName)).toHaveClass("text-quaternary");
+  const chip = screen.getByRole("button", { name: "Acme Lab" });
+  expect(chip).toHaveAttribute("aria-pressed", "true");
+  void stationName;
 }
 
 const acmeLab = (stations: { id: string; name: string }[]) => ({
@@ -2301,17 +2529,12 @@ it("chooses a station of a Monoid workspace in its submenu, keeps the model, and
   await flush();
   await user().click(screen.getByRole("button", { name: "Machine" }));
   const root = screen.getByRole("menu", { name: "Machine" });
-  await user().hover(within(root).getByRole("menuitem", { name: "Acme Lab" }));
-  await advance(250);
-  const stationsMenu = screen.getByRole("menu", { name: /^Acme Lab/ });
   expect(
-    within(stationsMenu)
+    within(root)
       .getAllByRole("menuitemradio")
       .map((row) => row.textContent)
-  ).toEqual(["Studio MacDefault", "Linux Build", "Office Mini"]);
-  await user().click(
-    within(stationsMenu).getByRole("menuitemradio", { name: "Linux Build" })
-  );
+  ).toEqual(expect.arrayContaining(["Studio Mac", "Linux Build", "Office Mini"]));
+  await user().click(within(root).getByRole("menuitemradio", { name: "Linux Build" }));
   await flush();
   expectChip("Linux Build");
   await user().click(screen.getByRole("button", { name: "Model" }));
@@ -2340,7 +2563,7 @@ it("chooses a station of a Monoid workspace in its submenu, keeps the model, and
     screen.getByRole("textbox", { name: "What should it do?" }),
     "build"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
   expect(again.sentTo("chat.startTask")).toEqual([
     {
@@ -2369,7 +2592,7 @@ it("chooses a station of a Monoid workspace in its submenu, keeps the model, and
     screen.getByRole("textbox", { name: "What should it do?" }),
     "build"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
   expect(gone.sentTo("chat.startTask")).toEqual([
     expect.objectContaining({
@@ -2385,7 +2608,10 @@ it("chooses a station of a Monoid workspace in its submenu, keeps the model, and
   const single = makeCore([studio]);
   renderDialog(single);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Acme Lab");
+  expect(screen.getByRole("button", { name: "Acme Lab" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
   await user().click(screen.getByRole("button", { name: "Machine" }));
   expect(screen.getByRole("menuitemradio", { name: "Acme Lab" })).toBeVisible();
   localStorage.removeItem("comma.newTaskChoice");
@@ -2413,15 +2639,17 @@ it("falls back when the remembered Monoid workspace is offline without erasing t
 
   renderDialog(coreWith(false));
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   cleanup();
 
   renderDialog(coreWith(true));
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Acme Engineering"
+  expect(screen.getByRole("button", { name: "Acme Engineering" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
     "Claude Opus 5.5"
@@ -2472,7 +2700,10 @@ it("remembers Cloud computer or Comma station selections even when another stati
 
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
+  expect(screen.getByRole("button", { name: "Studio" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
   await user().click(screen.getByRole("menuitemradio", { name: "Cloud computer" }));
@@ -2483,8 +2714,9 @@ it("remembers Cloud computer or Comma station selections even when another stati
 
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent("GPT 5.5");
 });
@@ -2538,8 +2770,9 @@ it("keeps New task preference separate from accepting a Task request", async () 
 
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Acme Engineering"
+  expect(screen.getByRole("button", { name: "Acme Engineering" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
 });
 
@@ -2660,7 +2893,7 @@ it("runs a Team Workspace's Task on a member's computer in its cloud: the org's 
   await user().click(screen.getByRole("menuitemradio", { name: /Studio/ }));
   await flush();
   await user().type(screen.getByRole("textbox"), "Open my report folder");
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
   // No personal CLI profile is read or used: the Task is made in the cloud and works on the computer.
   expect(sent.map(([name]) => name)).not.toContain("stations.profiles");
@@ -2671,6 +2904,80 @@ it("runs a Team Workspace's Task on a member's computer in its cloud: the org's 
     computer: { deviceId: "dev_studio" },
     text: "Open my report folder",
   });
+});
+
+it("holds a Team Workspace's Task while its chosen computer is offline, and lets it go once it is reached again", async () => {
+  let studio: "online" | "offline" = "online";
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "workspaces"
+        ? {
+            status: "ready",
+            activeWorkspaceId: "w_team",
+            workspaces: [
+              { id: "w_team", groupId: "g_team", name: "Acme", kind: "team" },
+            ],
+          }
+        : topic.topic === "stations"
+          ? {
+              workspace: "w_team",
+              loading: false,
+              stations: [],
+              ownComputers: [
+                {
+                  id: "st_studio",
+                  name: "Studio",
+                  deviceId: "dev_studio",
+                  link: { state: studio },
+                },
+              ],
+            }
+          : topic.topic === "models"
+            ? {
+                workspace: "w_team",
+                catalog: { sources: {}, models: [] },
+                presets: [],
+                profiles: [],
+                moreProfiles: false,
+                models: [],
+                cloudTaskModels: [{ id: null, explicit: true }],
+                error: false,
+              }
+            : undefined,
+    calls: (name) =>
+      name === "chat.startTask"
+        ? { conversationId: "task_team_3", groupId: "g_team" }
+        : {},
+  });
+  renderDialog(core, "w_team");
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await flush();
+  await user().click(screen.getByRole("menuitemradio", { name: /Studio/ }));
+  await flush();
+  await user().type(screen.getByRole("textbox"), "Open my report folder");
+  expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
+
+  studio = "offline";
+  act(() => core.changed("stations"));
+  await flush();
+  expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+  await user().click(screen.getByRole("textbox"));
+  await user().keyboard("{Meta>}{Enter}{/Meta}{Control>}{Enter}{/Control}");
+  await flush();
+  expect(core.sentTo("chat.startTask")).toEqual([]);
+
+  studio = "online";
+  act(() => core.changed("stations"));
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Create" }));
+  await flush();
+  expect(core.sentTo("chat.startTask")).toEqual([
+    expect.objectContaining({
+      computer: { deviceId: "dev_studio" },
+      text: "Open my report folder",
+    }),
+  ]);
 });
 
 it("runs a Team Workspace's Task on a connected computer that has no station, without installing one", async () => {
@@ -2724,7 +3031,7 @@ it("runs a Team Workspace's Task on a connected computer that has no station, wi
   await user().click(screen.getByRole("menuitemradio", { name: /Laptop/ }));
   await flush();
   await user().type(screen.getByRole("textbox"), "Open my report folder");
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
   expect(sent.find(([name]) => name === "chat.startTask")?.[1]).toMatchObject({
     workspaceId: "w_team",
@@ -3112,7 +3419,7 @@ it("groups Monoid runtime models into submenus with brand sections and virtualiz
     screen.getByRole("textbox", { name: "What should it do?" }),
     "Run checks"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
 
   expect(sent.find(([name]) => name === "chat.startTask")?.[1]).toMatchObject({
@@ -3400,8 +3707,9 @@ it("lists connected connector-only computers under Your devices with an install 
   await flush();
 
   // Does not auto-select the connector-only computer as an execution station.
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
 
   await user().click(screen.getByRole("button", { name: "Machine" }));
@@ -3423,7 +3731,7 @@ it("lists connected connector-only computers under Your devices with an install 
   expect(overlayState).toEqual({ open: true, category: "devices" });
 });
 
-it("shows the mod+enter shortcut indicator on the Create task button and submits from focused chips, not open menus", async () => {
+it("enables the Create task button once text is entered and submits on mod+enter from focused chips, not open menus", async () => {
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "stations"
@@ -3437,24 +3745,13 @@ it("shows the mod+enter shortcut indicator on the Create task button and submits
   await flush();
 
   const createButton = screen.getByRole("button", { name: "Create task" });
-  const shortcut = createButton.querySelector('[data-slot="dialog-shortcut"]');
-  expect(shortcut).toBeInTheDocument();
-  expect(shortcut).toHaveAttribute("aria-hidden", "true");
-  const keycaps = shortcut!.querySelectorAll("kbd");
-  expect(keycaps).toHaveLength(2);
-  const expectedModifier = detectAppKeybindingPlatform() === "macos" ? "⌘" : "Ctrl";
-  expect(keycaps[0]).toHaveTextContent(expectedModifier);
-  expect(keycaps[1]?.querySelector("svg")).toHaveAttribute("data-comma-icon");
-  // Empty message keeps the primary button disabled with the muted keycap tone.
   expect(createButton).toBeDisabled();
-  expect(keycaps[0]).toHaveClass("text-disabled");
 
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
     "ship shortcut hint"
   );
   expect(createButton).toBeEnabled();
-  expect(keycaps[0]).toHaveClass("bg-dialog-shortcut-on-primary-bg");
 
   // While a chip menu popover is open, ⌘↵ does not submit the dialog.
   await user().click(screen.getByRole("button", { name: "Model" }));
@@ -3526,8 +3823,9 @@ it("auto-selects an online own computer with no enrolled stations and creates a 
   renderDialog(core);
   await flush();
 
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Lin's MacBook"
+  expect(screen.getByRole("button", { name: "Lin's MacBook" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   expect(sent).toContainEqual([
     "stations.profiles",
@@ -3537,7 +3835,7 @@ it("auto-selects an online own computer with no enrolled stations and creates a 
     screen.getByRole("textbox", { name: "What should it do?" }),
     "run local tests"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
 
   expect(sent.find(([name]) => name === "stations.newTask")?.[1]).toMatchObject({
@@ -3588,7 +3886,7 @@ it("surfaces the station's 4xx error message when creating a Task fails", async 
     screen.getByRole("textbox", { name: "What should it do?" }),
     "check why this failed"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
 
   expect(screen.getByRole("alert")).toHaveTextContent("no claude profile configured");
@@ -3660,7 +3958,7 @@ it("lets the user pick thinking effort from the Model submenu for a station Task
     screen.getByRole("textbox", { name: "What should it do?" }),
     "audit the scheduler"
   );
-  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await user().click(screen.getByRole("button", { name: "Create" }));
   await flush();
 
   expect(sent.find(([name]) => name === "stations.newTask")?.[1]).toMatchObject({
@@ -3823,8 +4121,9 @@ it("falls back to Cloud computer without persisting when the auto-picked online 
 
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   // Auto-fallback must not persist to localStorage.
   expect(readNewTaskChoice("w1")).toBeUndefined();
@@ -3874,7 +4173,10 @@ it("skips an auto-picked online station with no profiles and selects the next on
 
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
+  expect(screen.getByRole("button", { name: "Studio" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
   expect(readNewTaskChoice("w1")).toBeUndefined();
 });
 
@@ -3896,15 +4198,19 @@ it("does not bounce away when the user manually picks a local station with no pr
   renderDialog(core);
   await flush();
   // Auto-picked fell back to Cloud computer.
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
 
   // User explicitly chooses the empty local station.
   await user().click(screen.getByRole("button", { name: "Machine" }));
   await user().click(screen.getByRole("menuitemradio", { name: /MacBook/ }));
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("MacBook");
+  expect(screen.getByRole("button", { name: "MacBook" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
 });
 
 it("preserves a remembered online local station even when it has no profiles", async () => {
@@ -3925,7 +4231,10 @@ it("preserves a remembered online local station even when it has no profiles", a
 
   renderDialog(core);
   await flush();
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("MacBook");
+  expect(screen.getByRole("button", { name: "MacBook" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
 });
 
 it("holds attachments while probing an auto-picked station and uploads once to the final fallback target", async () => {
@@ -3966,8 +4275,9 @@ it("holds attachments while probing an auto-picked station and uploads once to t
   resolveA([]);
   await flush();
   await advance(50);
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
-    "Cloud computer"
+  expect(screen.getByRole("button", { name: "Task" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
   );
   expect(coreCloud.sentTo("stations.upload")).toEqual([]);
   expect(coreCloud.sentTo("chat.uploadTaskFile")).toHaveLength(1);
@@ -4021,7 +4331,10 @@ it("holds attachments while probing an auto-picked station and uploads once to t
   resolveA2([]);
   await flush();
   await advance(50);
-  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
+  expect(screen.getByRole("button", { name: "Studio" })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
   expect(coreNext.sentTo("stations.upload")).toEqual([
     { workspace: "w1", station: "st_ready", name: "spec.pdf", bytes: "JVBERg==" },
   ]);

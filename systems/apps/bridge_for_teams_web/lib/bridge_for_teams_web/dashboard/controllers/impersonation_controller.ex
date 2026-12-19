@@ -16,7 +16,11 @@ defmodule BridgeForTeamsWeb.Dashboard.ImpersonationController do
 
   @doc "GET /impersonate — render the impersonation form."
   def new(conn, params) do
-    with {:ok, _org} <- authorize_impersonator(conn.assigns[:current_user]) do
+    with {:ok, _org} <-
+           authorize_impersonator(
+             conn.assigns[:current_user],
+             conn.assigns[:current_auth_session]
+           ) do
       render(conn, :new,
         layout: {BridgeForTeamsWeb.Dashboard.Layouts, :root},
         error: nil,
@@ -38,7 +42,7 @@ defmodule BridgeForTeamsWeb.Dashboard.ImpersonationController do
 
   @doc "POST /impersonate — switch the signed dashboard session to the target user."
   def create(conn, %{"impersonate" => params}) do
-    case authorize_impersonator(conn.assigns[:current_user]) do
+    case authorize_impersonator(conn.assigns[:current_user], conn.assigns[:current_auth_session]) do
       {:ok, org} ->
         create_authorized(conn, org, params)
 
@@ -105,13 +109,13 @@ defmodule BridgeForTeamsWeb.Dashboard.ImpersonationController do
     end
   end
 
-  defp authorize_impersonator(nil), do: {:error, :forbidden, nil}
+  defp authorize_impersonator(nil, _auth_session), do: {:error, :forbidden, nil}
 
-  defp authorize_impersonator(%{id: user_id}) do
+  defp authorize_impersonator(%{id: user_id}, auth_session) do
     with slug when is_binary(slug) and slug != "" <- impersonator_org_slug(),
          {:ok, org} <- Orgs.get_org_by_slug(slug),
          {:ok, role} <- Memberships.org_role(org.id, user_id) do
-      if role in ["owner", "admin"] do
+      if role in ["owner", "admin"] and Sessions.allows_org?(auth_session, org.id) do
         {:ok, org}
       else
         {:error, :forbidden, org}

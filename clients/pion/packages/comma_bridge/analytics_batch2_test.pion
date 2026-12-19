@@ -172,7 +172,13 @@ test "analytics batch 2: a conversation shown is ready once each time it is show
   debug_assert(readies() == 2, "shown again: ready again: " + wired_names(got))
   for r in got {
     if r.event.name == "comma_conversation_ready" {
-      debug_assert(r.event.props.contains(("surface", json::Json::Str("home"))), "on Home")
+      let mut on_home = false
+      for p in r.event.props {
+        if p.0 == "surface" {
+          match p.1 { json::Json::Str(s) => if s == "home" { on_home = true }; _ => () }
+        }
+      }
+      debug_assert(on_home, "on Home")
     }
   }
 }

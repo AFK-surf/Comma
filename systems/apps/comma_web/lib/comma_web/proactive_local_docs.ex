@@ -1,80 +1,371 @@
 defmodule CommaWeb.ProactiveLocalDocs do
-  @moduledoc "A one-use, node-local handoff. Oban receives a token, never the documents."
-  use SystemsRuntime.Server
+  @moduledoc "A stateless, one-use AEAD-encrypted Redis handoff. Oban receives a token, never the documents."
+
   @ttl 60_000
+  @default_intent_ttl 900_000
+  @default_flight_ttl 120_000
+  @default_redis Comma.MiniApps.RateLimit.Redis
+  @redis_timeout 1_500
+  @crypto_purpose "proactive-local-docs-handoff-v1"
+  @take_script "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v"
+  @release_flight_script "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 
-  def child_specs do
-    if SystemsRuntime.get_env(:comma_web, :proactive_local_docs, true), do: [__MODULE__], else: []
-  end
-
-  def start_link(_), do: SystemsRuntime.Server.start_link(__MODULE__, nil, name: __MODULE__)
-
-  @impl true
-  def init(_), do: {:ok, :ets.new(__MODULE__, [:private])}
-
-  @impl true
-  def handle_call({:stage, key, expires, docs}, _, table) do
-    if :ets.info(table, :size) < 512 do
-      timer = SystemsClock.send_after(self(), {:expire, key}, @ttl)
-      :ets.insert(table, {key, expires, docs, timer})
-      {:reply, :ok, table}
-    else
-      {:reply, :full, table}
-    end
-  end
-
-  def handle_call({:take, key}, _, table), do: {:reply, :ets.take(table, key), table}
-
-  @impl true
-  def handle_info({:expire, key}, table) do
-    :ets.delete(table, key)
-    {:noreply, table}
-  end
-
-  def stage(args, %{"local_docs" => [_ | _] = d}),
-    do: put_entry(args, {args["root_key"], args["evidence_rev"]}, d)
+  def stage(%{"root_key" => rk, "evidence_rev" => rev} = args, %{"local_docs" => [_ | _] = d})
+      when is_binary(rk) and is_binary(rev),
+      do: put_entry(args, :docs, rk, rev, d)
 
   def stage(args, _), do: args
 
-  def stage_writing(args, %{"anchor_type" => "desktop_note"} = r),
-    do: put_entry(args, {:writing, args["root_key"], args["evidence_rev"]}, r)
+  def stage_writing(args, read, opts \\ [])
 
-  def stage_writing(args, _), do: args
+  def stage_writing(
+        %{"root_key" => rk, "evidence_rev" => rev} = args,
+        %{"anchor_type" => "desktop_note"} = r,
+        opts
+      )
+      when is_binary(rk) and is_binary(rev),
+      do: put_entry(args, :writing, rk, rev, r, Keyword.get(opts, :ttl_ms, @ttl))
 
-  def take(read, %{"context_token" => t}) do
-    with {:ok, docs} <- pop_entry({read["root_key"], read["evidence_rev"], t}),
+  def stage_writing(
+        %{"root_key" => rk, "evidence_rev" => rev} = args,
+        %{"anchor_type" => t, "local_writing" => true} = r,
+        opts
+      )
+      when is_binary(rk) and is_binary(rev) and t in ["notion", "drive"],
+      do: put_entry(args, :writing, rk, rev, r, Keyword.get(opts, :ttl_ms, @ttl))
+
+  def stage_writing(args, _, _opts), do: args
+
+  def take(%{"root_key" => rk, "evidence_rev" => rev} = read, %{"context_token" => t})
+      when is_binary(rk) and is_binary(rev) and is_binary(t) do
+    with {:ok, docs} <- pop_entry(:docs, rk, rev, t),
          do: Map.put(read, "local_docs", docs),
          else: (_ -> read)
   end
 
   def take(read, _), do: read
 
+  def pop_writing(args), do: take_writing(args)
+
   def take_writing(%{"root_key" => rk, "evidence_rev" => rev, "context_token" => t})
-      when is_binary(t), do: pop_entry({:writing, rk, rev, t})
+      when is_binary(rk) and is_binary(rev) and is_binary(t),
+      do: pop_entry(:writing, rk, rev, t)
 
   def take_writing(_), do: :error
 
-  defp put_entry(args, prefix, value) do
-    token = SystemsRuntime.Proc.uuid()
-    key = Tuple.insert_at(prefix, tuple_size(prefix), token)
-    expires = SystemsClock.monotonic_time(:millisecond) + @ttl
+  @doc """
+  Seals on-demand intent metadata in AEAD-encrypted shared Redis with AAD bound to
+  `["intent", owner_id, workspace_id, draft_id]`. Never stores raw note plaintext.
+  """
+  def stage_intent(owner_id, workspace_id, draft_id, %{} = metadata, opts \\ [])
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(draft_id) do
+    ttl_ms = Keyword.get(opts, :ttl_ms, @default_intent_ttl)
+    now_ms = Keyword.get(opts, :now_ms)
+    {redis_key, aad} = intent_key_and_aad(owner_id, workspace_id, draft_id)
 
-    if SystemsRuntime.Server.call(__MODULE__, {:stage, key, expires, value}, 500) == :ok,
-      do: Map.put(args, "context_token", token),
-      else: args
+    with conn when not is_nil(conn) <- redis_conn(),
+         {:ok, sealed} <- seal(metadata, aad, ttl_ms, now_ms),
+         {:ok, "OK"} <-
+           Redix.command(
+             conn,
+             ["SET", redis_key, sealed, "PX", Integer.to_string(ttl_ms), "NX"],
+             timeout: @redis_timeout
+           ) do
+      :ok
+    else
+      _ ->
+        emit_redis_error(:stage_intent)
+        {:error, :stage_failed}
+    end
+  rescue
+    _ ->
+      emit_redis_error(:stage_intent)
+      {:error, :stage_failed}
   catch
-    :exit, _ -> args
+    _, _ ->
+      emit_redis_error(:stage_intent)
+      {:error, :stage_failed}
   end
 
-  defp pop_entry(key) do
-    with [{_, expiry, value, timer}] <- SystemsRuntime.Server.call(__MODULE__, {:take, key}, 500) do
-      SystemsClock.cancel_timer(timer)
-      if expiry > SystemsClock.monotonic_time(:millisecond), do: {:ok, value}, else: :error
+  @doc """
+  Reads and AEAD-unseals on-demand intent metadata from shared Redis.
+  Returns `{:ok, map}`, `{:error, :draft_expired}`, or `:not_found`.
+  """
+  def get_intent(owner_id, workspace_id, draft_id, now_ms \\ nil)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(draft_id) do
+    {redis_key, aad} = intent_key_and_aad(owner_id, workspace_id, draft_id)
+
+    case redis_conn() do
+      nil ->
+        emit_redis_error(:get_intent)
+        :not_found
+
+      conn ->
+        case Redix.command(conn, ["GET", redis_key], timeout: @redis_timeout) do
+          {:ok, sealed} when is_binary(sealed) ->
+            case unseal_with_status(sealed, aad, now_ms) do
+              {:ok, data} -> {:ok, data}
+              {:error, :expired} -> {:error, :draft_expired}
+              :error -> :not_found
+            end
+
+          {:ok, nil} ->
+            :not_found
+
+          _ ->
+            emit_redis_error(:get_intent)
+            :not_found
+        end
+    end
+  rescue
+    _ ->
+      emit_redis_error(:get_intent)
+      :not_found
+  catch
+    _, _ ->
+      emit_redis_error(:get_intent)
+      :not_found
+  end
+
+  @doc "Deletes an on-demand intent metadata key from shared Redis."
+  def delete_intent(owner_id, workspace_id, draft_id)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(draft_id) do
+    {redis_key, _aad} = intent_key_and_aad(owner_id, workspace_id, draft_id)
+
+    case redis_conn() do
+      nil ->
+        :ok
+
+      conn ->
+        _ = Redix.command(conn, ["DEL", redis_key], timeout: @redis_timeout)
+        :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @doc """
+  Acquires a cross-pod Redis NX single-flight lock for on-demand intent materialization.
+  Returns `{:ok, token}`, `:busy`, or `{:error, :unavailable}`.
+  """
+  def acquire_intent_flight(draft_id, owner_id, workspace_id, ttl_ms \\ @default_flight_ttl)
+      when is_binary(draft_id) and is_binary(owner_id) and is_binary(workspace_id) and
+             is_integer(ttl_ms) and ttl_ms > 0 do
+    token = SystemsRuntime.Proc.uuid()
+    redis_key = flight_redis_key(draft_id, owner_id, workspace_id)
+
+    case redis_conn() do
+      nil ->
+        emit_redis_error(:acquire_flight)
+        {:error, :unavailable}
+
+      conn ->
+        case Redix.command(
+               conn,
+               ["SET", redis_key, token, "PX", Integer.to_string(ttl_ms), "NX"],
+               timeout: @redis_timeout
+             ) do
+          {:ok, "OK"} -> {:ok, token}
+          {:ok, nil} -> :busy
+          _ -> {:error, :unavailable}
+        end
+    end
+  rescue
+    _ ->
+      emit_redis_error(:acquire_flight)
+      {:error, :unavailable}
+  catch
+    _, _ ->
+      emit_redis_error(:acquire_flight)
+      {:error, :unavailable}
+  end
+
+  @doc "Atomically releases a cross-pod intent flight lock if owned by `token`."
+  def release_intent_flight(draft_id, owner_id, workspace_id, token)
+      when is_binary(draft_id) and is_binary(owner_id) and is_binary(workspace_id) and
+             is_binary(token) do
+    redis_key = flight_redis_key(draft_id, owner_id, workspace_id)
+
+    case redis_conn() do
+      nil ->
+        :ok
+
+      conn ->
+        _ =
+          Redix.command(
+            conn,
+            ["EVAL", @release_flight_script, "1", redis_key, token],
+            timeout: @redis_timeout
+          )
+
+        :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp put_entry(args, kind, root_key, evidence_rev, value, ttl_ms \\ @ttl) do
+    token = SystemsRuntime.Proc.uuid()
+    {redis_key, aad} = key_and_aad(kind, root_key, evidence_rev, token)
+
+    with conn when not is_nil(conn) <- redis_conn(),
+         {:ok, sealed} <- seal(value, aad, ttl_ms),
+         {:ok, "OK"} <-
+           Redix.command(
+             conn,
+             ["SET", redis_key, sealed, "PX", Integer.to_string(ttl_ms), "NX"],
+             timeout: @redis_timeout
+           ) do
+      Map.put(args, "context_token", token)
+    else
+      _ ->
+        emit_redis_error(:stage)
+        args
+    end
+  rescue
+    _ ->
+      emit_redis_error(:stage)
+      args
+  catch
+    _, _ ->
+      emit_redis_error(:stage)
+      args
+  end
+
+  defp pop_entry(kind, root_key, evidence_rev, token) do
+    {redis_key, aad} = key_and_aad(kind, root_key, evidence_rev, token)
+
+    case redis_conn() do
+      nil ->
+        emit_redis_error(:take)
+        :error
+
+      conn ->
+        case Redix.command(conn, ["EVAL", @take_script, "1", redis_key], timeout: @redis_timeout) do
+          {:ok, sealed} when is_binary(sealed) ->
+            unseal(sealed, aad)
+
+          {:ok, nil} ->
+            :error
+
+          _ ->
+            emit_redis_error(:take)
+            :error
+        end
+    end
+  rescue
+    _ ->
+      emit_redis_error(:take)
+      :error
+  catch
+    _, _ ->
+      emit_redis_error(:take)
+      :error
+  end
+
+  defp redis_conn do
+    case SystemsRuntime.get_env(:comma_web, :proactive_local_docs_redis, @default_redis) do
+      pid when is_pid(pid) -> if Process.alive?(pid), do: pid, else: nil
+      name when is_atom(name) -> if SystemsRuntime.Proc.whereis(name), do: name, else: nil
+      _ -> nil
+    end
+  end
+
+  defp key_and_aad(kind, root_key, evidence_rev, token) do
+    binding = Jason.encode!([Atom.to_string(kind), root_key, evidence_rev, token])
+    redis_key = "comma:proactive:local_docs:v1:" <> SalixStore.Crypto.hex(binding)
+    aad = "comma.proactive.local_docs.v1:" <> binding
+    {redis_key, aad}
+  end
+
+  defp intent_key_and_aad(owner_id, workspace_id, draft_id) do
+    binding = Jason.encode!(["intent", owner_id, workspace_id, draft_id])
+    redis_key = "comma:proactive:intent:v1:" <> SalixStore.Crypto.hex(binding)
+    aad = "comma.proactive.intent.v1:" <> binding
+    {redis_key, aad}
+  end
+
+  defp flight_redis_key(draft_id, owner_id, workspace_id) do
+    binding = Jason.encode!(["intent_flight", owner_id, workspace_id, draft_id])
+    "comma:proactive:intent_flight:v1:" <> SalixStore.Crypto.hex(binding)
+  end
+
+  defp handoff_key do
+    case SalixStore.Crypto.derived_key(@crypto_purpose) do
+      {:ok, key} ->
+        {:ok, key}
+
+      {:error, _} ->
+        case get_in(SystemsRuntime.get_env(:comma_core, :auth, []), [:secret]) do
+          secret when is_binary(secret) and byte_size(secret) >= 16 ->
+            {:ok, :crypto.hash(:sha256, @crypto_purpose <> "\0" <> secret)}
+
+          _ ->
+            {:error, :credential_sealer_unavailable}
+        end
+    end
+  end
+
+  defp seal(value, aad, ttl_ms, now_ms \\ nil) do
+    with {:ok, key} <- handoff_key() do
+      now = if is_integer(now_ms), do: now_ms, else: SystemsClock.system_time(:millisecond)
+
+      plaintext =
+        Jason.encode!(%{
+          "v" => 1,
+          "exp_ms" => now + ttl_ms,
+          "data" => value
+        })
+
+      iv = SystemsRuntime.Proc.random_bytes(12)
+
+      {ciphertext, tag} =
+        :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, plaintext, aad, true)
+
+      {:ok, "v1." <> Base.url_encode64(iv <> tag <> ciphertext, padding: false)}
+    end
+  end
+
+  defp unseal(encoded, aad) do
+    case unseal_with_status(encoded, aad, nil) do
+      {:ok, data} -> {:ok, data}
+      _ -> :error
+    end
+  end
+
+  defp unseal_with_status("v1." <> encoded, aad, now_override) do
+    now_ms =
+      if is_integer(now_override),
+        do: now_override,
+        else: SystemsClock.system_time(:millisecond)
+
+    with {:ok, key} <- handoff_key(),
+         {:ok, <<iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>} <-
+           Base.url_decode64(encoded, padding: false),
+         plaintext when is_binary(plaintext) <-
+           :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, aad, tag, false),
+         {:ok, %{"v" => 1, "exp_ms" => exp_ms, "data" => data}} when is_integer(exp_ms) <-
+           Jason.decode(plaintext) do
+      if exp_ms > now_ms, do: {:ok, data}, else: {:error, :expired}
     else
       _ -> :error
     end
-  catch
-    :exit, _ -> :error
+  rescue
+    _ -> :error
+  end
+
+  defp unseal_with_status(_, _, _), do: :error
+
+  defp emit_redis_error(operation) do
+    SystemsRuntime.Telemetry.execute(
+      [:comma, :proactive_local_docs, :redis, :error],
+      %{count: 1},
+      %{operation: operation}
+    )
   end
 
   def check_output(draft, %{"local_docs" => [_ | _] = docs} = read) do

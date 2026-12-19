@@ -44,6 +44,16 @@ pub enum QuickCuaPhase {
 }
 
 ///|
+/// An action Skydive waits on before executing: what it is and how long it waits (`remaining_ms` of `total_ms`).
+#derive(Eq)
+pub struct QuickCuaConfirm {
+  pub id : String
+  pub action : String
+  pub remaining_ms : Int
+  pub total_ms : Int
+}
+
+///|
 /// What the overlay shows now: a capsule that says it listens (or the running Task's title) with one round stop
 /// button, and the steps above it. The person's words never show.
 #derive(Eq)
@@ -55,7 +65,10 @@ pub struct QuickCuaOverlay {
   pub words : String
   // The title of the Task the run is in now ("" none): it shows in place of `words`.
   pub title : String
+  pub speech : String
   pub steps : Array[QuickCuaStep]
+  // Skydive: an action waiting for Continue or Cancel.
+  pub confirm : Option[QuickCuaConfirm]
 }
 
 pub let quick_cua_closed : QuickCuaOverlay = QuickCuaOverlay::{
@@ -63,15 +76,26 @@ pub let quick_cua_closed : QuickCuaOverlay = QuickCuaOverlay::{
   level: 0.0,
   words: "quick_chat_listening",
   title: "",
+  speech: "",
   steps: [],
+  confirm: None,
 }
 
 ///|
-/// What the person does in the overlay: the stop button, Esc, or a click on a step (task, workspace).
+/// What the person does in the overlay: the stop button, Esc, a click on a step (task, workspace), or confirming a Skydive action.
 pub struct QuickCuaUi {
   pub stop : () -> Unit
   pub escape : () -> Unit
   pub open_task : (String, String) -> Unit
+  pub confirm_reply : (String, Bool) -> Unit
+  pub copy_text : (String) -> Unit
+}
+
+pub fn quick_cua_ui_noop() -> QuickCuaUi {
+  QuickCuaUi::{
+    stop: fn() { () }, escape: fn() { () }, open_task: fn(_t, _w) { () },
+    confirm_reply: fn(_id, _ok) { () }, copy_text: fn(_text) { () },
+  }
 }
 
 /// A local system volume change. Step up or down by ten percentage points.

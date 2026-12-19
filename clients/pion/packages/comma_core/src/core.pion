@@ -50,9 +50,8 @@ enum Pending {
   Messages(Int, String, Bool)
   // A joined Task's conversation read again after it changed (conversationChannel.ts `pollDetail`).
   Detail(Int, String, Int)
-  // A page that fills a gap between two ranges read (conversationChannel.ts `fillGaps`), of a detail round, the pages
-  // read so far.
-  GapPage(Int, String, Int, Int)
+  // A page that fills a gap between two ranges read (conversationChannel.ts `fillGaps`): (gen, conv, round, pages, after, next_range_start).
+  GapPage(Int, String, Int, Int, Int64, Option[Int64])
   // A page before what is held (conversationChannel.ts `loadOlder`), of a round, the pages read so far, read before.
   OlderPage(Int, String, Int, Int, Int64)
   // A page of a Task's history for its Activity (gen, conversation, the seq it read before), and the messages around
@@ -80,6 +79,8 @@ enum Pending {
   Team(Int, Int, TeamReq)
   // The Task Feed (task_feed.pion): (generation, request).
   Feed(Int, FeedReq)
+  // Router Chat Threads (router_threads.pion): (generation, request).
+  RouterThreads(Int, RtReq)
   // A Task's details and the sidebar's tabs (task_work.pion): (generation, request).
   Work(Int, WorkReq)
   // Onboarding Router assistant rename (onboarding_guest.pion).
@@ -331,6 +332,14 @@ pub struct ChatState {
   mut gap_req : Int
   mut older_req : Int
   mut history_head : Option[Int64]
+  // Router Chat Thread scope & live folding metadata (P-207, #8135).
+  mut message_scope : Option[comma_protocol::ThreadScope]
+  mut suppress_next_invalidation : Bool
+  mut unread_thread_count : Option[Int]
+  mut threads_indexed : Option[Bool]
+  mut applied_scope : Option[comma_protocol::ThreadScope]
+  mut highest_observed_seq : Option[Int64]
+  thread_summaries : Map[String, comma_protocol::ThreadSummary]
 }
 
 ///|
@@ -546,6 +555,8 @@ pub struct Core {
   mut team : TeamState
   // The Task Feed (task_feed.pion).
   mut feed : TaskFeedState
+  // Router Chat Threads engine (router_threads.pion).
+  mut rt : RouterThreadsState
   // A Task's details and the sidebar's tabs (task_work.pion).
   mut work : TaskWorkState
   // The Workers of running Tasks followed for their cards (worker_steps.pion).
@@ -733,6 +744,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     chatx: new_chatx_state(),
     team: new_team_state(),
     feed: new_task_feed(),
+    rt: new_router_threads(),
     work: new_task_work(),
     steps: new_worker_steps(),
     ws_meta: Map::new(),
@@ -1110,6 +1122,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::WatchActiveTaskWorker(conv) => self.watch_active_task_worker(conv)
     CoreCmd::Team(x) => self.on_team_cmd(x)
     CoreCmd::TaskFeed(x) => self.on_task_feed_cmd(x)
+    CoreCmd::RouterThreads(x) => self.on_router_threads_cmd(x)
     CoreCmd::TaskWork(x) => self.on_task_work_cmd(x)
     CoreCmd::ReadWorkspaceKeepalive(ws) => self.read_workspace_keepalive(ws)
     CoreCmd::ReleaseWorkspaceKeepalive(ws) => self.release_workspace_keepalive(ws)
@@ -1240,7 +1253,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v, request=id) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e, request=id) })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
     Pending::Detail(gen, conv, round) => self.on_detail(gen, conv, round, id, r, timed_out)
-    Pending::GapPage(gen, conv, round, pages) => self.on_gap_page(gen, conv, round, id, pages, r, timed_out)
+    Pending::GapPage(gen, conv, round, pages, after, next_range_start) => self.on_gap_page(gen, conv, round, id, pages, after, next_range_start, r, timed_out)
     Pending::Messages(gen, conv, older) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_messages(conv, older, v) }, fn(e : comma_protocol::ApiError) { self.on_messages_error(conv, older, e) })
     Pending::OlderPage(gen, conv, round, pages, before) => self.on_older_page(gen, conv, round, id, pages, before, r, timed_out)
     Pending::ActivityPage(gen, conv, before) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_activity_page(conv, before, v) }, fn(_e : comma_protocol::ApiError) { self.activity_stopped(conv) })
@@ -1258,6 +1271,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Public(gen, req) => self.on_public_http(gen, req, r, timed_out)
     Pending::Team(gen, epoch, req) => self.on_team_http(gen, epoch, req, r, timed_out)
     Pending::Feed(gen, req) => self.on_feed_http(gen, req, r, timed_out)
+    Pending::RouterThreads(gen, req) => self.on_rt_http(gen, req, r, timed_out)
     Pending::Work(gen, req) => self.on_work_http(gen, req, r, timed_out)
     Pending::Rename(gen, req) => self.on_rename_http(gen, req, r, timed_out)
     Pending::Steps(gen, follow) => self.on_steps_http(gen, follow, r, timed_out)

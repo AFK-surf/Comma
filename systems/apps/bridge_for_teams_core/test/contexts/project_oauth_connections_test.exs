@@ -395,8 +395,7 @@ defmodule BridgeForTeams.ProjectOAuthConnectionsTest do
                  "notion",
                  %{
                    "alias" => "Work",
-                   "redirect_after" =>
-                     "https://teams.example.test/orgs/acme/projects/x/connections"
+                   "redirect_after" => "http://localhost:4102/orgs/acme/projects/x/connections"
                  },
                  actor_label: "project-admin@example.com",
                  request_id: "req_project_oauth_start"

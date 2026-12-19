@@ -74,3 +74,15 @@ test "client control r3: the Notch's width alone kept in the desktop's file, not
   desk_worker.close()
   t.dispose()
 }
+
+test "client control reads, writes and clears the Quick Control Computer shortcut" {
+  let b = signed_in_bridge()
+  let field = "quickControlComputerShortcut"
+  let custom = json::parse("{\"key\":\"k\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":false,\"shift\":true}}").unwrap_or(json::Json::null())
+  for entry in [("Alt+Shift+K", custom), ("", json::Json::null())] {
+    let (chord, value) = entry
+    cc_apply_client(b, json::Json::obj([(field, value)]))
+    debug_assert(b.model.pref(field, "missing") == chord, "stored chord")
+    debug_assert(comma_protocol::encode(cc_client_state(b).get(field).unwrap_or(json::Json::str("missing"))) == comma_protocol::encode(value), "settings readback")
+  }
+}

@@ -116,19 +116,34 @@ defmodule BridgeForTeams.AuthTest do
       sso!(org)
 
       OIDC.Fake.script_claims(%{
+        "iss" => "https://idp.test",
         "sub" => "abc",
         "email" => "New.User@Example.test",
         "email_verified" => true,
-        "name" => "New User"
+        "name" => "New User",
+        "secret_extra_claim" => "must-not-be-stored"
       })
 
       assert {:ok, %{user: user, token: token, session: session}} =
                Auth.callback(org.id, %{"code" => "authcode"}, code_verifier: "v", device: "web")
 
-      # email lower-cased + persisted
-      assert user.email == "new.user@example.test"
+      # new generic_oidc user keeps global users.email nil; email is stored on OrgSsoIdentity
+      assert user.email == nil
       assert user.name == "New User"
       assert Repo.get(User, user.id)
+
+      identity =
+        Repo.get_by!(OrgSsoIdentity,
+          org_id: org.id,
+          user_id: user.id,
+          provider: "generic_oidc",
+          provider_subject_type: "sub",
+          provider_subject: "https://idp.test abc"
+        )
+
+      assert identity.email == "new.user@example.test"
+      refute Map.has_key?(identity.provider_profile, "secret_extra_claim")
+      assert identity.provider_profile["sub"] == "abc"
 
       # org membership created with default role
       m = Repo.get_by(OrgMembership, org_id: org.id, user_id: user.id)
@@ -157,8 +172,9 @@ defmodule BridgeForTeams.AuthTest do
       assert event.event_type == "audit.org_member.granted"
       assert event.correlation_id == audit.request_id
 
-      # session usable
+      # session usable and permanently scoped to the issuing org
       assert session.user_id == user.id
+      assert session.sso_org_id == org.id
       assert {:ok, ^user} = Auth.authenticate_session(token) |> normalize_user(user)
     end
 
@@ -219,14 +235,269 @@ defmodule BridgeForTeams.AuthTest do
       org = org!()
       sso!(org)
 
+      for bad_verified <- [false, nil, "false", "true"] do
+        OIDC.Fake.script_claims(%{
+          "sub" => "x",
+          "email" => "u@example.test",
+          "email_verified" => bad_verified
+        })
+
+        assert {:error, :email_not_verified} =
+                 Auth.callback(org.id, %{"code" => "c"}, code_verifier: "v")
+      end
+
       OIDC.Fake.script_claims(%{
-        "sub" => "x",
         "email" => "u@example.test",
-        "email_verified" => false
+        "email_verified" => true
       })
 
-      assert {:error, :email_not_verified} =
+      assert {:error, :missing_subject} =
                Auth.callback(org.id, %{"code" => "c"}, code_verifier: "v")
+    end
+
+    test "isolates OIDC login from users in another organization (prevents cross-org takeover)" do
+      victim_org = org!()
+      attacker_org = org!()
+      sso!(attacker_org, %{issuer: "https://evil-idp.example.test"})
+
+      victim =
+        %User{}
+        |> User.changeset(%{email: "ceo@victim.test", name: "Victim CEO"})
+        |> Repo.insert!()
+
+      %OrgMembership{}
+      |> OrgMembership.changeset(%{org_id: victim_org.id, user_id: victim.id, role: "owner"})
+      |> Repo.insert!()
+
+      OIDC.Fake.script_claims(%{
+        "sub" => "attacker-sub-1",
+        "email" => "ceo@victim.test",
+        "email_verified" => true,
+        "name" => "Impersonator"
+      })
+
+      assert {:ok, %{user: isolated_user}} =
+               Auth.callback(attacker_org.id, %{"code" => "c"}, code_verifier: "v")
+
+      # Never logs into victim's user account or adds victim to attacker_org
+      assert isolated_user.id != victim.id
+      assert isolated_user.email == nil
+      assert Repo.get_by(OrgMembership, org_id: attacker_org.id, user_id: victim.id) == nil
+      assert Repo.get_by(OrgMembership, org_id: attacker_org.id, user_id: isolated_user.id)
+
+      identity =
+        Repo.get_by!(OrgSsoIdentity,
+          org_id: attacker_org.id,
+          provider: "generic_oidc",
+          provider_subject_type: "sub",
+          provider_subject: "https://evil-idp.example.test attacker-sub-1"
+        )
+
+      assert identity.user_id == isolated_user.id
+      assert identity.email == "ceo@victim.test"
+
+      # Subsequent login with the same issuer + sub reuses the isolated org user
+      OIDC.Fake.script_claims(%{
+        "sub" => "attacker-sub-1",
+        "email" => "ceo@victim.test",
+        "email_verified" => true
+      })
+
+      assert {:ok, %{user: repeat_user}} =
+               Auth.callback(attacker_org.id, %{"code" => "c2"}, code_verifier: "v")
+
+      assert repeat_user.id == isolated_user.id
+    end
+
+    test "prevents pre-squatting cross-org takeover when OIDC user is created before victim org invites email" do
+      attacker_org = org!()
+      victim_org = org!()
+      sso!(attacker_org, %{issuer: "https://attacker-idp.example.test"})
+
+      # 1. Attacker pre-squats future@victim.test via OIDC in attacker_org
+      OIDC.Fake.script_claims(%{
+        "sub" => "squat-sub",
+        "email" => "future@victim.test",
+        "email_verified" => true,
+        "name" => "Squatter"
+      })
+
+      assert {:ok, %{user: attacker_user}} =
+               Auth.callback(attacker_org.id, %{"code" => "c1"}, code_verifier: "v")
+
+      assert attacker_user.email == nil
+
+      # 2. Victim org later creates/invites future@victim.test
+      victim =
+        %User{}
+        |> User.changeset(%{email: "future@victim.test", name: "Real Victim"})
+        |> Repo.insert!()
+
+      %OrgMembership{}
+      |> OrgMembership.changeset(%{org_id: victim_org.id, user_id: victim.id, role: "owner"})
+      |> Repo.insert!()
+
+      assert victim.id != attacker_user.id
+
+      # 3. Attacker logs in again via attacker_org OIDC -> still gets isolated user, never victim
+      OIDC.Fake.script_claims(%{
+        "sub" => "squat-sub",
+        "email" => "future@victim.test",
+        "email_verified" => true
+      })
+
+      assert {:ok, %{user: repeat_user}} =
+               Auth.callback(attacker_org.id, %{"code" => "c2"}, code_verifier: "v")
+
+      assert repeat_user.id == attacker_user.id
+      assert repeat_user.id != victim.id
+    end
+
+    test "scopes SSO session to issuing org even when user also belongs to another org (no DoS lockout)" do
+      org_a = org!()
+      org_b = org!()
+      sso!(org_a, %{issuer: "https://idp-a.example.test"})
+
+      OIDC.Fake.script_claims(%{
+        "sub" => "bound-sub",
+        "email" => "member@example.test",
+        "email_verified" => true
+      })
+
+      assert {:ok, %{user: user, session: session1}} =
+               Auth.callback(org_a.id, %{"code" => "c1"}, code_verifier: "v")
+
+      assert session1.sso_org_id == org_a.id
+      assert Sessions.allows_org?(session1, org_a.id)
+      refute Sessions.allows_org?(session1, org_b.id)
+
+      # Another org unilaterally invites the user: org_a SSO still works without lockout,
+      # and the issued session remains strictly scoped to org_a.
+      %OrgMembership{}
+      |> OrgMembership.changeset(%{org_id: org_b.id, user_id: user.id, role: "member"})
+      |> Repo.insert!()
+
+      OIDC.Fake.script_claims(%{
+        "sub" => "bound-sub",
+        "email" => "member@example.test",
+        "email_verified" => true
+      })
+
+      assert {:ok, %{user: repeat_user, session: session2}} =
+               Auth.callback(org_a.id, %{"code" => "c2"}, code_verifier: "v")
+
+      assert repeat_user.id == user.id
+      assert session2.sso_org_id == org_a.id
+      assert Sessions.allows_org?(session2, org_a.id)
+      refute Sessions.allows_org?(session2, org_b.id)
+    end
+
+    test "allows org owner and multi-org users to bind OIDC, rejects same-issuer sub swap, and rebinds on issuer rotation" do
+      org = org!()
+      other_org = org!()
+      conn = sso!(org, %{issuer: "https://idp.example.test"})
+
+      # 1. Org owner can bind and log in via their org's OIDC (no lockout)
+      owner =
+        %User{}
+        |> User.changeset(%{email: "owner@example.test", name: "Owner"})
+        |> Repo.insert!()
+
+      %OrgMembership{}
+      |> OrgMembership.changeset(%{org_id: org.id, user_id: owner.id, role: "owner"})
+      |> Repo.insert!()
+
+      assert {:ok, bound_owner} =
+               Auth.provision_from_claims(conn, %{
+                 "sub" => "owner-sub-1",
+                 "email" => "owner@example.test",
+                 "email_verified" => true
+               })
+
+      assert bound_owner.id == owner.id
+
+      # 2. Multi-org user can still bind in org (session is org-scoped at Auth.callback)
+      multi_org_user =
+        %User{}
+        |> User.changeset(%{email: "shared@example.test", name: "Shared"})
+        |> Repo.insert!()
+
+      %OrgMembership{}
+      |> OrgMembership.changeset(%{org_id: org.id, user_id: multi_org_user.id, role: "member"})
+      |> Repo.insert!()
+
+      %OrgMembership{}
+      |> OrgMembership.changeset(%{
+        org_id: other_org.id,
+        user_id: multi_org_user.id,
+        role: "member"
+      })
+      |> Repo.insert!()
+
+      assert {:ok, bound_multi} =
+               Auth.provision_from_claims(conn, %{
+                 "sub" => "shared-sub",
+                 "email" => "shared@example.test",
+                 "email_verified" => true
+               })
+
+      assert bound_multi.id == multi_org_user.id
+
+      # 3. Same issuer with different sub for same email is rejected
+      assert {:error, :sso_identity_mismatch} =
+               Auth.provision_from_claims(conn, %{
+                 "sub" => "owner-sub-2",
+                 "email" => "owner@example.test",
+                 "email_verified" => true
+               })
+
+      # 4. Also provision an email: nil OIDC-only member under the first issuer
+      assert {:ok, oidc_only_member} =
+               Auth.provision_from_claims(conn, %{
+                 "sub" => "jit-sub-1",
+                 "email" => "jit-member@example.test",
+                 "email_verified" => true,
+                 "name" => "JIT Member"
+               })
+
+      assert oidc_only_member.email == nil
+
+      # Same issuer with different sub for email: nil member is rejected
+      assert {:error, :sso_identity_mismatch} =
+               Auth.provision_from_claims(conn, %{
+                 "sub" => "jit-sub-2",
+                 "email" => "jit-member@example.test",
+                 "email_verified" => true
+               })
+
+      # 5. Owner rotates issuer -> both email-backed owner and email: nil member smoothly rebind to same user.id
+      rotated_conn = %{conn | issuer: "https://new-idp.example.test"}
+
+      assert {:ok, rebound_owner} =
+               Auth.provision_from_claims(rotated_conn, %{
+                 "sub" => "new-owner-sub",
+                 "email" => "owner@example.test",
+                 "email_verified" => true
+               })
+
+      assert rebound_owner.id == owner.id
+
+      assert {:ok, rebound_jit} =
+               Auth.provision_from_claims(rotated_conn, %{
+                 "sub" => "new-jit-sub",
+                 "email" => "jit-member@example.test",
+                 "email_verified" => true
+               })
+
+      assert rebound_jit.id == oidc_only_member.id
+
+      assert Repo.get_by!(OrgSsoIdentity,
+               org_id: org.id,
+               user_id: oidc_only_member.id,
+               provider: "generic_oidc",
+               provider_subject_type: "sub",
+               provider_subject: "https://new-idp.example.test new-jit-sub"
+             )
     end
 
     test "errors when the token response carries no id_token" do

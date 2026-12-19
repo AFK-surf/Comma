@@ -59,6 +59,8 @@ station_bundle_arg="${COMMA_STATION_BUNDLE:-}"
 opendropkit_bin="${COMMA_OPENDROPKIT:-}"
 sleep_guard_bin="${COMMA_SLEEP_GUARD_DAEMON:-}"
 sleep_guard_plist="${COMMA_SLEEP_GUARD_PLIST:-}"
+skydive_host_bin="${COMMA_SKYDIVE_HOST:-}"
+skydive_rtc_lib="${COMMA_SKYDIVE_RTC:-}"
 staging_full="${COMMA_STAGING_FULL:-0}"
 notarize_mode="${COMMA_MACOS_NOTARIZE_MODE:-single}"
 channel="${COMMA_CHANNEL:-staging}"
@@ -82,6 +84,8 @@ while [ $# -gt 0 ]; do
     --opendropkit) opendropkit_bin="${2:?--opendropkit needs a file}"; shift 2 ;;
     --sleep-guard) sleep_guard_bin="${2:?--sleep-guard needs a file}"; shift 2 ;;
     --sleep-guard-plist) sleep_guard_plist="${2:?--sleep-guard-plist needs a file}"; shift 2 ;;
+    --skydive-host) skydive_host_bin="${2:?--skydive-host needs a file}"; shift 2 ;;
+    --skydive-rtc) skydive_rtc_lib="${2:?--skydive-rtc needs a file}"; shift 2 ;;
     --staging-full) staging_full=1; shift ;;
     --notarize) notarize_mode="${2:?--notarize needs single or none}"; shift 2 ;;
     -*) echo "package.sh: unknown option $1" >&2; exit 2 ;;
@@ -94,6 +98,7 @@ if [ "$staging_full" = "1" ]; then
   COMMA_SYNCH_REQUIRED=1
   COMMA_OPENDROPKIT_REQUIRED=1
   COMMA_SLEEP_GUARD_REQUIRED=1
+  COMMA_SKYDIVE_REQUIRED=1
 fi
 case "$notarize_mode" in
   single | none) ;;
@@ -360,6 +365,40 @@ case "$(uname -s)" in
     file_card_dst="$app/Contents/Resources/native/darwin/$mac_arch/ProactiveFileCardHost"
     cp "$file_card_host" "$file_card_dst"
     chmod 755 "$file_card_dst"
+    # Bundle SkydiveHost + libskydive_rtc.dylib where helpers_host.pion probes them.
+    skydive_host_dst="$app/Contents/Resources/native/darwin/$mac_arch/SkydiveHost"
+    if [ -z "$skydive_host_bin" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/SkydiveHost" ]; then
+      skydive_host_bin="$clients/apps/electron/dist/native/darwin/$mac_arch/SkydiveHost"
+    fi
+    if [ -z "$skydive_rtc_lib" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/libskydive_rtc.dylib" ]; then
+      skydive_rtc_lib="$clients/apps/electron/dist/native/darwin/$mac_arch/libskydive_rtc.dylib"
+    fi
+    skydive_rtc_dir="$clients/apps/electron/native/skydive-rtc"
+    if [ -z "$skydive_rtc_lib" ] && command -v cargo >/dev/null 2>&1 && [ -f "$skydive_rtc_dir/Cargo.toml" ]; then
+      (cd "$skydive_rtc_dir" && cargo build --release --locked)
+      built_rtc="$skydive_rtc_dir/target/release/libskydive_rtc.dylib"
+      [ -f "$built_rtc" ] && skydive_rtc_lib="$built_rtc"
+    fi
+    if [ -z "$skydive_host_bin" ] && [ -n "$skydive_rtc_lib" ] && [ -n "${PIONC:-}" ] && [ -x "$PIONC" ]; then
+      built_host="$out/SkydiveHost.built"
+      (cd "$clients/pion" && "$PIONC" build --release packages/comma_skydive_host -o "$built_host")
+      [ -f "$built_host" ] && skydive_host_bin="$built_host"
+    fi
+    if [ -n "$skydive_host_bin" ] && [ -n "$skydive_rtc_lib" ]; then
+      [ -f "$skydive_host_bin" ] || { echo "package.sh: SkydiveHost not found at $skydive_host_bin" >&2; exit 1; }
+      [ -f "$skydive_rtc_lib" ] || { echo "package.sh: libskydive_rtc.dylib not found at $skydive_rtc_lib" >&2; exit 1; }
+      skydive_dir="$app/Contents/Resources/native/darwin/$mac_arch"
+      mkdir -p "$skydive_dir"
+      cp "$skydive_host_bin" "$skydive_host_dst"
+      chmod 755 "$skydive_host_dst"
+      cp "$skydive_rtc_lib" "$skydive_dir/libskydive_rtc.dylib"
+      chmod 755 "$skydive_dir/libskydive_rtc.dylib"
+    elif [ "${COMMA_SKYDIVE_REQUIRED:-0}" = "1" ]; then
+      echo "package.sh: COMMA_SKYDIVE_REQUIRED / --staging-full set but SkydiveHost + libskydive_rtc.dylib missing (pass --skydive-host/--skydive-rtc or provide cargo + PIONC)" >&2
+      exit 1
+    else
+      echo "package.sh: note: SkydiveHost not bundled (set --skydive-host/--skydive-rtc or PIONC + cargo)" >&2
+    fi
     computer_use_script="$repo/systems/station/computer-use/scripts/package-computer-use-helper.sh"
     computer_use_dst="$app/Contents/Resources/native/darwin/$mac_arch/CommaComputerUseHelper.app"
     computer_use_bundle_id="$bundle_id.computer-use"
@@ -653,7 +692,7 @@ NODEENT
     if [ "${#nested_macho[@]}" -gt 0 ]; then
       for mb in "${nested_macho[@]}"; do
         case "$mb" in
-          "$mac_apps_dst" | "$notch_dst" | "$file_card_dst") sign_macho "$mb" "$here/scripts/entitlements.mac.entitlements" ;;
+          "$mac_apps_dst" | "$notch_dst" | "$file_card_dst" | "$skydive_host_dst") sign_macho "$mb" "$here/scripts/entitlements.mac.entitlements" ;;
           */node/bin/node) sign_macho "$mb" "$node_entitlements" ;;
           *) sign_macho "$mb" "" ;;
         esac

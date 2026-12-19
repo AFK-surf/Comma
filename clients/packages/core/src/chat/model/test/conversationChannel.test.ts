@@ -1,5 +1,8 @@
 import type { CommaLocale } from "@comma/i18n";
-import { conversationProjectionSchema } from "@comma/chat-contract";
+import {
+  chatThreadSummarySchema,
+  conversationProjectionSchema,
+} from "@comma/chat-contract";
 import { CoreError, Runner, TurnScheduler } from "@comma/core-kernel";
 import { Effect } from "effect";
 import {
@@ -15,11 +18,16 @@ import type {
   SalixMessage,
 } from "../../api";
 import { CommaApiError } from "../../api";
-import type { CommaGroupFile } from "../../../comma/api-schemas";
+import {
+  commaThreadsPageSchema,
+  type CommaGroupFile,
+} from "../../../comma/api-schemas";
 import {
   ConversationChannel,
   normalizeServerMessages,
+  normalizeThreadSummary,
   replyState,
+  sameThreadSummary,
   toConversationProjection,
   type ConversationChannelOptions,
   type ConversationVisibility,
@@ -7566,3 +7574,145 @@ function start<A>(command: Effect.Effect<A, Error>): Promise<A> {
 async function flushMicrotasks() {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 }
+
+describe("normalizeThreadSummary and sameThreadSummary task context", () => {
+  const baseRaw = {
+    root_message_id: "msg_root_1",
+    root_seq: 1,
+    reply_count: 2,
+    last_reply_seq: 3,
+    last_reply_message_id: "msg_reply_2",
+    last_reply_at: 1_700_000_100,
+    participants: [],
+    has_pending_card: false,
+    unread: false,
+    muted: false,
+    read_seq: 3,
+  };
+
+  it("maps non-empty task_conversation_id and task_title and omits empty or nullish values", () => {
+    const withTask = normalizeThreadSummary({
+      ...baseRaw,
+      task_conversation_id: "cnv_task_1",
+      task_title: "Prepare Q3 budget",
+    });
+    expect(withTask.taskConversationId).toBe("cnv_task_1");
+    expect(withTask.taskTitle).toBe("Prepare Q3 budget");
+    expect(chatThreadSummarySchema.parse(withTask)).toMatchObject({
+      taskConversationId: "cnv_task_1",
+      taskTitle: "Prepare Q3 budget",
+    });
+
+    const withEmpty = normalizeThreadSummary({
+      ...baseRaw,
+      task_conversation_id: "",
+      task_title: "",
+    });
+    expect("taskConversationId" in withEmpty).toBe(false);
+    expect("taskTitle" in withEmpty).toBe(false);
+
+    const withNull = normalizeThreadSummary({
+      ...baseRaw,
+      task_conversation_id: null,
+      task_title: null,
+    });
+    expect("taskConversationId" in withNull).toBe(false);
+    expect("taskTitle" in withNull).toBe(false);
+  });
+
+  it("reuses reference when task context is unchanged and refreshes when taskTitle or taskConversationId changes", () => {
+    const first = normalizeThreadSummary({
+      ...baseRaw,
+      task_conversation_id: "cnv_task_1",
+      task_title: "Initial title",
+    });
+
+    const same = normalizeThreadSummary(
+      {
+        ...baseRaw,
+        task_conversation_id: "cnv_task_1",
+        task_title: "Initial title",
+      },
+      first
+    );
+    expect(sameThreadSummary(first, same)).toBe(true);
+    expect(same).toBe(first);
+
+    const renamed = normalizeThreadSummary(
+      {
+        ...baseRaw,
+        task_conversation_id: "cnv_task_1",
+        task_title: "Renamed task",
+      },
+      first
+    );
+    expect(sameThreadSummary(first, renamed)).toBe(false);
+    expect(renamed).not.toBe(first);
+    expect(renamed.taskTitle).toBe("Renamed task");
+
+    const relinked = normalizeThreadSummary(
+      {
+        ...baseRaw,
+        task_conversation_id: "cnv_task_2",
+        task_title: "Renamed task",
+      },
+      renamed
+    );
+    expect(sameThreadSummary(renamed, relinked)).toBe(false);
+    expect(relinked.taskConversationId).toBe("cnv_task_2");
+
+    const clearedTitle = normalizeThreadSummary(
+      {
+        ...baseRaw,
+        task_conversation_id: "cnv_task_2",
+        task_title: null,
+      },
+      relinked
+    );
+    expect(sameThreadSummary(relinked, clearedTitle)).toBe(false);
+    expect(clearedTitle).not.toBe(relinked);
+    expect("taskTitle" in clearedTitle).toBe(false);
+  });
+
+  it("fails open on malformed or overlong thread task fields in commaThreadsPageSchema and trims whitespace", () => {
+    const page = commaThreadsPageSchema.parse({
+      data: [
+        {
+          ...baseRaw,
+          root_message_id: "msg_root_bad",
+          task_conversation_id: 123,
+          task_title: "   ",
+        },
+        {
+          ...baseRaw,
+          root_message_id: "msg_root_long",
+          task_conversation_id: "  \t ",
+          task_title: "x".repeat(2_049),
+        },
+        {
+          ...baseRaw,
+          root_message_id: "msg_root_trim",
+          task_conversation_id: "  cnv_task_9  ",
+          task_title: "  Launch checklist  ",
+        },
+      ],
+    });
+    expect(page.data).toHaveLength(3);
+
+    const bad = normalizeThreadSummary(page.data[0]!);
+    expect("taskConversationId" in bad).toBe(false);
+    expect("taskTitle" in bad).toBe(false);
+
+    const overlong = normalizeThreadSummary(page.data[1]!);
+    expect("taskConversationId" in overlong).toBe(false);
+    expect("taskTitle" in overlong).toBe(false);
+
+    const trimmed = normalizeThreadSummary(page.data[2]!);
+    expect(trimmed.taskConversationId).toBe("cnv_task_9");
+    expect(trimmed.taskTitle).toBe("Launch checklist");
+    expect(chatThreadSummarySchema.parse(trimmed)).toMatchObject({
+      taskConversationId: "cnv_task_9",
+      taskTitle: "Launch checklist",
+    });
+  });
+});

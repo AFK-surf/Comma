@@ -308,6 +308,7 @@ fn cc_global_pairs(b : comma_bridge::Bridge, with_client : Bool) -> Array[(Strin
     let quick = m.pref(comma_app_state::quick_chat_pref, "")
     pairs.push(("openCommaShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)))))
     pairs.push(("pointToAskShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("pointToAskShortcutStatus", ""), m.point_to_ask_shortcut()))))
+    pairs.push(("quickControlComputerShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("quickControlComputerShortcutStatus", ""), m.quick_cua_shortcut(), supported=m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows, enabled=m.pref_on(comma_app_state::quick_cua_pref, false)))))
     pairs.push(("quickChatShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("quickChatShortcutStatus", ""), quick, supported=m.can("quick_chat"), enabled=m.pref_on("quickChatEnabled", true)))))
     let perms = m.host_permissions.get()
     if perms.available {
@@ -424,16 +425,19 @@ fn cc_client_body(b : comma_bridge::Bridge) -> json::Json {
       ("localePreference", json::Json::str(cc_locale(b))),
       ("defaultHomeView", json::Json::str(m.pref("defaultHomeView", "home"))),
     ]
-    for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "meetingHideRecorder", "slashNewTaskRemember", "routerProfileNoticeSeen"] {
+    for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "slashNewTaskRemember", "routerProfileNoticeSeen"] {
       pairs.push((k, flag(k, false)))
     }
     for k in ["meetingSmartSummary", "requestSound", comma_app_state::usage_analytics_pref] {
       pairs.push((k, flag(k, true)))
     }
+    let qcc_engine = m.pref(comma_app_state::quick_cua_engine_pref, "live_control")
+    pairs.push(("quickControlComputerEngine", json::Json::str(if qcc_engine == "skydive" { "skydive" } else { "live_control" })))
     pairs.push(("computerMesh", json::Json::str(m.pref("computerMesh", "on"))))
     pairs.push(("meetingStartRecording", json::Json::str(m.pref("meetingStartRecording", "reminder"))))
     pairs.push(("openCommaShortcut", cc_shortcut_json(m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default))))
     pairs.push(("pointToAskShortcut", cc_shortcut_json(m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default))))
+    pairs.push(("quickControlComputerShortcut", cc_shortcut_json(m.pref(comma_app_state::quick_cua_shortcut_pref, comma_app_state::quick_cua_shortcut_default))))
     pairs.push(("quickChatShortcut", cc_shortcut_json(m.pref(comma_app_state::quick_chat_pref, ""))))
     pairs.push(("sidebarNavOrder", cc_strings(rail)))
     pairs.push(("onboardingCompletedUserIds", cc_strings(seen)))
@@ -490,11 +494,11 @@ fn cc_accel(v : json::Json, quick~ : Bool = false) -> String {
 pub fn cc_apply_client(b : comma_bridge::Bridge, p : json::Json) -> Unit {
   let m = b.model
   let flags : Array[(String, String)] = []
-  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"] {
+  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"] {
     flags.push((k, k))
   }
   cc_set_flags(b, p, flags)
-  for k in ["defaultHomeView", "computerMesh", "meetingStartRecording"] {
+  for k in ["defaultHomeView", "quickControlComputerEngine", "computerMesh", "meetingStartRecording"] {
     match p.get_str(k) { Some(v) => cc_set(b, k, v); None => () }
   }
   // (the language: one of the app's told to the profile as Settings tells it, shown at once; the system's this device's
@@ -535,7 +539,7 @@ pub fn cc_apply_client(b : comma_bridge::Bridge, p : json::Json) -> Unit {
     }
     _ => ()
   }
-  for k in [("openCommaShortcut", comma_app_state::open_comma_pref), ("pointToAskShortcut", comma_app_state::point_to_ask_pref), ("quickChatShortcut", comma_app_state::quick_chat_pref)] {
+  for k in [("openCommaShortcut", comma_app_state::open_comma_pref), ("pointToAskShortcut", comma_app_state::point_to_ask_pref), ("quickControlComputerShortcut", comma_app_state::quick_cua_shortcut_pref), ("quickChatShortcut", comma_app_state::quick_chat_pref)] {
     match p.get(k.0) { Some(v) => cc_set(b, k.1, cc_accel(v, quick=k.0 == "quickChatShortcut")); None => () }
   }
   // (the rail's order kept as given (app-preferences.ts keeps the array; the rail takes the places it has, once each,

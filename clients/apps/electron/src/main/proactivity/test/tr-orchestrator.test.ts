@@ -12,10 +12,15 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { ManualMainClock } from "../../test-clock";
-import { IDLE_PAUSE_MS, type AnchorObservation } from "../anchor-trigger";
+import {
+  IDLE_PAUSE_MS,
+  SELECTION_PAUSE_MS,
+  type AnchorObservation,
+} from "../anchor-trigger";
 import { ActiveProposalArbiter } from "../arbiter-and-governance";
 import { ProactivityWorkspaceSync } from "../workspace-sync";
 import {
+  classifyLocalWritingIntent,
   gatedProactiveProposalsProvider,
   LOCAL_CLI_CONFIRMATION_MS,
   PROPOSAL_FAILED_MS,
@@ -25,6 +30,7 @@ import {
   PROPOSAL_MOVE_SETTLE_MS,
   type ProposalOverlay,
   ProactiveProposalsService,
+  SAME_VISIT_FALLBACK_CLAIM_MS,
   T_ARRIVAL_MAX_AWAY_MS,
   type DropReason,
   type LocalCliStationPreference,
@@ -2897,7 +2903,7 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     });
   });
 
-  it("same-visit R follow-up: stays on anchor after async lane R enqueue, auto-claims once ready, and caps at 5 attempts", async () => {
+  it("same-visit R follow-up: without SSE, fires a single bounded 12s fallback claim and caps at 1 follow-up", async () => {
     const t = lanes();
     const rProp = proposal({
       key: "mail-r-1",
@@ -2906,8 +2912,8 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
       draftRev: 1,
     });
     // Initial empty claim before trigger, then anchorTrigger enqueues async R (proposal: null),
-    // then 1st follow-up claim still pending, 2nd follow-up claim delivers the ready R draft.
-    t.fake.queue("claim", triggered(), triggered(), triggered({ proposal: rProp }));
+    // then single bounded fallback claim at +12s delivers the ready R draft.
+    t.fake.queue("claim", triggered(), triggered({ proposal: rProp }));
     t.fake.queue(
       "anchorTrigger",
       triggered({ lane: "R", rootKey: rProp.rootKey, proposal: null })
@@ -2919,42 +2925,30 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(t.fake.called("claim")).toHaveLength(1);
     expect(t.service.shownProposals).toHaveLength(0);
 
-    // 1st follow-up (+4s): still pending.
-    await t.clock.advanceTo(t.clock.now() + 4_000);
-    expect(t.fake.called("claim")).toHaveLength(2);
-    expect(t.service.shownProposals).toHaveLength(0);
+    // Before +12s: no polling timer fires.
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS - 1_000);
+    expect(t.fake.called("claim")).toHaveLength(1);
 
-    // 2nd follow-up (+8s): draft ready -> floats once, no further follow-up claims.
-    await t.clock.advanceTo(t.clock.now() + 8_000);
-    expect(t.fake.called("claim")).toHaveLength(3);
+    // At +12s: single bounded fallback claim delivers the draft.
+    await t.clock.advanceTo(t.clock.now() + 1_000);
+    expect(t.fake.called("claim")).toHaveLength(2);
     expect(t.service.shownProposals).toHaveLength(1);
     expect(t.service.shownProposals[0]?.draftId).toBe("draft-r-1");
 
     await t.clock.advanceTo(t.clock.now() + 120_000);
-    expect(t.fake.called("claim")).toHaveLength(3);
+    expect(t.fake.called("claim")).toHaveLength(2);
 
-    // When draft never becomes ready, follow-up stops after 5 attempts (1 initial + 5 follow-ups = 6).
+    // When draft never becomes ready, offline fallback stops after 1 attempt (1 initial + 1 fallback = 2).
     const tCap = lanes();
-    tCap.fake.queue(
-      "claim",
-      triggered(),
-      triggered(),
-      triggered(),
-      triggered(),
-      triggered(),
-      triggered(),
-      triggered()
-    );
+    tCap.fake.queue("claim", triggered(), triggered(), triggered());
     tCap.fake.queue(
       "anchorTrigger",
       triggered({ lane: "R", rootKey: "rk-cap", proposal: null })
     );
     tCap.service.focus(at(1, ISSUE));
     await tCap.clock.advanceTo(tCap.clock.now() + IDLE_PAUSE_MS);
-    for (const delay of [4_000, 8_000, 15_000, 25_000, 35_000, 60_000, 60_000]) {
-      await tCap.clock.advanceTo(tCap.clock.now() + delay);
-    }
-    expect(tCap.fake.called("claim")).toHaveLength(6);
+    await tCap.clock.advanceTo(tCap.clock.now() + 180_000);
+    expect(tCap.fake.called("claim")).toHaveLength(2);
   });
 
   it("same-visit R follow-up: leaving or switching window immediately cancels follow-up claims with 0 wrong-window float", async () => {
@@ -2969,7 +2963,7 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
     expect(t.fake.called("claim")).toHaveLength(1);
 
-    // Switch to another window before 1st follow-up fires.
+    // Switch to another window before fallback claim fires.
     t.service.focus(at(2, null));
     await t.clock.advanceTo(t.clock.now() + 120_000);
     expect(t.fake.called("claim")).toHaveLength(1);
@@ -2984,7 +2978,7 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     );
     tFlight.service.focus(at(1, ISSUE));
     await tFlight.clock.advanceTo(tFlight.clock.now() + IDLE_PAUSE_MS);
-    await tFlight.clock.advanceTo(tFlight.clock.now() + 4_000);
+    await tFlight.clock.advanceTo(tFlight.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
     const inFlightClaim = tFlight.fake.called("claim")[1]!;
     expect(inFlightClaim.signal.aborted).toBe(false);
     tFlight.service.focus(at(2, null));
@@ -3006,7 +3000,7 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     );
     t.service.focus(at(1, ISSUE));
     await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
-    await t.clock.advanceTo(t.clock.now() + 4_000);
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
     expect(t.fake.called("claim")).toHaveLength(2);
     await t.clock.advanceTo(t.clock.now() + 120_000);
     expect(t.fake.called("claim")).toHaveLength(2);
@@ -3068,12 +3062,15 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(t2.fake.called("claim")).toHaveLength(1);
   });
 
-  it("same-visit R follow-up (real HTTP): {ok:false, skipped_reason:'abstain'} at +4s keeps retrying and floats once at +12s", async () => {
+  it("same-visit R follow-up (real HTTP): single +12s fallback claim floats once when SSE is unavailable", async () => {
     let claimCount = 0;
     const t = lanes({
       httpTransport: {
         send: async (request) => {
           const url = new URL(request.url);
+          if (url.pathname.endsWith("/events")) {
+            return json(503, { error: "sse_unavailable" });
+          }
           if (url.pathname.endsWith("/anchor-trigger")) {
             return json(200, {
               ok: true,
@@ -3086,7 +3083,7 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
           }
           if (url.pathname.endsWith("/proposals/claim")) {
             claimCount++;
-            if (claimCount <= 2) {
+            if (claimCount === 1) {
               return json(200, {
                 ok: false,
                 skipped_reason: "abstain",
@@ -3119,22 +3116,17 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(claimCount).toBe(1);
     expect(t.service.shownProposals).toHaveLength(0);
 
-    // +4s: real server returns {ok: false, skipped_reason: "abstain"} -> must continue backoff.
-    await t.clock.advanceTo(t.clock.now() + 4_000);
+    // +12s single bounded fallback claim delivers the draft once.
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
     expect(claimCount).toBe(2);
-    expect(t.service.shownProposals).toHaveLength(0);
-
-    // +8s (+12s total): draft ready -> floats once, no more claims after.
-    await t.clock.advanceTo(t.clock.now() + 8_000);
-    expect(claimCount).toBe(3);
     expect(t.service.shownProposals).toHaveLength(1);
     expect(t.service.shownProposals[0]?.draftId).toBe("draft-http-r");
 
     await t.clock.advanceTo(t.clock.now() + 120_000);
-    expect(claimCount).toBe(3);
+    expect(claimCount).toBe(2);
   });
 
-  it("same-visit R follow-up: arbiter suppression skips +4s claim without HTTP call and claims at +12s once unsuppressed", async () => {
+  it("same-visit R follow-up: arbiter suppression skips +12s fallback claim without HTTP call", async () => {
     const t = lanes();
     const rProp = proposal({
       key: "mail-r-arb",
@@ -3152,16 +3144,10 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(t.fake.called("claim")).toHaveLength(1);
 
     t.arbiter.setExplicit("settings_preview", true);
-    await t.clock.advanceTo(t.clock.now() + 4_000);
-    // Suppressed at +4s: 0 follow-up HTTP claim sent.
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
+    // Suppressed at +12s: 0 follow-up HTTP claim sent.
     expect(t.fake.called("claim")).toHaveLength(1);
     expect(t.service.shownProposals).toHaveLength(0);
-
-    t.arbiter.setExplicit("settings_preview", false);
-    await t.clock.advanceTo(t.clock.now() + 8_000);
-    expect(t.fake.called("claim")).toHaveLength(2);
-    expect(t.service.shownProposals).toHaveLength(1);
-    expect(t.service.shownProposals[0]?.draftId).toBe("draft-r-arb");
   });
 
   it("same-visit R follow-up: switching to another window with the same URL aborts in-flight claim and stops follow-up", async () => {
@@ -3174,15 +3160,15 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     );
     t.service.focus(at(1, ISSUE));
     await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
-    await t.clock.advanceTo(t.clock.now() + 4_000);
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
     const inFlight = t.fake.called("claim")[1]!;
     expect(inFlight.signal.aborted).toBe(false);
 
     // Switch to window 2 showing the exact same ISSUE URL.
     t.service.focus(at(2, ISSUE));
     expect(inFlight.signal.aborted).toBe(true);
-    // Before window 2's own idle pause (45s), no further follow-up claims fire and nothing floats.
-    await t.clock.advanceTo(t.clock.now() + 40_000);
+    // Before window 2's own idle pause (15s), no further follow-up claims fire and nothing floats.
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS - 1_000);
     expect(t.fake.called("claim")).toHaveLength(2);
     expect(t.service.shownProposals).toHaveLength(0);
   });
@@ -3248,8 +3234,8 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(req.local_writing?.text).not.toContain("sk-1234567890abcdefghij");
     expect(req.local_writing?.text).not.toContain("\u0000");
 
-    // Same-visit follow-up claim fires at +4s and shows the proposal float.
-    await t.clock.advanceTo(t.clock.now() + 4_000);
+    // Same-visit fallback claim fires at +12s and shows the proposal float.
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
     expect(t.service.shownProposals).toHaveLength(1);
     expect(t.service.shownProposals[0]?.subtitle).toBe("PRD draft from your note");
 
@@ -3337,7 +3323,7 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
       frame: { x: 10, y: 20, width: 600, height: 500 },
       localWriting: null,
     });
-    await t.clock.advanceTo(t.clock.now() + 4_000);
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
     expect(t.service.shownProposals).toHaveLength(1);
 
     // Another localWriting: null in the same window keeps the shown R float up.
@@ -3465,5 +3451,406 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
       expect(shown?.state).toBe("failed");
       expect(shown?.primaryActionLabel).toBe(expectedLabel);
     }
+  });
+
+  it("propagates artifactKind to float items and formats image/demo subtitles", async () => {
+    for (const [artifactKind, expectedSubtitle] of [
+      ["prd", "PRD draft from Slack thread"],
+      ["image", "Image draft from Slack thread"],
+      ["demo", "Interactive demo from Slack thread"],
+    ] as const) {
+      const t = lanes();
+      t.fake.queue(
+        "claim",
+        triggered({
+          proposal: proposal({
+            key: `r-${artifactKind}`,
+            lane: "R",
+            draftId: `draft-${artifactKind}`,
+            draftRev: 1,
+            sourceKind: "slack",
+            artifactKind,
+          }),
+        })
+      );
+      await t.pause(ISSUE);
+      const shown = t.slot()?.items[0];
+      expect(shown?.artifactKind).toBe(artifactKind);
+      expect(shown?.subtitle).toBe(expectedSubtitle);
+    }
+  });
+
+  it("classifyLocalWritingIntent classifies all 5 intents, honors refusal, byte floor, and selectionMode prose rules", () => {
+    expect(classifyLocalWritingIntent("对比方案 A vs 方案 B 的优缺点")).toBe(
+      "comparison"
+    );
+    expect(classifyLocalWritingIntent("Compare Postgres vs SQLite trade-offs")).toBe(
+      "comparison"
+    );
+    expect(
+      classifyLocalWritingIntent("帮我总结一下今天的会议纪要和 Action Items")
+    ).toBe("summary");
+    expect(
+      classifyLocalWritingIntent("Please summarize the key takeaways from this meeting")
+    ).toBe("summary");
+    expect(classifyLocalWritingIntent("帮我回复这封客户邮件，说明延期原因")).toBe(
+      "reply_draft"
+    );
+    expect(
+      classifyLocalWritingIntent("Draft an email to respond to the vendor quote")
+    ).toBe("reply_draft");
+    expect(classifyLocalWritingIntent("画一个登录页的交互稿和低保真原型")).toBe(
+      "prototype"
+    );
+    expect(
+      classifyLocalWritingIntent("Build an interactive demo mockup for onboarding")
+    ).toBe("prototype");
+    expect(classifyLocalWritingIntent("写一份结算页的需求文档 PRD")).toBe("prd");
+
+    // Refusal overrides any intent.
+    expect(classifyLocalWritingIntent("不要自动起草这个 PRD 方案")).toBeNull();
+    expect(classifyLocalWritingIntent("do not draft a comparison for this")).toBeNull();
+    // Byte floor (< 12 UTF-8 bytes).
+    expect(classifyLocalWritingIntent("PRD")).toBeNull();
+    expect(classifyLocalWritingIntent("vs")).toBeNull();
+
+    // selectionMode substantive prose (>= 40 bytes) without explicit keywords gets content-shaped default.
+    expect(
+      classifyLocalWritingIntent(
+        "The quarterly rollout moved our migration window to Friday evening after staging checks finished cleanly.",
+        { selectionMode: true }
+      )
+    ).toBe("summary");
+    expect(
+      classifyLocalWritingIntent(
+        "Hi team, could we move the release review to Thursday morning so everyone can join?",
+        { selectionMode: true }
+      )
+    ).toBe("reply_draft");
+    // Code snippets and short words must not trigger in selectionMode.
+    expect(
+      classifyLocalWritingIntent(
+        "export function computeTotal(items: number[]) {\n  return items.reduce((a, b) => a + b, 0);\n}",
+        { selectionMode: true }
+      )
+    ).toBeNull();
+    expect(
+      classifyLocalWritingIntent("short selection", { selectionMode: true })
+    ).toBeNull();
+  });
+
+  it("allowlisted browser document workspace supports selection_pause (1.5s), local_writing on notion anchor, same-visit delivery, and selectionBounds passthrough", async () => {
+    const t = lanes();
+    const notionUrl = "https://www.notion.so/Q3-Spec-0123456789abcdef0123456789abcdef";
+    const notionKey = "notion:0123456789abcdef0123456789abcdef";
+    const selRect = { x: 140, y: 260, width: 320, height: 28 };
+    const docProp = proposal({
+      key: "mail-notion-1",
+      lane: "R",
+      rootKey: notionKey,
+      draftId: "draft-notion-1",
+      draftRev: 1,
+      sourceKind: "notion",
+      title: "Option A vs B",
+    });
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: notionKey, proposal: null })
+    );
+    t.fake.queue("claim", triggered({ proposal: docProp }));
+
+    t.service.focus({
+      windowId: 501,
+      url: notionUrl,
+      pageOrigin: "https://www.notion.so",
+      frame: { x: 0, y: 25, width: 1200, height: 800 },
+      selectionBounds: selRect,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Google Chrome",
+        title: "Q3 Spec",
+        text: "对比方案 A vs 方案 B 的延迟和成本",
+        elementHash: 33,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + SELECTION_PAUSE_MS - 100);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+
+    await t.clock.advanceTo(t.clock.now() + 100);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+    const body = t.fake.called("anchorTrigger")[0]!.args[0] as {
+      anchor_type: string;
+      anchor_key: string;
+      breakpoint_kind: string;
+      local_writing?: {
+        app_name: string;
+        text: string;
+        selection_mode?: boolean;
+        intent_hint?: string;
+      };
+    };
+    expect(body.anchor_type).toBe("notion");
+    expect(body.anchor_key).toBe(notionKey);
+    expect(body.breakpoint_kind).toBe("selection_pause");
+    expect(body.local_writing?.selection_mode).toBe(true);
+    expect(body.local_writing?.intent_hint).toBe("comparison");
+
+    // Even though notion is a documentEdge anchor, local_writing enables same-visit delivery.
+    await t.clock.advanceTo(t.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
+    expect(t.service.shownProposals).toHaveLength(1);
+    expect(t.slot()?.selectionBounds).toEqual(selRect);
+
+    // Non-allowlisted browser host (bank.example.com) remains 100% excluded.
+    t.service.focus({
+      windowId: 502,
+      url: null,
+      pageOrigin: "https://bank.example.com",
+      frame: { x: 0, y: 25, width: 1200, height: 800 },
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Google Chrome",
+        title: "Checking",
+        text: "对比方案 A vs 方案 B 的利率",
+        elementHash: 44,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 5_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+  });
+
+  it("SSE draft_ready with rk1:<32hex> root_key triggers zero-wait claim using canonical anchor_type/anchor_key, stops reconnect on 403/not_eligible, and disconnects on privacy veto", async () => {
+    const t = lanes();
+    const serverRootKey = `rk1:${"a".repeat(32)}`;
+    const rProp = proposal({
+      key: "mail-sse-1",
+      lane: "R",
+      rootKey: serverRootKey,
+      draftId: "draft-sse-1",
+      draftRev: 1,
+    });
+    t.fake.queue("subscribeEvents", PENDING, PENDING);
+    t.fake.queue("claim", triggered(), triggered({ proposal: rProp }));
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: serverRootKey, proposal: null })
+    );
+
+    // Focusing starts SSE subscription.
+    t.service.focus(at(1, ISSUE));
+    const sseCalls = t.fake.called("subscribeEvents");
+    expect(sseCalls).toHaveLength(1);
+    const sseHandlers = sseCalls[0]!.args[1] as {
+      onConnected?: () => void;
+      onDraftReady: (ev: {
+        workspaceId: string;
+        rootKey: string;
+        draftId: string;
+        draftRev: number;
+        title: string;
+        expiresAtMs: number;
+      }) => void;
+    };
+    sseHandlers.onConnected?.();
+
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    expect(t.fake.called("claim")).toHaveLength(1);
+
+    // With healthy SSE, advancing 30s fires ZERO polling timers.
+    await t.clock.advanceTo(t.clock.now() + 30_000);
+    expect(t.fake.called("claim")).toHaveLength(1);
+
+    // Unknown rk1 root_key is silently ignored (never guesses anchor_type from root_key prefix).
+    sseHandlers.onDraftReady({
+      workspaceId: "ws-1",
+      rootKey: `rk1:${"b".repeat(32)}`,
+      draftId: "draft-unknown",
+      draftRev: 1,
+      title: "Unknown",
+      expiresAtMs: t.clock.now() + 60_000,
+    });
+    await t.settle();
+    expect(t.fake.called("claim")).toHaveLength(1);
+
+    // Server pushes draft_ready with rk1:<32hex> -> immediate claim with real anchor_type/anchor_key!
+    sseHandlers.onDraftReady({
+      workspaceId: "ws-1",
+      rootKey: serverRootKey,
+      draftId: "draft-sse-1",
+      draftRev: 1,
+      title: "Draft PRD",
+      expiresAtMs: t.clock.now() + 60_000,
+    });
+    await t.settle();
+    expect(t.fake.called("claim")).toHaveLength(2);
+    expect(t.fake.called("claim")[1]!.args[0]).toMatchObject({
+      anchor_type: "github",
+      anchor_key: "github:acme/api/issues/7",
+    });
+    expect(t.service.shownProposals).toHaveLength(1);
+    expect(t.service.shownProposals[0]?.draftId).toBe("draft-sse-1");
+
+    // Privacy veto immediately aborts SSE stream.
+    expect(sseCalls[0]!.signal.aborted).toBe(false);
+    t.service.privacyVeto();
+    expect(sseCalls[0]!.signal.aborted).toBe(true);
+
+    // B1: 403 / proactivity_unavailable latches sseRefused so repeated focus() calls never storm /events,
+    // and setEligibility() resets the latch.
+    const t403 = lanes();
+    t403.fake.queue(
+      "subscribeEvents",
+      refused(403, "proactivity_unavailable"),
+      PENDING
+    );
+    t403.service.focus(at(1, ISSUE));
+    await t403.settle();
+    expect(t403.fake.called("subscribeEvents")).toHaveLength(1);
+    for (let i = 0; i < 5; i++) {
+      t403.service.focus(at(1, ISSUE));
+      await t403.settle();
+    }
+    await t403.clock.advanceTo(t403.clock.now() + 120_000);
+    expect(t403.fake.called("subscribeEvents")).toHaveLength(1);
+    t403.service.setEligibility({ soleMemberPersonal: true, automaticMessages: true });
+    await t403.settle();
+    expect(t403.fake.called("subscribeEvents")).toHaveLength(2);
+
+    // NB4: immediate 200 close without healthy duration backs off [2s, 5s, 15s, 30s].
+    const tBackoff = lanes();
+    tBackoff.fake.queue("subscribeEvents", ok(null), ok(null), PENDING);
+    tBackoff.service.focus(at(1, ISSUE));
+    await tBackoff.settle();
+    expect(tBackoff.fake.called("subscribeEvents")).toHaveLength(1);
+    await tBackoff.clock.advanceTo(tBackoff.clock.now() + 1_900);
+    expect(tBackoff.fake.called("subscribeEvents")).toHaveLength(1);
+    await tBackoff.clock.advanceTo(tBackoff.clock.now() + 100);
+    expect(tBackoff.fake.called("subscribeEvents")).toHaveLength(2);
+    await tBackoff.clock.advanceTo(tBackoff.clock.now() + 4_900);
+    expect(tBackoff.fake.called("subscribeEvents")).toHaveLength(2);
+    await tBackoff.clock.advanceTo(tBackoff.clock.now() + 100);
+    expect(tBackoff.fake.called("subscribeEvents")).toHaveLength(3);
+
+    // P0 regression: duplicate draft_ready while first follow-up claim() is in-flight must NOT abort it.
+    const tDup = lanes();
+    const dupRootKey = `rk1:${"c".repeat(32)}`;
+    const dupProp = proposal({
+      key: "mail-sse-dup",
+      lane: "R",
+      rootKey: dupRootKey,
+      draftId: "draft-sse-dup",
+      draftRev: 1,
+    });
+    tDup.fake.queue("subscribeEvents", PENDING);
+    tDup.fake.queue("claim", triggered(), PENDING);
+    tDup.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: dupRootKey, proposal: null })
+    );
+    tDup.service.focus(at(1, ISSUE));
+    await tDup.settle();
+    const dupSseHandlers = tDup.fake.called("subscribeEvents")[0]!.args[1] as {
+      onConnected?: () => void;
+      onDraftReady: (ev: {
+        workspaceId: string;
+        rootKey: string;
+        draftId: string;
+        draftRev: number;
+        title: string;
+        expiresAtMs: number;
+      }) => void;
+    };
+    dupSseHandlers.onConnected?.();
+    await tDup.clock.advanceTo(tDup.clock.now() + IDLE_PAUSE_MS);
+    expect(tDup.fake.called("claim")).toHaveLength(1);
+
+    const dupEv = {
+      workspaceId: "ws-1",
+      rootKey: dupRootKey,
+      draftId: "draft-sse-dup",
+      draftRev: 1,
+      title: "Draft PRD",
+      expiresAtMs: tDup.clock.now() + 60_000,
+    };
+    dupSseHandlers.onDraftReady(dupEv);
+    await tDup.settle();
+    expect(tDup.fake.called("claim")).toHaveLength(2);
+    const pendingClaim = tDup.fake.called("claim")[1]!;
+    expect(pendingClaim.signal.aborted).toBe(false);
+
+    // Second draft_ready arrives while first follow-up claim is still pending -> no abort, no extra claim.
+    dupSseHandlers.onDraftReady({ ...dupEv, draftRev: 2 });
+    await tDup.settle();
+    expect(tDup.fake.called("claim")).toHaveLength(2);
+    expect(pendingClaim.signal.aborted).toBe(false);
+
+    // Resolving the first in-flight claim shows the proposal once.
+    pendingClaim.answer(triggered({ proposal: dupProp }));
+    await tDup.settle();
+    expect(tDup.service.shownProposals).toHaveLength(1);
+    expect(tDup.service.shownProposals[0]?.draftId).toBe("draft-sse-dup");
+
+    // NB #1: non-followUp SSE draft_ready deduplicates by draftId:draftRev and is not blocked by 60s idle #claimed cooldown.
+    const tLate = lanes();
+    const lateRootKey = `rk1:${"d".repeat(32)}`;
+    const lateProp = proposal({
+      key: "mail-sse-late",
+      lane: "R",
+      rootKey: lateRootKey,
+      draftId: "draft-sse-late",
+      draftRev: 1,
+    });
+    // SSE initially offline -> idle claim consumes 60s #claimed cooldown, +12s fallback runs empty -> followUp cleared.
+    tLate.fake.queue("subscribeEvents", refused(503, "unavailable"), PENDING);
+    tLate.fake.queue(
+      "claim",
+      triggered(),
+      triggered({ proposal: null }),
+      triggered({ proposal: lateProp })
+    );
+    tLate.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: lateRootKey, proposal: null })
+    );
+    tLate.service.focus(at(1, ISSUE));
+    await tLate.settle();
+    await tLate.clock.advanceTo(tLate.clock.now() + IDLE_PAUSE_MS);
+    expect(tLate.fake.called("claim")).toHaveLength(1);
+    await tLate.clock.advanceTo(tLate.clock.now() + SAME_VISIT_FALLBACK_CLAIM_MS);
+    expect(tLate.fake.called("claim")).toHaveLength(2);
+    expect(tLate.service.shownProposals).toHaveLength(0);
+
+    // SSE reconnects within 60s and pushes draft_ready -> non-followUp path still claims despite idle #claimed cooldown.
+    const lateSse = tLate.fake.called("subscribeEvents")[1]!.args[1] as {
+      onConnected?: () => void;
+      onDraftReady: (ev: {
+        workspaceId: string;
+        rootKey: string;
+        draftId: string;
+        draftRev: number;
+        title: string;
+        expiresAtMs: number;
+      }) => void;
+    };
+    lateSse.onConnected?.();
+    const lateEv = {
+      workspaceId: "ws-1",
+      rootKey: lateRootKey,
+      draftId: "draft-sse-late",
+      draftRev: 1,
+      title: "Late Draft",
+      expiresAtMs: tLate.clock.now() + 60_000,
+    };
+    lateSse.onDraftReady(lateEv);
+    await tLate.settle();
+    expect(tLate.fake.called("claim")).toHaveLength(3);
+    expect(tLate.service.shownProposals).toHaveLength(1);
+    expect(tLate.service.shownProposals[0]?.draftId).toBe("draft-sse-late");
+
+    // Duplicate draft_ready for the same draftId:draftRev is ignored.
+    lateSse.onDraftReady(lateEv);
+    await tLate.settle();
+    expect(tLate.fake.called("claim")).toHaveLength(3);
   });
 });

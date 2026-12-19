@@ -307,7 +307,11 @@ defmodule SalixWeb.LiveControl.SocketTest do
     assert Jason.decode!(error)["code"] == "invalid_frame"
     state = %{pid: Proc.self()}
     assert {:ok, ^state} = Socket.handle_in(input, state)
-    assert_received {:"$gen_cast", :cancel_command}
+    assert_received {:"$gen_cast", {:cancel_command, nil}}
+
+    targeted = {~s({"type":"user.cancel","command_id":"c1"}), [opcode: :text]}
+    assert {:ok, ^state} = Socket.handle_in(targeted, state)
+    assert_received {:"$gen_cast", {:cancel_command, "c1"}}
   end
 
   test "renewal replaces the expiry timer and clearing expiry ignores queued timeouts" do
@@ -1316,15 +1320,29 @@ defmodule SalixWeb.LiveControl.SocketTest do
       assert_received {:recheck, :normalized_1000}
     end
 
-    # 4) No re-check when model_override == haiku, step > 1, history non-empty, or Haiku returns a real action.
+    # 4) Speculation skips Terra recheck and marks recheck_pending: true;
+    #    model_override == haiku, step > 1, history non-empty, or real actions skip recheck without recheck_pending.
+    assert {:ok, ^done,
+            %{
+              model: "claude-haiku-5-5",
+              coord_space: :pixel,
+              fallback: false,
+              recheck_pending: true
+            }} = AdapterB.select(Map.put(step1, :speculating?, true), resolve, recheck_call)
+
+    assert_received {:recheck, :pixel}
+    refute_received {:recheck, :normalized_1000}
+
     for no_recheck <- [
           Map.put(step1, :model_override, "claude-haiku-5-5"),
           Map.put(step1, :step, 2),
           Map.put(step1, :history, [%{action: "click", outcome: "posted"}])
         ] do
-      assert {:ok, ^done, %{model: "claude-haiku-5-5", coord_space: :pixel, fallback: false}} =
+      assert {:ok, ^done,
+              %{model: "claude-haiku-5-5", coord_space: :pixel, fallback: false} = meta_no} =
                AdapterB.select(no_recheck, resolve, recheck_call)
 
+      refute Map.has_key?(meta_no, :recheck_pending)
       assert_received {:recheck, :pixel}
       refute_received {:recheck, :normalized_1000}
     end
@@ -1971,11 +1989,11 @@ defmodule SalixWeb.LiveControl.SocketTest do
       pid
     end
 
-    # 1) Default route: click with effect_changed: false -> Step 2 escalates to Terra; effect_changed: true -> Step 3 resets no_effect? while continuing on Terra per RFD §5.1.
+    # 1) Default route: click with effect_changed: false -> Step 2 escalates to Terra; effect_changed: true -> Step 3 resets no_effect? and returns to Haiku.
     p1 = run.(%{actions: [click, click, done], receipts: [posted.(false), posted.(true)]})
     settle_receive({:eff_step, "claude-haiku-5-5", :pixel, false, nil})
     settle_receive({:eff_step, "gpt-6.1-terra", :normalized_1000, true, %{effect_changed: false}})
-    settle_receive({:eff_step, "gpt-6.1-terra", :normalized_1000, false, %{effect_changed: true}})
+    settle_receive({:eff_step, "claude-haiku-5-5", :pixel, false, %{effect_changed: true}})
     settle_receive({:event, ^p1, %{type: "done"}})
     Session.stop(p1)
     settle_receive({:event, ^p1, %{state: "stopped"}})
@@ -2215,5 +2233,273 @@ defmodule SalixWeb.LiveControl.SocketTest do
 
     refute asr_log =~ s0.group_id
     refute asr_log =~ s0.tenant_id
+  end
+
+  test "speculation skips Terra done-recheck, per-step Terra returns to Haiku, and Haiku failures stay sticky" do
+    alias SalixVoice.LiveControl.{Session, Supervisor}
+    alias SystemsRuntime.Atomics
+
+    defmodule RouteDevice do
+      @behaviour SalixVoice.LiveControl.DevicePort
+      @impl true
+      def open(s, _), do: {:ok, s}
+      @impl true
+      def close(_), do: :ok
+      @impl true
+      def heartbeat(_), do: :ok
+      @impl true
+      def frame_req(s, _),
+        do: {:ok, Enum.at(s.frames, Atomics.add_get(s.counter, 1, 1) - 1, List.last(s.frames))}
+
+      @impl true
+      def act(_, p),
+        do: {:ok, %{"action_id" => p.action_id, "outcome" => "posted", "post_action_ts_ms" => 10}}
+    end
+
+    defmodule RouteModel do
+      @behaviour SalixVoice.LiveControl.ModelAdapter
+      defdelegate model_id(s), to: AdapterB
+      defdelegate coord_space(s), to: AdapterB
+
+      @impl true
+      def next_action(s, text, _f, _history) do
+        AdapterB.select(s, s.resolve, fn _llm, space ->
+          Proc.send(s.test, {:route_call, s.step, space, s[:speculating?] == true, text})
+          s.call.(s, space, text)
+        end)
+      end
+    end
+
+    {:ok, %{"tenant_id" => tenant}} = Tenants.create(%{"name" => "Example"})
+    {:ok, %{"group_id" => group}} = Groups.create(%{"name" => "Example"}, tenant)
+    platform = AccountPool.platform_tenant()
+
+    {:ok, key} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openai",
+        "api_key" => "sk-test-live-control-19a"
+      })
+
+    on_exit(fn -> AccountPool.delete(platform, key["id"], key["version"]) end)
+
+    ok_resolve = fn
+      %{"model" => "claude-haiku-5-5"}, ^tenant ->
+        {:ok, %{"provider" => "anthropic", "protocol" => "anthropic"}}
+
+      %{"model" => "gpt-6.1-terra"}, ^tenant ->
+        {:ok, %{"provider" => "openai", "protocol" => "responses"}}
+    end
+
+    btn = %{
+      "id" => 1,
+      "role" => "button",
+      "enabled" => true,
+      "focused" => false,
+      "label" => "OK",
+      "rect_pt" => %{"x" => 10, "y" => 10, "width" => 20, "height" => 20}
+    }
+
+    mk_frame = fn seq, tag, nodes ->
+      %{
+        "frame_seq" => seq,
+        "capture_ts_ms" => 100,
+        "geom_gen" => 1,
+        "active_window" => %{"window_id" => 7, "app_name" => "Safari"},
+        "crop_origin_pt" => %{"x" => 0, "y" => 0},
+        "crop_size_pt" => %{"width" => 100, "height" => 100},
+        "image_width" => 100,
+        "image_height" => 100,
+        "secure_input" => false,
+        "jpeg_base64" => Base.encode64(tag),
+        "ax" => %{
+          "v" => 1,
+          "mode" => "full",
+          "base_seq" => nil,
+          "upsert" => nodes,
+          "remove" => [],
+          "truncated" => false
+        }
+      }
+    end
+
+    click = %{"type" => "click", "x" => 50, "y" => 50}
+    done = %{"type" => "done", "say" => "Done"}
+
+    start_route = fn opts ->
+      base = %{
+        test: Proc.self(),
+        owner: Proc.self(),
+        tenant_id: tenant,
+        group_id: group,
+        crop: "active_window",
+        device: RouteDevice,
+        model: RouteModel,
+        resolve: ok_resolve,
+        counter: Atomics.new(2, [])
+      }
+
+      {:ok, pid} = Supervisor.start(Map.merge(base, opts))
+      settle_receive({:event, ^pid, %{type: "session.started"}})
+      settle_receive({:event, ^pid, %{state: "idle"}})
+      pid
+    end
+
+    # 1) Speculation Haiku `done` skips Terra recheck and marks recheck_pending: true;
+    #    a matching confirmed command refuses to reuse that unchecked `done` (reusing the hot frame),
+    #    rechecks Terra once on real step 1, and returns to Haiku on step 2.
+    p1 =
+      start_route.(%{
+        frames: [mk_frame.(1, "a", [btn]), mk_frame.(2, "b", [btn])],
+        call: fn
+          %{step: 1}, :pixel, _ -> {:ok, done, %{elapsed_ms: 4}}
+          %{step: 1}, :normalized_1000, _ -> {:ok, click, %{elapsed_ms: 6}}
+          %{step: 2}, :pixel, _ -> {:ok, done, %{elapsed_ms: 4}}
+        end
+      })
+
+    settle_after(100)
+    Session.prefetch(p1, "打开设置")
+    settle_receive({:route_call, 1, :pixel, true, "打开设置"})
+    settle()
+    refute_received {:route_call, _, :normalized_1000, _, _}
+
+    Session.command(p1, "cmd-same", "打开设置")
+    settle_receive({:route_call, 1, :pixel, false, "打开设置"})
+    settle_receive({:route_call, 1, :normalized_1000, false, "打开设置"})
+
+    settle_receive(
+      {:event, ^p1,
+       %{
+         type: "step",
+         command_id: "cmd-same",
+         step: 1,
+         speculated: false,
+         frame_source: "prefetch",
+         observe_ms: 0
+       }}
+    )
+
+    settle_receive({:route_call, 2, :pixel, false, "打开设置"})
+    settle_receive({:event, ^p1, %{type: "done", command_id: "cmd-same"}})
+    Session.stop(p1)
+    settle_receive({:event, ^p1, %{state: "stopped"}})
+
+    # 2) Step 1 ax_empty? routes to Terra, then Step 2 native window with AX returns to Haiku.
+    p2 =
+      start_route.(%{
+        frames: [mk_frame.(1, "e1", []), mk_frame.(2, "e2", [btn])],
+        call: fn
+          %{step: 1}, :normalized_1000, _ -> {:ok, click, %{elapsed_ms: 5}}
+          %{step: 2}, :pixel, _ -> {:ok, done, %{elapsed_ms: 4}}
+        end
+      })
+
+    Session.command(p2, "cmd-ax", "Click")
+    settle_receive({:route_call, 1, :normalized_1000, false, "Click"})
+    settle_receive({:route_call, 2, :pixel, false, "Click"})
+    settle_receive({:event, ^p2, %{type: "done", command_id: "cmd-ax"}})
+    Session.stop(p2)
+    settle_receive({:event, ^p2, %{state: "stopped"}})
+
+    # 3) Real Haiku failure (:unavailable or :model_response) stays sticky on Terra for step 2.
+    unavail_resolve = fn
+      %{"model" => "claude-haiku-5-5"}, ^tenant ->
+        {:error, :unavailable}
+
+      %{"model" => "gpt-6.1-terra"}, ^tenant ->
+        {:ok, %{"provider" => "openai", "protocol" => "responses"}}
+    end
+
+    for {cid, res, call_fn} <- [
+          {"cmd-unavail", unavail_resolve,
+           fn
+             %{step: 1}, :normalized_1000, _ -> {:ok, click, %{elapsed_ms: 5}}
+             %{step: 2}, :normalized_1000, _ -> {:ok, done, %{elapsed_ms: 5}}
+           end},
+          {"cmd-badresp", ok_resolve,
+           fn
+             %{step: 1}, :pixel, _ -> {:error, :model_response}
+             %{step: 1}, :normalized_1000, _ -> {:ok, click, %{elapsed_ms: 5}}
+             %{step: 2}, :normalized_1000, _ -> {:ok, done, %{elapsed_ms: 5}}
+           end}
+        ] do
+      ps =
+        start_route.(%{
+          frames: [mk_frame.(1, "s1", [btn]), mk_frame.(2, "s2", [btn])],
+          resolve: res,
+          call: call_fn
+        })
+
+      Session.command(ps, cid, "Click")
+      if cid == "cmd-badresp", do: settle_receive({:route_call, 1, :pixel, false, "Click"})
+      settle_receive({:route_call, 1, :normalized_1000, false, "Click"})
+      settle_receive({:route_call, 2, :normalized_1000, false, "Click"})
+      refute_received {:route_call, 2, :pixel, _, _}
+      settle_receive({:event, ^ps, %{type: "done", command_id: ^cid}})
+      Session.stop(ps)
+      settle_receive({:event, ^ps, %{state: "stopped"}})
+    end
+  end
+
+  test "user.cancel with command_id cancels only that command and its audio slot without harming newer utterances" do
+    uid = "comma_user:cancel-id-#{Proc.unique_integer([:positive])}"
+
+    s0 =
+      open_scope_with_key(uid, %{
+        asr_provider: {FakeLiveAsr, %{test: Proc.self(), mode: :hang_after_seal}}
+      })
+
+    assert {:ok, %{pid: pid} = s} = Socket.handle_in({start_audio_json(), [opcode: :text]}, s0)
+    settle_receive({:event, ^pid, %{type: "session.started"}})
+    settle_receive({:asr_started, _})
+
+    # Seal c1, then open c2 audio; targeted user.cancel(c1) drops only c1's sealed slot, keeping c2 active.
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.begin","command_id":"c1"}), [opcode: :text]}, s)
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.end","command_id":"c1"}), [opcode: :text]}, s)
+
+    settle_receive({:asr_started, _})
+    seg1 = s.audio.sealed.seg
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.begin","command_id":"c2"}), [opcode: :text]}, s)
+
+    seg2 = s.audio.active.seg
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"user.cancel","command_id":"c1"}), [opcode: :text]}, s)
+
+    assert s.audio.sealed == nil
+    assert s.audio.active.cmd_id == "c2"
+
+    # Late final for c1 is ignored; c2 seals and executes normally.
+    assert {:ok, s} = Socket.handle_info({:final, seg1, %{text: "stale c1"}}, s)
+
+    assert {:ok, s} =
+             Socket.handle_in({~s({"type":"audio.end","command_id":"c2"}), [opcode: :text]}, s)
+
+    settle_receive({:asr_started, _})
+
+    assert {:push, {:text, fin_json}, s} =
+             Socket.handle_info({:final, seg2, %{text: "run c2"}}, s)
+
+    assert Jason.decode!(fin_json) == %{
+             "type" => "transcript.final",
+             "command_id" => "c2",
+             "text" => "run c2"
+           }
+
+    settle_receive({:event, ^pid, %{type: "done", command_id: "c2"}})
+    refute_received {:event, ^pid, %{type: "done", command_id: "c1"}}
+
+    # Invalid command_id on user.cancel is rejected as invalid_frame.
+    assert {:push, {:text, bad}, s} =
+             Socket.handle_in({~s({"type":"user.cancel","command_id":" "}), [opcode: :text]}, s)
+
+    assert Jason.decode!(bad)["code"] == "invalid_frame"
+    Socket.terminate(:normal, s)
   end
 end

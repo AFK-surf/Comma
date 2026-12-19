@@ -595,4 +595,59 @@ defmodule SalixWeb.OAuthFlowTest do
     assert {:ok, %{"client_id" => "gh-client", "client_secret" => "gh-secret"}} =
              Salix.Control.OAuthApps.get(tenant_id(), "github")
   end
+
+  test "start_authorization rejects untrusted external redirect_after origins", %{group: group} do
+    for bad <- ["https://evil.example/phish", "//evil.example/phish", "javascript:alert(1)"] do
+      assert {:error, {:bad_request, "redirect_after must use a configured Comma web origin"}} =
+               OAuthFlow.start_authorization(tenant_id(), group, "github", %{
+                 "alias" => "work",
+                 "redirect_after" => bad
+               })
+    end
+
+    assert {:ok, %{"state" => state1}} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{
+               "alias" => "work",
+               "redirect_after" => "http://localhost:4102/settings"
+             })
+
+    assert {:ok, %{"redirect_after" => "http://localhost:4102/settings"}} = AuthState.get(state1)
+
+    assert {:ok, %{"state" => state2}} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{
+               "alias" => "work2",
+               "redirect_after" => "/settings"
+             })
+
+    assert {:ok, %{"redirect_after" => "/settings"}} = AuthState.get(state2)
+  end
+
+  test "handle_callback falls back to completion page if stored redirect_after is disallowed", %{
+    group: group
+  } do
+    now = SystemsClock.system_time(:millisecond)
+    state = "tampered-redirect-state"
+
+    :ok =
+      AuthState.create(%{
+        "state" => state,
+        "tenant" => tenant_id(),
+        "group_id" => group,
+        "provider" => "github",
+        "alias" => "work",
+        "scopes" => ["repo"],
+        "code_verifier" => "verifier",
+        "redirect_uri" => "http://127.0.0.1/v1/oauth/github/callback",
+        "redirect_after" => "https://evil.example/phish",
+        "origin" => "web",
+        "status" => "pending",
+        "expires_at" => now + 600_000,
+        "created_at" => now
+      })
+
+    assert {:page, 200, html} =
+             OAuthFlow.handle_callback("github", %{"state" => state, "code" => "ok-code"})
+
+    assert is_binary(html)
+  end
 end

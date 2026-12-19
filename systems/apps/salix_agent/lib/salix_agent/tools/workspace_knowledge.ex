@@ -40,7 +40,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
          []
        ), &__MODULE__.search/2, @auto_wait, [roles: ["router"], safety: "read"]},
       {"knowledge.record",
-       "Record or supersede a durable project_fact or decision with verifiable per-source timestamps (<= now + 5m; reuse exact subject when updating, pass supersedes_entry_id for legacy unwatermarked entries).",
+       "Record or supersede a durable project_fact or decision with verifiable per-source timestamps (<= now + 5m). Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id to update or reclassify an entry (supports cross-subject and cross-kind replacement). If disposition is stale_ignored with a different entry_id, call knowledge.search and retry with the current active entry_id. Never record credentials or external customer raw emails.",
        obj.(
          %{
            "kind" => kind,
@@ -158,12 +158,25 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
     case TriageProductRuntime.record_group_triage_context(pid, bft_aid, batch, [cand]) do
       {:ok, %{"entries" => [e | _]}} when is_map(e) ->
-        Jason.encode!(%{
+        %{
           "disposition" => e["disposition"],
           "state" => e["state"],
           "entry_id" => e["entry_id"],
           "subject" => subject
-        })
+        }
+        |> then(
+          &if(is_binary(e["superseded_entry_id"]),
+            do: Map.put(&1, "superseded_entry_id", e["superseded_entry_id"]),
+            else: &1
+          )
+        )
+        |> then(
+          &if(is_list(e["superseded_entry_ids"]) and e["superseded_entry_ids"] != [],
+            do: Map.put(&1, "superseded_entry_ids", e["superseded_entry_ids"]),
+            else: &1
+          )
+        )
+        |> Jason.encode!()
 
       {:error, :invalid} ->
         raise "Invalid workspace knowledge entry."

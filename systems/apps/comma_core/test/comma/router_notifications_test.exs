@@ -240,6 +240,57 @@ defmodule Comma.RouterNotificationsTest do
     assert Repo.aggregate(MessagePosition, :count) == 1
   end
 
+  test "tracks latest_thread_root_message_id for threaded replies and clears it on main-timeline replies",
+       ctx do
+    assert {:ok, initial_snap} = snapshot(ctx)
+    refute Map.has_key?(initial_snap, "latest_thread_root_message_id")
+
+    thread_reply =
+      reply(ctx, 1)
+      |> Map.put("thread_root_message_id", "msg_root_42")
+
+    Process.put(:router_messages, [thread_reply])
+
+    assert {:ok, thread_snap} = snapshot(ctx)
+    assert thread_snap["latest_message_id"] == "msg_1"
+    assert thread_snap["latest_thread_root_message_id"] == "msg_root_42"
+
+    assert {:ok, delivery_snap} =
+             RouterNotifications.delivery_snapshot(ctx.user, ctx.session, ctx.group)
+
+    assert delivery_snap["latest_thread_root_message_id"] == "msg_root_42"
+
+    # A subsequent main-timeline reply clears latest_thread_root_message_id
+    main_reply = reply(ctx, 2) |> Map.put("thread_root_message_id", "msg_2")
+    Process.put(:router_messages, [thread_reply, main_reply])
+
+    assert {:ok, main_snap} = snapshot(ctx)
+    assert main_snap["latest_message_id"] == "msg_2"
+    refute Map.has_key?(main_snap, "latest_thread_root_message_id")
+
+    assert {:ok, main_delivery_snap} =
+             RouterNotifications.delivery_snapshot(ctx.user, ctx.session, ctx.group)
+
+    refute Map.has_key?(main_delivery_snap, "latest_thread_root_message_id")
+
+    # Rolling-upgrade guard: if an older node advanced latest_seq without clearing
+    # latest_thread_root_message_id, stale latest_thread_root_seq != latest_seq must not leak.
+    stale_state =
+      Repo.get!(Workspace, ctx.row.id).router_notification_state
+      |> Map.put("latest_seq", 2)
+      |> Map.put("latest_message_id", "msg_2")
+      |> Map.put("latest_thread_root_message_id", "msg_root_42")
+      |> Map.put("latest_thread_root_seq", 1)
+
+    Repo.update_all(from(w in Workspace, where: w.id == ^ctx.row.id),
+      set: [router_notification_state: stale_state]
+    )
+
+    refute Map.has_key?(RouterNotifications.stored(ctx.row.id), "latest_thread_root_message_id")
+    assert {:ok, guarded_snap} = snapshot(ctx)
+    refute Map.has_key?(guarded_snap, "latest_thread_root_message_id")
+  end
+
   defp reply(ctx, seq),
     do: %{
       "message_id" => "msg_#{seq}",

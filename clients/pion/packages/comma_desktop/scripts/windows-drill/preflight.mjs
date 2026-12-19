@@ -401,6 +401,18 @@ $path = $env:TWOHOP_PATH
 . (Join-Path (Split-Path -Parent $path) "settings-check.ps1")
 if ((Settings-FirstRail (ConvertFrom-Json '{"sidebarNavOrder":[]}')) -cne "<empty>") { throw "empty rail must have a diagnostic" }
 if ((Settings-FirstRail (ConvertFrom-Json '{"sidebarNavOrder":["tasks","home"]}')) -cne "tasks") { throw "wrong first rail item" }
+# Stop in input validation, before any Windows side effects.
+$inputs = @{ Work = "unused"; OldSetup = "unused"; OldVersion = "unused"; FeedBase = "unused"; RestMinutes = -1 }
+try { & $path @inputs -Real; throw "accepted invalid rest duration" } catch {
+  if ($_.Exception.Message -notlike "-RestMinutes must be*") { throw }
+}
+foreach ($missing in @("ElectronExe", "SeedBundle")) {
+  $seed = @{ ElectronExe = "electron"; SeedBundle = "seed" }
+  $seed.Remove($missing)
+  try { & $path @inputs @seed; throw "accepted incomplete seed" } catch {
+    if ($_.Exception.Message -notlike "A signed-in drill needs*") { throw }
+  }
+}
 $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)

@@ -228,6 +228,77 @@ defmodule BridgeForTeams.OrgsTest do
       assert deleted.metadata["credential_configured"] == "true"
       refute inspect(deleted) =~ "s3cret"
     end
+
+    test "upsert_sso_connection rejects unsafe generic_oidc issuer URLs" do
+      {:ok, org} = Orgs.create_org(%{name: "Acme SSRF", slug: "acme-ssrf"})
+
+      for bad_issuer <- [
+            "http://idp.example.com",
+            "https://localhost",
+            "https://foo.localhost",
+            "https://internal.local",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[64:ff9b::169.254.169.254]",
+            "https://[64:ff9b:1::1]",
+            "https://[2002:7f00:1::1]",
+            "https://[::127.0.0.1]",
+            "https://[100::1]",
+            "https://user:pass@idp.example.com",
+            "https://idp.example.com?foo=bar",
+            "https://idp.example.com#frag"
+          ] do
+        assert {:error, %Ecto.Changeset{} = cs} =
+                 Orgs.upsert_sso_connection(org.id, %{
+                   "provider" => "generic_oidc",
+                   "issuer" => bad_issuer,
+                   "client_id" => "client-abc",
+                   "client_secret" => "s3cret"
+                 }),
+               "expected #{inspect(bad_issuer)} to be rejected"
+
+        assert cs.errors[:issuer]
+      end
+    end
+
+    test "upsert_sso_connection clears client_secret when generic_oidc issuer changes with blank secret" do
+      {:ok, org} = Orgs.create_org(%{name: "Acme Secret", slug: "acme-secret"})
+
+      assert {:ok, sso} =
+               Orgs.upsert_sso_connection(org.id, %{
+                 "provider" => "generic_oidc",
+                 "issuer" => "https://idp.example.com",
+                 "client_id" => "client-abc",
+                 "client_secret" => "prod-secret"
+               })
+
+      assert sso.client_secret == "prod-secret"
+
+      # Same canonical issuer (trailing slash) preserves secret when blank
+      assert {:ok, kept} =
+               Orgs.upsert_sso_connection(org.id, %{
+                 "provider" => "generic_oidc",
+                 "issuer" => "https://idp.example.com/",
+                 "client_id" => "client-abc",
+                 "client_secret" => ""
+               })
+
+      assert kept.client_secret == "prod-secret"
+
+      # Different issuer with blank secret clears stored secret (prevents exfiltration)
+      assert {:ok, cleared} =
+               Orgs.upsert_sso_connection(org.id, %{
+                 "provider" => "generic_oidc",
+                 "issuer" => "https://attacker.example.com",
+                 "client_id" => "client-abc",
+                 "client_secret" => ""
+               })
+
+      assert cleared.client_secret == nil
+    end
   end
 
   defp default_entitlement_count(account_id) do

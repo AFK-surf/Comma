@@ -70,6 +70,8 @@ export const sensorFocusSchema = z
         frame: rectSchema.nullable(),
         markedTextLength: z.number().int().nonnegative().nullable(),
         textBounds: rectSchema.nullable().optional(),
+        selectedText: z.string().max(SENSOR_MAX_VALUE_CHARS).nullable().optional(),
+        selectionBounds: rectSchema.nullable().optional(),
       })
       .nullable(),
     cjkInputSource: z.boolean(),
@@ -81,12 +83,14 @@ export const sensorFocusSchema = z
     (focus) =>
       focus.veto === null ||
       (focus.element?.value == null &&
+        focus.element?.selectedText == null &&
+        focus.element?.selectionBounds == null &&
         focus.window?.pageOrigin == null &&
         ((focus.window?.documentPath == null && focus.window?.anchorUrl == null) ||
           ANCHOR_CARRYING_VETOES.has(focus.veto))),
     {
       message:
-        "A vetoed focus carries no value or page origin, and a document or an anchor URL only under a no-composer veto.",
+        "A vetoed focus carries no value, selection, or page origin, and a document or an anchor URL only under a no-composer veto.",
     }
   );
 export type SensorFocus = z.infer<typeof sensorFocusSchema>;

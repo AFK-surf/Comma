@@ -44,11 +44,11 @@ Live dictation: `POST /v1/comma/me/dictation/tickets` (full session; guests 403;
 
 ### Quick Control Computer
 
-macOS, while Quick Chat runs, and iPhone ([iOS](../clients/apps/apple/README.md#quick-control-computer)); off by default: Settings › Debug turns it on
-(`quickControlComputerEnabled`). The rest of this section is the macOS behavior. Turned off, the overlay closes and Quick Control Computer hangs up
-its own call. Trigger: ⌥Space (when free) or the menu-bar item. The `Listening` capsule above the Dock prewarms after
-0.15 s of silence and warms each newer draft until the pause. Speech can resume in the same utterance.
-If total voiced time is at most 1.1 s, 0.32 s of silence ends the utterance. Longer utterances need 0.45 s of silence.
+Quick Control Computer is off by default. Enable it in Settings › Debug (`quickControlComputerEnabled`).
+For iPhone, see [iOS](../clients/apps/apple/README.md#quick-control-computer). Skydive is described below.
+On macOS with Quick Chat running, the shortcut or menu-bar item opens the overlay. Turning the feature off closes it and ends its call.
+The `Listening` capsule above the Dock prewarms after 0.15 s of silence and warms each newer draft until the pause. Speech can resume in the same utterance.
+Up to 1.1 s of speech needs 0.32 s of silence to end an utterance. Longer speech needs 0.45 s.
 With LiveControl on, Electron and Pion each keep one persistent microphone and stream 40 ms PCM frames (`audio.begin`/`audio.end`) directly over the single `comma.cua.v1` WebSocket without opening `DictationSocket`.
 With LiveControl off (and in Quick Chat), they keep `fast=1&utterances=1` `DictationSocket` (`cut`/`utterance_done`) with offline clip fallback per unsettled slot. Both keep VAD state and the socket across audio route
 changes. Electron reconfigures its `AVAudioEngine` tap and stops as `unavailable` if that fails. Pion on macOS makes its `AudioQueue` anew on the
@@ -58,22 +58,20 @@ settling; without live dictation, audio with no speech in it is never sent to tr
 On macOS, Staging defaults to LiveControl. Set `COMMA_LIVE_CONTROL=0` to turn it off on any channel.
 Prod and Dev enable it only with `COMMA_LIVE_CONTROL=1`. In single-WS audio mode, spoken commands run via server in-process `Session.command`;
 for text fallback or LiveControl off, standalone app, HTTP(S) URL and volume commands run locally (target <50 ms; miss/250 ms timeout goes to LiveControl; continuations stay remote).
-With LiveControl off, what is said up to each pause (or, when the microphone heard no speech, until the words shown stop changing for 2.5 s) goes, once its words settle
-(waiting at most 2.0 s from the pause when live words were shown and live dictation stays active, or extending to an absolute 3.5 s monotonic deadline
-from the pause when no live words were shown or clip fallback becomes active before 2.0 s, sending whatever words are shown at the deadline or
-skipping if empty), as `call.command` (carrying optional `active_app`, the frontmost non-Comma app name ≤ 128 B) on Quick Control Computer's own
-text-only Router call in `cua` mode on this computer's device in the Workspace in focus ([messaging-voice](messaging-voice.md#websocket-voice-api)).
-Voice calls and Quick Control Computer are strictly mutually exclusive across Workspaces: opening Quick Control Computer hangs up any active
-non-`textOnly` voice call (releasing the microphone) and dials its own `cua` channel instead of borrowing the voice call; starting a voice call closes
-the Quick Control Computer overlay (stopping local dictation), drops locally queued unsent requests, and silently hangs up Quick Control Computer's
-`textOnly` call (`lastEnd` stays empty). Neither switch cancels Worker Tasks already dispatched to the cloud. A `textOnly` Quick Control Computer call
-never lights up the main window's sidebar phone button or floating call card. Requests go in the order they were said; one with no words does not go.
-Each shortcut press is a new listening that Main numbers, with the Workspace in focus then; an open overlay carries on as the newest. A request of an
-earlier listening, or said after the focus moved to another Workspace, never goes; a change of focus, or Quick Chat opening, ends the listening and
-closes the overlay. Runs and closings carry that number too, so nothing of one listening reaches the next, and the overlay shows only the run of its
-own Workspace while another Workspace's requests go on unseen. Quick Control Computer never uses another Workspace's text-only call: it hangs up its
-own idle text-only call first, and fails `busy` only if its own text-only call in another Workspace still has running requests. Team Workspaces have
-no calls, so they refuse it. A text-only call uses no microphone or speaker and starts with `session.start {text_only: true}`: Salix runs no voice
+With LiveControl off, each pause ends an utterance. If the microphone heard no speech, the words must stay unchanged for 2.5 s.
+Send settled words within 2.0 s of the pause if live words appeared and live dictation stays active. If no live words appeared or clip
+fallback starts before 2.0 s, use a 3.5 s monotonic deadline from the pause. At the deadline send the displayed words, if any.
+Send `call.command` with optional `active_app` (frontmost non-Comma app name, ≤ 128 B) on this device's own text-only
+`cua` Router call in the focused Workspace ([messaging-voice](messaging-voice.md#websocket-voice-api)).
+Voice calls and Quick Control Computer exclude each other across Workspaces. Opening the overlay ends the active voice call,
+releases its microphone and opens a separate `cua` channel. Starting a voice call closes the overlay, stops dictation,
+drops unsent requests and ends the `textOnly` call silently (`lastEnd` stays empty). Dispatched Worker Tasks continue.
+The sidebar phone button and floating call card stay inactive for `textOnly` calls. Nonempty requests run in spoken order.
+Each shortcut press starts a new numbered listening in the focused Workspace, including when the overlay is already open.
+Changing Workspace or opening Quick Chat ends listening and closes the overlay. Main rejects requests from an earlier listening or Workspace.
+Runs and closes carry the listening number. The overlay shows only its Workspace's run. Other Workspaces' requests continue.
+Quick Control Computer ends its idle text-only call before switching Workspaces. It reports `busy` if its call in another
+Workspace has running requests. Team Workspaces refuse calls. A text-only call uses no microphone or speaker. It starts with `session.start {text_only: true}`: Salix runs no voice
 model, speaks and meters nothing, never closes it for silence, and tells Home of no call end; the desktop shows no dropped-call notice for it
 (`lastEnd` stays empty). Main still sends 20 ms of silence every 15 s for older servers and acknowledges output marks at once. The core holds at most
 8 requests until Salix says the call is a Router call, then sends them. A request fails when its call ends first, and it can be withdrawn. Each call
@@ -116,6 +114,14 @@ listeners never run concurrently. A Router on the platform Router route runs Qui
 settled as the Tenant's platform Router record says. Quick Control Computer hangs up its own text-only call of its `generation` and Workspace 60 s after the overlay is closed and none of
 its requests runs, and a call that no request went on 15 s after it is idle, or at once when the overlay closes. The overlay asks screen captures to leave it out (`sharingType`); a
 capture of the whole display can still show it ([QuickCua](../clients/apps/electron/src/main/quick-cua.ts)).
+
+Desktop Quick Control Computer supports macOS and Windows. Windows uses Skydive.
+Set or clear `quickControlComputerShortcut` in Settings › Debug or Settings › Keyboard Shortcuts (default Alt+Space, ⌥Space on macOS).
+With `quickControlComputerEngine: "skydive"`, local `SkydiveHost` uses the lightweight `skydive-rtc` media pipeline to connect directly
+to your ChatGPT account at `chatgpt.com/realtime/sd`. Skydive supports Dry Run (`quickControlComputerDryRun`) and confirmation cards.
+Press Ctrl+Alt+End to stop. An injected Escape does not trigger Stop.
+Skydive captures the desktop and sends keyboard and mouse input outside LiveControl's Station and computer-use daemon isolation.
+macOS uses `SCContentFilter` with `excludingWindows:@[]` and `CGEventPost(kCGHIDEventTap)`. Windows uses GDI and `SendInput`.
 
 ### Voice call file delivery
 

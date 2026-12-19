@@ -1,15 +1,22 @@
 defmodule CommaWeb.ProactiveTrEndpoints do
   @moduledoc "Desktop T/R checks availability before validation and never caches draft responses."
+  require SystemsRuntime.Proc
   import CommaWeb.ProactiveRequest
   alias Comma.Proactivity.Availability
   alias CommaWeb.ProactiveTr
 
-  @breakpoints ~w(window_switch tab_switch copy_then_switch idle_pause)
+  @breakpoints ~w(window_switch tab_switch copy_then_switch idle_pause selection_pause)
+  @local_writing_anchor_types ~w(desktop_note notion drive)
+  @intent_hints ~w(prd comparison summary reply_draft prototype)
   @runtimes ~w(claude codex cursor dsh agy)
   @anchor ~w(anchor_type anchor_key device_id auth_epoch client_ts)
+  @stream_chunk_bytes 256
+  @events_keepalive_ms 25_000
+  @events_default_wait_ms 55_000
+  @events_max_wait_ms 55_000
 
   @trigger_fields ["breakpoint_kind" | @anchor]
-  @context_fields ~w(companion_anchors local_docs local_writing)
+  @context_fields ~w(companion_anchors local_docs local_writing on_demand_draft)
   def trigger(conn, user, session) do
     gate = Availability.check_lane_tr(user)
 
@@ -70,6 +77,155 @@ defmodule CommaWeb.ProactiveTrEndpoints do
     end)
   end
 
+  def stream_draft(conn, user, session, id) do
+    conn = no_store(conn)
+    req = conn.query_params
+
+    result =
+      with :ok <- Availability.check_lane_tr(user),
+           :ok <-
+             valid(
+               closed?(req, ["workspace_id"], ~w(expected_draft_rev)) and
+                 text?(req["workspace_id"], 128) and text?(id, 256)
+             ),
+           {:ok, expected} <- stream_revision(req["expected_draft_rev"]) do
+        ProactiveTr.Drafts.prepare_stream(
+          user,
+          session,
+          id,
+          req["workspace_id"],
+          expected,
+          client_opts(conn)
+        )
+      end
+
+    case result do
+      {:ok, :ready, payload} ->
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          stream_markdown_payload(conn, payload)
+        end)
+
+      {:ok, :expired} ->
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          emit_stream_error(conn, :draft_expired)
+        end)
+
+      {:ok, :on_demand, intent_ctx} ->
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          case Plug.Conn.chunk(conn, sse_frame("status", %{stage: "generating"})) do
+            {:ok, conn} ->
+              case ProactiveTr.Drafts.materialize_intent(intent_ctx) do
+                {:ok, payload} -> stream_markdown_payload(conn, payload)
+                {:error, reason} -> emit_stream_error(conn, reason)
+              end
+
+            {:error, _} ->
+              conn
+          end
+        end)
+
+      error ->
+        respond(conn, error)
+    end
+  end
+
+  def steer_draft(conn, user, session, id) do
+    conn = no_store(conn)
+    req = conn.body_params
+
+    result =
+      with :ok <- Availability.check_lane_tr(user),
+           :ok <-
+             valid(
+               closed?(req, ~w(workspace_id draft_rev instruction), ~w(stream)) and
+                 text?(req["workspace_id"], 128) and
+                 text?(id, 256) and
+                 positive?(req["draft_rev"]) and
+                 nul_free?(req["instruction"], 500) and
+                 String.trim(req["instruction"]) != "" and
+                 (is_nil(req["stream"]) or is_boolean(req["stream"]))
+             ) do
+        ProactiveTr.steer(user, session, id, req, client_opts(conn))
+      end
+
+    case {req["stream"] == true, result} do
+      {true, {:ok, payload}} ->
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          stream_markdown_payload(conn, payload)
+        end)
+
+      {_, other} ->
+        respond(conn, other)
+    end
+  end
+
+  def events(conn, user, session) do
+    conn = no_store(conn)
+    req = conn.query_params
+
+    with :ok <- Availability.check_lane_tr(user),
+         :ok <-
+           valid(
+             closed?(req, ["workspace_id"], ~w(max_wait_ms)) and
+               text?(req["workspace_id"], 128)
+           ),
+         {:ok, max_wait} <- optional_wait_ms(req["max_wait_ms"]),
+         {:ok, c} <- ProactiveTr.load(user, session, req["workspace_id"]),
+         true <- ProactiveTr.eligible?(c) || {:error, :not_eligible},
+         true <- SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil || {:error, :unavailable} do
+      topic = ProactiveTr.events_topic(user["id"], req["workspace_id"])
+      :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
+
+      try do
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          case Plug.Conn.chunk(conn, sse_frame("connected", %{ok: true})) do
+            {:ok, conn} ->
+              keepalive_ref =
+                SystemsClock.send_after(
+                  SystemsRuntime.Proc.self(),
+                  :proactive_events_keepalive,
+                  @events_keepalive_ms
+                )
+
+              timeout_ref =
+                SystemsClock.send_after(
+                  SystemsRuntime.Proc.self(),
+                  :proactive_events_timeout,
+                  max_wait
+                )
+
+              try do
+                events_loop(conn, user["id"], keepalive_ref)
+              after
+                SystemsClock.cancel_timer(timeout_ref)
+                drain_event_timers()
+              end
+
+            {:error, _} ->
+              conn
+          end
+        end)
+      after
+        Phoenix.PubSub.unsubscribe(SalixWeb.PubSub, topic)
+      end
+    else
+      error -> respond(conn, error)
+    end
+  end
+
+  def mute_scope(conn, user, session) do
+    run(no_store(conn), Availability.check_lane_tr(user), ~w(scope_key mode), ~w(label), fn req ->
+      with :ok <-
+             valid(
+               text?(req["scope_key"], 180) and
+                 req["mode"] in ~w(muted brief_only clear) and
+                 (is_nil(req["label"]) or nul_free?(req["label"], 160))
+             ) do
+        ProactiveTr.mute_scope(user, session, req)
+      end
+    end)
+  end
+
   def discard(conn, user, session, id) do
     run(conn, Availability.check(user), ["draft_rev"], [], fn req ->
       with :ok <- valid(text?(id, 256) and positive?(req["draft_rev"])),
@@ -125,17 +281,24 @@ defmodule CommaWeb.ProactiveTrEndpoints do
 
     is_list(anchors) and length(anchors) <= 3 and Enum.all?(anchors, &companion?/1) and
       is_list(docs) and length(docs) <= 2 and Enum.all?(docs, &doc?/1) and
-      byte_size(Jason.encode!(docs)) <= 8192 and local_writing?(req)
+      byte_size(Jason.encode!(docs)) <= 8192 and
+      (is_nil(req["on_demand_draft"]) or is_boolean(req["on_demand_draft"])) and
+      local_writing?(req)
   end
 
-  defp local_writing?(%{"anchor_type" => "desktop_note", "local_writing" => %{} = w}) do
+  defp local_writing?(%{"anchor_type" => type, "local_writing" => %{} = w})
+       when type in @local_writing_anchor_types do
     line? =
       &(nul_free?(&1, &2) and not String.contains?(&1, ["\n", "\r"]) and String.trim(&1) != "")
 
     text = w["text"]
 
-    closed?(w, ~w(app_name text), ~w(title)) and line?.(w["app_name"], 80) and
+    closed?(w, ~w(app_name text), ~w(title selection_mode intent_hint page_origin)) and
+      line?.(w["app_name"], 80) and
       (w["title"] in [nil, ""] or line?.(w["title"], 160)) and
+      (is_nil(w["selection_mode"]) or is_boolean(w["selection_mode"])) and
+      (is_nil(w["intent_hint"]) or w["intent_hint"] in @intent_hints) and
+      (is_nil(w["page_origin"]) or is_binary(w["page_origin"])) and
       is_binary(text) and byte_size(text) in 12..2_000 and String.valid?(text) and
       not String.contains?(text, <<0>>) and String.trim(text) != ""
   end
@@ -224,6 +387,17 @@ defmodule CommaWeb.ProactiveTrEndpoints do
 
   defp revision(_value), do: {:error, :invalid}
 
+  defp stream_revision(nil), do: {:ok, nil}
+
+  defp stream_revision(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {rev, ""} when rev >= 0 -> {:ok, rev}
+      _ -> {:error, :invalid}
+    end
+  end
+
+  defp stream_revision(_value), do: {:error, :invalid}
+
   defp lease_only(v, expected) do
     cond do
       v in [nil, "0", "false"] -> {:ok, false}
@@ -239,4 +413,129 @@ defmodule CommaWeb.ProactiveTrEndpoints do
 
   defp epoch?(value) when is_integer(value), do: value >= 0
   defp epoch?(value), do: text?(value, 128)
+
+  defp optional_wait_ms(nil), do: {:ok, @events_default_wait_ms}
+
+  defp optional_wait_ms(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {ms, ""} when ms in 1..@events_max_wait_ms -> {:ok, ms}
+      _ -> {:error, :invalid}
+    end
+  end
+
+  defp optional_wait_ms(_), do: {:error, :invalid}
+
+  defp drain_event_timers do
+    SystemsRuntime.Proc.receive do
+      :proactive_events_keepalive -> drain_event_timers()
+      :proactive_events_timeout -> drain_event_timers()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp stream_markdown_payload(conn, payload) do
+    markdown = Map.get(payload, :body_markdown) || ""
+
+    chunks_result =
+      Enum.reduce_while(chunk_utf8(markdown, @stream_chunk_bytes), {:ok, conn}, fn piece,
+                                                                                   {:ok, c} ->
+        case Plug.Conn.chunk(c, sse_frame("chunk", %{delta: piece})) do
+          {:ok, c} -> {:cont, {:ok, c}}
+          {:error, _} -> {:halt, {:error, c}}
+        end
+      end)
+
+    case chunks_result do
+      {:ok, conn} ->
+        case Plug.Conn.chunk(conn, sse_frame("done", payload)) do
+          {:ok, conn} -> conn
+          {:error, _} -> conn
+        end
+
+      {:error, conn} ->
+        conn
+    end
+  end
+
+  defp chunk_utf8("", _max_bytes), do: []
+
+  defp chunk_utf8(text, max_bytes) when is_binary(text) and max_bytes > 0 do
+    text
+    |> String.graphemes()
+    |> Enum.reduce({[], "", 0}, fn g, {acc, cur, size} ->
+      gs = byte_size(g)
+
+      if size > 0 and size + gs > max_bytes do
+        {[cur | acc], g, gs}
+      else
+        {acc, cur <> g, size + gs}
+      end
+    end)
+    |> then(fn {acc, cur, _size} ->
+      if cur == "", do: Enum.reverse(acc), else: Enum.reverse([cur | acc])
+    end)
+  end
+
+  defp emit_stream_error(conn, reason) do
+    code = if is_atom(reason), do: Atom.to_string(reason), else: "draft_failed"
+
+    case Plug.Conn.chunk(conn, sse_frame("error", %{error: code})) do
+      {:ok, conn} -> conn
+      {:error, _} -> conn
+    end
+  end
+
+  defp sse_frame(event, data), do: "event: #{event}\ndata: #{Jason.encode!(data)}\n\n"
+
+  defp events_loop(conn, owner_id, keepalive_ref) do
+    SystemsRuntime.Proc.receive do
+      {SalixWeb.EventStream, :draining} ->
+        SystemsClock.cancel_timer(keepalive_ref)
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SystemsClock.cancel_timer(keepalive_ref)
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
+      :proactive_events_timeout ->
+        SystemsClock.cancel_timer(keepalive_ref)
+        conn
+
+      :proactive_events_keepalive ->
+        if Availability.check_lane_tr(owner_id) == :ok do
+          case Plug.Conn.chunk(conn, ": keepalive\n\n") do
+            {:ok, conn} ->
+              next_ref =
+                SystemsClock.send_after(
+                  SystemsRuntime.Proc.self(),
+                  :proactive_events_keepalive,
+                  @events_keepalive_ms
+                )
+
+              events_loop(conn, owner_id, next_ref)
+
+            {:error, _} ->
+              conn
+          end
+        else
+          conn
+        end
+
+      {:proactive_draft_ready, payload} ->
+        if Availability.check_lane_tr(owner_id) == :ok do
+          case Plug.Conn.chunk(conn, sse_frame("draft_ready", payload)) do
+            {:ok, conn} ->
+              events_loop(conn, owner_id, keepalive_ref)
+
+            {:error, _} ->
+              SystemsClock.cancel_timer(keepalive_ref)
+              conn
+          end
+        else
+          SystemsClock.cancel_timer(keepalive_ref)
+          conn
+        end
+    end
+  end
 end

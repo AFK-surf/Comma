@@ -72,6 +72,7 @@ const proposalWireSchema = z.looseObject({
   intent_epoch: z.string().min(1).max(128),
   draft_id: z.string().min(1).max(256).nullable().optional(),
   draft_rev: z.number().int().positive().nullable().optional(),
+  artifact_kind: z.enum(["prd", "image", "demo"]).nullable().optional(),
   title: z.string().min(1).max(160),
   source_kind: z.enum(ANCHOR_TYPES).optional(),
   source_url: z.string().max(2_048).nullable().optional(),
@@ -89,6 +90,7 @@ export interface ProposalWire {
   intentEpoch: string;
   draftId: string | null;
   draftRev: number | null;
+  artifactKind?: "prd" | "image" | "demo";
   title: string;
   sourceKind?: AnchorType;
   expiresAtMs: number;
@@ -227,6 +229,114 @@ export interface DraftHandle {
   expiresAtMs: number;
 }
 
+const draftReadyEventSchema = z.looseObject({
+  workspace_id: z.string().min(1).max(128),
+  root_key: z.string().min(1).max(160),
+  draft_id: z.string().min(1).max(256),
+  draft_rev: z.number().int().positive(),
+  artifact_kind: z.enum(["prd", "image", "demo"]).nullable().optional(),
+  title: z.string().max(160),
+  expires_at_ms: z.number().int().nonnegative(),
+});
+
+export interface DraftReadyEvent {
+  workspaceId: string;
+  rootKey: string;
+  draftId: string;
+  draftRev: number;
+  artifactKind?: "prd" | "image" | "demo";
+  title: string;
+  expiresAtMs: number;
+}
+
+export type ScopeMuteMode = "muted" | "brief_only" | "clear";
+
+const sseChunkDataSchema = z.looseObject({
+  delta: z.string(),
+});
+
+export interface SseFrame {
+  event: string;
+  data: string;
+}
+
+/**
+ * Pure incremental Server-Sent Events parser. Handles partial UTF-8 chunks,
+ * CRLF/LF line endings, multi-line `data:` fields, and `: keepalive` comments.
+ */
+export class SseFrameParser {
+  #buffer = "";
+  #event = "message";
+  #dataLines: string[] = [];
+
+  feed(chunk: string): SseFrame[] {
+    if (!chunk) return [];
+    this.#buffer += chunk;
+    const frames: SseFrame[] = [];
+    for (;;) {
+      const nl = this.#buffer.indexOf("\n");
+      if (nl === -1) break;
+      let line = this.#buffer.slice(0, nl);
+      this.#buffer = this.#buffer.slice(nl + 1);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (line === "") {
+        if (this.#dataLines.length > 0) {
+          frames.push({
+            event: this.#event,
+            data: this.#dataLines.join("\n"),
+          });
+        }
+        this.#event = "message";
+        this.#dataLines = [];
+        continue;
+      }
+      if (line.startsWith(":")) continue;
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      let value = colon === -1 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") this.#event = value || "message";
+      else if (field === "data") this.#dataLines.push(value);
+    }
+    return frames;
+  }
+
+  flush(): SseFrame[] {
+    if (this.#buffer.length > 0) {
+      const rest = this.#buffer;
+      this.#buffer = "";
+      return this.feed(`${rest}\n\n`);
+    }
+    if (this.#dataLines.length > 0) {
+      const frame = { event: this.#event, data: this.#dataLines.join("\n") };
+      this.#event = "message";
+      this.#dataLines = [];
+      return [frame];
+    }
+    return [];
+  }
+}
+
+export function parseDraftReadyEvent(rawJson: string): DraftReadyEvent | null {
+  let json: unknown;
+  try {
+    json = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  const parsed = draftReadyEventSchema.safeParse(json);
+  if (!parsed.success) return null;
+  return {
+    workspaceId: parsed.data.workspace_id,
+    rootKey: parsed.data.root_key,
+    draftId: parsed.data.draft_id,
+    draftRev: parsed.data.draft_rev,
+    ...(parsed.data.artifact_kind ? { artifactKind: parsed.data.artifact_kind } : {}),
+    title: parsed.data.title,
+    expiresAtMs: parsed.data.expires_at_ms,
+  };
+}
+
 export type ApplyTargetWire =
   | { kind: "sandbox" }
   | {
@@ -245,6 +355,7 @@ function proposalOf(wire: z.infer<typeof proposalWireSchema>): ProposalWire {
     intentEpoch: wire.intent_epoch,
     draftId: wire.draft_id ?? null,
     draftRev: wire.draft_rev ?? null,
+    ...(wire.artifact_kind ? { artifactKind: wire.artifact_kind } : {}),
     title: wire.title,
     ...(wire.source_kind ? { sourceKind: wire.source_kind } : {}),
     expiresAtMs: wire.expires_at_ms,
@@ -392,6 +503,43 @@ export interface ProactiveApi {
     workspaceId: string,
     signal: AbortSignal
   ): Promise<ApiResult<DraftHandle[]>>;
+  subscribeEvents?(
+    workspaceId: string,
+    handlers: {
+      onConnected?: () => void;
+      onDraftReady: (event: DraftReadyEvent) => void;
+    },
+    signal: AbortSignal
+  ): Promise<ApiResult<null>>;
+  streamDraft?(
+    params: {
+      workspaceId: string;
+      draftId: string;
+      expectedDraftRev?: number | undefined;
+    },
+    onChunk: (delta: string) => void,
+    signal: AbortSignal
+  ): Promise<ApiResult<ProactiveDraftPreview>>;
+  steerDraft?(
+    params: {
+      workspaceId: string;
+      draftId: string;
+      draftRev: number;
+      instruction: string;
+      stream?: boolean | undefined;
+    },
+    onChunk: ((delta: string) => void) | undefined,
+    signal: AbortSignal
+  ): Promise<ApiResult<ProactiveDraftPreview>>;
+  muteScope?(
+    params: {
+      workspaceId: string;
+      scopeKey: string;
+      mode: ScopeMuteMode;
+      label?: string | undefined;
+    },
+    signal: AbortSignal
+  ): Promise<ApiResult<null>>;
 }
 
 const MAX_ANSWER_BYTES = 256 * 1024;
@@ -650,6 +798,138 @@ export function createProactiveApi(
     const parsed = previewWireSchema.safeParse(json);
     return parsed.success ? previewOf(parsed.data) : null;
   };
+  const capHeader = mergeClientCapabilities(
+    options.clientCapabilities,
+    PROACTIVE_CLIENT_CAPABILITIES
+  );
+  const openStream = async (
+    method: "GET" | "POST",
+    path: string,
+    body: unknown,
+    accept: string,
+    signal: AbortSignal
+  ): Promise<
+    { ok: true; response: Response } | { ok: false; failure: ApiResult<never> }
+  > => {
+    const current = options.lease();
+    if (!current) return { ok: false, failure: failure("signed_out", 0, true) };
+    if (signal.aborted) return { ok: false, failure: failure("aborted", 0, true) };
+    let response: Response;
+    try {
+      response = await options.send(
+        new Request(new URL(path, "https://core.invalid"), {
+          method,
+          headers: {
+            accept,
+            [CLIENT_CAPABILITIES_HEADER]: capHeader,
+            ...(body === undefined ? {} : { "content-type": "application/json" }),
+            [sessionPresenceExpectationHeader]: JSON.stringify({
+              authorityInstanceId: current.authorityInstanceId,
+              expectedAudience: current.audience,
+              expectedSessionId: current.sessionId,
+              generation: current.generation,
+            }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          cache: "no-store",
+          signal,
+        }),
+        new URL(path, "assets://.")
+      );
+    } catch {
+      return {
+        ok: false,
+        failure: signal.aborted ? failure("aborted") : failure("network"),
+      };
+    }
+    if (!response.ok) {
+      let json: unknown = null;
+      try {
+        const text = await readBoundedText(response, MAX_ANSWER_BYTES);
+        json = text === "" ? null : JSON.parse(text);
+      } catch {
+        // ignore body parse failure on error status
+      }
+      const error = errorSchema.safeParse(json);
+      return {
+        ok: false,
+        failure: {
+          ok: false,
+          status: response.status,
+          errorCode: error.success ? error.data.error : `http_${response.status}`,
+          retryable:
+            (error.success ? error.data.retryable : undefined) ??
+            response.status >= 500,
+          noEffect: error.success && response.status >= 400 && response.status < 500,
+        },
+      };
+    }
+    return { ok: true, response };
+  };
+
+  const readSseStream = async (
+    response: Response,
+    maxBytes: number,
+    onFrame: (frame: SseFrame) => void
+  ): Promise<void> => {
+    const parser = new SseFrameParser();
+    const decoder = new TextDecoder("utf-8");
+    const reader = response.body?.getReader();
+    if (!reader) {
+      const text = await response.text();
+      if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error("too large");
+      for (const frame of parser.feed(text)) onFrame(frame);
+      for (const frame of parser.flush()) onFrame(frame);
+      return;
+    }
+    let total = 0;
+    try {
+      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+        if ((total += next.value.byteLength) > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error("too large");
+        }
+        const chunk = decoder.decode(next.value, { stream: true });
+        for (const frame of parser.feed(chunk)) onFrame(frame);
+      }
+      const tail = decoder.decode();
+      if (tail) for (const frame of parser.feed(tail)) onFrame(frame);
+      for (const frame of parser.flush()) onFrame(frame);
+    } finally {
+      reader.releaseLock();
+    }
+  };
+
+  const readPreviewSse = async (
+    response: Response,
+    onChunk: ((delta: string) => void) | undefined,
+    signal: AbortSignal
+  ): Promise<ApiResult<ProactiveDraftPreview>> => {
+    let preview: ProactiveDraftPreview | null = null;
+    try {
+      await readSseStream(response, MAX_PREVIEW_ANSWER_BYTES, (frame) => {
+        if (frame.event === "chunk") {
+          try {
+            const parsed = sseChunkDataSchema.safeParse(JSON.parse(frame.data));
+            if (parsed.success) onChunk?.(parsed.data.delta);
+          } catch {
+            // ignore malformed chunk
+          }
+        } else if (frame.event === "done") {
+          try {
+            preview = readPreview(JSON.parse(frame.data));
+          } catch {
+            preview = null;
+          }
+        }
+      });
+    } catch {
+      return signal.aborted ? failure("aborted") : failure("network", response.status);
+    }
+    return preview
+      ? { ok: true, value: preview }
+      : failure("bad_answer", response.status);
+  };
 
   return {
     anchorTrigger: (body, signal) =>
@@ -791,6 +1071,101 @@ export function createProactiveApi(
             : null;
         }
       ),
+    subscribeEvents: async (workspaceId, handlers, signal) => {
+      const opened = await openStream(
+        "GET",
+        `${PROACTIVE_API_PREFIX}/events?${new URLSearchParams({ workspace_id: workspaceId })}`,
+        undefined,
+        "text/event-stream",
+        signal
+      );
+      if (!opened.ok) return opened.failure;
+      try {
+        await readSseStream(opened.response, MAX_PREVIEW_ANSWER_BYTES, (frame) => {
+          if (frame.event === "connected") {
+            handlers.onConnected?.();
+          } else if (frame.event === "draft_ready") {
+            const ev = parseDraftReadyEvent(frame.data);
+            if (ev) handlers.onDraftReady(ev);
+          }
+        });
+      } catch {
+        return signal.aborted
+          ? failure("aborted")
+          : failure("network", opened.response.status);
+      }
+      return { ok: true, value: null };
+    },
+    streamDraft: async (params, onChunk, signal) => {
+      const opened = await openStream(
+        "GET",
+        `${draftPath(params.draftId, "stream")}?${new URLSearchParams({
+          workspace_id: params.workspaceId,
+          ...(params.expectedDraftRev === undefined
+            ? {}
+            : { expected_draft_rev: String(params.expectedDraftRev) }),
+        })}`,
+        undefined,
+        "text/event-stream",
+        signal
+      );
+      if (!opened.ok) return opened.failure;
+      return readPreviewSse(opened.response, onChunk, signal);
+    },
+    steerDraft: async (params, onChunk, signal) => {
+      const body = {
+        workspace_id: params.workspaceId,
+        draft_rev: params.draftRev,
+        instruction: params.instruction,
+        ...(params.stream ? { stream: true } : {}),
+      };
+      if (params.stream) {
+        const opened = await openStream(
+          "POST",
+          draftPath(params.draftId, "steer"),
+          body,
+          "text/event-stream, application/json",
+          signal
+        );
+        if (!opened.ok) return opened.failure;
+        const ct = opened.response.headers.get("content-type") ?? "";
+        if (ct.includes("text/event-stream")) {
+          return readPreviewSse(opened.response, onChunk, signal);
+        }
+        try {
+          const text = await readBoundedText(opened.response, MAX_PREVIEW_ANSWER_BYTES);
+          const preview = readPreview(text === "" ? null : JSON.parse(text));
+          return preview
+            ? { ok: true, value: preview }
+            : failure("bad_answer", opened.response.status);
+        } catch {
+          return signal.aborted
+            ? failure("aborted")
+            : failure("bad_answer", opened.response.status);
+        }
+      }
+      return call(
+        "POST",
+        draftPath(params.draftId, "steer"),
+        body,
+        signal,
+        readPreview,
+        MAX_PREVIEW_ANSWER_BYTES
+      );
+    },
+    muteScope: (params, signal) =>
+      call(
+        "POST",
+        `${PROACTIVE_API_PREFIX}/scopes/mute`,
+        {
+          workspace_id: params.workspaceId,
+          scope_key: params.scopeKey,
+          mode: params.mode,
+          ...(params.label ? { label: params.label } : {}),
+        },
+        signal,
+        readAck
+      ).then(noneToNull),
   };
 }
 

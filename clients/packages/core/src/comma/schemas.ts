@@ -445,6 +445,20 @@ export const taskConversationSchema = lazySchema(() =>
       run_started_at: z.number().int().positive().optional(),
       /** The text of the Task's latest Agent Message; an unreadable value leaves the Task without. */
       latest_agent_text: z.string().max(2_048).optional().catch(undefined),
+      /** First sentence of the Router thread this Task was created from, when authorized. */
+      origin_thread_preview: z.string().max(2_048).optional().catch(undefined),
+      /** Root message id of that originating Router thread, when known. */
+      origin_thread_root_message_id: z.string().max(256).optional().catch(undefined),
+      /** Latest human speaker & message excerpt in a Collaborative Task (`together`). */
+      latest_collab_message: z
+        .object({
+          user_id: z.string().max(256).optional(),
+          user_name: z.string().max(256).optional(),
+          text: z.string().min(1).max(2_048),
+        })
+        .strip()
+        .optional()
+        .catch(undefined),
       status: z.string().min(1).max(256),
       title: z.string().max(2_048),
       updated_at: z.number().finite().optional(),

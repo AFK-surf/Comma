@@ -16,6 +16,7 @@ defmodule BridgeForTeams.Auth.OIDC.HTTP do
   """
   @behaviour BridgeForTeams.Auth.OIDC
 
+  alias BridgeForTeams.Auth.OIDC.URLPolicy
   alias BridgeForTeams.Cache
 
   @discovery_ttl_ms :timer.minutes(60)
@@ -25,28 +26,30 @@ defmodule BridgeForTeams.Auth.OIDC.HTTP do
 
   @impl true
   def discover(issuer) when is_binary(issuer) do
-    cache_key = {:oidc_discovery, issuer}
+    with :ok <- URLPolicy.validate_issuer_syntax(issuer) do
+      canonical_issuer = String.trim_trailing(issuer, "/")
+      cache_key = {:oidc_discovery, canonical_issuer}
 
-    case Cache.get(cache_key) do
-      {:ok, doc} ->
-        {:ok, doc}
+      case Cache.get(cache_key) do
+        {:ok, doc} ->
+          {:ok, doc}
 
-      _ ->
-        url = String.trim_trailing(issuer, "/") <> "/.well-known/openid-configuration"
+        _ ->
+          url = canonical_issuer <> "/.well-known/openid-configuration"
 
-        case get_json(url) do
-          {:ok, doc} when is_map(doc) ->
+          with {:ok, doc} when is_map(doc) <- get_json(url),
+               :ok <- validate_discovery_document(doc, canonical_issuer) do
             Cache.put(cache_key, doc, ttl: @discovery_ttl_ms)
             {:ok, doc}
-
-          {:ok, _} ->
-            {:error, :invalid_discovery_document}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
+          else
+            {:ok, _} -> {:error, :invalid_discovery_document}
+            {:error, reason} -> {:error, reason}
+          end
+      end
     end
   end
+
+  def discover(_issuer), do: {:error, :invalid_url}
 
   @impl true
   def authorize_url(sso, opts) do
@@ -68,7 +71,9 @@ defmodule BridgeForTeams.Auth.OIDC.HTTP do
         }
         |> reject_nil()
 
-      url = doc["authorization_endpoint"] <> "?" <> URI.encode_query(query)
+      endpoint = doc["authorization_endpoint"]
+      separator = if String.contains?(endpoint, "?"), do: "&", else: "?"
+      url = endpoint <> separator <> URI.encode_query(query)
       {:ok, %{url: url, state: state, code_verifier: code_verifier}}
     end
   end
@@ -162,21 +167,48 @@ defmodule BridgeForTeams.Auth.OIDC.HTTP do
 
   defp validate_claims(claims, issuer, client_id) do
     now = SystemsClock.system_time(:second)
+    expected_issuer = canonical_issuer(issuer)
+    actual_issuer = canonical_issuer(claims["iss"])
 
     cond do
-      claims["iss"] && claims["iss"] != issuer ->
+      expected_issuer == "" or actual_issuer == "" or actual_issuer != expected_issuer ->
         {:error, :issuer_mismatch}
 
-      client_id && not audience_ok?(claims["aud"], client_id) ->
+      not non_empty_string?(client_id) or not audience_ok?(claims["aud"], client_id) ->
         {:error, :audience_mismatch}
 
-      is_integer(claims["exp"]) and claims["exp"] + @clock_skew_seconds < now ->
+      not is_integer(claims["exp"]) ->
+        {:error, :missing_exp}
+
+      claims["exp"] + @clock_skew_seconds < now ->
         {:error, :token_expired}
+
+      not non_empty_string?(claims["sub"]) ->
+        {:error, :missing_subject}
 
       true ->
         :ok
     end
   end
+
+  defp validate_discovery_document(doc, canonical_issuer) do
+    with true <- canonical_issuer(doc["issuer"]) == canonical_issuer,
+         :ok <- URLPolicy.validate_endpoint_syntax(doc["authorization_endpoint"]),
+         :ok <- URLPolicy.validate_endpoint_syntax(doc["token_endpoint"]),
+         :ok <- URLPolicy.validate_endpoint_syntax(doc["jwks_uri"]) do
+      :ok
+    else
+      _ -> {:error, :invalid_discovery_document}
+    end
+  end
+
+  defp canonical_issuer(value) when is_binary(value) do
+    value |> String.trim() |> String.trim_trailing("/")
+  end
+
+  defp canonical_issuer(_value), do: ""
+
+  defp non_empty_string?(value), do: is_binary(value) and String.trim(value) != ""
 
   defp audience_ok?(aud, client_id) when is_binary(aud), do: aud == client_id
   defp audience_ok?(aud, client_id) when is_list(aud), do: client_id in aud
@@ -196,27 +228,58 @@ defmodule BridgeForTeams.Auth.OIDC.HTTP do
   # --- HTTP ---
 
   defp get_json(url) do
-    case Req.get(url, receive_timeout: @http_timeout, retry: false) do
-      {:ok, %{status: status, body: body}} when status in 200..299 -> {:ok, body}
-      {:ok, %{status: status}} -> {:error, {:http_status, status}}
-      {:error, reason} -> {:error, reason}
+    with {:ok, target} <- URLPolicy.resolve_public_https(url) do
+      opts =
+        [
+          headers: [{"accept", "application/json"}, {"host", target.host_header}],
+          connect_options: target.connect_options,
+          inet6: target.inet6,
+          redirect: false,
+          receive_timeout: @http_timeout,
+          retry: false
+        ]
+        |> Keyword.merge(extra_req_options())
+
+      case Req.get(target.url, opts) do
+        {:ok, %{status: status, body: body}} when status in 200..299 -> {:ok, body}
+        {:ok, %{status: status}} -> {:error, {:http_status, status}}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
   defp post_form(url, form) do
-    case Req.post(url, form: form, receive_timeout: @http_timeout, retry: false) do
-      {:ok, %{status: status, body: body}} when status in 200..299 and is_map(body) ->
-        {:ok, body}
+    with {:ok, target} <- URLPolicy.resolve_public_https(url) do
+      opts =
+        [
+          form: form,
+          headers: [{"host", target.host_header}],
+          connect_options: target.connect_options,
+          inet6: target.inet6,
+          redirect: false,
+          receive_timeout: @http_timeout,
+          retry: false
+        ]
+        |> Keyword.merge(extra_req_options())
 
-      {:ok, %{status: status, body: body}} when status in 200..299 ->
-        {:ok, %{"raw" => body}}
+      case Req.post(target.url, opts) do
+        {:ok, %{status: status, body: body}} when status in 200..299 and is_map(body) ->
+          {:ok, body}
 
-      {:ok, %{status: status, body: body}} ->
-        {:error, {:token_endpoint, status, body}}
+        {:ok, %{status: status, body: body}} when status in 200..299 ->
+          {:ok, %{"raw" => body}}
 
-      {:error, reason} ->
-        {:error, reason}
+        {:ok, %{status: status, body: body}} ->
+          {:error, {:token_endpoint, status, body}}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
+  end
+
+  defp extra_req_options do
+    SystemsRuntime.get_env(:bridge_for_teams_core, :oidc_req_options, [])
   end
 
   # --- helpers ---

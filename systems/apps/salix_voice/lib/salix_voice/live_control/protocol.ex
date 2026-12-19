@@ -42,8 +42,11 @@ defmodule SalixVoice.LiveControl.Protocol do
   defp valid_client?("frame.prefetch", m), do: is_nil(m["draft"]) or text?(m["draft"])
   defp valid_client?("audio.begin", m), do: cmd_id?(m["command_id"])
   defp valid_client?("audio.end", m), do: cmd_id?(m["command_id"])
-  defp valid_client?("audio.cancel", m), do: is_nil(m["command_id"]) or cmd_id?(m["command_id"])
-  defp valid_client?(type, _), do: type in ["ping", "user.cancel"]
+
+  defp valid_client?(type, m) when type in ["audio.cancel", "user.cancel"],
+    do: is_nil(m["command_id"]) or cmd_id?(m["command_id"])
+
+  defp valid_client?(type, _), do: type == "ping"
 
   defp valid_audio?(nil), do: true
   defp valid_audio?(%{"format" => "pcm16_16k"} = a), do: map_size(a) == 1

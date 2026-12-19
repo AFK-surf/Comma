@@ -184,20 +184,20 @@ pub fn left_rail_of(
 /// `press_toward`: its glyph says what it does as it is pressed (icon-press-motion.css `.comma-icon-press`, the window
 /// bar's history: -1 back, 1 forward; 0 none), moved that way and lit to fg-primary (`icon_press`), in place of any
 /// press scale.
-pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, press_toward~ : Double = 0.0) -> view::View {
-  shell_icon_button_node_toggle(parent, icon, icon, fn() { false }, label, press, disabled=disabled, danger=danger, press_toward=press_toward)
+pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, press_toward~ : Double = 0.0, hovered~ : () -> Bool = fn() { false }) -> view::View {
+  shell_icon_button_node_toggle(parent, icon, icon, fn() { false }, label, press, disabled=disabled, danger=danger, press_toward=press_toward, hovered=hovered)
 }
 
 ///|
 /// Like `shell_icon_button_node` swapping between `icon_off` and `icon_on` as `active` changes, keeping the button
 /// node and its keyboard focus alive when the glyph swaps (e.g. ChatSidebarToggle outlined ↔ filled); `on_ink` the
 /// ink of `icon_on` where it has its own (a copied check's `text-fg-success-primary`).
-pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons::Icon, icon_on : comma_icons::Icon, active : () -> Bool, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, on_ink~ : Option[() -> Int64] = None, press_toward~ : Double = 0.0) -> view::View {
+pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons::Icon, icon_on : comma_icons::Icon, active : () -> Bool, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, on_ink~ : Option[() -> Int64] = None, press_toward~ : Double = 0.0, hovered~ : () -> Bool = fn() { false }) -> view::View {
   let out : Array[view::View] = []
   let _ = parent.box(fn(wrap : view::View) -> Unit {
     let _ = wrap.shrink(view::Live::Is(0.0))
     let btn = headless::button(wrap, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
-      let hand = eased_by(v, fn() { lit(v, fn() { !disabled() }) }, 50.0, comma_tokens::ease_smooth_out)
+      let hand = eased_by(v, fn() { !disabled() && (hovered() || lit(v, fn() { true })) }, 50.0, comma_tokens::ease_smooth_out)
       let _ = v
       .width(view::Live::Is(Some(tw(7.0))))
       .height(view::Live::Is(Some(tw(7.0))))
@@ -369,11 +369,13 @@ pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, 
       let _ = slot.shrink(view::Live::Is(0.0))
       slot.switch_by(fn() { ui::window_zoomed() }, fn(one : view::View, zoomed : Bool) -> Unit {
         let max_label = said(if zoomed { comma_i18n::require_key("shell_window_restore") } else { comma_i18n::require_key("shell_window_maximize") })
+        // (Windows Snap Layouts marks this rect HTMAXBUTTON, so hover/press arrives via ui::window_snap_state() instead of WM_MOUSEMOVE)
         let max_btn = shell_icon_button_node(
           one,
           if zoomed { comma_icons::outlined_square_behind_square_6 } else { comma_icons::outlined_square_placeholder },
           max_label,
           fn() { ui::window_act(2) },
+          hovered=fn() { ui::window_snap_state() >= 1 },
         )
         match layer {
           Some(l) => tooltip_node(l, max_btn, max_label, side=view::Side::Bottom)
@@ -963,9 +965,9 @@ pub fn task_list_item_node(
         }
       }
       if unread {
-        // (taskListItemDot: `size-2 rounded-full bg-utility-brand-400`)
+        // (taskListItemDot: `size-2 rounded-full bg-brand-solid`)
         let _ = main.box(fn(d : view::View) -> Unit {
-          let _ = d.width(view::Live::Is(Some(tw(2.0)))).height(view::Live::Is(Some(tw(2.0)))).radius(view::Live::Is(tw(1.0))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { colors().utility_brand_400 }))
+          let _ = d.width(view::Live::Is(Some(tw(2.0)))).height(view::Live::Is(Some(tw(2.0)))).radius(view::Live::Is(tw(1.0))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { colors().bg_brand_solid }))
         })
       }
       let _ = main.box(fn(w : view::View) -> Unit {

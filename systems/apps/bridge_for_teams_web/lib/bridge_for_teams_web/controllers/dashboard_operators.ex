@@ -1,21 +1,13 @@
 defmodule BridgeForTeamsWeb.DashboardOperators do
   @moduledoc """
   Existing AI colleagues (`BridgeForTeams.Operators`) for `DashboardAPIController`:
-  an Operator's badge and pause.
+  pause/resume only.
   Org membership and Swarm visibility are checked by the controller; the
   Swarm `admin` check for changes is read here, live, by `Operators`.
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
   alias BridgeForTeams.Operators
-  alias BridgeForTeamsWeb.Dashboard.CoreComponents
-
-  def show(org, user, project) do
-    case Operators.overview(org, project, user) do
-      {:ok, overview} -> {:ok, %{"operator" => overview}}
-      {:error, reason} -> error(reason)
-    end
-  end
 
   def pause(org, user, project, %{"paused" => paused}) when is_boolean(paused) do
     case Operators.set_paused(org, project, user, paused) do
@@ -31,60 +23,7 @@ defmodule BridgeForTeamsWeb.DashboardOperators do
       {:error, 403, "forbidden",
        gettext("Only an admin of this Agent Swarm can change this AI colleague."), %{}}
 
-  defp error(:swarm_creation_approval_required),
-    do:
-      {:error, 403, "swarm_creation_approval_required",
-       gettext("Ask an organization owner to create an Agent Swarm."), %{}}
-
-  defp error(:project_quota_reached),
-    do:
-      {:error, 403, "project_quota_reached",
-       gettext("You have reached the number of Agent Swarms you can create."), %{}}
-
-  defp error(:department_forbidden),
-    do:
-      {:error, 403, "forbidden",
-       gettext("Only organization owners and admins can assign a department."), %{}}
-
-  defp error(:invalid_department),
-    do: invalid("department_id")
-
-  defp error(:unknown_doc),
-    do: {:error, 404, "operator_doc_not_found", gettext("That document cannot be edited."), %{}}
-
-  defp error(:doc_too_large),
-    do:
-      {:error, 422, "operator_doc_too_large",
-       gettext("The text is too long. Keep it under 64 KB."),
-       %{"fields" => %{"content" => [gettext("is too long")]}}}
-
-  defp error(:doc_changed),
-    do:
-      {:error, 409, "operator_doc_changed",
-       gettext("It changed since you opened it. Close, reopen and make your change again."), %{}}
-
   defp error({:invalid, field}), do: invalid(field)
-
-  defp error(:no_changes),
-    do: {:error, 422, "no_changes", gettext("Nothing to change."), %{}}
-
-  defp error(:swarm_lead_exists),
-    do:
-      {:error, 409, "swarm_lead_exists",
-       gettext("This Agent Swarm already has a lead. Remove that lead first."), %{}}
-
-  defp error(:conflict),
-    do:
-      {:error, 409, "operator_changed",
-       gettext("Someone else changed this AI colleague. Reload and try again."), %{}}
-
-  defp error(:effective_target_limit_exceeded),
-    do: BridgeForTeamsWeb.DashboardProjects.effective_target_limit_error()
-
-  defp error(%Ecto.Changeset{} = changeset),
-    do:
-      {:error, 422, "invalid_project", gettext("Couldn't create the AI colleague."),
-       %{"fields" => Ecto.Changeset.traverse_errors(changeset, &CoreComponents.translate_error/1)}}
 
   defp error(reason) when reason in [:not_found, :not_operator],
     do: {:error, 404, "operator_not_found", gettext("AI colleague not found."), %{}}

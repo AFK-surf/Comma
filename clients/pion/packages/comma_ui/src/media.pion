@@ -1765,9 +1765,9 @@ pub fn media_player_node(
     })
     match kind {
       MediaKind::Audio => {
-        let _ = root.says(said).fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(tw(186.0))), within=true).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { colors().bg_popup_secondary })).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().border_primary) }))
-        // (`shadow-sm` cast round it; its ground and ring its own)
-        face(root, fn() { comma_tokens::radius_xl }, fn() { 0L }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+        let _ = root.says(said).fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(tw(186.0))), within=true)
+        // (`shadow-sm` cast round it, with its ground and 0.5pt ring on the same host node)
+        face(root, fn() { comma_tokens::radius_xl }, fn() { colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
         let _ = bar(root, false)
       }
       MediaKind::Video => {

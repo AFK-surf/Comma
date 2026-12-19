@@ -2,9 +2,12 @@
 // helper-process.ts, lan-platform.ts, the file checks of index.ts and chat-intake.ts, airdrop-preview.ts), each on a
 // nearby worker of its own (nearby_host.pion says which):
 //
-// - A helper run to its end (`NearbyCmd::Child`): OpenDropKit's receiver, a scan or a send, the system's Bonjour
-//   advertisement. Its standard output comes back line by line as it prints; lines for its standard input and a stop
-//   are handed over through `ChildLink`. Every stream is a pipe and no shell reads the arguments.
+// - A helper run to its end (`NearbyCmd::Child`): OpenDropKit's receiver, a scan or a send, and Linux's Avahi
+//   advertisement (`avahi-publish-service`). Its standard output comes back line by line as it prints; lines for its
+//   standard input and a stop are handed over through `ChildLink`. Every stream is a pipe and no shell reads the
+//   arguments.
+// - macOS in-process Bonjour advertisement (`NearbyCmd::Advertise` / `StopAdvertise`): registers/unregisters via
+//   `<dns_sd.h>` (`DNSServiceRegister`) on the Advertise lane with no child process.
 // - Comma receivers on the local network browsed (`Browse`: the system's `dns-sd` or `avahi-browse`, helpers_host.pion).
 // - An invite posted to one (`Post`, lan-platform.ts `post`): each of its addresses tried in turn, IPv4 first, until one
 //   takes the connection within three seconds; nothing is sent to an address that has not connected, so the invite
@@ -127,6 +130,10 @@ pub enum NearbyCmd {
   Remove(ImmArray[String])
   // (a send's tag, its files as asked, the local Drive folder ("" none))
   Prepare(Int, ImmArray[String], String)
+  // (tag, service name, port, lan_id, air_drop: macOS in-process Bonjour advertisement)
+  Advertise(Int, String, Int, String, String)
+  // (stops the in-process macOS Bonjour advertisement)
+  StopAdvertise
 }
 
 ///|
@@ -183,6 +190,10 @@ pub fn nearby_step(w : World, cmd : NearbyCmd, emit : (NearbyEv) -> Unit) -> Uni
       let (png, pw, ph) = quick_look(w, path, px, scratch)
       emit(NearbyEv::Previewed(id, index, png, pw, ph))
     }
+    NearbyCmd::Advertise(_tag, name, port, lan_id, air_drop) => {
+      let _ = os_bonjour_start(name, NEARBY_SERVICE, port, lan_id, air_drop)
+    }
+    NearbyCmd::StopAdvertise => os_bonjour_stop()
   }
 }
 

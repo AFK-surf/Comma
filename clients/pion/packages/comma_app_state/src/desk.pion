@@ -182,6 +182,7 @@ pub struct Notice {
   title : String
   title_zh : String
   detail : String
+  detail_zh : String
   tone : NoticeTone
   // Its title as a message key and its arguments, said in the app's language ("" none: `title`); its buttons
   // (ToastActions.tsx), each a message key and what it does; the toast it takes the place of ("" none: the toast ids of
@@ -519,6 +520,8 @@ pub struct SurfaceState {
   screen_asked : signals::Signal[(Int, Int, Bytes)]
   // An App's address opened (its Workspace, the app): it runs once that Workspace is the current one.
   app_run_link : signals::Signal[Option[(String, String)]]
+  // A chat-account link address (`/#/settings?category=task-requests&link=<token>`) queued for Settings › Requests.
+  pending_task_request_link : signals::Signal[Option[String]]
   outline : signals::Signal[Bool]
   plugins_manage : signals::Signal[Bool]
   workspaces : signals::Signal[Array[WorkspaceRef]]
@@ -588,6 +591,7 @@ pub fn SurfaceState::new() -> SurfaceState {
     glint: signals::signal(0),
     screen_asked: signals::signal((0, 0, Bytes::new(0))),
     app_run_link: signals::signal(None),
+    pending_task_request_link: signals::signal(None),
     outline: signals::signal(false),
     plugins_manage: signals::signal(false),
     workspaces: signals::signal([]),
@@ -702,8 +706,8 @@ pub fn task_link(scheme : String, id : String) -> String {
 
 ///|
 /// A notice said now.
-pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false, said_detail~ : String = "", file_name~ : String = "", progress? : Double) -> Unit {
-  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, tertiary, key, stays, said_detail, file_name, progress }
+pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", detail_zh~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false, said_detail~ : String = "", file_name~ : String = "", progress? : Double) -> Unit {
+  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, detail_zh, tone, said, said_args, actions, tertiary, key, stays, said_detail, file_name, progress }
   self.ui.notice.set(Some(n))
   let q = signals::untracked(fn() { self.ui.notice_queue.get() }).copy()
   q.push(n)
@@ -1361,7 +1365,14 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         self.say("", said="mini_app_unavailable_title", tone=NoticeTone::NoticeFailed)
         none
       }
-      None => if url == "" { none } else { [Effect::Surface(SurfaceFx::OpenUrl(url))] }
+      None =>
+        match parse_task_request_link(url) {
+          Some(link_url) => {
+            ui.pending_task_request_link.set(Some(link_url))
+            self.dispatch(AppAction::OpenSettings(SettingsTab::TaskRequests))
+          }
+          None => if url == "" { none } else { [Effect::Surface(SurfaceFx::OpenUrl(url))] }
+        }
     }
     SurfaceAct::MarkReviewDone(id) => {
       let now = signals::untracked(fn() { ui.review_done.get() }).copy()

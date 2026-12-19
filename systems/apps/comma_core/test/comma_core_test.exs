@@ -689,6 +689,32 @@ defmodule CommaCoreTest do
     def put_task_pull_requests(workspace, pull_requests),
       do: put({:task_pull_requests, workspace["default_group_id"]}, pull_requests)
 
+    @impl true
+    def get_group_conversation_origin_thread_previews(
+          workspace,
+          conversation_id,
+          parent_message_ids
+        )
+        when is_list(parent_message_ids) do
+      calls = get(:origin_thread_preview_calls, [])
+
+      put(:origin_thread_preview_calls, [
+        {workspace["default_group_id"], conversation_id, parent_message_ids} | calls
+      ])
+
+      previews =
+        get({:origin_thread_previews, workspace["default_group_id"], conversation_id}, %{})
+
+      {:ok, Map.take(previews, parent_message_ids)}
+    end
+
+    def put_origin_thread_previews(workspace, conversation_id, previews),
+      do: put({:origin_thread_previews, workspace["default_group_id"], conversation_id}, previews)
+
+    def origin_thread_preview_calls, do: Enum.reverse(get(:origin_thread_preview_calls, []))
+
+    def clear_origin_thread_preview_calls, do: put(:origin_thread_preview_calls, [])
+
     def put_conversation(workspace, attrs \\ %{}) do
       conversation_id = attrs["conversation_id"] || SalixStore.Ids.new_conversation_id()
       now = SystemsClock.system_time(:second)
@@ -2442,6 +2468,185 @@ defmodule CommaCoreTest do
     texts = Map.new(listed, &{&1["id"], &1["latest_agent_text"]})
     assert texts[answered] == "Team is the cheapest."
     refute Map.has_key?(Enum.find(listed, &(&1["id"] == silent)), "latest_agent_text")
+  end
+
+  test "origin_thread_preview enriches authorized owner Tasks and never leaks to restricted, guest, or cross-group callers" do
+    {owner, workspace, owner_session} = setup_user_workspace("origin-owner@example.com")
+    group_id = workspace["default_group_id"]
+    {:ok, router_chat} = converge_assistant_chat(owner, owner_session, group_id)
+    router_id = router_chat["id"]
+
+    parent_msg_id = SalixStore.Ids.new_message_id()
+    root_msg_id = SalixStore.Ids.new_message_id()
+
+    task_id =
+      RuntimeFake.put_conversation(workspace, %{
+        "status" => "active",
+        "source_refs" => %{
+          "parent_conversation_id" => router_id,
+          "parent_message_id" => parent_msg_id
+        }
+      })["conversation_id"]
+
+    RuntimeFake.put_origin_thread_previews(workspace, router_id, %{
+      parent_msg_id => %{
+        "root_message_id" => root_msg_id,
+        "preview" => "Please compare the Q4 cloud bills"
+      }
+    })
+
+    # 1. Authorized workspace owner receives origin_thread_preview & origin_thread_root_message_id
+    RuntimeFake.clear_origin_thread_preview_calls()
+    assert {:ok, listed} = Comma.Conversations.list(owner, owner_session, group_id)
+    owner_task = Enum.find(listed, &(&1["id"] == task_id))
+    assert owner_task["origin_thread_preview"] == "Please compare the Q4 cloud bills"
+    assert owner_task["origin_thread_root_message_id"] == root_msg_id
+    refute Map.has_key?(owner_task, "_parent_conversation_id")
+    refute Map.has_key?(owner_task, "_latest_message")
+    assert length(RuntimeFake.origin_thread_preview_calls()) == 1
+
+    # 2. Restricted / channel_task_panel session must NOT query or receive origin_thread_preview
+    restricted_session =
+      owner_session
+      |> Map.put("restricted", true)
+      |> Map.put("group_id", group_id)
+      |> Map.put("conversation_id", task_id)
+
+    RuntimeFake.clear_origin_thread_preview_calls()
+    assert {:ok, restricted_list} = Comma.Conversations.list(owner, restricted_session, group_id)
+    restricted_task = Enum.find(restricted_list, &(&1["id"] == task_id))
+    refute Map.has_key?(restricted_task, "origin_thread_preview")
+    refute Map.has_key?(restricted_task, "origin_thread_root_message_id")
+    assert RuntimeFake.origin_thread_preview_calls() == []
+
+    panel_session = Map.put(owner_session, "session_source", "channel_task_panel")
+    RuntimeFake.clear_origin_thread_preview_calls()
+    assert {:ok, panel_list} = Comma.Conversations.list(owner, panel_session, group_id)
+    panel_task = Enum.find(panel_list, &(&1["id"] == task_id))
+    refute Map.has_key?(panel_task, "origin_thread_preview")
+    refute Map.has_key?(panel_task, "origin_thread_root_message_id")
+    assert RuntimeFake.origin_thread_preview_calls() == []
+
+    # 3. Cross-group collaboration Task reading a task with parent_conversation_id must NOT query or receive origin_thread_preview
+    {guest_user, _guest_ws, _guest_sess} = setup_user_workspace("origin-guest@example.com")
+    collab_group_id = SalixStore.Ids.new_group_id(workspace["salix_tenant_id"])
+    collab_ws = Map.put(workspace, "default_group_id", collab_group_id)
+
+    collab_task_id =
+      RuntimeFake.put_conversation(collab_ws, %{
+        "status" => "active",
+        "source_refs" => %{
+          "parent_conversation_id" => router_id,
+          "parent_message_id" => parent_msg_id
+        }
+      })["conversation_id"]
+
+    Comma.Repo.insert!(%Comma.Data.TaskCollaborator{
+      id: "tcb_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+      workspace_id: workspace["id"],
+      group_id: collab_group_id,
+      conversation_id: collab_task_id,
+      title: "Collab Task",
+      host_user_id: owner["id"],
+      user_id: guest_user["id"],
+      invited_email: guest_user["email"],
+      status: "active"
+    })
+
+    RuntimeFake.clear_origin_thread_preview_calls()
+
+    assert {:ok, %{"data" => [collab_task]}} =
+             Comma.Conversations.task_summaries(owner, owner_session, group_id, [collab_task_id])
+
+    refute Map.has_key?(collab_task, "origin_thread_preview")
+    refute Map.has_key?(collab_task, "origin_thread_root_message_id")
+    assert RuntimeFake.origin_thread_preview_calls() == []
+
+    # 4. Reading directly in the collaboration group scope (home_group_id != nil) must also NOT leak
+    RuntimeFake.clear_origin_thread_preview_calls()
+
+    assert {:ok, [collab_listed]} =
+             Comma.Conversations.list(owner, owner_session, collab_group_id)
+
+    refute Map.has_key?(collab_listed, "origin_thread_preview")
+    refute Map.has_key?(collab_listed, "origin_thread_root_message_id")
+    assert RuntimeFake.origin_thread_preview_calls() == []
+  end
+
+  test "latest_collab_message resolves live User.name without email for collab Tasks and stays absent on solo or agent-latest Tasks" do
+    {host, workspace, host_session} = setup_user_workspace("collab-host@example.com")
+    {teammate, _ws2, _sess2} = setup_user_workspace("collab-teammate@example.com")
+
+    Comma.Repo.update_all(
+      from(u in Comma.Data.User, where: u.id == ^teammate["id"]),
+      set: [display_name: "Live Teammate Name"]
+    )
+
+    group_id = workspace["default_group_id"]
+    put = &RuntimeFake.put_conversation(workspace, &1)["conversation_id"]
+
+    # 1. Collab task with latest human message -> resolves live User.name, no email
+    collab_human_id =
+      put.(%{
+        "status" => "active",
+        "metadata" => %{
+          "collaboration" => %{"host_user_id" => host["id"], "members" => [teammate["id"]]}
+        },
+        "latest_agent_text" => "Agent prior reply",
+        "latest_message" => %{
+          "actor_type" => "user",
+          "seq" => 10,
+          "text" => "Looks good to ship!",
+          "user_id" => teammate["id"],
+          "user_name" => "Stale Name"
+        }
+      })
+
+    # 2. Collab task where Agent replied after human -> no latest_collab_message
+    collab_agent_id =
+      put.(%{
+        "status" => "active",
+        "metadata" => %{
+          "collaboration" => %{"host_user_id" => host["id"], "members" => [teammate["id"]]}
+        },
+        "latest_agent_text" => "Shipped to staging.",
+        "latest_message" => %{
+          "actor_type" => "agent",
+          "seq" => 11
+        }
+      })
+
+    # 3. Solo personal task with human latest_message -> NEVER exposes latest_collab_message
+    solo_human_id =
+      put.(%{
+        "status" => "active",
+        "latest_agent_text" => "Agent reply",
+        "latest_message" => %{
+          "actor_type" => "user",
+          "seq" => 3,
+          "text" => "Personal note",
+          "user_id" => host["id"],
+          "user_name" => "Host"
+        }
+      })
+
+    assert {:ok, listed} = Comma.Conversations.list(host, host_session, group_id)
+    by_id = Map.new(listed, &{&1["id"], &1})
+
+    collab_human = by_id[collab_human_id]
+
+    assert collab_human["latest_collab_message"] == %{
+             "text" => "Looks good to ship!",
+             "user_id" => teammate["id"],
+             "user_name" => "Live Teammate Name"
+           }
+
+    refute Map.has_key?(collab_human["latest_collab_message"], "email")
+    refute Map.has_key?(collab_human, "_latest_message")
+    refute Map.has_key?(collab_human, "latest_message")
+
+    refute Map.has_key?(by_id[collab_agent_id], "latest_collab_message")
+    refute Map.has_key?(by_id[solo_human_id], "latest_collab_message")
   end
 
   test "Comma conversations preserve existing billing ownership and fee-control" do

@@ -174,16 +174,16 @@ Lap "setup-identity"
 # (what the program now says it was packed as: the Electron app's id, or nothing here is a check of the handoff)
 $said = (& $Inheriting --build-identity 2>&1 | Out-String)
 if ($said -notmatch "(?m)^app_id=$([regex]::Escape($AppId))\s*$") { throw "the program copied does not say it is $AppId`: $said" }
+# Shared read-only program folder for all cases: none modifies the binary or build.json, and each case isolates
+# its own APPDATA / LOCALAPPDATA / USERPROFILE, avoiding 22x 30 MiB binary copies (~665 MiB of disk writes).
+New-Item -ItemType Directory -Force -Path (Join-Path $Fixture "resources") | Out-Null
+'{"version":"2.0.0-pion.1","versionCode":1,"channel":"staging","feedBase":"","identity":"inherit"}' |
+  Set-Content -LiteralPath (Join-Path $Fixture "resources/build.json") -Encoding utf8
 
 
-# A home of its own: the program, its build.json (identity inherit), the Electron app's data.
+# A home of its own: the Electron app's data and this app's isolated profile folders, sharing the read-only $Inheriting binary.
 function New-Case([string]$Name, [switch]$Drive) {
   $root = Join-Path $RunRoot $Name
-  $app = Join-Path $root "app"
-  New-Item -ItemType Directory -Force -Path (Join-Path $app "resources") | Out-Null
-  Copy-Item -LiteralPath $Inheriting -Destination (Join-Path $app "comma-staging.exe")
-  '{"version":"2.0.0-pion.1","versionCode":1,"channel":"staging","feedBase":"","identity":"inherit"}' |
-    Set-Content -LiteralPath (Join-Path $app "resources/build.json") -Encoding utf8
   $roaming = Join-Path $root "Roaming"; $local = Join-Path $root "Local"
   $electron = Join-Path $roaming "@comma-staging"
   New-Item -ItemType Directory -Force -Path $electron, $local | Out-Null
@@ -203,7 +203,7 @@ function New-Case([string]$Name, [switch]$Drive) {
   foreach ($f in @("ws_1-0123456789ab.json", "ws_1-0123456789ab.json.status.json", "ws-team.json", "static.json")) { "{}" | Set-Content -LiteralPath (Join-Path $inst $f) }
   '{"deviceId":"dev-ci"}' | Set-Content -LiteralPath (Join-Path $electron "connectors/ws_1-0123456789ab/device.json") -NoNewline
   if ($Drive) { New-Item -ItemType Directory -Force -Path (Join-Path $electron "synchronicity") | Out-Null; "x" | Set-Content (Join-Path $electron "synchronicity/known.txt") }
-  [pscustomobject]@{ Root = $root; App = (Join-Path $app "comma-staging.exe"); Roaming = $roaming; Local = $local; Electron = $electron
+  [pscustomobject]@{ Root = $root; App = $Inheriting; Roaming = $roaming; Local = $local; Electron = $electron
     Pion = (Join-Path $local "Comma\$AppId\staging") }
 }
 

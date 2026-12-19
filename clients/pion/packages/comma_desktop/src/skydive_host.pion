@@ -1,0 +1,755 @@
+// SkydiveHost desktop host (macOS and Windows): manages the `SkydiveHost[.exe]` helper process
+// on a background thread over stdio JSON-lines, persists ChatGPT OAuth tokens in the platform
+// secret store under `"skydive_chatgpt_oauth"` (never logged), opens `https://` sign-in URLs
+// in the system browser, and maps `snapshot` messages into `comma_app_state::QuickCuaOverlay`.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "proc"
+import "signals"
+import "ui"
+
+let SKYDIVE_SECRET_KEY : String = "skydive_chatgpt_oauth"
+let SKYDIVE_DEFAULT_SIGNALING : String = "https://chatgpt.com/realtime/sd"
+let SKYDIVE_MAX_LINE_BYTES : Int = 1048576
+let SKYDIVE_SHOWN_STEPS : Int = 3
+
+///|
+/// Thread-safe stdin queue & control flags for one running `SkydiveHost` child generation.
+pub struct SkydiveChildLink {
+  stdin : Mutex[Array[String]]
+  logout : AtomicInt
+  stop : AtomicInt
+}
+
+pub fn SkydiveChildLink::new(initial : Array[String]) -> SkydiveChildLink {
+  SkydiveChildLink::{ stdin: Mutex::new(initial.copy()), logout: AtomicInt::new(0), stop: AtomicInt::new(0) }
+}
+
+pub fn SkydiveChildLink::write(self : SkydiveChildLink, line : String) -> Unit {
+  self.stdin.with_lock(fn(xs : Array[String]) -> Unit { xs.push(line) })
+}
+
+pub fn SkydiveChildLink::request_logout(self : SkydiveChildLink) -> Unit {
+  self.logout.store(1)
+}
+
+pub fn SkydiveChildLink::end(self : SkydiveChildLink) -> Unit {
+  self.stop.store(1)
+}
+
+fn SkydiveChildLink::take(self : SkydiveChildLink) -> Array[String] {
+  let out : Array[String] = []
+  self.stdin.with_lock(fn(xs : Array[String]) -> Unit {
+    for l in xs {
+      out.push(l)
+    }
+    xs.clear()
+  })
+  out
+}
+
+///|
+/// Commands sent from the UI thread to the SkydiveHost worker thread.
+pub enum SkydiveCmd {
+  Run(SkydiveChildLink)
+  ClearStored
+}
+
+///|
+/// Events sent from the SkydiveHost worker thread back to the UI thread.
+pub enum SkydiveEv {
+  Line(String)
+  StoredAuth(String)
+  Exited
+}
+
+///|
+/// Parsed SkydiveHost `snapshot` payload.
+#derive(Eq)
+pub struct SkydiveSnapshot {
+  pub session_gen : Int
+  pub rev : Int
+  pub phase : String
+  pub activity : String
+  pub agent_message : String
+  pub dry_run : Bool
+  pub mic_on : Bool
+  pub mic_rms : Double
+  pub confirm_id : String
+  pub confirm_action : String
+  pub confirm_remaining_ms : Int
+  pub confirm_total_ms : Int
+  pub last_error : String
+}
+
+///|
+/// Parse a SkydiveHost JSON `snapshot` object into a typed `SkydiveSnapshot`.
+pub fn parse_skydive_snapshot(v : json::Json) -> SkydiveSnapshot {
+  let num_int = fn(k : String) -> Int {
+    match v.get(k) {
+      Some(json::Json::Int(i)) => if i < 0L { 0 } else { i.to_int() }
+      Some(json::Json::Float(f)) => if f < 0.0 { 0 } else { f.to_int() }
+      _ => 0
+    }
+  }
+  let rms = match v.get("mic_rms") {
+    Some(json::Json::Float(f)) => if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+    Some(json::Json::Int(i)) => if i <= 0L { 0.0 } else { 1.0 }
+    _ => 0.0
+  }
+  SkydiveSnapshot::{
+    session_gen: num_int("session_gen"),
+    rev: num_int("rev"),
+    phase: v.get_str("phase").unwrap_or("idle"),
+    agent_message: v.get_str("agent_message").unwrap_or("").trim().to_string(),
+    activity: v.get_str("activity").unwrap_or("").trim().to_string(),
+    dry_run: v.get_bool("dry_run").unwrap_or(false),
+    mic_on: v.get_bool("mic_on").unwrap_or(false),
+    mic_rms: rms,
+    confirm_id: v.get_str("confirm_id").unwrap_or("").trim().to_string(),
+    confirm_action: v.get_str("confirm_action").unwrap_or("").trim().to_string(),
+    confirm_remaining_ms: num_int("confirm_remaining_ms"),
+    confirm_total_ms: num_int("confirm_total_ms"),
+    last_error: v.get_str("last_error").unwrap_or("").trim().to_string(),
+  }
+}
+
+///|
+/// Tracks the incremental overlay state across Skydive snapshots for one QCC session.
+pub struct SkydiveOverlayTracker {
+  mut gen : Int
+  mut rev : Int
+  mut phase : String
+  mut activity : String
+  mut steps : Array[comma_app_state::QuickCuaStep]
+  mut open : Bool
+}
+
+pub fn SkydiveOverlayTracker::new() -> SkydiveOverlayTracker {
+  SkydiveOverlayTracker::{ gen: -1, rev: -1, phase: "idle", activity: "", steps: [], open: false }
+}
+
+pub fn SkydiveOverlayTracker::reset(self : SkydiveOverlayTracker, open~ : Bool = false) -> Unit {
+  self.gen = -1
+  self.rev = -1
+  self.phase = "idle"
+  self.activity = ""
+  self.steps = []
+  self.open = open
+}
+
+fn skydive_push_step(steps : Array[comma_app_state::QuickCuaStep], text : String, said : String, state : comma_app_state::QuickCuaStepState) -> Array[comma_app_state::QuickCuaStep] {
+  let out : Array[comma_app_state::QuickCuaStep] = []
+  let start = if steps.length() >= SKYDIVE_SHOWN_STEPS { steps.length() - (SKYDIVE_SHOWN_STEPS - 1) } else { 0 }
+  for i in start..<steps.length() {
+    let s = steps[i]
+    let st = if s.state == comma_app_state::QuickCuaStepState::CuaWorking { comma_app_state::QuickCuaStepState::CuaPast } else { s.state }
+    out.push(comma_app_state::QuickCuaStep::{ ..s, state: st })
+  }
+  out.push(comma_app_state::QuickCuaStep::{ text, said, state, task_id: "", workspace_id: "" })
+  out
+}
+
+///|
+/// Reduce a `SkydiveSnapshot` into a `comma_app_state::QuickCuaOverlay` for the QCC overlay.
+pub fn SkydiveOverlayTracker::apply(self : SkydiveOverlayTracker, s : SkydiveSnapshot) -> Option[comma_app_state::QuickCuaOverlay] {
+  if !self.open {
+    return None
+  }
+  if s.session_gen < self.gen || (s.session_gen == self.gen && s.rev <= self.rev) {
+    return None
+  }
+  if s.session_gen > self.gen && self.gen >= 0 {
+    self.steps = []
+    self.activity = ""
+    self.phase = "idle"
+  }
+  self.gen = s.session_gen
+  self.rev = s.rev
+  let ended = self.phase != s.phase && (s.phase == "done" || s.phase == "error")
+  self.phase = s.phase
+  let visible = match s.activity {
+    "" | "Listening" | "Connecting" | "Connected" | "Working" | "Speaking…" | "Speaking..." | "Done" | "Idle timeout" => false
+    _ => s.activity != s.agent_message
+  }
+  if visible && s.activity != self.activity && s.phase != "error" {
+    let state = match (s.activity, s.phase) {
+      ("Paused (user took over)", _) => comma_app_state::QuickCuaStepState::CuaStopped
+      (_, "done") => comma_app_state::QuickCuaStepState::CuaDone
+      _ => comma_app_state::QuickCuaStepState::CuaWorking
+    }
+    self.steps = skydive_push_step(self.steps, s.activity, "", state)
+  }
+  self.activity = s.activity
+  if ended && s.phase == "done" && self.steps.length() > 0 {
+    let i = self.steps.length() - 1
+    let last = self.steps[i]
+    if last.state == comma_app_state::QuickCuaStepState::CuaWorking {
+      self.steps[i] = comma_app_state::QuickCuaStep::{ ..last, state: comma_app_state::QuickCuaStepState::CuaDone }
+    }
+  }
+  if ended && s.phase == "error" {
+    if s.last_error != "" {
+      self.steps = skydive_push_step(self.steps, s.last_error, "", comma_app_state::QuickCuaStepState::CuaFailed)
+    } else {
+      self.steps = skydive_push_step(self.steps, "", "quick_control_computer_failed", comma_app_state::QuickCuaStepState::CuaFailed)
+    }
+  }
+  let confirm = if s.phase == "confirming" && s.confirm_id != "" {
+    let total = if s.confirm_total_ms >= s.confirm_remaining_ms { s.confirm_total_ms } else { s.confirm_remaining_ms }
+    Some(comma_app_state::QuickCuaConfirm::{
+      id: s.confirm_id,
+      action: s.confirm_action,
+      remaining_ms: s.confirm_remaining_ms,
+      total_ms: total,
+    })
+  } else {
+    None
+  }
+  let overlay_phase = match s.phase {
+    "connecting" | "working" | "confirming" | "done" | "error" => comma_app_state::QuickCuaPhase::CuaRunning
+    _ => comma_app_state::QuickCuaPhase::CuaComposing
+  }
+  let words = match s.phase {
+    "connecting" => "quick_control_computer_connecting"
+    "done" => "quick_control_computer_done"
+    "error" => "quick_control_computer_failed"
+    _ => "quick_control_computer_listening_computer"
+  }
+  Some(comma_app_state::QuickCuaOverlay::{
+    phase: overlay_phase,
+    level: if s.mic_on { s.mic_rms } else { 0.0 },
+    words,
+    title: "",
+    speech: s.agent_message,
+    steps: self.steps.copy(),
+    confirm,
+  })
+}
+
+fn skydive_run_child(
+  w : World,
+  prog : String,
+  secrets : dyn comma_net::SecretStore,
+  stop : AtomicInt,
+  link : SkydiveChildLink,
+  emit : (SkydiveEv) -> Unit,
+) -> Unit {
+  let child = match proc::child_spawn(w, [prog], proc::spawn_options()) {
+    Ok(c) => c
+    Err(_) => {
+      emit(SkydiveEv::Exited)
+      return
+    }
+  }
+  let cfg = comma_protocol::encode(json::Json::obj([
+    ("type", json::Json::str("configure")),
+    ("mock_mode", json::Json::bool(false)),
+    ("signaling_url", json::Json::str(SKYDIVE_DEFAULT_SIGNALING)),
+    ("dry_run", json::Json::bool(false)),
+  ]))
+  let _ = proc::child_write_stdin_str(w, child, cfg + "\n")
+  match secrets.get(SKYDIVE_SECRET_KEY) {
+    Ok(Some(raw)) if raw != "" => {
+      match json::parse(raw) {
+        Ok(tok) => {
+          let frame = comma_protocol::encode(json::Json::obj([
+            ("type", json::Json::str("auth_set")),
+            ("access_token", json::Json::str(tok.get_str("access_token").unwrap_or(""))),
+            ("refresh_token", json::Json::str(tok.get_str("refresh_token").unwrap_or(""))),
+            ("account_id", json::Json::str(tok.get_str("account_id").unwrap_or(""))),
+            ("expires_at_ms", tok.get("expires_at_ms").unwrap_or(json::Json::int(0L))),
+            ("email", json::Json::str(tok.get_str("email").unwrap_or(""))),
+          ]))
+          let _ = proc::child_write_stdin_str(w, child, frame + "\n")
+        }
+        Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+  let mut held = ""
+  let mut stopping = false
+  let mut done = false
+  while !done {
+    if link.logout.load() != 0 {
+      link.logout.store(0)
+      let _ = secrets.delete(SKYDIVE_SECRET_KEY)
+      let _ = proc::child_write_stdin_str(w, child, "{\"type\":\"auth_logout\"}\n")
+    }
+    for line in link.take() {
+      let _ = proc::child_write_stdin_str(w, child, line + "\n")
+    }
+    if (link.stop.load() != 0 || stop.load() != 0) && !stopping {
+      stopping = true
+      let _ = proc::child_write_stdin_str(w, child, "{\"type\":\"shutdown\"}\n")
+      proc::child_close_stdin(w, child)
+      let _ = proc::child_terminate_tree(w, child)
+    }
+    let _ = proc::child_read_stderr_timeout(w, child, 4096, 0)
+    match proc::child_read_stdout_timeout(w, child, 65536, 40) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        held = held + b.to_string()
+        let mut at = held.index_of("\n")
+        while at >= 0 && at <= SKYDIVE_MAX_LINE_BYTES {
+          let line = held.slice(0, at).trim().to_string()
+          held = held.slice(at + 1, held.length())
+          at = held.index_of("\n")
+          if line == "" {
+            continue
+          }
+          // Persist auth_tokens strictly inside the worker (never log or forward tokens).
+          match json::parse(line) {
+            Ok(v) if v.get_str("type") == Some("auth_tokens") => {
+              let access = v.get_str("access_token").unwrap_or("")
+              if access != "" {
+                let kept = comma_protocol::encode(json::Json::obj([
+                  ("access_token", json::Json::str(access)),
+                  ("refresh_token", json::Json::str(v.get_str("refresh_token").unwrap_or(""))),
+                  ("account_id", json::Json::str(v.get_str("account_id").unwrap_or(""))),
+                  ("expires_at_ms", v.get("expires_at_ms").unwrap_or(json::Json::int(0L))),
+                  ("email", json::Json::str(v.get_str("email").unwrap_or(""))),
+                ]))
+                let _ = secrets.set(SKYDIVE_SECRET_KEY, kept)
+              }
+            }
+            _ => emit(SkydiveEv::Line(line))
+          }
+        }
+        if held.length() > SKYDIVE_MAX_LINE_BYTES {
+          held = ""
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      _ => done = true
+    }
+  }
+  let _ = proc::child_wait_timeout(w, child, 1000)
+  proc::child_close(w, child)
+  emit(SkydiveEv::Exited)
+}
+
+///|
+/// Background loop for the SkydiveHost child process thread: owns the child pipes and secret store.
+pub fn skydive_worker_loop(
+  w : World,
+  prog : String,
+  place : comma_host::Place,
+  stop : AtomicInt,
+  rx : ui::WorkerCtx[SkydiveCmd, SkydiveEv],
+) -> Unit {
+  let secrets : dyn comma_net::SecretStore = if place.memory { comma_net::MemorySecretStore::new() } else { comma_host::open_secret_store(place) }
+  match secrets.get(SKYDIVE_SECRET_KEY) {
+    Ok(Some(raw)) if raw != "" => {
+      match json::parse(raw) {
+        Ok(v) => rx.emit(SkydiveEv::StoredAuth(v.get_str("email").unwrap_or("")))
+        Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+  while stop.load() == 0 {
+    match rx.recv() {
+      None => return
+      Some(SkydiveCmd::ClearStored) => {
+        let _ = secrets.delete(SKYDIVE_SECRET_KEY)
+      }
+      Some(SkydiveCmd::Run(link)) => {
+        if prog != "" {
+          skydive_run_child(w, prog, secrets, stop, link, fn(ev) { rx.emit(ev) })
+        }
+      }
+    }
+  }
+}
+
+///|
+/// UI-thread facade for SkydiveHost: drives Settings auth state and the QCC overlay.
+pub struct SkydiveHost {
+  pub available : Bool
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[SkydiveCmd, SkydiveEv]
+  pub overlay : signals::Signal[comma_app_state::QuickCuaOverlay]
+  tracker : SkydiveOverlayTracker
+  events : Array[SkydiveEv]
+  mut link : Option[SkydiveChildLink]
+  mut auth : comma_app_state::SkydiveAuthState
+  mut dry_run : Bool
+  pub mut active : Bool
+  pub mut close_due_at : Int64
+  mut pick : Option[hostapi::Pick]
+}
+
+pub fn SkydiveHost::new(
+  available : Bool,
+  bridge : comma_bridge::Bridge,
+  worker : ui::Worker[SkydiveCmd, SkydiveEv],
+) -> SkydiveHost {
+  let events : Array[SkydiveEv] = []
+  worker.bind(fn(ev : SkydiveEv) {
+    events.push(ev)
+    ui::wake_now()
+  })
+  let init_auth = comma_app_state::SkydiveAuthState::{
+    status: if available { "signed_out" } else { "unavailable" },
+    email: "",
+    error: "",
+  }
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(init_auth))))
+  SkydiveHost::{
+    available,
+    bridge,
+    worker,
+    overlay: signals::signal(comma_app_state::quick_cua_closed),
+    tracker: SkydiveOverlayTracker::new(),
+    events,
+    link: None,
+    auth: init_auth,
+    dry_run: false,
+    active: false,
+    close_due_at: -1L,
+    pick: None,
+  }
+}
+
+fn SkydiveHost::send_line(self : SkydiveHost, line : String) -> Unit {
+  if !self.available { return }
+  match self.link {
+    Some(l) => l.write(line)
+    None => {
+      let l = SkydiveChildLink::new([line])
+      self.link = Some(l)
+      let _ = self.worker.send(SkydiveCmd::Run(l))
+    }
+  }
+}
+
+fn SkydiveHost::publish_auth(self : SkydiveHost, next : comma_app_state::SkydiveAuthState) -> Unit {
+  if self.auth != next {
+    self.auth = next
+    self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(next))))
+  }
+}
+
+pub fn SkydiveHost::login(self : SkydiveHost) -> Unit {
+  if !self.available { return }
+  self.send_line("{\"type\":\"auth_login\"}")
+  self.publish_auth(comma_app_state::SkydiveAuthState::{ status: "pending", email: "", error: "" })
+}
+
+pub fn SkydiveHost::cancel_login(self : SkydiveHost) -> Unit {
+  if !self.available { return }
+  self.send_line("{\"type\":\"auth_cancel_login\"}")
+  if self.auth.status == "pending" {
+    self.publish_auth(comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" })
+  }
+}
+
+pub fn SkydiveHost::pick_auth_file(self : SkydiveHost) -> Unit {
+  if !self.available { return }
+  match hostapi::pick(hostapi::PickKind::Files, by_path=true) {
+    Some(p) => self.pick = Some(p)
+    None => ()
+  }
+}
+
+pub fn SkydiveHost::import_auth_file(self : SkydiveHost, path : String) -> Unit {
+  if !self.available || path == "" { return }
+  let line = comma_protocol::encode(json::Json::obj([
+    ("type", json::Json::str("auth_import_file")),
+    ("path", json::Json::str(path)),
+  ]))
+  self.send_line(line)
+}
+
+pub fn SkydiveHost::logout(self : SkydiveHost) -> Unit {
+  match self.link {
+    Some(l) => l.request_logout()
+    None => { let _ = self.worker.send(SkydiveCmd::ClearStored) }
+  }
+  self.publish_auth(comma_app_state::SkydiveAuthState::{
+    status: if self.available { "signed_out" } else { "unavailable" },
+    email: "",
+    error: "",
+  })
+}
+
+pub fn SkydiveHost::set_dry_run(self : SkydiveHost, dry_run : Bool) -> Unit {
+  if dry_run == self.dry_run { return }
+  self.dry_run = dry_run
+  if !self.available { return }
+  match self.link {
+    Some(l) => {
+      let line = comma_protocol::encode(json::Json::obj([
+        ("type", json::Json::str("set_dry_run")),
+        ("dry_run", json::Json::bool(dry_run)),
+      ]))
+      l.write(line)
+    }
+    None => ()
+  }
+}
+
+pub fn SkydiveHost::start(self : SkydiveHost, dry_run : Bool) -> Unit {
+  self.dry_run = dry_run
+  self.active = true
+  self.close_due_at = -1L
+  self.tracker.reset(open=true)
+  if !self.available {
+    self.overlay.set(comma_app_state::QuickCuaOverlay::{
+      ..comma_app_state::quick_cua_closed,
+      phase: comma_app_state::QuickCuaPhase::CuaRunning,
+      words: "quick_control_computer_failed",
+      steps: [comma_app_state::QuickCuaStep::{ text: "", said: "quick_control_computer_skydive_unavailable", state: comma_app_state::QuickCuaStepState::CuaFailed, task_id: "", workspace_id: "" }],
+    })
+    return
+  }
+  if self.auth.status != "signed_in" {
+    self.overlay.set(comma_app_state::QuickCuaOverlay::{
+      ..comma_app_state::quick_cua_closed,
+      phase: comma_app_state::QuickCuaPhase::CuaRunning,
+      words: "quick_control_computer_failed",
+      steps: [comma_app_state::QuickCuaStep::{ text: "", said: "quick_control_computer_skydive_signed_out", state: comma_app_state::QuickCuaStepState::CuaFailed, task_id: "", workspace_id: "" }],
+    })
+    return
+  }
+  self.overlay.set(comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed,
+    phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    words: "quick_control_computer_connecting",
+  })
+  let line = comma_protocol::encode(json::Json::obj([
+    ("type", json::Json::str("start")),
+    ("prompt", json::Json::str("")),
+    ("reasoning", json::Json::str("medium")),
+    ("voice_mode", json::Json::bool(true)),
+    ("dry_run", json::Json::bool(dry_run)),
+  ]))
+  self.send_line(line)
+}
+
+pub fn SkydiveHost::confirm_reply(self : SkydiveHost, command_id : String, proceed : Bool) -> Unit {
+  if !self.available || command_id == "" { return }
+  let line = comma_protocol::encode(json::Json::obj([
+    ("type", json::Json::str("confirm_reply")),
+    ("command_id", json::Json::str(command_id)),
+    ("review", json::Json::str(if proceed { "continued" } else { "cancelled" })),
+  ]))
+  self.send_line(line)
+}
+
+pub fn SkydiveHost::stop(self : SkydiveHost) -> Unit {
+  self.active = false
+  self.close_due_at = -1L
+  self.tracker.reset(open=false)
+  self.overlay.set(comma_app_state::quick_cua_closed)
+  match self.link {
+    Some(l) => l.write("{\"type\":\"stop\"}")
+    None => ()
+  }
+}
+
+pub fn SkydiveHost::shutdown(self : SkydiveHost) -> Unit {
+  self.active = false
+  self.close_due_at = -1L
+  self.tracker.reset(open=false)
+  self.overlay.set(comma_app_state::quick_cua_closed)
+  match self.link {
+    Some(l) => {
+      l.end()
+      self.link = None
+    }
+    None => ()
+  }
+}
+
+pub fn SkydiveHost::drain(self : SkydiveHost) -> Unit {
+  match self.pick {
+    Some(p) =>
+      match p.files() {
+        Some(xs) => {
+          self.pick = None
+          if xs.length() > 0 && xs[0].src != "" {
+            self.import_auth_file(xs[0].src)
+          }
+        }
+        None => ()
+      }
+    None => ()
+  }
+  while self.events.length() > 0 {
+    match self.events.remove(0) {
+      SkydiveEv::StoredAuth(email) => {
+        if self.available && self.auth.status == "signed_out" {
+          self.publish_auth(comma_app_state::SkydiveAuthState::{ status: "signed_in", email, error: "" })
+        }
+      }
+      SkydiveEv::Exited => {
+        self.link = None
+        if self.auth.status == "pending" {
+          self.publish_auth(comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" })
+        }
+        if self.active {
+          let (keep, ov, due) = skydive_on_exited(
+            self.active,
+            signals::untracked(fn() { self.overlay.get() }),
+            self.tracker.steps,
+            qc_mono_ms(),
+          )
+          self.active = keep
+          self.close_due_at = due
+          self.overlay.set(ov)
+        }
+      }
+      SkydiveEv::Line(line) => {
+        match json::parse(line) {
+          Ok(v) => {
+            match v.get_str("type") {
+              Some("open_url") => {
+                let u = v.get_str("url").unwrap_or("")
+                if u.starts_with("https://") {
+                  let _ = hostapi::open_url(u)
+                }
+              }
+              Some("auth_state") => {
+                let st = v.get_str("status").unwrap_or("")
+                if st == "signed_out" || st == "pending" || st == "signed_in" || st == "error" {
+                  self.publish_auth(comma_app_state::SkydiveAuthState::{
+                    status: st,
+                    email: v.get_str("email").unwrap_or(""),
+                    error: v.get_str("error").unwrap_or(""),
+                  })
+                }
+              }
+              Some("snapshot") => {
+                let snap = parse_skydive_snapshot(v)
+                match self.tracker.apply(snap) {
+                  Some(ov) => {
+                    self.overlay.set(ov)
+                    self.close_due_at = skydive_terminal_due(snap.phase, qc_mono_ms())
+                  }
+                  None => ()
+                }
+              }
+              _ => ()
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Replies and failures remain readable until the user dismisses the panel.
+pub fn skydive_terminal_due(_phase : String, _now_ms : Int64) -> Int64 {
+  -1L
+}
+
+///|
+/// Keep the failure step visible when the helper exits unexpectedly.
+pub fn skydive_on_exited(
+  active : Bool,
+  prev : comma_app_state::QuickCuaOverlay,
+  steps : Array[comma_app_state::QuickCuaStep],
+  _now_ms : Int64,
+) -> (Bool, comma_app_state::QuickCuaOverlay, Int64) {
+  if !active {
+    return (false, prev, -1L)
+  }
+  let ov = comma_app_state::QuickCuaOverlay::{
+    ..prev,
+    phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    words: "quick_control_computer_failed",
+    confirm: None,
+    steps: skydive_push_step(steps, "", "quick_control_computer_failed", comma_app_state::QuickCuaStepState::CuaFailed),
+  }
+  (true, ov, -1L)
+}
+
+test "skydive exited keeps overlay visible with error until explicitly dismissed" {
+  let prev = comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed,
+    phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    words: "quick_control_computer_listening_computer",
+    confirm: Some(comma_app_state::QuickCuaConfirm::{ id: "c1", action: "Click", remaining_ms: 1000, total_ms: 8000 }),
+  }
+  let (keep, ov, due) = skydive_on_exited(true, prev, [], 10000L)
+  debug_assert(keep, "active stays true so overlay renders failure instead of zombie transparent window")
+  debug_assert(ov.phase == comma_app_state::QuickCuaPhase::CuaRunning, "overlay stays visible")
+  debug_assert(ov.words == "quick_control_computer_failed", "failure caption shown")
+  debug_assert(ov.confirm is None, "confirm card cleared on exit")
+  debug_assert(ov.steps.length() == 1 && ov.steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed, "failure step pushed")
+  debug_assert(due == -1L, "no automatic dismissal")
+  debug_assert(skydive_terminal_due("done", 1000L) == -1L, "reply stays open")
+  debug_assert(skydive_terminal_due("error", 1000L) == -1L, "error stays open")
+  debug_assert(skydive_terminal_due("working", 1000L) == -1L, "working stays open")
+}
+
+test "skydive snapshot maps phase, mic_rms, steps, and confirm card into QuickCuaOverlay" {
+  let tr = SkydiveOverlayTracker::new()
+  tr.reset(open=true)
+  let raw = "{\"type\":\"snapshot\",\"session_gen\":1,\"rev\":2,\"phase\":\"confirming\",\"activity\":\"Delete draft\",\"dry_run\":false,\"mic_on\":true,\"mic_rms\":0.45,\"confirm_id\":\"c1\",\"confirm_action\":\"Click Delete\",\"confirm_remaining_ms\":4200,\"confirm_total_ms\":8000,\"last_error\":\"\"}"
+  match json::parse(raw) {
+    Ok(v) => {
+      let parsed = parse_skydive_snapshot(v)
+      match tr.apply(parsed) {
+        Some(ov) => {
+          debug_assert(ov.phase == comma_app_state::QuickCuaPhase::CuaRunning, "running phase")
+          debug_assert(ov.level == 0.45, "mic level propagated")
+          debug_assert(ov.steps.length() == 1 && ov.steps[0].text == "Delete draft", "activity becomes step")
+          match ov.confirm {
+            Some(c) => debug_assert(c.id == "c1" && c.action == "Click Delete" && c.remaining_ms == 4200 && c.total_ms == 8000, "confirm fields match")
+            None => debug_assert(false, "expected confirm card")
+          }
+        }
+        None => debug_assert(false, "expected overlay")
+      }
+    }
+    Err(_) => debug_assert(false, "expected valid json")
+  }
+}
+
+test "skydive capsule follows the session phase" {
+  let tr = SkydiveOverlayTracker::new()
+  for example in [
+    ("listening", "quick_control_computer_listening_computer"),
+    ("done", "quick_control_computer_done"),
+    ("error", "quick_control_computer_failed"),
+  ] {
+    let (phase, words) = example
+    tr.reset(open=true)
+    let snapshot = parse_skydive_snapshot(json::Json::Null)
+    match tr.apply(SkydiveSnapshot::{ ..snapshot, phase }) {
+      Some(ov) => debug_assert(ov.words == words, phase)
+      None => debug_assert(false, "expected overlay")
+    }
+  }
+}
+
+test "Skydive keeps speech and lifecycle out of the steps and preserves takeover" {
+  let tr = SkydiveOverlayTracker::new()
+  tr.reset(open=true)
+  let snap = parse_skydive_snapshot(json::Json::Null)
+  for i, activity in ["Listening", "reply", "Paused (user took over)", "Working", "Next"] {
+    let ov = tr.apply(SkydiveSnapshot::{ ..snap, rev: i + 1, activity, agent_message: "reply" })
+    match ov {
+      Some(o) => {
+        debug_assert(o.speech == "reply", "reply survives lifecycle")
+        if i < 2 { debug_assert(o.steps.length() == 0, "no duplicate steps") }
+        if i == 4 {
+          debug_assert(o.steps.length() == 2 && o.steps[0].state == comma_app_state::QuickCuaStepState::CuaStopped, "stopped stays stopped")
+        }
+      }
+      None => debug_assert(false, "missing overlay")
+    }
+  }
+}

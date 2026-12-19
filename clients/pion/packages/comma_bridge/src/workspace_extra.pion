@@ -194,7 +194,12 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
         }
       }
     }
-    comma_app_state::SettingsCmd::VoiceSamplePlay(_, _) | comma_app_state::SettingsCmd::VoiceSampleStop => (self.shell)(comma_app_state::Effect::Settings(c))
+    comma_app_state::SettingsCmd::VoiceSamplePlay(_, _)
+    | comma_app_state::SettingsCmd::VoiceSampleStop
+    | comma_app_state::SettingsCmd::SkydiveLogin
+    | comma_app_state::SettingsCmd::SkydiveCancelLogin
+    | comma_app_state::SettingsCmd::SkydiveImportAuth
+    | comma_app_state::SettingsCmd::SkydiveLogout => (self.shell)(comma_app_state::Effect::Settings(c))
     comma_app_state::SettingsCmd::VoiceCreateKey(n) => send(extra(comma_core::ExtraCmd::VoiceCreateKey(n)))
     comma_app_state::SettingsCmd::VoiceSetKeyActive(k, on) => send(extra(comma_core::ExtraCmd::VoiceSetKeyActive(k, on)))
     comma_app_state::SettingsCmd::ClearVoiceCreatedKey => send(extra(comma_core::ExtraCmd::ClearVoiceCreatedKey))

@@ -164,7 +164,7 @@ fn list_item(parent : view::View, m : comma_app_state::AppModel, p : comma_app_s
     let hand = comma_ui::eased_by(row, fn() { ui::pointing() == ui::Pointing::Mouse && (row.pointed() || row.pointed_in()) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().plugin_row_bg_hover, hand.shown(row)) }))
     let _ = plain_button(row, fn() { msg("plugins_view_details", args=[("name", p.name)]) }, fn() { m.act(comma_app_state::AppAction::OpenPlugin(Some(id))) }, fn(b : view::View) {
-      let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+      let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).radius(view::Live::Is(comma_tokens::radius_xl))
       art.v = Some(plugin_artwork(b, p.icon, comma_ui::tw(11.0), comma_tokens::space_3xl, fallback=p.name))
       rest.push(b.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))

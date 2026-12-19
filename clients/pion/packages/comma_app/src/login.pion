@@ -411,7 +411,7 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel, resend_left : (
         })
         let _ = slot.box(fn(o : view::View) -> Unit {
           let _ = o.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
-          let _ = plain_button(o, words, fn() { if !signals::untracked(counting) && !signals::untracked(busy) { m.act(comma_app_state::AppAction::ResendCode) } }, disabled=fn() { counting() || busy() }, cursor=fn() { if counting() { None } else { comma_ui::interactive_cursor() } }, fn(b : view::View) {
+          let _ = plain_button(o, words, fn() { if !signals::untracked(counting) && !signals::untracked(busy) { m.act(comma_app_state::AppAction::ResendCode) } }, disabled=fn() { counting() || busy() }, cursor=fn() { if counting() { None } else { comma_ui::interactive_cursor() } }, hover_ground=false, fn(b : view::View) {
             let live = fn() { !counting() && !busy() }
             let _ = words_node(b, words, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if comma_ui::lit(b, live) { c.button_tertiary_fg_hover } else if busy() { c.text_disabled } else { c.text_primary } })
           })
@@ -1033,6 +1033,7 @@ fn local_compute_login_modal(layer : comma_ui::Layer, m : comma_app_state::AppMo
       })
       let card_at = o.box(fn(_c : view::View) -> Unit { () })
       comma_ui::layer_node(o, menus)
+      comma_ui::provide_modal_layer(o, menus.node())
       compute_dialogs(menus)
       let card_w = fn() { fit(1180.0, ui::window_size_now().0 - 2.0 * comma_tokens::space_xl) }
       let card_h = fn() { fit(750.0, ui::window_size_now().1 - 2.0 * comma_tokens::space_xl) }

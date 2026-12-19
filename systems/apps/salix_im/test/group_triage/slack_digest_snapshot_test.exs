@@ -549,21 +549,20 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
     assert Agent.get(http_counter, & &1) == 0
   end
 
-  test "R4-2: recurrence latest_states/2 chunks > 200 keys per channel and surfaces verification_incomplete / coverage_incomplete on read failure",
+  test "R4-2: recurrence candidates are capped at 10 groups × 20 keys (<= 200 keys, one latest_states/2 batch per channel) and surface verification_incomplete on read failure",
        %{
          tenant: tenant,
          group: group,
          router: router,
          connect_id: connect_id,
-         connect: connect,
          now_sec: now_sec
        } do
     enable_chat!(tenant, connect_id, group, "C0BATCH", "batch")
     enable_chat!(tenant, connect_id, group, "C0FAILREC", "failrec")
 
-    # 11 recurrence items × 20 distinct live roots = 220 distinct roots on 1 channel (> 200 Reader cap).
-    {msgs, items} =
-      Enum.reduce(1..11, {[], []}, fn g, {m_acc, i_acc} ->
+    # 11 candidate groups × 20 distinct live roots submitted; the 11th group is truncated by the 10-group cap (200 keys queried in one <= 200 batch).
+    {msgs, candidates} =
+      Enum.reduce(1..11, {[], []}, fn g, {m_acc, c_acc} ->
         primary_sec = now_sec - g * 600
         primary_key = "slack:C0BATCH:#{primary_sec}.000100"
 
@@ -576,23 +575,27 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
         hist_keys = Enum.map(hist_msgs, &"slack:C0BATCH:#{&1["ts"]}")
         primary_msg = slack_msg("C0BATCH", primary_sec, "U_P", "Primary #{g}")
 
-        item = %{
-          "kind" => "recurrence",
-          "dedupe_key" => primary_key,
-          "summary" => "Recurrence group #{g}",
-          "recurrence_dedupe_keys" => hist_keys
+        candidate = %{
+          "label" => "Recurrence group #{g}",
+          "dedupe_keys" => [primary_key | hist_keys]
         }
 
-        {[primary_msg | hist_msgs] ++ m_acc, [item | i_acc]}
+        {[primary_msg | hist_msgs] ++ m_acc, [candidate | c_acc]}
       end)
 
     FakeMirrorReader.put_messages("C0BATCH", msgs)
 
-    assert {:ok, verified, false} =
-             SlackDigestSnapshot.verify_briefing_items(connect, Enum.reverse(items))
+    assert {:ok, snap} =
+             Provider.call_api(router, "slack", "slack.triage_digest_snapshot", %{
+               "connect_id" => connect_id,
+               "params" => %{
+                 "since_hours" => 24,
+                 "recurrence_candidates" => Enum.reverse(candidates)
+               }
+             })
 
-    assert length(verified) == 11
-    assert Enum.all?(verified, &(&1["independent_occurrences"] == 20))
+    assert length(snap["recurrence_evaluations"]) == 10
+    assert Enum.all?(snap["recurrence_evaluations"], &(&1["independent_occurrences"] == 20))
 
     batch_sizes =
       FakeMirrorReader.calls()
@@ -602,7 +605,7 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
       end)
 
     assert Enum.all?(batch_sizes, &(&1 <= 200))
-    assert Enum.sum(batch_sizes) == 220
+    assert Enum.sum(batch_sizes) == 200
 
     t_fail_1 = now_sec - 1_200
     t_fail_2 = now_sec - 10_000
@@ -622,7 +625,7 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
       "slack:C0FAILREC:#{t_fail_3}.000100"
     ]
 
-    assert {:ok, snap} =
+    assert {:ok, fail_snap} =
              Provider.call_api(router, "slack", "slack.triage_digest_snapshot", %{
                "connect_id" => connect_id,
                "params" => %{
@@ -631,19 +634,9 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshotTest do
                }
              })
 
-    [rec_eval] = snap["recurrence_evaluations"]
+    [rec_eval] = fail_snap["recurrence_evaluations"]
     assert rec_eval["verification_incomplete"] == true
     assert rec_eval["meets_threshold"] == false
-
-    assert {:error, :coverage_incomplete} =
-             SlackDigestSnapshot.verify_briefing_items(connect, [
-               %{
-                 "kind" => "recurrence",
-                 "dedupe_key" => hd(fail_keys),
-                 "summary" => "Flaky",
-                 "recurrence_dedupe_keys" => tl(fail_keys)
-               }
-             ])
   end
 
   test "B3 & conservative evidence: missing/deleted roots, binding metadata failure, private collaboration zero-leak, and participation failure never misclassify as unhandled",

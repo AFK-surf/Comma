@@ -281,11 +281,11 @@ test "the quit's waiter: both stopped ends the wait; neither by the deadline end
   let a = AtomicInt::new(1)
   let b = AtomicInt::new(1)
   let t0 = clock_monotonic_us() / 1000L
-  quit_waiter(a, b, t0 + 5000L)
+  quit_wait_all([(a, "the station"), (b, "the Drive node")], t0 + 5000L)
   debug_assert(clock_monotonic_us() / 1000L - t0 < 1000L, "both stopped: no wait")
   let c = AtomicInt::new(0)
   let t1 = clock_monotonic_us() / 1000L
-  quit_waiter(c, b, t1 + 300L)
+  quit_wait_all([(c, "the station"), (b, "the Drive node")], t1 + 300L)
   let waited = clock_monotonic_us() / 1000L - t1
   debug_assert(waited >= 300L && waited < 2000L, "the station not stopped: waited to the deadline, not past it")
 }

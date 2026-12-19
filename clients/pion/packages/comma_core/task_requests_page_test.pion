@@ -212,3 +212,24 @@ test "requests page: a chat account link's read out while the workspace switches
   debug_assert(h.respond("GET", path, 200, "{\"provider\":\"slack\",\"name\":\"Test\"}"), "answered after the switch")
   debug_assert(h.core.extra().link_preview is Some(_), "shown")
 }
+
+test "P-214: chat account link preview failure sets invite:enter failed, and acceptLink posts only after preview and records success/failure" {
+  let h = tq_call_host()
+  let path = "/v1/comma/provider-link-requests/" + TP_INVITE
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?link=" + TP_INVITE)))
+  // Accept before preview resolves is ignored
+  tp_from(h, "settings", ExtraCmd::AcceptEntered)
+  debug_assert(!h.has_request("POST", path + "/accept"), "no accept before preview")
+  // Preview 404 marks invite:enter failed
+  debug_assert(h.respond("GET", path, 404, "{\"error\":\"not_found\"}"), "404 preview")
+  debug_assert(h.core.extra().failed == Some(("invite:enter", "not_found")), "preview failure recorded")
+  // Re-enter and succeed preview -> acceptLink succeeds
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?link=" + TP_INVITE)))
+  debug_assert(h.respond("GET", path, 200, "{\"provider\":\"slack\",\"name\":\"Alex Chen\"}"), "preview ok")
+  tp_from(h, "settings", ExtraCmd::AcceptEntered)
+  debug_assert(h.has_request("POST", path + "/accept"), "POST accept sent")
+  debug_assert(h.respond("POST", path + "/accept", 200, "{\"id\":\"lnk_1\",\"provider\":\"slack\",\"name\":\"Alex Chen\"}"), "accept ok")
+  let _ = rq_page(h)
+  debug_assert(h.core.extra().entered == Some(("link", TP_INVITE, true)), "entered marked accepted")
+  debug_assert(match tp_last(h, "invite:accept") { Some(r) => r.failed is None && r.invite is None; None => false }, "result recorded with no error")
+}

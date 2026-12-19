@@ -1306,7 +1306,7 @@ pub fn deck_review_card_live(
               let lean = comma_ui::eased_by(b, lit, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
               let arrow = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), 13.0, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, lean.shown(b), c.text_tertiary) })
               let _ = arrow.offset(view::Live::By(fn() { let k = if ui::reduced_motion() { 0.0 } else { lean.shown(b) }; (k, -k) }))
-            })
+            }, hover_ground=false)
           } else {
             let _ = sh.box(fn(l : view::View) -> Unit { label(l, fn() { false }) })
           }

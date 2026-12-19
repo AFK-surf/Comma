@@ -10,6 +10,10 @@ import {
   validateReleaseArtifacts,
   writeWindowsInstallerPointer,
 } from "../scripts/release-artifacts";
+import {
+  macReleaseSigning,
+  velopackMacSignArgs,
+} from "../scripts/macos-release-signing";
 
 const releaseDirectories: string[] = [];
 
@@ -309,5 +313,65 @@ describe("release artifact validation", () => {
         packVersion: "1.2.3-staging.456",
       })
     ).rejects.toThrow(`Release artifact SHA256 mismatch: ${fileName}`);
+  });
+});
+
+describe("macOS release signing", () => {
+  const env = {
+    COMMA_MACOS_SIGN_IDENTITY: "Developer ID Application: Example",
+    COMMA_MACOS_KEYCHAIN: "/tmp/signing.keychain-db",
+    COMMA_MACOS_NOTARY_PROFILE: "comma-notary",
+  };
+
+  it("has vpk notarize the app unless the DMG's notarization is the only one", () => {
+    expect(velopackMacSignArgs(env, "app.entitlements")).toEqual([
+      "--signAppIdentity",
+      env.COMMA_MACOS_SIGN_IDENTITY,
+      "--signEntitlements",
+      "app.entitlements",
+      "--signDisableDeep",
+      "true",
+      "--noInst",
+      "true",
+      "--keychain",
+      env.COMMA_MACOS_KEYCHAIN,
+      "--notaryProfile",
+      "comma-notary",
+    ]);
+    const single = { ...env, COMMA_MACOS_SINGLE_NOTARIZE: "1" };
+    expect(velopackMacSignArgs(single, "app.entitlements")).toEqual([
+      "--signAppIdentity",
+      env.COMMA_MACOS_SIGN_IDENTITY,
+      "--signEntitlements",
+      "app.entitlements",
+      "--signDisableDeep",
+      "true",
+      "--noInst",
+      "true",
+      "--keychain",
+      env.COMMA_MACOS_KEYCHAIN,
+    ]);
+  });
+
+  it("requires the notary profile wherever a notarization runs", () => {
+    const { COMMA_MACOS_NOTARY_PROFILE: _, ...noProfile } = env;
+    expect(() => velopackMacSignArgs(noProfile, "app.entitlements")).toThrow(
+      "COMMA_MACOS_NOTARY_PROFILE"
+    );
+    const single = { ...noProfile, COMMA_MACOS_SINGLE_NOTARIZE: "1" };
+    expect(velopackMacSignArgs(single, "app.entitlements")).not.toContain(
+      "--notaryProfile"
+    );
+    expect(() => macReleaseSigning(single, "dmg")).toThrow(
+      "COMMA_MACOS_NOTARY_PROFILE"
+    );
+    expect(
+      macReleaseSigning({ ...env, COMMA_MACOS_SINGLE_NOTARIZE: "1" }, "dmg")
+    ).toEqual({
+      identity: env.COMMA_MACOS_SIGN_IDENTITY,
+      keychain: env.COMMA_MACOS_KEYCHAIN,
+      notaryProfile: "comma-notary",
+      singleNotarize: true,
+    });
   });
 });

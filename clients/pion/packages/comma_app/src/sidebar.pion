@@ -1928,7 +1928,7 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
                         let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).lines_up(view::Live::Is(Some(view::Along::Middle)))
                         let pic = plain_button(s, fn() { msg("ui_file_preview", args=[("fileName", chat_file_label(cf))]) }, fn() { comma_ui::cause(fn() { open.set(true) }) }, fn(img : view::View) {
                           let _ = img.width(view::Live::By(fn() { Some(sidebar_picture_width(m.clamped_sidebar_width(), nw)) })).aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
-                        })
+                        }, hover_ground=false)
                         chat_media_menu(pic, layer, m, id, cf, bytes)
                       }, label=chat_file_label(cf), by_hand=true)
                       comma_ui::lightbox_node(layer, fn() { [comma_ui::GroupImage::{ src: key, alt: chat_file_label(cf), width: nw, height: nh, uploading: false, failed: false }] }, open, index, title=chat_file_label(cf), owner=slot)

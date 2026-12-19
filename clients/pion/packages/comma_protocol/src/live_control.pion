@@ -92,7 +92,10 @@ pub fn encode_live_control_prefetch(draft~ : Option[String] = None) -> String {
   }
 }
 
-pub fn encode_live_control_cancel() -> String { encode(jobj([("type", jstr("user.cancel"))])) }
+pub fn encode_live_control_cancel(command_id~ : String = "") -> String {
+  if lc_valid_cmd_id(command_id) { encode(jobj([("type", jstr("user.cancel")), ("command_id", jstr(command_id))])) }
+  else { encode(jobj([("type", jstr("user.cancel"))])) }
+}
 
 pub fn encode_live_control_ping() -> String { encode(jobj([("type", jstr("ping"))])) }
 

@@ -14,6 +14,7 @@ import {
   type AppPreferences,
   type AppPreferencesPatch,
   type NativeStateBridge,
+  type SkydiveAuthState,
 } from "@comma/native-bridge";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { stubProperty } from "@comma/test-utils/stub-property";
@@ -85,6 +86,65 @@ const defaultAuth = (): CommaAuthContextValue => {
 };
 
 type Scripted = ReturnType<typeof createScriptedCore>;
+
+function installQuickControl({
+  os,
+  engine,
+  auth,
+}: {
+  os: "macos" | "windows";
+  engine: "live_control" | "skydive";
+  auth: SkydiveAuthState;
+}) {
+  vi.spyOn(window.navigator, "platform", "get").mockReturnValue(
+    os === "windows" ? "Win32" : "MacIntel"
+  );
+  let preferences = appPreferencesSchema.parse({
+    clientSettings: {
+      ...defaultCommaClientSettings,
+      quickControlComputerEngine: engine,
+    },
+    launchAtLogin: false,
+    quickChatSupported: true,
+    showInDock: true,
+    showInMenuBar: true,
+  });
+  const update = vi.fn(async (patch: AppPreferencesPatch) => {
+    preferences = appPreferencesSchema.parse({
+      ...preferences,
+      ...patch,
+      clientSettings: {
+        ...(preferences.clientSettings ?? defaultCommaClientSettings),
+        ...patch.clientSettings,
+      },
+      revision: preferences.revision + 1,
+    });
+    return preferences;
+  });
+  let state = auth;
+  const answer = (next: Partial<SkydiveAuthState>) =>
+    vi.fn(async () => {
+      state = { ...state, ...next, revision: state.revision + 1 };
+      return state;
+    });
+  const skydive = {
+    authState: createNativeStateBridgeMock(() => state),
+    login: answer({ status: "pending" }),
+    cancelLogin: answer({ status: "signed_out" }),
+    importAuthFile: answer({ status: "signed_in", email: "lin@example.com" }),
+    logout: vi.fn(async () => {
+      state = { revision: state.revision + 1, status: "signed_out" };
+      return state;
+    }),
+  };
+  installNativeBridgeMock({
+    appPreferences: { state: createNativeStateBridgeMock(() => preferences), update },
+    os,
+    platform: "electron",
+    skydive,
+  });
+  return { update, skydive };
+}
 
 /** The app shell Settings opens over, which shows the window transparency. */
 const WindowShell = () => {
@@ -433,6 +493,102 @@ describe("AppSettingsRoute", () => {
     await choose("On");
     await waitFor(() => expect(row().queryByText(pending)).toBeNull());
     expect(row().queryByRole("button", { name: "Restart" })).toBeNull();
+  });
+
+  describe("Quick Control Computer", () => {
+    it("offers Skydive on Windows, with its ChatGPT sign-in and Dry Run", async () => {
+      const { update, skydive } = installQuickControl({
+        os: "windows",
+        engine: "skydive",
+        auth: { revision: 1, status: "signed_out" },
+      });
+      renderElectronSettings();
+      await user.click(screen.getByRole("button", { name: "Debug" }));
+      await flush();
+
+      expect(
+        setting("debug.quick-control-computer.engine").getByRole("button", {
+          name: /Skydive \(Direct ChatGPT\)/,
+        })
+      ).toBeVisible();
+      const account = () => setting("debug.quick-control-computer.chatgpt");
+      expect(account().getByText("Not connected")).toBeVisible();
+
+      await user.click(account().getByRole("button", { name: "Connect ChatGPT" }));
+      await flush();
+      expect(skydive.login).toHaveBeenCalledOnce();
+      expect(account().getByText("Finish signing in in your browser.")).toBeVisible();
+
+      await user.click(account().getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(skydive.cancelLogin).toHaveBeenCalledOnce();
+        expect(
+          account().getByRole("button", { name: "Import auth.json" })
+        ).toBeVisible();
+      });
+
+      await user.click(account().getByRole("button", { name: "Import auth.json" }));
+      await waitFor(() => {
+        expect(skydive.importAuthFile).toHaveBeenCalledOnce();
+        expect(account().getByText("Signed in as lin@example.com")).toBeVisible();
+      });
+
+      await user.click(account().getByRole("button", { name: "Disconnect" }));
+      await waitFor(() => {
+        expect(skydive.logout).toHaveBeenCalledOnce();
+        expect(
+          account().getByRole("button", { name: "Connect ChatGPT" })
+        ).toBeVisible();
+      });
+
+      await user.click(
+        setting("debug.quick-control-computer.dry-run").getByRole("switch")
+      );
+      await flush();
+      expect(update).toHaveBeenLastCalledWith({
+        clientSettings: expect.objectContaining({ quickControlComputerDryRun: true }),
+      });
+    });
+
+    it("keeps Comma Live Control on macOS until Skydive is chosen", async () => {
+      const { update, skydive } = installQuickControl({
+        os: "macos",
+        engine: "live_control",
+        auth: { revision: 1, status: "signed_in", email: "lin@example.com" },
+      });
+      renderElectronSettings();
+      await user.click(screen.getByRole("button", { name: "Debug" }));
+      await flush();
+
+      expect(
+        document.querySelector(
+          '[data-setting-id="debug.quick-control-computer.chatgpt"]'
+        )
+      ).toBeNull();
+      expect(skydive.authState.subscribe).not.toHaveBeenCalled();
+
+      await user.click(
+        setting("debug.quick-control-computer.engine").getByRole("button", {
+          name: /Comma Live Control/,
+        })
+      );
+      await user.click(
+        dropdownOptions().getByRole("option", { name: "Skydive (Direct ChatGPT)" })
+      );
+      await flush();
+      expect(update).toHaveBeenLastCalledWith({
+        clientSettings: expect.objectContaining({
+          quickControlComputerEngine: "skydive",
+        }),
+      });
+      await waitFor(() =>
+        expect(
+          setting("debug.quick-control-computer.chatgpt").getByText(
+            "Signed in as lin@example.com"
+          )
+        ).toBeVisible()
+      );
+    });
   });
 
   it("finds Devices by its sidebar label and opens the page", async () => {
@@ -3008,6 +3164,90 @@ describe("AppSettingsRoute", () => {
       expect(readStoredClientSettings().pointToAskShortcut).toBeNull();
       expect(
         screen.getByRole("button", { name: "Point to Ask: Not set" })
+      ).toBeEnabled();
+    } finally {
+      platformSpy.mockRestore();
+    }
+  });
+
+  it("shows Quick Control Computer shortcut when enabled on macOS, detects conflicts, and shows unavailable status", async () => {
+    const platformSpy = vi
+      .spyOn(navigator, "platform", "get")
+      .mockReturnValue("MacIntel");
+    try {
+      let currentPrefs = appPreferencesSchema.parse({
+        quickChatSupported: true,
+        launchAtLogin: false,
+        clientSettings: {
+          ...defaultCommaClientSettings,
+          quickControlComputerEnabled: true,
+        },
+        quickControlComputerShortcutStatus: "unavailable",
+        revision: 1,
+        showInDock: true,
+        showInMenuBar: true,
+      });
+      const listeners = new Set<(snapshot: AppPreferences) => void>();
+      const get = vi.fn(async () => currentPrefs);
+      const state = Object.assign(get, {
+        get,
+        subscribe: vi.fn((listener: (snapshot: AppPreferences) => void) => {
+          listeners.add(listener);
+          void get().then(listener);
+          return () => listeners.delete(listener);
+        }),
+      }) as unknown as NativeStateBridge<AppPreferences>;
+      installNativeBridgeMock({
+        os: "macos",
+        platform: "electron",
+        appPreferences: {
+          state,
+          update: async (patch) => {
+            currentPrefs = appPreferencesSchema.parse({
+              ...currentPrefs,
+              ...patch,
+              clientSettings: {
+                ...defaultCommaClientSettings,
+                ...currentPrefs.clientSettings,
+                ...patch.clientSettings,
+              },
+              quickControlComputerShortcutStatus:
+                patch.clientSettings?.quickControlComputerShortcut === null
+                  ? "unset"
+                  : "registered",
+              revision: currentPrefs.revision + 1,
+            });
+            for (const listener of listeners) listener(currentPrefs);
+            return currentPrefs;
+          },
+        },
+      });
+      renderElectronSettings();
+      await user.click(screen.getByRole("button", { name: "Debug" }));
+      await flush();
+      expect(
+        setting("debug.quick-control-computer.shortcut").getByRole("button")
+      ).toHaveAccessibleName(/Space$/);
+      await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+      await flush();
+
+      expect(
+        screen.getByText("Couldn’t register this shortcut. Choose another shortcut.")
+      ).toBeVisible();
+      const shortcut = screen.getByRole("button", { name: /^Quick Control Computer:/ });
+      expect(shortcut).toHaveAccessibleName(/Space$/);
+      await user.click(shortcut);
+      await user.keyboard("{Alt>}[Comma]{/Alt}");
+      expect(
+        screen.getByText("This shortcut is already used by another command.")
+      ).toBeVisible();
+
+      await user.click(shortcut);
+      await user.click(screen.getByRole("button", { name: "Clear shortcut" }));
+      await flush();
+      expect(currentPrefs.clientSettings?.quickControlComputerShortcut).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "Quick Control Computer: Not set" })
       ).toBeEnabled();
     } finally {
       platformSpy.mockRestore();

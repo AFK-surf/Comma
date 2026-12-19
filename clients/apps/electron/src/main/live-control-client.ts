@@ -126,13 +126,15 @@ export class LiveControlClient implements QuickChatCua {
         revoke?: () => void;
         heartbeat?: () => void;
         awaitingPong?: boolean;
-        deadline?: () => void;
+        deadline?: (() => void) | undefined;
         pendingDraft?: string | undefined;
         /** Audio frames before `session.started`, in order, and the bytes of their PCM. */
         audio?: (object | Buffer)[] | undefined;
-        audioBytes?: number;
+        audioBytes?: number | undefined;
         /** The utterance this connection began (`audio.begin`) and has not ended. */
         utterance?: string | undefined;
+        sealed?: Set<string> | undefined;
+        pendingCancels?: Set<string> | undefined;
       }
     | undefined;
   #key: CachedKey | undefined;
@@ -275,6 +277,7 @@ export class LiveControlClient implements QuickChatCua {
     } else if (type === "cuaAudioEnd" && id) {
       if (c?.utterance === id) {
         c.utterance = undefined;
+        (c.sealed ??= new Set()).add(id);
         frame = { type: "audio.end", command_id: id };
       } else if (epoch !== undefined) {
         const code = "audio_unavailable";
@@ -282,6 +285,8 @@ export class LiveControlClient implements QuickChatCua {
       }
     } else if (type === "cuaAudioCancel" && c) {
       if (!id || c.utterance === id) c.utterance = undefined;
+      if (id) c.sealed?.delete(id);
+      else c.sealed?.clear();
       frame = { type: "audio.cancel", command_id: id };
     }
     if (!frame || !c) return;
@@ -489,6 +494,7 @@ export class LiveControlClient implements QuickChatCua {
       const message = errors.get(code) ?? "Live Control failed.";
       if (paused.test(code)) return this.#disconnect(message, "stopped");
       if (!c.heartbeat) return this.#disconnect(message);
+      this.#settleCancel(m.command_id);
       if (cmd && (!m.command_id || m.command_id === cmd.requestId))
         this.#finish(message, "failed");
       return;
@@ -504,6 +510,13 @@ export class LiveControlClient implements QuickChatCua {
     // A newer command can already have failed while the previous handoff was pending.
     if (m.type === "handoff" && m.command_id && !cmd && c.heartbeat)
       return this.#disconnect();
+    if (m.type === "status" && state === "idle") {
+      this.#settleCancel(m.command_id);
+      if (matches && m.command_id === cmd.requestId)
+        return this.#finish("Stopped", "stopped");
+      return;
+    }
+    if (m.type === "done") this.#settleCancel(m.command_id);
     // An idle status can belong to startup or the previous command. Only a matching terminal event completes this one.
     if (!matches) return;
     const safe = (value: unknown, fallback: string) => {
@@ -545,15 +558,27 @@ export class LiveControlClient implements QuickChatCua {
 
   /** Live Control's words for an utterance, never logged: the helper hears them, and final ones run as the command. */
   #transcript({ type, command_id: id, text = "", code = "asr_failed" }: ServerFrame) {
+    const c = this.#connection;
     const epoch = this.#epoch;
-    // Final words after the overlay closed already run there: they are stopped.
-    if (
-      epoch === undefined &&
-      type === "transcript.final" &&
-      !this.#send({ type: "user.cancel" })
-    )
-      return this.#disconnect(uncertain, "failed", "transport_error");
-    if (!id || epoch === undefined) return;
+    const partial = type === "transcript.partial";
+    const owned =
+      epoch !== undefined && !!id && (id === c?.utterance || !!c?.sealed?.has(id));
+    if (!partial && id) {
+      if (c?.utterance === id) c.utterance = undefined;
+      c?.sealed?.delete(id);
+    }
+    if (!owned || !id || epoch === undefined) {
+      // Final words from a closed or superseded turn already run on the server: cancel only that ID.
+      if (type === "transcript.final") {
+        const frame = id
+          ? { type: "user.cancel", command_id: id }
+          : { type: "user.cancel" };
+        if (!this.#send(frame))
+          this.#disconnect(uncertain, "failed", "transport_error");
+        else this.#trackCancel(id);
+      }
+      return;
+    }
     if (type === "transcript.error")
       return this.opts.tell({ type: "cuaTranscriptError", epoch, commandId: id, code });
     const final = type === "transcript.final";
@@ -597,7 +622,38 @@ export class LiveControlClient implements QuickChatCua {
     this.#command = undefined;
     this.#typed.clear();
     this.#append(text, state);
-    if (this.#epoch === undefined) this.dismiss();
+    this.#armIdle();
+  }
+
+  #armIdle() {
+    const c = this.#connection;
+    if (
+      this.#epoch !== undefined ||
+      this.#command ||
+      this.#localOp ||
+      !c?.heartbeat ||
+      c.pendingCancels?.size
+    )
+      return;
+    c.deadline?.();
+    c.deadline = this.opts.clock.setTimer(15_000, () => {
+      const keep = Boolean(this.#key && this.#key.exp - this.opts.clock.now() > 60_000);
+      this.#disconnect(unavailable, "failed", undefined, !keep);
+    });
+  }
+
+  #trackCancel(id?: string) {
+    const c = this.#connection;
+    if (!id || !c) return;
+    (c.pendingCancels ??= new Set()).add(id);
+    if (c.heartbeat) {
+      c.deadline?.();
+      c.deadline = undefined;
+    }
+  }
+
+  #settleCancel(id?: string) {
+    if (id && this.#connection?.pendingCancels?.delete(id)) this.#armIdle();
   }
 
   #dropKey() {
@@ -625,7 +681,9 @@ export class LiveControlClient implements QuickChatCua {
     this.#connection = undefined;
     if (this.#command && !this.#command.sent)
       this.#reject(this.#command.requestId, message);
-    const warn = message === uncertain && this.#epoch !== undefined;
+    const warn =
+      message === uncertain &&
+      (this.#epoch !== undefined || Boolean(c.pendingCancels?.size));
     if (this.#command || showStartupFailure || warn) this.#finish(message, state);
     c.deadline?.();
     c.heartbeat?.();
@@ -643,12 +701,16 @@ export class LiveControlClient implements QuickChatCua {
   }
 
   #cancelRemote() {
-    if (this.#connection) this.#connection.pendingDraft = undefined;
+    const c = this.#connection;
+    const hadAudio = Boolean(c?.utterance || c?.audio?.length || c?.sealed?.size);
+    if (c) c.pendingDraft = c.audio = c.audioBytes = c.utterance = c.sealed = undefined;
     const cmd = this.#command;
-    if (!cmd) return;
-    if (cmd.sent && !this.#send({ type: "user.cancel" }))
+    const sendCancel = cmd ? cmd.sent : hadAudio && !!c?.heartbeat && this.liveAudio;
+    if (sendCancel && !this.#send({ type: "user.cancel" }))
       return this.#disconnect(uncertain, "failed", "transport_error");
-    if (!cmd.sent) this.#reject(cmd.requestId, "Stopped");
+    if (!cmd) return;
+    if (cmd.sent) this.#trackCancel(cmd.requestId);
+    else this.#reject(cmd.requestId, "Stopped");
     this.#finish("Stopped", "stopped");
   }
 
@@ -674,19 +736,11 @@ export class LiveControlClient implements QuickChatCua {
     this.#epoch = undefined;
     if (!this.#localOp?.opening) this.#interruptLocal();
     const c = this.#connection;
-    if (c) c.pendingDraft = c.audio = c.utterance = undefined;
+    if (c) c.pendingDraft = c.audio = c.audioBytes = c.utterance = c.sealed = undefined;
     // Utterances not yet run never run.
     if (c?.heartbeat && this.liveAudio) this.#send({ type: "audio.cancel" });
     if (this.#command && !this.#command.sent) return this.#disconnect();
-    if (!this.#command && !this.#localOp && c?.heartbeat) {
-      c.deadline?.();
-      c.deadline = this.opts.clock.setTimer(15_000, () => {
-        const keep = Boolean(
-          this.#key && this.#key.exp - this.opts.clock.now() > 60_000
-        );
-        this.#disconnect(unavailable, "failed", undefined, !keep);
-      });
-    }
+    this.#armIdle();
   }
 
   close() {

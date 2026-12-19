@@ -707,7 +707,7 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
   }
   // (status-tray.ts `quick-cua`: after Quick Chat, on macOS while it runs)
   match extras.quick_cua {
-    Some(keys) if mac && signed_in =>
+    Some(keys) if (mac || win) && signed_in =>
       push_row(rows, row_ids, "action:quick-cua", TrayRowKind::ActionRow(msg("electron_tray_quick_control_computer"), tray_shortcut_display(keys, m.platform), TrayMenuAction::QuickCua, false, false, false, false, "", false))
     _ => ()
   }

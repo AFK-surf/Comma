@@ -49,6 +49,7 @@ fn choice(
   placeholder~ : String = "",
   disabled~ : () -> Bool = fn() { false },
   lead? : (view::View, String) -> Unit,
+  disabled_item? : (String) -> Bool,
 ) -> view::View {
   let open = signals::signal(false)
   let value = fn() -> String {
@@ -68,7 +69,7 @@ fn choice(
       Some(w) => { let _ = b.width(view::Live::Is(Some(w))) }
       None => ()
     }
-    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { if disabled() { comma_ui::colors().bg_disabled } else { comma_ui::colors().bg_primary } }, edge=fn() { (comma_tokens::border_width_default, if open.get() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { if disabled() { comma_ui::colors().bg_disabled } else { comma_ui::colors().bg_primary } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     // (an item's mark before its label (SelectRowContent's leading icon), the chosen one's on the trigger)
     match lead {
       Some(f) => b.switch_by(chosen, fn(slot : view::View, id : String) -> Unit { f(slot, id) })
@@ -86,25 +87,199 @@ fn choice(
   trigger.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
     if on && !made[0] {
       made[0] = true
-      menu_of(layer, trigger, open, label, items, chosen, pick, lead?=lead)
+      menu_of(layer, trigger, open, label, items, chosen, pick, lead?=lead, disabled_item?=disabled_item)
     }
   })
   trigger
 }
 
-fn menu_of(layer : comma_ui::Layer, trigger : view::View, open : signals::Signal[Bool], label : String, items : () -> Array[(String, String)], chosen : () -> String, pick : (String) -> Unit, lead? : (view::View, String) -> Unit) -> Unit {
+fn menu_of(layer : comma_ui::Layer, trigger : view::View, open : signals::Signal[Bool], label : String, items : () -> Array[(String, String)], chosen : () -> String, pick : (String) -> Unit, lead? : (view::View, String) -> Unit, disabled_item? : (String) -> Bool) -> Unit {
   comma_ui::menu_node(layer, trigger, open, fn() {
     let c = chosen()
     let rows : Array[comma_ui::MenuRow] = []
     for it in items() {
       let id = it.0
+      let off = match disabled_item { Some(d) => d(id); None => false }
       rows.push(match lead {
-        Some(f) => comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c, leading=fn(v : view::View) { f(v, id) })
-        None => comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c)
+        Some(f) => comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c, disabled=off, leading=fn(v : view::View) { f(v, id) })
+        None => comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c, disabled=off)
       })
     }
     rows
   }, label=label, width=comma_ui::tw(56.0), ground_first=true)
+}
+
+// (A settings dropdown whose menu rows carry optional subtitles and section headings, matching React Dropdown items.)
+fn choice_detailed(
+  parent : view::View,
+  layer : comma_ui::Layer,
+  label : String,
+  items : () -> Array[(String, String, String, String)],
+  chosen : () -> String,
+  pick : (String) -> Unit,
+  width? : Double,
+  placeholder~ : String = "",
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  let open = signals::signal(false)
+  let value = fn() -> String {
+    let c = chosen()
+    for it in items() {
+      if it.0 == c {
+        return it.1
+      }
+    }
+    placeholder
+  }
+  let trigger = plain_button(parent, fn() { label + ": " + value() }, disabled~, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::type_small.line + 2.0 * comma_tokens::space_md))).padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, comma_tokens::space_lg + comma_tokens::space_xxs, 0.0)))
+    match width {
+      Some(w) => { let _ = b.width(view::Live::Is(Some(w))) }
+      None => ()
+    }
+    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { if disabled() { comma_ui::colors().bg_disabled } else { comma_ui::colors().bg_primary } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let _ = b.box(fn(v : view::View) -> Unit {
+      let _ = v.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(v, value, comma_tokens::type_small, fn() { if disabled() { comma_ui::colors().text_disabled } else { comma_ui::colors().text_primary } }, max_lines=1)
+    })
+    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
+  })
+  let made = [false]
+  trigger.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if on && !made[0] {
+      made[0] = true
+      comma_ui::menu_node(layer, trigger, open, fn() {
+        let c = chosen()
+        let rows : Array[comma_ui::MenuRow] = []
+        for it in items() {
+          let id = it.0
+          rows.push(comma_ui::menu_item(it.1, fn() { pick(id) }, checked=id == c, detail=it.2, section=it.3))
+        }
+        rows
+      }, label=label, width=width.unwrap_or(comma_ui::tw(64.0)), ground_first=true, dropdown_surface=true)
+    }
+  })
+  trigger
+}
+
+// (GPT-Live's 38 preset voices: BCP-47 locale, female, and optional display label when capitalization drops diacritics;
+// 1:1 with useVoiceSettingsCategory.tsx `presetVoices`.)
+fn voice_preset_meta(name : String) -> Option[(String, Bool, String)] {
+  match name {
+    "yomna" => Some(("ar-EG", true, ""))
+    "nader" => Some(("ar-EG", false, ""))
+    "pearl" => Some(("en-AU", true, ""))
+    "quartz" => Some(("en-AU", true, ""))
+    "ripple" => Some(("en-AU", false, ""))
+    "halo" => Some(("en-GB", true, ""))
+    "vesper" => Some(("en-GB", false, ""))
+    "aabha" => Some(("en-IN", true, ""))
+    "willow" => Some(("en-IE", true, ""))
+    "stone" => Some(("en-IE", false, ""))
+    "gleam" => Some(("en-US", true, ""))
+    "meridian" => Some(("en-US", false, ""))
+    "bossa" => Some(("pt-BR", true, ""))
+    "tempo" => Some(("pt-BR", false, ""))
+    "beacon" => Some(("en-PH", false, ""))
+    "delta" => Some(("en-US", true, ""))
+    "cinder" => Some(("en-US", false, ""))
+    "calandria" => Some(("es-AR", true, ""))
+    "compas" => Some(("es-AR", false, "Compás"))
+    "hornero" => Some(("es-AR", false, ""))
+    "luciernaga" => Some(("es-MX", true, "Luciérnaga"))
+    "destello" => Some(("es-MX", false, ""))
+    "senda" => Some(("es-ES", true, ""))
+    "lino" => Some(("es-ES", false, ""))
+    "nuri" => Some(("de", true, ""))
+    "juni" => Some(("de", true, ""))
+    "flitz" => Some(("de", false, ""))
+    "brise" => Some(("fr", true, ""))
+    "sillage" => Some(("fr", false, ""))
+    "nira" => Some(("hi", true, ""))
+    "harema" => Some(("ja", true, ""))
+    "shida" => Some(("ja", false, ""))
+    "noeul" => Some(("ko", true, ""))
+    "sandeul" => Some(("ko", false, ""))
+    "bailin" => Some(("zh", true, ""))
+    "tanyang" => Some(("zh", false, ""))
+    "yaz" => Some(("tr", true, ""))
+    "orkun" => Some(("tr", false, ""))
+    _ => None
+  }
+}
+
+fn voice_locale_name(tag : String) -> String {
+  match locale() {
+    comma_i18n::Locale::ZhCn =>
+      match tag {
+        "ar-EG" => "埃及阿拉伯语"
+        "en-AU" => "澳大利亚英语"
+        "en-GB" => "英国英语"
+        "en-IN" => "印度英语"
+        "en-IE" => "爱尔兰英语"
+        "en-US" => "美国英语"
+        "pt-BR" => "巴西葡萄牙语"
+        "en-PH" => "英语（菲律宾）"
+        "es-AR" => "西班牙语（阿根廷）"
+        "es-MX" => "墨西哥西班牙语"
+        "es-ES" => "欧洲西班牙语"
+        "de" => "德语"
+        "fr" => "法语"
+        "hi" => "印地语"
+        "ja" => "日语"
+        "ko" => "韩语"
+        "zh" => "中文"
+        "tr" => "土耳其语"
+        _ => tag
+      }
+    _ =>
+      match tag {
+        "ar-EG" => "Egyptian Arabic"
+        "en-AU" => "Australian English"
+        "en-GB" => "British English"
+        "en-IN" => "Indian English"
+        "en-IE" => "Irish English"
+        "en-US" => "American English"
+        "pt-BR" => "Brazilian Portuguese"
+        "en-PH" => "English (Philippines)"
+        "es-AR" => "Spanish (Argentina)"
+        "es-MX" => "Mexican Spanish"
+        "es-ES" => "European Spanish"
+        "de" => "German"
+        "fr" => "French"
+        "hi" => "Hindi"
+        "ja" => "Japanese"
+        "ko" => "Korean"
+        "zh" => "Chinese"
+        "tr" => "Turkish"
+        _ => tag
+      }
+  }
+}
+
+///|
+/// Display label for a GPT-Live preset voice (1:1 with `presetLabel` in `useVoiceSettingsCategory.tsx`).
+pub fn voice_preset_label(name : String) -> String {
+  match voice_preset_meta(name) {
+    Some((_, _, label)) if label != "" => label
+    _ => if name == "" { "" } else { ascii_upper_first(name) }
+  }
+}
+
+///|
+/// Localized language + gender subtitle for a GPT-Live preset voice (1:1 with `presetSubtitle`).
+pub fn voice_preset_subtitle(name : String) -> String {
+  match voice_preset_meta(name) {
+    Some((tag, female, _)) => {
+      let lang = voice_locale_name(tag)
+      if female {
+        msg("settings_voice_voice_female", args=[("language", lang)])
+      } else {
+        msg("settings_voice_voice_male", args=[("language", lang)])
+      }
+    }
+    None => ""
+  }
 }
 
 // (a toggle over this device's preference `key`)
@@ -317,7 +492,7 @@ fn member_profile(c : view::View, m : comma_app_state::AppModel, guest : Bool) -
                 None => saved()
               }
             })
-          }, disabled=fn() { m.settings_busy("profile:avatar") })
+          }, disabled=fn() { m.settings_busy("profile:avatar") }, hover_ground=false)
         })
         row(card, msg("settings_profile_name"), msg("settings_profile_name_description"), fn(x : view::View) {
           let _ = plain_button(x, fn() { msg("settings_profile_edit_name") + ": " + profile_shown_name(m) }, fn() { open_dialog(m, comma_app_state::SettingsDialog::EditName) }, fn(b : view::View) {
@@ -327,7 +502,7 @@ fn member_profile(c : view::View, m : comma_app_state::AppModel, guest : Bool) -
             let ink = fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.button_tertiary_fg_hover } else { c.text_quaternary } }
             let _ = words_node(b, fn() { profile_shown_name(m) }, comma_tokens::type_small, ink, max_lines=1)
             let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_ui::tw(4.0), ink)
-          })
+          }, hover_ground=false)
         })
         row(card, msg("settings_email"), msg("settings_email_description", args=[("email", email)]), fn(x : view::View) {
           row_button(x, fn() { msg("settings_change_email") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::ChangeEmail) })
@@ -545,16 +720,6 @@ fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, tar
   }
 }
 
-// (a global shortcut the system refused (`hotkey_set` false): its words under the row)
-fn shortcut_unavailable(card : view::View, refused : Bool) -> Unit {
-  if refused {
-    let _ = card.box(fn(e : view::View) -> Unit {
-      let _ = e.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_md)))
-      let _ = words_node(e, fn() { msg("settings_open_comma_shortcut_registration_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-    })
-  }
-}
-
 ///|
 /// Whether every app shortcut is its default (Reset all to defaults is disabled then).
 pub fn shortcuts_default(m : comma_app_state::AppModel) -> Bool {
@@ -562,8 +727,30 @@ pub fn shortcuts_default(m : comma_app_state::AppModel) -> Bool {
 }
 
 ///|
-/// Reset all to defaults (AppSettingsRoute.tsx `resetAppShortcuts`).
+/// Reset all to defaults (AppSettingsRoute.tsx `resetAppShortcuts`), refusing when a default app shortcut collides
+/// with an active global shortcut (`openCommaShortcut`, `pointToAskShortcut`, or `quickControlComputerShortcut`).
 pub fn reset_shortcuts(m : comma_app_state::AppModel) -> Unit {
+  let globals = signals::untracked(fn() {
+    [
+      m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default),
+      m.point_to_ask_shortcut(),
+      m.quick_cua_shortcut(),
+    ]
+  })
+  for e in comma_app_state::shortcut_bindings("", m.platform) {
+    match e.1 {
+      comma_app_state::Binding::Chord(press) => {
+        let accel = comma_app_state::accel_of(press)
+        for g in globals {
+          if g != "" && g == accel {
+            open_dialog(m, comma_app_state::SettingsDialog::ShortcutError("app:" + e.0.slug(), "conflict"))
+            return
+          }
+        }
+      }
+      _ => ()
+    }
+  }
   open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
   act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::shortcuts_pref, ""))
 }
@@ -582,6 +769,9 @@ struct KeyboardNow {
   open_refused : Bool
   point_to_ask_refused : Bool
   quick_refused : Bool
+  quick_cua_visible : Bool
+  quick_cua : String
+  quick_cua_refused : Bool
 }
 
 ///|
@@ -616,6 +806,9 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       open_comma: m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default),
       point_to_ask_visible: m.platform == comma_app_state::Platform::MacOS,
       point_to_ask: m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default),
+      quick_cua_visible: (m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows) && m.pref_on(comma_app_state::quick_cua_pref, false),
+      quick_cua: m.pref(comma_app_state::quick_cua_shortcut_pref, comma_app_state::quick_cua_shortcut_default),
+      quick_cua_refused: m.pref("quickControlComputerShortcutStatus", "") == "unavailable",
       quick_chat: m.quick_chat_shortcut(),
       quick_on: m.pref_on("quickChatEnabled", true),
       open_refused: m.pref("openCommaShortcutStatus", "") == "unavailable",
@@ -637,15 +830,14 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       }
     })
     section(page, msg("settings_commands"), fn(card : view::View) {
+      let failed_msg = fn(refused : Bool) { if refused { msg("settings_open_comma_shortcut_registration_failed") } else { "" } }
       row(card, msg("settings_open_comma"), msg("settings_open_comma_description"), fn(x : view::View) {
         shortcut_keys(x, m, state_of("open_comma"), "open_comma", comma_app_state::accel_caps(k.open_comma, m.platform), msg("settings_open_comma"))
-      }, last=!k.point_to_ask_visible && !k.quick_on)
-      shortcut_unavailable(card, k.open_refused)
+      }, last=!k.point_to_ask_visible && !k.quick_on && !k.quick_cua_visible, error_text=failed_msg(k.open_refused))
       if k.point_to_ask_visible {
         row(card, msg("settings_debug_point_to_ask_title"), msg("settings_open_comma_description"), fn(x : view::View) {
           shortcut_keys(x, m, state_of("point_to_ask"), "point_to_ask", comma_app_state::accel_caps(k.point_to_ask, m.platform), msg("settings_debug_point_to_ask_title"))
-        }, last=!k.quick_on)
-        shortcut_unavailable(card, k.point_to_ask_refused)
+        }, last=!k.quick_on && !k.quick_cua_visible, error_text=failed_msg(k.point_to_ask_refused))
       }
       // (Quick Chat while it is on (`quickChatEnabled`): what starts it in the description, `{trigger}` filled; a lone
       // modifier tapped while recording makes a double tap of it the shortcut)
@@ -670,8 +862,12 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
               }
             }, at_start=false)
           }
-        }, last=true)
-        shortcut_unavailable(card, k.quick_refused)
+        }, last=!k.quick_cua_visible, error_text=failed_msg(k.quick_refused))
+      }
+      if k.quick_cua_visible {
+        row(card, msg("settings_debug_quick_control_computer_title"), msg("settings_open_comma_description"), fn(x : view::View) {
+          shortcut_keys(x, m, state_of("quick_cua"), "quick_cua", comma_app_state::accel_caps(k.quick_cua, m.platform), msg("settings_debug_quick_control_computer_title"))
+        }, last=true, error_text=failed_msg(k.quick_cua_refused))
       }
     })
   })
@@ -2009,23 +2205,19 @@ fn voice_category(c : view::View, f : Frame) -> Unit {
             }
           None => "default"
         }
-        let voice_opts = fn() -> Array[(String, String)] {
-          let out : Array[(String, String)] = [("default", msg("settings_voice_voice_default"))]
+        let voice_opts = fn() -> Array[(String, String, String, String)] {
+          let out : Array[(String, String, String, String)] = [
+            ("default", msg("settings_voice_voice_default"), msg("settings_voice_voice_default_subtitle"), ""),
+          ]
           match signals::untracked(fn() { m.settings_feed.get().voice }) {
             Some(vv) => {
-              for pn in vv.voices {
-                // (a preset by its display name or capitalized API name, matching useVoiceSettingsCategory.tsx)
-                let label = match pn {
-                  "compas" => "Compás"
-                  "luciernaga" => "Luciérnaga"
-                  "" => ""
-                  _ => ascii_upper_first(pn)
-                }
-                out.push(("preset:" + pn, label))
-              }
               if vv.custom_voice_name != "" || vv.custom_voice_desc != "" {
                 let cname = if vv.custom_voice_name != "" { vv.custom_voice_name } else { msg("settings_voice_voice_custom") }
-                out.push(("custom", cname))
+                out.push(("custom", cname, vv.custom_voice_desc, msg("settings_voice_voice_custom")))
+              }
+              let presets_group = msg("settings_voice_voice_presets")
+              for pn in vv.voices {
+                out.push(("preset:" + pn, voice_preset_label(pn), voice_preset_subtitle(pn), presets_group))
               }
             }
             None => ()
@@ -2033,7 +2225,7 @@ fn voice_category(c : view::View, f : Frame) -> Unit {
           out
         }
         row(card, msg("settings_voice_voice"), if save_failed { msg("settings_voice_save_failed") } else { msg("settings_voice_voice_description") }, fn(x : view::View) {
-          let _ = choice(x, f.layer, msg("settings_voice_voice"), voice_opts, fn() { cur_val }, fn(id : String) {
+          let _ = choice_detailed(x, f.layer, msg("settings_voice_voice"), voice_opts, fn() { cur_val }, fn(id : String) {
             if id == "custom" {
               act_do(m, comma_app_state::SettingsCmd::VoiceSetPreferences(Some(("custom", "")), None))
             } else if id.starts_with("preset:") {
@@ -3570,6 +3762,15 @@ fn task_requests_category(c : view::View, f : Frame) -> Unit {
   let busy = requests_busy_of(m)
   // (each change's end, taken once: `run`'s toast where it was refused, and what the call it ended does after)
   let seen = signals::ref_new(requests_result_last(signals::untracked(fn() { m.settings_feed.get().request_results })))
+  c.reacts(fn() { m.ui.pending_task_request_link.get() }, fn(pending : Option[String]) {
+    match pending {
+      Some(url) => {
+        m.ui.pending_task_request_link.set(None)
+        settings_push_subpage(comma_app_state::SettingsTab::TaskRequests, SettingsSubpage::TaskRequestLink(url))
+      }
+      None => ()
+    }
+  })
   c.reacts(fn() { m.settings_feed.get().request_results }, fn(rs : Array[comma_app_state::RequestResultRow]) {
     for r in rs {
       if r.id > seen.v {
@@ -3586,6 +3787,7 @@ fn task_requests_category(c : view::View, f : Frame) -> Unit {
       Some(SettingsSubpage::SwarmDetail(r)) => swarm_detail_page(v, m, r)
       Some(SettingsSubpage::TaskRequestReview(r)) => task_request_review_page(v, m, r, busy)
       Some(SettingsSubpage::TaskRequestInvite) => task_request_invite_page(v, m, busy)
+      Some(SettingsSubpage::TaskRequestLink(link)) => task_request_link_page(v, m, link, busy)
       _ => task_requests_list(v, f, nearby, busy)
     }
   })
@@ -3624,7 +3826,8 @@ fn requests_page_result(m : comma_app_state::AppModel, r : comma_app_state::Requ
     _ => ()
   }
   // (an invite accepted: said with the inviter and the way back its own answer gave; its Enter invite left only while
-  // it is still the opening that asked it, one opened again since kept as it is)
+  // it is still the opening that asked it, one opened again since kept as it is; a chat account link accepted leaves
+  // its confirmation subpage and clears the entered preview)
   if r.key == "invite:accept" {
     match r.invite {
       Some((read, inviter, reciprocal)) => {
@@ -3635,7 +3838,14 @@ fn requests_page_result(m : comma_app_state::AppModel, r : comma_app_state::Requ
           let _ = settings_pop_subpage()
         }
       }
-      None => ()
+      None =>
+        match settings_subpage_now(comma_app_state::SettingsTab::TaskRequests) {
+          Some(SettingsSubpage::TaskRequestLink(_)) => {
+            act_do(m, comma_app_state::SettingsCmd::ClearInvite)
+            let _ = settings_pop_subpage()
+          }
+          _ => ()
+        }
     }
   }
 }
@@ -3742,6 +3952,71 @@ fn task_request_invite_page(c : view::View, m : comma_app_state::AppModel, held 
     let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
     let _ = comma_ui::button_node(acts, fn() { msg("task_requests_enter_invite") }, accept, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() {
       held() || match from() { Some(e) => e.own; None => true }
+    })
+  })
+}
+
+// (Link chat account (useTaskRequestsCategory.tsx `detail.kind === "link"`): previews the provider link on open,
+// toasts `task_requests_link_gone` if the link is invalid or expired, submits via button or Enter while not busy,
+// and pops back to the Requests list once `taskRequests.acceptLink` succeeds.)
+fn task_request_link_page(c : view::View, m : comma_app_state::AppModel, link : String, held : () -> Bool) -> Unit {
+  let back = fn() {
+    act_do(m, comma_app_state::SettingsCmd::ClearInvite)
+    let _ = settings_pop_subpage()
+  }
+  let account = fn() -> Option[comma_app_state::EnteredLink] {
+    match m.settings_feed.get().entered {
+      Some(e) if e.kind == "link" && e.ready => Some(e)
+      _ => None
+    }
+  }
+  let accept = fn() {
+    if signals::untracked(held) {
+      return
+    }
+    match signals::untracked(account) {
+      Some(_) => req_do(m, comma_app_state::SettingsCmd::AcceptEntered)
+      None => ()
+    }
+  }
+  let trimmed = link.trim(" \t\r\n").to_string()
+  if trimmed != "" {
+    act_do(m, comma_app_state::SettingsCmd::EnterInvite(trimmed))
+  }
+  let gone_said = signals::ref_new(false)
+  c.reacts(fn() { m.settings_feed.get().failed }, fn(failed : Option[(String, String)]) {
+    match failed {
+      Some(("invite:enter", _)) =>
+        if !gone_said.v {
+          gone_said.v = true
+          m.say("", said="task_requests_link_gone", tone=comma_app_state::NoticeTone::NoticeFailed)
+        }
+      _ => gone_said.v = false
+    }
+  })
+  let desc = fn() -> String {
+    match account() {
+      Some(e) => msg("task_requests_link_confirm", args=[("provider", provider_label(e.provider)), ("name", e.account)])
+      None => ""
+    }
+  }
+  let _ = c.tab_stop(view::Live::Is(true)).on_key(fn(k : view::Key) -> Bool {
+    if k.code == ui::key_enter && k.mods == 0 {
+      accept()
+      true
+    } else {
+      false
+    }
+  })
+  let _ = c.box(fn(head : view::View) -> Unit {
+    head.switch_by(desc, fn(h : view::View, words : String) -> Unit {
+      settings_subpage_head(h, msg("task_requests"), msg("task_requests_link_title"), back~, description=words)
+    })
+  })
+  let _ = c.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = comma_ui::button_node(acts, fn() { msg("task_requests_link_accept") }, accept, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() {
+      held() || account().is_none()
     })
   })
 }
@@ -4173,14 +4448,102 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
     ("settings_condensed_workspace", "settings_debug_condensed_workspace", "settings_debug_condensed_workspace_description", "condensedWorkspaceSettingsVisible", false),
     ("settings_debug_people_title", "settings_debug_people", "settings_debug_people_description", "peopleEnabled", false),
   ]
-  // (`debug.quick-control-computer`: beside Quick Chat's overlay, on macOS)
-  if m.platform == comma_app_state::Platform::MacOS && signals::untracked(fn() { m.can("quick_chat") }) {
-    switches.push(("settings_debug_quick_control_computer_title", "settings_debug_quick_control_computer", "settings_debug_quick_control_computer_description", comma_app_state::quick_cua_pref, false))
-  }
   for sw in switches {
     let (head, title, about, key, default) = sw
     section(c, msg(head), fn(card : view::View) {
       row(card, msg(title), msg(about), fn(x : view::View) { pref_toggle(x, m, key, default, msg(title)) }, last=true)
+    })
+  }
+  // (`debug.quick-control-computer`: macOS and Windows)
+  let qcc_desktop = (m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows) && signals::untracked(fn() { m.can("quick_chat") })
+  if qcc_desktop {
+    let is_win = m.platform == comma_app_state::Platform::Windows
+    let engine = fn() {
+      let fallback = if is_win { "skydive" } else { "live_control" }
+      let v = m.pref(comma_app_state::quick_cua_engine_pref, fallback)
+      if v == "skydive" || v == "live_control" { v } else { fallback }
+    }
+    section(c, msg("settings_debug_quick_control_computer_title"), fn(card : view::View) {
+      row(card, msg("settings_debug_quick_control_computer"), msg("settings_debug_quick_control_computer_description"), fn(x : view::View) {
+        pref_toggle(x, m, comma_app_state::quick_cua_pref, false, msg("settings_debug_quick_control_computer"))
+      })
+      let shortcut = signals::computed(fn(_was : Option[(String, Int, Bool)]) {
+        let st = match m.settings_dialog.get() {
+          comma_app_state::SettingsDialog::Recording("quick_cua") => 1
+          comma_app_state::SettingsDialog::ShortcutError("quick_cua", _) => 2
+          _ => 0
+        }
+        (m.pref(comma_app_state::quick_cua_shortcut_pref, comma_app_state::quick_cua_shortcut_default), st, m.pref("quickControlComputerShortcutStatus", "") == "unavailable")
+      }, loc="debug:quick-cua-shortcut")
+      card.switch_by(fn() { shortcut.get() }, fn(slot : view::View, binding : (String, Int, Bool)) -> Unit {
+        row(slot, msg("settings_debug_quick_control_computer_shortcut"), msg("settings_open_comma_description"), fn(x : view::View) {
+          shortcut_keys(x, m, binding.1, "quick_cua", comma_app_state::accel_caps(binding.0, m.platform), msg("settings_debug_quick_control_computer_title"))
+        }, error_text=if binding.2 { msg("settings_open_comma_shortcut_registration_failed") } else { "" })
+      })
+      row_by(card, msg("settings_debug_quick_control_computer_engine"), fn() {
+        if is_win && engine() != "skydive" {
+          msg("settings_debug_quick_control_computer_engine_macos_only")
+        } else {
+          msg("settings_debug_quick_control_computer_engine_description")
+        }
+      }, fn(x : view::View) {
+        let _ = choice(x, f.layer, msg("settings_debug_quick_control_computer_engine"), fn() {
+          [
+            ("live_control", msg("settings_debug_quick_control_computer_engine_live_control")),
+            ("skydive", msg("settings_debug_quick_control_computer_engine_skydive")),
+          ]
+        }, engine, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, id)) }, placeholder=msg("settings_debug_quick_control_computer_engine"), disabled_item=fn(id) { is_win && id == "live_control" })
+      }, last=true)
+      card.show(fn() { engine() == "skydive" }, fn(slot : view::View) -> Unit {
+        let _ = slot.box(fn(rule : view::View) -> Unit {
+          let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+        row_by(slot, msg("settings_debug_skydive_account"), fn() {
+          let a = m.more.skydive_auth.get()
+          if a.status == "signed_in" {
+            if a.email != "" { msg("settings_debug_skydive_account_signed_in", args=[("email", a.email)]) } else { msg("settings_debug_skydive_account_signed_in_unnamed") }
+          } else if a.status == "pending" {
+            msg("settings_debug_skydive_account_pending")
+          } else if a.status == "unavailable" {
+            msg("settings_debug_skydive_account_unavailable")
+          } else {
+            msg("settings_debug_skydive_account_signed_out")
+          }
+        }, fn(x : view::View) {
+          x.switch_by(fn() { m.more.skydive_auth.get().status }, fn(acts : view::View, st : String) -> Unit {
+            let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+            if st == "signed_in" {
+              let _ = comma_ui::badge_node(acts, fn() { msg("settings_debug_skydive_status_connected") }, tone=comma_ui::Tone::Success, kind=comma_ui::BadgeKind::Status, size=comma_ui::BadgeSize::BadgeSm, dot=true)
+              row_button(acts, fn() { msg("settings_debug_skydive_disconnect") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveLogout) }, hierarchy=comma_ui::Hierarchy::Destructive)
+            } else if st == "pending" {
+              let _ = comma_ui::badge_node(acts, fn() { msg("settings_debug_skydive_status_waiting") }, tone=comma_ui::Tone::Gray, kind=comma_ui::BadgeKind::Status, size=comma_ui::BadgeSize::BadgeSm, dot=true)
+              row_button(acts, fn() { msg("settings_debug_skydive_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveCancelLogin) })
+            } else if st != "unavailable" {
+              let failed = st == "error"
+              let _ = comma_ui::badge_node(
+                acts,
+                fn() { msg(if failed { "settings_debug_skydive_status_failed" } else { "settings_debug_skydive_status_off" }) },
+                tone=if failed { comma_ui::Tone::Warning } else { comma_ui::Tone::Gray },
+                kind=comma_ui::BadgeKind::Status,
+                size=comma_ui::BadgeSize::BadgeSm,
+                dot=true,
+              )
+              row_button(acts, fn() { msg("settings_debug_skydive_import") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveImportAuth) })
+              row_button(acts, fn() { msg("settings_debug_skydive_connect") }, fn() { act_do(m, comma_app_state::SettingsCmd::SkydiveLogin) })
+            }
+          })
+        }, error_by=fn() {
+          let a = m.more.skydive_auth.get()
+          if a.status == "error" {
+            msg("settings_debug_skydive_account_error", args=[("error", if a.error != "" { a.error } else { msg("settings_debug_skydive_status_failed") })])
+          } else {
+            ""
+          }
+        })
+        row(slot, msg("settings_debug_skydive_dry_run"), msg("settings_debug_skydive_dry_run_description"), fn(x : view::View) {
+          pref_toggle(x, m, comma_app_state::quick_cua_dry_run_pref, false, msg("settings_debug_skydive_dry_run"))
+        }, last=true)
+      })
     })
   }
   c.show(fn() { m.user_id.get() != "" && !m.more.guest_session.get() }, fn(slot : view::View) -> Unit {

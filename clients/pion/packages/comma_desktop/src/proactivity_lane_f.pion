@@ -1067,7 +1067,10 @@ pub fn candidate_context_field(context : Option[String]) -> Option[String] {
     Some(c) => if c == "" { return None } else { c }
     None => return None
   }
-  let redacted = redact_sensitive_text(raw)
+  let redacted = match redact_sensitive_text_safe(raw) {
+    RedactionOutcome::Redacted(out, _) => out
+    RedactionOutcome::Blocked(_) => return None
+  }
   let cps = proactivity_decode_codepoints(redacted)
   let out : Array[Int] = []
   let mut prev_space = true
@@ -2016,6 +2019,10 @@ fn LaneFEngine::rank_remotely(
       }
     None => ()
   }
+  let safe_input_text = match redact_outbound_text_safe(input.text) {
+    RedactionOutcome::Redacted(out, _) => out
+    RedactionOutcome::Blocked(_) => return k(LaneFDecision::Abstain("redaction_blocked", false))
+  }
   if !(self.take_t1_call)() {
     return k(LaneFDecision::Abstain("t1_daily_limit", false))
   }
@@ -2119,7 +2126,7 @@ fn LaneFEngine::rank_remotely(
   }
   let request = FileDecideRequest::{
     anchor: input.anchor,
-    input_text: redact_outbound_text(input.text),
+    input_text: safe_input_text,
     app_category: app_category(input.app_bundle_id),
     local_date: local_date(now, tz_offset_min=self.tz_offset_min),
     candidates: req_cands,

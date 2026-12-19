@@ -357,7 +357,12 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
       let _ = plain_button(o, fn() { msg("search_palette_close") }, fn() { m.act(comma_app_state::AppAction::ClosePalette) }, fn(sc : view::View) {
         let _ = sc.over(view::Live::Is(true)).alpha(view::Live::By(fn() { e.shown(sc) })).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
       })
-      let _ = o.box(fn(d : view::View) -> Unit {
+      let d = o.box(fn(_ : view::View) -> Unit { () })
+      let modal_overlay = o.box(fn(ov : view::View) -> Unit {
+        let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+      })
+      comma_ui::provide_modal_layer(o, modal_overlay)
+      {
         let w = fn() { let cap = comma_tokens::width_xl + comma_tokens::space_7xl; let room = m.window.get().0 - comma_tokens::space_4xl; if room < cap { room } else { cap } }
         let h = fn() { let room = m.window.get().1 - comma_tokens::space_4xl; if room < palette_max_height { room } else { palette_max_height } }
         // (its opacity its own and the whole modal's as one group, as CSS `opacity` on `.comma-command-palette-modal`
@@ -375,7 +380,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
             grown.go(d, comma_tokens::motion_scale_command_palette_exit, comma_tokens::ms_menu_exit, comma_tokens::ease_sharp_in)
           }
         })
-        let _ = d.width(view::Live::By(fn() { Some(w()) })).height(view::Live::By(fn() { Some(h()) })).shrink(view::Live::Is(1.0)).clips(view::Live::Is(true))
+        let _ = d.width(view::Live::By(fn() { Some(w()) })).height(view::Live::By(fn() { Some(h()) })).shrink(view::Live::Is(1.0))
         .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("search_palette_label")))))
         .group_alpha(view::Live::By(fn() { faded.shown(d) }))
         .presses(view::Live::By(open))
@@ -456,7 +461,9 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
         }
         // (header: the field `text-sm text-primary placeholder:text-placeholder` and the close `size-2xl` X)
         let field_view : Array[Option[view::View]] = [None]
-        let _ = d.box(fn(head : view::View) -> Unit {
+        let _ = d.box(fn(content : view::View) -> Unit {
+          let _ = content.fill().radius(view::Live::Is(comma_tokens::radius_2xl)).clips(view::Live::Is(true))
+          let _ = content.box(fn(head : view::View) -> Unit {
           let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
           let field = ui::Field::new()
           let t = ui::field(
@@ -489,7 +496,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
           None => ()
         }
         // (the list beside the preview: symmetric `padding-inline md` when single-column, `md xl` when split `384px 1fr` with `column-gap xl`)
-        let _ = d.box(fn(body : view::View) -> Unit {
+        let _ = content.box(fn(body : view::View) -> Unit {
           let split = fn() { m.window.get().0 >= palette_preview_min_width && seen().preview != "" }
           let shows = fn() { seen().shows }
           let showing_split = fn() { split() && shows() == comma_app_state::PaletteShows::PaletteRows }
@@ -666,7 +673,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
         })
         // (footer: `gap-xl border-t-[0.5px] border-primary px-xl py-lg text-xs text-quaternary`: Navigate ↑ ↓, Select ↵,
         // and the palette's own shortcut, Command Search)
-        let _ = d.box(fn(foot : view::View) -> Unit {
+        let _ = content.box(fn(foot : view::View) -> Unit {
           let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).shrink(view::Live::Is(0.0))
           let _ = foot.box(fn(rule : view::View) -> Unit {
             let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
@@ -685,7 +692,8 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
             })
           }
         })
-      })
+        })
+      }
     })
   })
 }
@@ -759,16 +767,18 @@ pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id 
   let t = comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), id)
   let name = if title != "" { title } else { match t { Some(x) => x.title; None => "" } }
   let _ = parent.box(fn(card : view::View) -> Unit {
-    let _ = card.fill().clips(view::Live::Is(true))
+    let _ = card.fill()
     comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
-    let _ = card.box(fn(h : view::View) -> Unit {
-      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
-      let _ = words_node(h, fn() { name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
-      let _ = h.box(fn(rule : view::View) -> Unit {
-        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    let _ = card.box(fn(inner : view::View) -> Unit {
+      let _ = inner.fill().radius(view::Live::Is(comma_tokens::radius_2xl)).clips(view::Live::Is(true))
+      let _ = inner.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
+        let _ = words_node(h, fn() { name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = h.box(fn(rule : view::View) -> Unit {
+          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
       })
-    })
-    let _ = card.box(fn(b : view::View) -> Unit {
+      let _ = inner.box(fn(b : view::View) -> Unit {
       let _ = b.fill()
       let open = signals::untracked(fn() { m.thread_messages(id) })
       // (TaskConversationPreview.tsx renders ConversationThread: it opens following its foot, as a Task does
@@ -814,6 +824,7 @@ pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id 
           PreviewShows::Loading => preview_skeleton_node(pane)
         }
       })
+    })
     })
   })
 }

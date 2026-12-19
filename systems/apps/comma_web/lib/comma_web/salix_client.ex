@@ -2372,6 +2372,22 @@ defmodule CommaWeb.SalixClient do
   end
 
   @impl true
+  def get_group_conversation_origin_thread_previews(
+        workspace,
+        conversation_id,
+        parent_message_ids
+      )
+      when is_map(workspace) and is_list(parent_message_ids) do
+    observe_salix(:salix_boundary, fn ->
+      SalixIM.Conversations.get_group_conversation_origin_thread_previews(
+        workspace["default_group_id"],
+        conversation_id,
+        parent_message_ids
+      )
+    end)
+  end
+
+  @impl true
   def count_group_conversation_unread_threads(
         workspace,
         conversation_id,

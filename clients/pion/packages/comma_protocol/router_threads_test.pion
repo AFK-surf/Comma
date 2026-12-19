@@ -1,0 +1,147 @@
+// Unit tests for Inbox context fields (#8207 / #8211) and Router Chat Threads wire protocol (#8135 / #8175 / #8183).
+
+import "json"
+
+fn rt_parse(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "inbox context (#8207/#8211): TaskConversation decodes origin_thread_preview, origin_thread_root_message_id, latest_collab_message and stays backward compatible" {
+  // Old payload without new optional fields decodes cleanly with None.
+  let old = "{\"group_id\":\"g_1\",\"id\":\"t_old\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Legacy task\"}"
+  match decode_task(rt_parse(old), "$") {
+    Ok(t) => {
+      debug_assert(t.origin_thread_preview is None, "old origin_thread_preview None")
+      debug_assert(t.origin_thread_root_message_id is None, "old origin_thread_root_message_id None")
+      debug_assert(t.latest_collab_message is None, "old latest_collab_message None")
+    }
+    Err(e) => debug_assert(false, "legacy task decode failed: " + e.to_string())
+  }
+
+  // New payload with trimmed fields & latest_collab_message.
+  let full = "{\"group_id\":\"g_1\",\"id\":\"t_1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Launch\",\"origin_thread_preview\":\"  Kickoff notes  \",\"origin_thread_root_message_id\":\"  msg_root_9  \",\"latest_collab_message\":{\"user_id\":\"  u_1  \",\"user_name\":\"  Lin  \",\"text\":\"  Ready to ship  \",\"extra_field\":true}}"
+  match decode_task(rt_parse(full), "$") {
+    Ok(t) => {
+      debug_assert(t.origin_thread_preview == Some("Kickoff notes"), "trimmed origin_thread_preview")
+      debug_assert(t.origin_thread_root_message_id == Some("msg_root_9"), "trimmed origin_thread_root_message_id")
+      debug_assert(t.latest_collab_message == Some(LatestCollabMessage::{ user_id: Some("u_1"), user_name: Some("Lin"), text: "Ready to ship" }), "latest_collab_message")
+    }
+    Err(e) => debug_assert(false, "full task decode failed: " + e.to_string())
+  }
+
+  // Malformed / blank / overlong fields fail open to None without failing decode_task.
+  let long_sb = StringBuilder::new()
+  for _ in 0..<2050 { long_sb.write_string("x") }
+  let malformed = "{\"group_id\":\"g_1\",\"id\":\"t_bad\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Safe\",\"origin_thread_preview\":123,\"origin_thread_root_message_id\":\"   \",\"latest_collab_message\":{\"user_id\":9,\"text\":\"" + long_sb.to_string() + "\"}}"
+  match decode_task(rt_parse(malformed), "$") {
+    Ok(t) => {
+      debug_assert(t.origin_thread_preview is None, "malformed origin_thread_preview fails open")
+      debug_assert(t.origin_thread_root_message_id is None, "blank origin_thread_root_message_id fails open")
+      debug_assert(t.latest_collab_message is None, "overlong latest_collab_message fails open")
+    }
+    Err(e) => debug_assert(false, "malformed optional fields must fail open: " + e.to_string())
+  }
+}
+
+test "thread summary (#8207/#8135): task_conversation_id & task_title trim, omit empty/null, fail open on malformed/overlong" {
+  let base = "\"root_message_id\":\"msg_root_1\",\"root_seq\":1,\"reply_count\":2,\"last_reply_seq\":3,\"last_reply_message_id\":\"msg_r2\",\"last_reply_at\":1700000100"
+  let with_task = "{" + base + ",\"task_conversation_id\":\"  cnv_task_1  \",\"task_title\":\"  Prepare Q3 budget  \"}"
+  match decode_thread_summary(rt_parse(with_task), "$") {
+    Ok(s) => {
+      debug_assert(s.task_conversation_id == Some("cnv_task_1"), "task_conversation_id trimmed")
+      debug_assert(s.task_title == Some("Prepare Q3 budget"), "task_title trimmed")
+    }
+    Err(e) => debug_assert(false, "decode_thread_summary failed: " + e.to_string())
+  }
+
+  let with_bad = "{" + base + ",\"task_conversation_id\":123,\"task_title\":\"   \"}"
+  match decode_thread_summary(rt_parse(with_bad), "$") {
+    Ok(s) => {
+      debug_assert(s.task_conversation_id is None, "malformed task_conversation_id fails open")
+      debug_assert(s.task_title is None, "blank task_title fails open")
+    }
+    Err(e) => debug_assert(false, "bad task fields must fail open: " + e.to_string())
+  }
+
+  let with_null = "{" + base + ",\"task_conversation_id\":null,\"task_title\":null}"
+  match decode_thread_summary(rt_parse(with_null), "$") {
+    Ok(s) => {
+      debug_assert(s.task_conversation_id is None, "null task_conversation_id")
+      debug_assert(s.task_title is None, "null task_title")
+    }
+    Err(e) => debug_assert(false, "null task fields failed: " + e.to_string())
+  }
+}
+
+test "router threads (#8175): platform filter matches root_platform_source semantics and merge_thread_summary_keeping_root preserves root metadata" {
+  let base = "\"root_message_id\":\"r1\",\"root_seq\":1,\"reply_count\":1,\"last_reply_seq\":2,\"last_reply_message_id\":\"m2\",\"last_reply_at\":1000,\"unread\":true,\"muted\":false"
+  let native_none = match decode_thread_summary(rt_parse("{" + base + ",\"last_reply_platform_source\":\"slack\",\"participants\":[{\"actor_type\":\"user\",\"platform_source\":\"slack\"}]}"), "$") { Ok(s) => s; Err(_) => panic() }
+  let native_comma = match decode_thread_summary(rt_parse("{" + base + ",\"root_platform_source\":\"Comma\"}"), "$") { Ok(s) => s; Err(_) => panic() }
+  let slack_root = match decode_thread_summary(rt_parse("{" + base + ",\"root_platform_source\":\"  SLACK  \"}"), "$") { Ok(s) => s; Err(_) => panic() }
+
+  // platform="comma" matches native (None/empty/"comma") and excludes external roots.
+  debug_assert(thread_summary_matches_filter(native_none, false, "comma", true), "None root_platform_source matches comma")
+  debug_assert(thread_summary_matches_filter(native_comma, false, "  COMMA ", true), "Comma root_platform_source matches comma")
+  debug_assert(!thread_summary_matches_filter(slack_root, false, "comma", true), "slack root excluded from comma")
+
+  // External platform matches strictly by normalized root_platform_source (never reply/participant platform).
+  debug_assert(!thread_summary_matches_filter(native_none, false, "slack", true), "reply/participant slack does not leak into slack filter")
+  debug_assert(thread_summary_matches_filter(slack_root, false, "slack", true), "slack root matches slack")
+  debug_assert(thread_summary_matches_filter(slack_root, false, "  Slack ", true), "case-insensitive slack match")
+
+  // merge_thread_summary_keeping_root preserves existing root metadata when incoming omits or blanks it.
+  let existing = match decode_thread_summary(rt_parse("{" + base + ",\"root_preview\":\"Origin\",\"root_actor_type\":\"user\",\"root_platform_source\":\"slack\",\"root_created_at\":900}"), "$") { Ok(s) => s; Err(_) => panic() }
+  let incoming = match decode_thread_summary(rt_parse("{\"root_message_id\":\"r1\",\"root_seq\":1,\"reply_count\":2,\"last_reply_seq\":3,\"last_reply_message_id\":\"m3\",\"last_reply_at\":2000,\"root_platform_source\":\"  \"}"), "$") { Ok(s) => s; Err(_) => panic() }
+  let merged = merge_thread_summary_keeping_root(Some(existing), incoming)
+  debug_assert(merged.root_preview == Some("Origin"), "keeps root_preview")
+  debug_assert(merged.root_actor_type == Some("user"), "keeps root_actor_type")
+  debug_assert(merged.root_platform_source == Some("slack"), "keeps root_platform_source when incoming blank")
+  debug_assert(merged.root_created_at == Some(900.0), "keeps root_created_at")
+  debug_assert(merged.reply_count == 2, "updates reply_count")
+}
+
+test "router threads (#8135/#8183): routes, keyset sort, draft thread_root_message_id, string SSE error message tolerance, and router_read_body scope" {
+  // Routes normalize platform and include scope query params.
+  debug_assert(threads_path("g_1", "cnv_1", limit=Some(50), unread_only=Some(true), platform=Some("  Slack "), include_muted=Some(false)) == "/v1/comma/groups/g_1/conversations/cnv_1/threads?limit=50&unread_only=true&platform=slack&include_muted=false", "threads_path")
+  debug_assert(thread_messages_path("g_1", "cnv_1", "msg_1", limit=Some(50), after=Some(10L)) == "/v1/comma/groups/g_1/conversations/cnv_1/threads/msg_1/messages?limit=50&after=10", "thread_messages_path")
+  debug_assert(messages_path("g_1", "cnv_1", 50, None, None, thread_scope=Some("main")) == "/v1/comma/groups/g_1/conversations/cnv_1/messages?limit=50&scope=main", "messages_path with scope")
+  debug_assert(conversation_events_path("g_1", "cnv_1", Some(4L), thread_scope=Some("main")) == "/v1/comma/groups/g_1/conversations/cnv_1/events?message_limit=24&after_seq=4&scope=main", "events_path with scope")
+  debug_assert(encode(router_read_body("m_1", thread_scope=Some("main"))).contains("\"scope\":\"main\""), "router_read_body includes scope")
+  debug_assert(!encode(router_read_body("m_1")).contains("scope"), "router_read_body omits scope when None")
+  debug_assert(thread_read_body(read_seq=None, unread=false) is Err(_), "thread_read_body refuses missing read_seq when unread=false")
+  debug_assert(thread_read_body(read_seq=Some(-1L), unread=false) is Err(_), "thread_read_body refuses negative read_seq")
+  debug_assert(match thread_read_body(read_seq=Some(5L), unread=false) { Ok(j) => encode(j) == "{\"read_seq\":5}"; Err(_) => false }, "thread_read_body read_seq")
+  debug_assert(match thread_read_body(read_seq=None, unread=true) { Ok(j) => encode(j) == "{\"unread\":true}"; Err(_) => false }, "thread_read_body unread")
+
+  // RouterUnread decodes optional latest_thread_root_message_id (#8183).
+  match decode_router_unread(rt_parse("{\"conversation_id\":\"cnv_1\",\"unread_count\":2,\"latest_message_id\":\"m_9\",\"latest_seq\":9,\"latest_thread_root_message_id\":\"m_1\"}"), "$") {
+    Ok(u) => debug_assert(u.latest_thread_root_message_id == Some("m_1"), "latest_thread_root_message_id decoded")
+    Err(e) => debug_assert(false, "decode_router_unread failed: " + e.to_string())
+  }
+
+  // ConversationEvent tolerates string `message` on error frames (P1-8).
+  match decode_conversation_event(rt_parse("{\"type\":\"error\",\"message\":\"rate limited\"}"), "$") {
+    Ok(ev) => debug_assert(ev.message is None, "string message fails open to None")
+    Err(e) => debug_assert(false, "string SSE error message must not fail decode: " + e.to_string())
+  }
+
+  // DraftPresentation tracks thread_root_message_id across started -> delta -> completed.
+  let p0 = reconcile_draft_snapshot(begin_draft_stream(idle_draft_presentation(), 1), 1, None)
+  let p1 = reduce_draft(p0, 1, DraftFrame::{ conversation_id: "c1", delta: None, draft_id: "d1", kind: DraftFrameKind::Started, response_key: "rk1", revision: Some(0L), source_message_ids: ["m1"], text: "Hi", thread_root_message_id: Some("root_1") }).presentation
+  debug_assert(p1.active_thread_root == Some("root_1"), "draft carries thread_root_message_id")
+  let p2 = reduce_draft(p1, 1, DraftFrame::{ conversation_id: "c1", delta: Some(" there"), draft_id: "d1", kind: DraftFrameKind::Delta, response_key: "rk1", revision: Some(1L), source_message_ids: ["m1"], text: "Hi there", thread_root_message_id: None }).presentation
+  debug_assert(p2.active_thread_root == Some("root_1"), "delta preserves active_thread_root")
+
+  // Keyset sort: last_reply_at DESC, then root_message_id DESC.
+  let a = match decode_thread_summary(rt_parse("{\"root_message_id\":\"r_a\",\"root_seq\":1,\"reply_count\":1,\"last_reply_seq\":2,\"last_reply_message_id\":\"m2\",\"last_reply_at\":200}"), "$") { Ok(s) => s; Err(_) => panic() }
+  let b = match decode_thread_summary(rt_parse("{\"root_message_id\":\"r_b\",\"root_seq\":1,\"reply_count\":1,\"last_reply_seq\":3,\"last_reply_message_id\":\"m3\",\"last_reply_at\":200}"), "$") { Ok(s) => s; Err(_) => panic() }
+  let c = match decode_thread_summary(rt_parse("{\"root_message_id\":\"r_c\",\"root_seq\":1,\"reply_count\":1,\"last_reply_seq\":4,\"last_reply_message_id\":\"m4\",\"last_reply_at\":300}"), "$") { Ok(s) => s; Err(_) => panic() }
+  let sorted = sort_thread_summaries([a, b, c])
+  debug_assert(sorted[0].root_message_id == "r_c" && sorted[1].root_message_id == "r_b" && sorted[2].root_message_id == "r_a", "PG keyset sort order")
+}

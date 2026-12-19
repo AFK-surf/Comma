@@ -4884,6 +4884,8 @@ export function normalizeThreadSummary(
         : {}),
     };
   });
+  const taskConversationId = raw.task_conversation_id?.trim();
+  const taskTitle = raw.task_title?.trim();
   const next: ChatThreadSummary = {
     rootMessageId: raw.root_message_id,
     rootSeq: raw.root_seq,
@@ -4911,6 +4913,8 @@ export function normalizeThreadSummary(
     unread: raw.unread,
     muted: raw.muted,
     readSeq: raw.read_seq,
+    ...(taskConversationId ? { taskConversationId } : {}),
+    ...(taskTitle ? { taskTitle } : {}),
   };
   return previous && sameThreadSummary(previous, next)
     ? previous
@@ -4941,6 +4945,8 @@ export function sameThreadSummary(
     a.unread !== b.unread ||
     a.muted !== b.muted ||
     a.readSeq !== b.readSeq ||
+    a.taskConversationId !== b.taskConversationId ||
+    a.taskTitle !== b.taskTitle ||
     a.participants.length !== b.participants.length
   ) {
     return false;

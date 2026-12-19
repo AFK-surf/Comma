@@ -601,6 +601,33 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       op_group_id = op_ctx.group_id
       assert_received {:cmft_handoff, ^op_group_id}
 
+      # Full-CMFT operator?: true still silences no_useful_addition from intake_gate.
+      :ok =
+        GroupTriage.Slack.observe_slack(op_connect, %{
+          "type" => "message",
+          "channel_type" => "channel",
+          "channel" => "C_CMFT",
+          "ts" => "#{now_s + 1}.000200",
+          "user" => "U001",
+          "text" => "emp peer chatter"
+        })
+
+      assert [{silenced_op_id, "applied"}] =
+               TriageWorker.process_once(
+                 now: future,
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 intake_gate: fn _req, _id -> {:silence, "no_useful_addition"} end
+               )
+
+      assert [["silence", "no_useful_addition"]] =
+               Repo.query!(
+                 "SELECT decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
+                 [silenced_op_id]
+               ).rows
+
+      refute_received {:cmft_handoff, _}
+
       norm_ctx = seed_group_and_router(operator: false)
       norm_connect = seed_slack_connect(norm_ctx)
       watch.(norm_ctx, norm_connect)

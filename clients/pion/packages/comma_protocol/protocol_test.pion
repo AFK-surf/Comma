@@ -10,6 +10,7 @@ fn frame(kind : DraftFrameKind, key : String, text : String, rev : Int64, delta 
     revision: Some(rev),
     source_message_ids: ["m1"],
     text,
+    thread_root_message_id: None,
   }
 }
 

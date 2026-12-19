@@ -15,7 +15,7 @@ import type {
 } from "@comma/core/contract";
 import { CODING_START_TEXT_MAX, SANDBOX_TASK_RUNTIMES } from "@comma/core/contract";
 import { composeMessageWithAttachments } from "@comma/core/chat";
-import { useCall, useTopic } from "@comma/core-client";
+import { type FileSource, useCall, useTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   Dialog,
@@ -108,6 +108,7 @@ import {
 import { CodingRepoPicker, codingRepoKey as repoKey } from "./CodingRepoPicker";
 import { useTaskAttachments } from "./useTaskAttachments";
 import { RequestPersonAvatar } from "../RequestPersonAvatar";
+import { useAvatarUrl } from "../../useProfileAvatarUrl";
 import { useWorkspaceCapabilityInScope, usePeopleEnabled } from "../../activeWorkspace";
 import { startFailure } from "../../people/startFailure";
 import { useCommaSettingsOverlay } from "../../settingsOverlay";
@@ -460,7 +461,7 @@ function propertyChipClass(tone: "pill" | "ghost" | "raised") {
     return `${chipHeight} shrink-0 gap-xs rounded-full border-primary bg-fg-button py-0 text-xs shadow-none aria-expanded:bg-tertiary aria-expanded:text-primary`;
   if (tone === "pill")
     return `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] border-primary bg-fg-button px-md py-0 text-xs font-medium text-primary shadow-xs transition-colors hover:bg-secondary-hover aria-expanded:bg-tertiary aria-expanded:text-primary [[data-segmented-ready=true]_&]:border-transparent [[data-segmented-ready=true]_&]:bg-transparent [[data-segmented-ready=true]_&]:shadow-none [[data-segmented-ready=true]_&]:hover:bg-transparent`;
-  return `${chipHeight} shrink-0 gap-xs rounded-full border-0 bg-transparent px-md py-0 text-xs font-medium text-secondary shadow-none transition-colors hover:bg-secondary-hover hover:text-primary aria-expanded:bg-tertiary aria-expanded:text-primary`;
+  return `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] border-transparent bg-transparent px-md py-0 text-xs font-medium text-secondary shadow-none transition-colors hover:bg-secondary-hover hover:text-primary aria-expanded:bg-tertiary aria-expanded:text-primary`;
 }
 
 type PropertyChipItem = DropdownItem & {
@@ -957,6 +958,20 @@ const targetLabel = (target: TaskRequestTarget) =>
   target.workspace.name ||
   target.workspace.id;
 
+function targetAvatarSource(
+  target: TaskRequestTarget | undefined
+): FileSource | undefined {
+  if (!target) return undefined;
+  const owner = target.workspace.owner;
+  return owner?.avatar_id
+    ? {
+        source: "target-avatar",
+        grant: target.grant_id,
+        revision: owner.avatar_id,
+      }
+    : undefined;
+}
+
 /** The owner's avatar, read through the person's grant; their initials without one. */
 function TargetAvatar({ target }: { target: TaskRequestTarget }) {
   const owner = target.workspace.owner;
@@ -964,15 +979,7 @@ function TargetAvatar({ target }: { target: TaskRequestTarget }) {
     <RequestPersonAvatar
       email={owner?.email}
       name={targetLabel(target)}
-      source={
-        owner?.avatar_id
-          ? {
-              source: "target-avatar",
-              grant: target.grant_id,
-              revision: owner.avatar_id,
-            }
-          : undefined
-      }
+      source={targetAvatarSource(target)}
     />
   );
 }
@@ -1270,6 +1277,10 @@ export function NewStationTaskDialog({
       : targets?.find((t) => !targetFull(t))?.grant_id);
   const chosenTarget = targets?.find((t) => t.grant_id === target);
   const chosenSwarm = swarms.find((swarm) => swarm.key === target);
+  // Keep the chosen recipient's and collaborator's avatar URLs warm while the dialog stays open
+  // so switching Task <-> Request <-> Group never revokes them or flashes an initials fallback.
+  useAvatarUrl(targetAvatarSource(chosenTarget));
+  useAvatarUrl(person?.avatar ?? undefined);
   const canSend = !!chosenSwarm || (!!chosenTarget && !targetFull(chosenTarget));
   // The first default holds: a later read of the list does not move the request to someone else.
   useEffect(() => {

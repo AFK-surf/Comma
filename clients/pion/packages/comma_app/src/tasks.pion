@@ -1120,7 +1120,7 @@ fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered :
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   let fb = plain_button(acts, fn() { msg("tasks_filter_by_status") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_full))
     comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
     // (its look made again only as the filter starts or stops narrowing: one reader of it)
     b.switch_by(filtered, fn(v : view::View, on : Bool) -> Unit {
@@ -5178,8 +5178,10 @@ fn feed_pull_words(state : String) -> String {
 // under the pointer or while it stands for an open state, its ink `text-primary`; pressed, the tactile scale): `w`
 // across (`size-8`, or as its contents with `px-sm`))
 fn feed_icon_action(parent : view::View, label : () -> String, press : () -> Unit, active : () -> Bool, body : (view::View, () -> Int64) -> Unit, wide~ : Bool = false) -> view::View {
-  plain_button(parent, label, press, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { active() || comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+  plain_button(parent, label, press, hover_ground=false, fn(b : view::View) {
+    // (`rounded-full`: its focus ring round as its ground)
+    let _ = b.radius(view::Live::Is(comma_tokens::radius_full))
+    let hand = comma_ui::eased_by(b, fn() { active() || comma_ui::lit(b, fn() { true }) || b.focus_shown() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).height(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_sm))
     if wide {
       let _ = b.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))

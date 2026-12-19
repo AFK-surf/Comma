@@ -186,10 +186,18 @@ defmodule Comma.ProactiveDrafts do
           # revived or replaced before its burn is due.
           expected = Map.get(attrs, :expected_rev)
 
+          requested_id =
+            case Map.get(attrs, :draft_id) do
+              "pdr_" <> _ = custom_id when byte_size(custom_id) <= 128 -> custom_id
+              _ -> nil
+            end
+
           {id, rev, generation} =
             cond do
               is_nil(current) ->
-                if is_nil(expected), do: {new_id(), 1, 1}, else: Repo.rollback(:draft_rev_changed)
+                if is_nil(expected),
+                  do: {requested_id || new_id(), 1, 1},
+                  else: Repo.rollback(:draft_rev_changed)
 
               burning?(current, now) ->
                 Repo.rollback(:draft_unavailable)
@@ -201,7 +209,7 @@ defmodule Comma.ProactiveDrafts do
                 Repo.rollback(:draft_rev_changed)
 
               is_nil(expected) ->
-                {new_id(), 1, current.row_generation + 1}
+                {requested_id || new_id(), 1, current.row_generation + 1}
 
               true ->
                 Repo.rollback(:draft_rev_changed)

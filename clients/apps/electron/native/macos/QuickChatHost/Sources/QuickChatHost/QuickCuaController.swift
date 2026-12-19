@@ -100,6 +100,9 @@ final class QuickCuaController {
     private let pointer = QuickCuaPointer()
     private let stack = CALayer()
     private var bubbles: [QuickCuaBubble] = []
+    private var confirmView: QuickCuaConfirmView?
+    private var speechView: QuickCuaSpeechView?
+    private var scrollLimit: CGFloat = 0
     private(set) var model = QuickCuaModel()
     private var strings = QuickCuaStrings.english
     private var failed = QuickChatStrings.english.sendFailed
@@ -113,6 +116,8 @@ final class QuickCuaController {
     private var source: TranscriptSource?
     /// The microphone goes to Main for Live Control (`summon`): the utterance under way, and audio not yet gone.
     private var liveAudio = false
+    /// SkydiveHost owns the microphone itself: skip local capture and drive the pill's level from `cuaStatus.level`.
+    private var skydive = false
     private var utterance: String?
     private var audio = Data()
     /// Utterances ended and waiting for Live Control's words, each with the cancel of its `transcriptLimit`.
@@ -180,6 +185,7 @@ final class QuickCuaController {
         let content = panel.contentView!.layer!
         for child in [stack, pill.layer] { content.addSublayer(child) }
         panel.onClick = { [weak self] point in self?.click(at: point) }
+        panel.onScroll = { [weak self] delta in self?.scroll(by: delta) }
         panel.onEscape = { [weak self] in self?.escapePressed() }
         // Light or dark: the capsule and the steps take the new colors, the title scrolling on.
         appearance = panel.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -263,21 +269,33 @@ final class QuickCuaController {
     /// The shortcut or the menu-bar row: it opens, or goes on, listening, and Comma's pointer comes to the middle of
     /// the screen. Each time Main names a new listening (`epoch`): an open overlay goes on as that one, without
     /// closing, and so do words still settling.
-    func summon(epoch: Int, liveAudio: Bool = false) {
+    func summon(epoch: Int, liveAudio: Bool = false, skydive: Bool = false) {
         if epoch != self.epoch { model.relisten() }
         self.epoch = epoch
-        if model.phase == .idle {
-            model.compose()
-            present()
-        }
-        bringPointer()
-        if source != nil, liveAudio != self.liveAudio {
+        let wasIdle = model.phase == .idle
+        let modeChanged = skydive != self.skydive
+        if source != nil, liveAudio != self.liveAudio || modeChanged {
             dropSegments()
             stopListening()
-            showRun()
+            if !modeChanged { showRun() }
         }
         self.liveAudio = liveAudio
-        if source == nil { listen() }
+        self.skydive = skydive
+        if wasIdle {
+            model.compose()
+            present()
+        } else if modeChanged {
+            model.receive(.none)
+            var frame = panel.frame
+            frame.origin.x = frame.midX - panelWidth / 2
+            frame.size.width = panelWidth
+            panel.setFrame(frame, display: false)
+            stack.frame.size.width = panelWidth
+            showRun()
+            panel.watch(skydive: skydive)
+        }
+        if skydive { pointerAway(.now) } else { bringPointer() }
+        if !skydive, source == nil { listen() }
     }
 
     /// Live Control's words for utterance `commandId` of listening `epoch`: final ones run there as its request.
@@ -304,6 +322,9 @@ final class QuickCuaController {
     func receive(_ status: QuickCuaStatus, epoch: Int) {
         guard model.phase != .idle, epoch == self.epoch else { return }
         model.receive(status)
+        if skydive, let remoteLevel = status.level {
+            pill.setLevel(CGFloat(remoteLevel))
+        }
         showRun()
     }
 
@@ -383,6 +404,7 @@ final class QuickCuaController {
 
     /// Comma's standing pointer as the daemons' say, while the overlay is open.
     private func followAgentPointer() {
+        if skydive { return pointerAway(.now) }
         if leaving, agentPointerShows { return pointerAway(.now) }
         guard isOpen, !leaving else { return }
         if agentPointerShows, pointer.visible {
@@ -404,6 +426,10 @@ final class QuickCuaController {
 
     // MARK: Showing
 
+    private var panelWidth: CGFloat {
+        (skydive ? QuickCuaSpeechView.maximumWidth : QuickCuaBubble.maximumWidth) + 2 * Self.margin
+    }
+
     private func present() {
         // A closing still fading out leaves this opening alone.
         opening += 1
@@ -412,18 +438,18 @@ final class QuickCuaController {
             ?? NSScreen.main
         let area = screen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let dock = max((screen?.visibleFrame.minY ?? area.minY) - area.minY, 0)
-        let width = QuickCuaBubble.maximumWidth + 2 * Self.margin
+        let width = panelWidth
         let stackBottom = Self.margin + QuickCuaPill.height + 10
-        let height = stackBottom + CGFloat(QuickCuaModel.shownSteps) * (QuickCuaBubble.height + Self.gap) + Self.margin
+        let height = stackBottom + Self.margin
         panel.setFrame(CGRect(x: area.midX - width / 2, y: area.minY + dock + 4, width: width, height: height),
                        display: false)
-        stack.frame = CGRect(x: 0, y: stackBottom, width: width, height: height - stackBottom)
+        stack.frame = CGRect(x: 0, y: stackBottom, width: width, height: Self.margin)
         layOutPill()
         stack.removeAnimation(forKey: "fade")
         stack.opacity = 1
         panel.orderFrontRegardless()
         pill.unfurl(reduced: reduceMotion())
-        panel.watch()
+        panel.watch(skydive: skydive)
     }
 
     /// The capsule: the run's Task title while one runs, otherwise "Listening" (or why it cannot listen), as wide as
@@ -436,7 +462,7 @@ final class QuickCuaController {
         case nil: nil
         }
         let listening = failureText ?? strings.listening
-        let title = failureText == nil ? model.taskTitle : nil
+        let title = failureText == nil ? (model.taskTitle ?? model.statusLabel) : nil
         let rest = QuickCuaPill.width(for: listening)
         let width = title.map { max(rest, min(QuickCuaPill.width(for: $0), QuickCuaPill.titleWidth)) } ?? rest
         let reduced = reduceMotion()
@@ -459,8 +485,14 @@ final class QuickCuaController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for bubble in bubbles { bubble.layer.removeFromSuperlayer() }
+        confirmView?.layer.removeFromSuperlayer()
+        speechView?.layer.removeFromSuperlayer()
+        stack.bounds.origin.y = 0
+        scrollLimit = 0
         CATransaction.commit()
         bubbles = []
+        confirmView = nil
+        speechView = nil
     }
 
     /// Comma's pointer flies in to the middle of the screen; one still leaving comes back. While a daemon's pointer
@@ -829,11 +861,48 @@ final class QuickCuaController {
     private func click(at point: CGPoint) {
         if pill.buttonTarget.contains(point) { return stopPressed() }
         let inStack = stack.convert(point, from: panel.contentView?.layer)
+        guard stack.bounds.contains(inStack) else { return }
+        if let confirmView, confirmView.layer.frame.contains(inStack) {
+            let local = confirmView.layer.convert(inStack, from: stack)
+            if confirmView.continueFrame.contains(local) {
+                emit(.cuaConfirmReply(commandId: confirmView.confirm.id, proceed: true))
+                return
+            }
+            if confirmView.cancelFrame.contains(local) {
+                emit(.cuaConfirmReply(commandId: confirmView.confirm.id, proceed: false))
+                return
+            }
+            return
+        }
         guard let bubble = bubbles.first(where: { $0.layer.frame.contains(inStack) }) else { return }
         if let task = bubble.step.taskId { emit(.cuaOpenTask(taskId: task)) }
     }
 
     // MARK: The run
+
+    /// Grow up from the Dock. If a reply exceeds the screen, scroll the stack and keep Stop in place.
+    private func fitStack(height: CGFloat) {
+        let bottom = stack.frame.minY
+        let available = (panel.screen?.visibleFrame.maxY ?? CGFloat.greatestFiniteMagnitude) - panel.frame.minY - bottom
+        let visible = min(height + Self.margin, max(Self.margin, available))
+        scrollLimit = max(0, height + Self.margin - visible)
+        stack.masksToBounds = scrollLimit > 0
+        stack.bounds.origin.y = min(stack.bounds.minY, scrollLimit)
+        if panel.frame.height != bottom + visible {
+            var frame = panel.frame
+            frame.size.height = bottom + visible
+            panel.setFrame(frame, display: false)
+            stack.frame = CGRect(x: 0, y: bottom, width: frame.width, height: visible)
+        }
+    }
+
+    private func scroll(by delta: CGFloat) {
+        guard scrollLimit > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        stack.bounds.origin.y = min(scrollLimit, max(0, stack.bounds.minY + delta))
+        CATransaction.commit()
+    }
 
     /// The steps as bubbles: the newest enters at the bottom, older ones rise, and one past the third fades.
     private func showRun() {
@@ -877,17 +946,55 @@ final class QuickCuaController {
             CATransaction.setAnimationDuration(0.24)
             CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1))
             gone.layer.opacity = 0
-            gone.layer.position.y += QuickCuaBubble.height + Self.gap
+            gone.layer.position.y += gone.height + Self.gap
             CATransaction.commit()
         }
         bubbles = next
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        var baseY: CGFloat = 0
+        if let confirm = model.confirm {
+            let card: QuickCuaConfirmView
+            if let existing = confirmView {
+                if existing.confirm.id != confirm.id { stack.bounds.origin.y = 0 }
+                existing.show(confirm, strings: strings, palette: palette, scale: scale)
+                card = existing
+            } else {
+                card = QuickCuaConfirmView(confirm, strings: strings, palette: palette, scale: scale)
+                stack.addSublayer(card.layer)
+                confirmView = card
+                stack.bounds.origin.y = 0
+            }
+            card.layer.position = CGPoint(x: stack.bounds.midX, y: card.layer.bounds.height / 2)
+            baseY = card.layer.bounds.height + Self.gap
+        } else {
+            confirmView?.layer.removeFromSuperlayer()
+            confirmView = nil
+        }
+        if let speech = model.speech {
+            let card = speechView ?? QuickCuaSpeechView()
+            if speechView == nil {
+                stack.addSublayer(card.layer)
+                speechView = card
+            }
+            card.show(speech, palette: palette, scale: scale)
+            card.layer.position = CGPoint(x: stack.bounds.midX, y: baseY + card.height / 2)
+            baseY += card.height + Self.gap
+        } else {
+            speechView?.layer.removeFromSuperlayer()
+            speechView = nil
+        }
+        let contentHeight = bubbles.reduce(baseY) { $0 + $1.height + Self.gap }
+        fitStack(height: max(0, contentHeight - Self.gap))
+        CATransaction.commit()
         let now = stack.convertTime(CACurrentMediaTime(), from: nil)
         let ease = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.28)
         CATransaction.setAnimationTimingFunction(ease)
         for (index, bubble) in bubbles.reversed().enumerated() {
-            let y = CGFloat(index) * (QuickCuaBubble.height + Self.gap) + QuickCuaBubble.height / 2
+            let y = baseY + bubble.height / 2
+            baseY += bubble.height + Self.gap
             let target = CGPoint(x: stack.bounds.midX, y: y)
             // Older steps recede.
             let opacity: Float = index == 0 ? 1 : index == 1 ? 0.9 : 0.7

@@ -21,7 +21,7 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthControllerTest do
   alias BridgeForTeams.Auth.{Feishu, Lark, OIDC}
   alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.LoginLinks.Delivery.Fake, as: FakeDelivery
-  alias BridgeForTeams.Schema.{OrgMembership, OrgSsoIdentity}
+  alias BridgeForTeams.Schema.{OrgMembership, OrgSsoIdentity, User}
   alias BridgeForTeamsWeb.Dashboard.Auth, as: DashAuth
 
   setup do
@@ -115,7 +115,19 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthControllerTest do
       |> get("/auth/callback", %{"code" => "authcode", "state" => "expected-state"})
 
     assert_remember_login_org_page(conn, org)
-    assert {:ok, user} = Accounts.get_user_by_email("state-ok-user@example.com")
+    assert {:error, :not_found} = Accounts.get_user_by_email("state-ok-user@example.com")
+
+    identity =
+      Repo.get_by!(OrgSsoIdentity,
+        org_id: org.id,
+        provider: "generic_oidc",
+        provider_subject_type: "sub",
+        provider_subject: "https://idp.test state-ok-user"
+      )
+
+    assert identity.email == "state-ok-user@example.com"
+    user = Repo.get!(User, identity.user_id)
+    assert user.email == nil
     assert {:ok, "member"} = Memberships.org_role(org.id, user.id)
 
     token = Plug.Conn.get_session(conn, DashAuth.session_token_key())
@@ -658,5 +670,120 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthControllerTest do
       })
 
     org
+  end
+
+  describe "SSO session org-scoping invariant (sso_org_id)" do
+    test "org A SSO session cannot list, access, approve CLI grants for, or impersonate via org B" do
+      org_a = org_fixture()
+      org_b = org_fixture()
+
+      {:ok, _sso} =
+        Orgs.upsert_sso_connection(org_a.id, %{
+          "issuer" => "https://idp-a.example.test",
+          "client_id" => "client-a",
+          "client_secret" => "secret-a",
+          "default_role" => "member"
+        })
+
+      # Org A invites victim@corp.test first, then victim logs in via Org A OIDC
+      {:ok, user} = Accounts.create_user(%{email: "victim@corp.test", name: "Victim"})
+      {:ok, _} = Memberships.put_org_member(org_a.id, user.id, "owner")
+
+      OIDC.Fake.script_claims(%{
+        "sub" => "victim-sub-a",
+        "email" => "victim@corp.test",
+        "email_verified" => true
+      })
+
+      callback_conn =
+        build_conn()
+        |> Phoenix.ConnTest.init_test_session(%{
+          oidc_org_id: org_a.id,
+          oidc_state: "st-a",
+          oidc_code_verifier: "ver-a"
+        })
+        |> get("/auth/callback", %{"code" => "code-a", "state" => "st-a"})
+
+      sso_token = Plug.Conn.get_session(callback_conn, DashAuth.session_token_key())
+      assert {:ok, %{sso_org_id: sso_org_id}} = Sessions.fetch(sso_token)
+      assert sso_org_id == org_a.id
+
+      # Later, Org B also invites victim@corp.test as owner
+      {:ok, _} = Memberships.put_org_member(org_b.id, user.id, "owner")
+
+      sso_conn =
+        build_conn()
+        |> Phoenix.ConnTest.init_test_session(%{DashAuth.session_token_key() => sso_token})
+
+      # 1. /dashboard/api/v1/session lists ONLY org_a
+      session_body =
+        sso_conn
+        |> get("/dashboard/api/v1/session")
+        |> json_response(200)
+
+      assert Enum.map(session_body["data"]["orgs"], & &1["slug"]) == [org_a.slug]
+
+      # 2. Org A API works, Org B API returns 404 org_not_found
+      assert %{"ok" => true} =
+               sso_conn
+               |> get("/dashboard/api/v1/orgs/#{org_a.slug}/context")
+               |> json_response(200)
+
+      assert %{"error" => %{"code" => "org_not_found"}} =
+               sso_conn
+               |> get("/dashboard/api/v1/orgs/#{org_b.slug}/context")
+               |> json_response(404)
+
+      # 3. Org B browser page returns 404
+      assert response(sso_conn |> get("/orgs/#{org_b.slug}"), 404)
+
+      # 4. CLI device login approval only lists org_a and refuses granting org_b
+      {:ok, %{authorization: device_auth}} =
+        BridgeForTeams.CLI.Login.start_device_authorization(%{"client_name" => "cli-test"})
+
+      cli_show =
+        sso_conn
+        |> get("/dashboard/api/v1/cli/device-login/#{device_auth.user_code}")
+        |> json_response(200)
+
+      assert Enum.map(cli_show["data"]["orgs"], & &1["id"]) == [org_a.id]
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               sso_conn
+               |> post("/dashboard/api/v1/cli/device-login/#{device_auth.user_code}/approve", %{
+                 "org_ids" => [org_b.id]
+               })
+               |> json_response(403)
+
+      # 5. Impersonation configured for org_b is refused for org_a SSO session
+      SystemsRuntime.put_env(:bridge_for_teams_web, :impersonator_org_slug, org_b.slug)
+      imp_conn = sso_conn |> get("/impersonate")
+      assert redirected_to(imp_conn) == "/"
+
+      # 6. /signup/teams chooser shows only org_a, not org_b
+      chooser_html = sso_conn |> get("/signup/teams") |> html_response(200)
+      assert chooser_html =~ org_a.slug
+      refute chooser_html =~ org_b.slug
+
+      # 7. Non-SSO session (sso_org_id: nil) still sees and accesses both orgs
+      {:ok, %{token: non_sso_token}} = Sessions.create(user, device: "email")
+
+      non_sso_conn =
+        build_conn()
+        |> Phoenix.ConnTest.init_test_session(%{DashAuth.session_token_key() => non_sso_token})
+
+      non_sso_session =
+        non_sso_conn
+        |> get("/dashboard/api/v1/session")
+        |> json_response(200)
+
+      assert Enum.sort(Enum.map(non_sso_session["data"]["orgs"], & &1["slug"])) ==
+               Enum.sort([org_a.slug, org_b.slug])
+
+      assert %{"ok" => true} =
+               non_sso_conn
+               |> get("/dashboard/api/v1/orgs/#{org_b.slug}/context")
+               |> json_response(200)
+    end
   end
 end

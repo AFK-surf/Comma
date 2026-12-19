@@ -30,6 +30,8 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
 
   require Logger
 
+  alias BridgeForTeams.Auth.Sessions
+
   alias BridgeForTeams.{
     Memberships,
     Observability,
@@ -68,8 +70,8 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
   The wizard: status, the step to resume on, the capability grants, and the
   identity and teammates the profile step shows.
   """
-  def show(user, params \\ %{}) do
-    with {:ok, org, _explicit?} <- resolve_target_org(user, params),
+  def show(user, params \\ %{}, auth_session \\ nil) do
+    with {:ok, org, _explicit?} <- resolve_target_org(user, params, auth_session),
          {:ok, onboarding} <- ensure(user) do
       if org && onboarding.status == "in_progress", do: ensure_default_swarm(org, user)
       {:ok, payload(onboarding, user, org)}
@@ -81,8 +83,8 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
   messaging, and the connected providers the profile plans depend on. A
   Salix failure degrades the step, not the call.
   """
-  def integrations(user, params \\ %{}) do
-    with {:ok, org, _explicit?} <- resolve_target_org(user, params) do
+  def integrations(user, params \\ %{}, auth_session \\ nil) do
+    with {:ok, org, _explicit?} <- resolve_target_org(user, params, auth_session) do
       {:ok, integrations_payload(org, user)}
     end
   end
@@ -94,8 +96,8 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
   request leaves out keep their current value; an unknown key or a value that
   is not a boolean is refused.
   """
-  def save_capabilities(user, params) do
-    with {:ok, org, _explicit?} <- resolve_target_org(user, params),
+  def save_capabilities(user, params, auth_session \\ nil) do
+    with {:ok, org, _explicit?} <- resolve_target_org(user, params, auth_session),
          {:ok, changes} <- capability_changes(params["capabilities"]),
          {:ok, onboarding} <- ensure(user),
          {:ok, onboarding} <-
@@ -116,8 +118,8 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
   Capture the profile the step showed (built from real data here, not taken
   from the request) and move on to the integrations step.
   """
-  def save_profile(user, params \\ %{}) do
-    with {:ok, org, _explicit?} <- resolve_target_org(user, params),
+  def save_profile(user, params \\ %{}, auth_session \\ nil) do
+    with {:ok, org, _explicit?} <- resolve_target_org(user, params, auth_session),
          {:ok, onboarding} <- ensure(user) do
       project = org && Projects.default_project_for_user(org.id, user.id)
 
@@ -133,8 +135,8 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
   Start connecting a Composio toolkit for the user's swarm. Answers the
   Connect Link; Composio returns the browser to the integrations step.
   """
-  def connect(user, params, base_url) do
-    with {:ok, org, explicit?} <- resolve_target_org(user, params) do
+  def connect(user, params, base_url, auth_session \\ nil) do
+    with {:ok, org, explicit?} <- resolve_target_org(user, params, auth_session) do
       toolkit = params["toolkit"]
       project = org && Projects.default_project_for_user(org.id, user.id)
 
@@ -175,22 +177,23 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
   end
 
   @doc "Finish onboarding. Answers where to go and the notice to show there."
-  def complete(user, params \\ %{}) do
-    finish(user, params, &UserOnboardings.complete/1, gettext("You're all set."))
+  def complete(user, params \\ %{}, auth_session \\ nil) do
+    finish(user, params, auth_session, &UserOnboardings.complete/1, gettext("You're all set."))
   end
 
   @doc "Skip onboarding; it counts as finished. Answers where to go."
-  def skip(user, params \\ %{}), do: finish(user, params, &UserOnboardings.skip/1, nil)
+  def skip(user, params \\ %{}, auth_session \\ nil),
+    do: finish(user, params, auth_session, &UserOnboardings.skip/1, nil)
 
-  defp finish(user, params, write, notice) do
-    with {:ok, org, _explicit?} <- resolve_target_org(user, params),
+  defp finish(user, params, auth_session, write, notice) do
+    with {:ok, org, _explicit?} <- resolve_target_org(user, params, auth_session),
          {:ok, onboarding} <- ensure(user),
          {:ok, _finished} <- write(write.(onboarding)) do
       {:ok, %{"redirect" => home(org), "notice" => notice}}
     end
   end
 
-  defp resolve_target_org(user, params) when is_map(params) do
+  defp resolve_target_org(user, params, auth_session) when is_map(params) do
     if Map.has_key?(params, "org") do
       case params["org"] do
         slug when is_binary(slug) ->
@@ -198,6 +201,7 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
 
           with true <- trimmed != "",
                {:ok, org} <- Orgs.get_org_by_slug(trimmed),
+               true <- Sessions.allows_org?(auth_session, org.id),
                {:ok, _role} <- Memberships.org_role(org.id, user.id) do
             {:ok, org, true}
           else
@@ -211,11 +215,23 @@ defmodule BridgeForTeamsWeb.DashboardOnboardingWizard do
            gettext("You do not have access to that organization."), %{}}
       end
     else
-      {:ok, Orgs.first_org_for_user(user.id), false}
+      {:ok, default_org_for_session(user, auth_session), false}
     end
   end
 
-  defp resolve_target_org(user, _params), do: {:ok, Orgs.first_org_for_user(user.id), false}
+  defp resolve_target_org(user, _params, auth_session),
+    do: {:ok, default_org_for_session(user, auth_session), false}
+
+  defp default_org_for_session(user, %{sso_org_id: sso_org_id}) when is_binary(sso_org_id) do
+    with {:ok, org} <- Orgs.get_org(sso_org_id),
+         {:ok, _role} <- Memberships.org_role(org.id, user.id) do
+      org
+    else
+      _ -> nil
+    end
+  end
+
+  defp default_org_for_session(user, _auth_session), do: Orgs.first_org_for_user(user.id)
 
   # ---- Payloads ----
 

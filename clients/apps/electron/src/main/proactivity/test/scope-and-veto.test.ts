@@ -5,9 +5,13 @@ import {
   ContextTracker,
   hardVeto,
   hasHardRefusal,
+  hasResidualSecret,
   hasSendOrFileCue,
+  isAllowedBrowserDocOrigin,
   laneFEntry,
   redactOutboundText,
+  redactOutboundTextSafe,
+  redactSensitiveTextSafe,
   scopeKey,
   stableTextDelayMs,
   windowExcluded,
@@ -275,6 +279,49 @@ describe("hardVeto", () => {
     expect(hardVeto(focus("report.pdf", { role: "AXComboBox" }), calm, noBlocks)).toBe(
       "not_editable"
     );
+
+    // Browser doc origin allowlist requires credential-free HTTPS, and Feishu/Lark requires doc path prefixes.
+    expect(isAllowedBrowserDocOrigin("https://notion.so")).toBe(true);
+    expect(isAllowedBrowserDocOrigin("https://www.notion.so")).toBe(true);
+    expect(isAllowedBrowserDocOrigin("https://docs.google.com")).toBe(true);
+    expect(
+      isAllowedBrowserDocOrigin(
+        "https://acme.feishu.cn",
+        "https://acme.feishu.cn/docx/abc123"
+      )
+    ).toBe(true);
+    expect(
+      isAllowedBrowserDocOrigin(
+        "https://acme.larksuite.com",
+        "https://acme.larksuite.com/wiki/xyz"
+      )
+    ).toBe(true);
+    expect(isAllowedBrowserDocOrigin("https://acme.feishu.cn")).toBe(false);
+    expect(
+      isAllowedBrowserDocOrigin(
+        "https://acme.feishu.cn",
+        "https://acme.feishu.cn/messenger/chat/oc_1"
+      )
+    ).toBe(false);
+    expect(
+      isAllowedBrowserDocOrigin(
+        "https://acme.feishu.cn",
+        "https://acme.feishu.cn/mail/"
+      )
+    ).toBe(false);
+    expect(isAllowedBrowserDocOrigin("http://notion.so")).toBe(false);
+    expect(isAllowedBrowserDocOrigin("http://docs.google.com")).toBe(false);
+    expect(isAllowedBrowserDocOrigin("https://user@notion.so")).toBe(false);
+    expect(isAllowedBrowserDocOrigin("javascript://notion.so")).toBe(false);
+    expect(isAllowedBrowserDocOrigin("https://bank.example.com")).toBe(false);
+
+    // NB2: Notion AXWebArea stays vetoed for Lane F (no file card).
+    const notionWebArea = focus("发你这个 PDF", {
+      bundleId: "com.google.Chrome",
+      role: "AXWebArea",
+      pageOrigin: "https://www.notion.so",
+    });
+    expect(hardVeto(notionWebArea, calm, noBlocks)).toBe("not_editable");
   });
 
   it("never mistakes URLs or bare domains for shareable file cues", () => {
@@ -415,6 +462,137 @@ describe("outbound text", () => {
     );
     expect(redacted).toBe("mail [email] call [phone] key [secret]");
     expect([...redactOutboundText("字".repeat(600))]).toHaveLength(500);
+  });
+
+  it("redacts PEM private keys, URL sensitive params, extended cloud prefixes, and Luhn-valid cards", () => {
+    const pem =
+      "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\n-----END RSA PRIVATE KEY----- after";
+    const pemRes = redactSensitiveTextSafe(pem);
+    expect(pemRes).toEqual({
+      ok: true,
+      text: "before [secret] after",
+      redactionsCount: 1,
+    });
+
+    const unterminatedPem = "leak -----BEGIN PRIVATE KEY-----\nabcdef123456";
+    const unterminatedRes = redactSensitiveTextSafe(unterminatedPem);
+    expect(unterminatedRes).toEqual({
+      ok: true,
+      text: "leak [secret]",
+      redactionsCount: 1,
+    });
+
+    const pgpPem =
+      "pgp -----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n-----END PGP PRIVATE KEY BLOCK----- end";
+    expect(redactSensitiveTextSafe(pgpPem)).toEqual({
+      ok: true,
+      text: "pgp [secret] end",
+      redactionsCount: 1,
+    });
+
+    const url =
+      "see https://example.com/cb?page=2&token=abc123&api_key=my_secret_key&code=oauth_code_123&X-Amz-Signature=deadbeef#sig=xyz789&tab=info";
+    const urlRes = redactSensitiveTextSafe(url);
+    expect(urlRes).toEqual({
+      ok: true,
+      text: "see https://example.com/cb?page=2&token=[secret]&api_key=[secret]&code=[secret]&X-Amz-Signature=[secret]#sig=[secret]&tab=info",
+      redactionsCount: 5,
+    });
+
+    // Prefix `[secret]` (including double `]`) followed by leaked suffix must not bypass redaction or residual check
+    for (const bypassUrl of [
+      "https://example.com/?token=[secret]REAL_LEAK_123",
+      "https://example.com/?token=[secret]]REALTOKEN",
+    ]) {
+      expect(hasResidualSecret(bypassUrl), bypassUrl).toBe(true);
+      expect(redactSensitiveTextSafe(bypassUrl), bypassUrl).toEqual({
+        ok: true,
+        text: "https://example.com/?token=[secret]",
+        redactionsCount: 1,
+      });
+    }
+
+    // 500-char outbound truncation crossing `?token=[secret]` must trim cleanly and stay ok: true
+    const boundaryText = `${"word ".repeat(96)}https://x.test/?token=rawsecret123`;
+    const boundaryRes = redactOutboundTextSafe(boundaryText);
+    expect(boundaryRes.ok).toBe(true);
+    if (boundaryRes.ok) {
+      expect([...boundaryRes.text].length).toBeGreaterThanOrEqual(470);
+      expect([...boundaryRes.text].length).toBeLessThanOrEqual(500);
+      expect(boundaryRes.text).not.toContain("rawsecret123");
+      expect(hasResidualSecret(boundaryRes.text)).toBe(false);
+    }
+
+    const prefixes = [
+      "glpat-abcdefghijkl1234",
+      "npm_1234567890abcdef12",
+      "AIzaSyA1234567890abcdefghijk",
+      "ya29.a0AfH6SMBx1234567890",
+      "hf_abcdefghijklmnopqrstuvwxyz",
+      "whsec_1234567890abcdef+/==",
+      "SG.abcdefghijklmnop.1234567890abcdef",
+    ];
+    for (const secret of prefixes) {
+      const res = redactSensitiveTextSafe(`token ${secret} done`);
+      expect(res, secret).toEqual({
+        ok: true,
+        text: "token [secret] done",
+        redactionsCount: 1,
+      });
+    }
+
+    // Luhn-valid card (4111-1111-1111-1111) -> [card]; non-Luhn order ID -> never [card]
+    const cardRes = redactSensitiveTextSafe("pay with 4111-1111-1111-1111 today");
+    expect(cardRes).toEqual({
+      ok: true,
+      text: "pay with [card] today",
+      redactionsCount: 1,
+    });
+    const orderRes = redactSensitiveTextSafe("order 4111-1111-1111-1112");
+    expect(orderRes.ok).toBe(true);
+    if (orderRes.ok) {
+      expect(orderRes.text).not.toContain("[card]");
+    }
+
+    // Plain text has 0 redactions
+    expect(redactSensitiveTextSafe("ship the Q4 release notes")).toEqual({
+      ok: true,
+      text: "ship the Q4 release notes",
+      redactionsCount: 0,
+    });
+  });
+
+  it("fails closed on residual secrets or redaction exceptions", () => {
+    expect(hasResidualSecret("clean text [secret]")).toBe(false);
+    expect(hasResidualSecret("leak sk_live_1234567890abcdef1234")).toBe(true);
+    expect(hasResidualSecret("https://example.com/?token=rawvalue")).toBe(true);
+    expect(hasResidualSecret("https://example.com/?token=[secret]")).toBe(false);
+    expect(hasResidualSecret("card 4111 1111 1111 1111")).toBe(true);
+
+    expect(
+      redactSensitiveTextSafe("sk_live_1234567890abcdef1234", {
+        transform: (s) => ({ text: s, redactionsCount: 0 }),
+      })
+    ).toEqual({ ok: false, reason: "residual_secret" });
+
+    expect(
+      redactOutboundTextSafe("https://example.com/?api_key=rawkey123", {
+        transform: (s) => ({ text: s, redactionsCount: 0 }),
+      })
+    ).toEqual({ ok: false, reason: "residual_secret" });
+
+    expect(
+      redactSensitiveTextSafe("anything", {
+        transform: () => {
+          throw new Error("boom");
+        },
+      })
+    ).toEqual({ ok: false, reason: "redaction_failed" });
+
+    expect(redactSensitiveTextSafe(null as unknown as string)).toEqual({
+      ok: false,
+      reason: "redaction_failed",
+    });
   });
 });
 

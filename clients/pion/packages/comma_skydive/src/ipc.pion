@@ -1,0 +1,205 @@
+// Frozen Stdio JSON-Lines IPC protocol for SkydiveHost (shared by Pion comma_desktop and Electron).
+
+import "json"
+
+pub enum HostCmd {
+  Configure(Bool, String, Bool) // mock_mode, signaling_url, dry_run
+  AuthSet(String, String, String, Int64, String) // access_token, refresh_token, account_id, expires_at_ms, email
+  AuthLogin
+  AuthCancelLogin
+  AuthImportFile(String) // path
+  AuthLogout
+  Start(String, String, Bool, Bool) // prompt, reasoning, voice_mode, dry_run
+  SetDryRun(Bool)
+  SetMic(Bool)
+  SetMicDevice(String)
+  ListMics
+  ConfirmReply(String, ConfirmReview) // command_id, review
+  Stop
+  Shutdown
+}
+
+/// Parses one stdin JSON-Lines command into a typed `HostCmd`.
+pub fn parse_host_cmd(line : String) -> Result[HostCmd, String] {
+  let trimmed = line.trim()
+  if trimmed == "" {
+    return Err("empty IPC line")
+  }
+  let v = match json::parse(trimmed) {
+    Ok(j) => j
+    Err(_) => return Err("invalid JSON")
+  }
+  let kind = v.get_str("type").unwrap_or("")
+  match kind {
+    "configure" => {
+      let mock_mode = v.get_bool("mock_mode").unwrap_or(false)
+      let signaling_url = v.get_str("signaling_url").unwrap_or(DEFAULT_SIGNALING_URL)
+      let dry_run = v.get_bool("dry_run").unwrap_or(false)
+      Ok(HostCmd::Configure(mock_mode, signaling_url, dry_run))
+    }
+    "auth_set" => {
+      let access_token = v.get_str("access_token").unwrap_or("")
+      let refresh_token = v.get_str("refresh_token").unwrap_or("")
+      let account_id = v.get_str("account_id").unwrap_or("")
+      let expires_at_ms = v.get_i64("expires_at_ms").unwrap_or(0L)
+      let email = v.get_str("email").unwrap_or("")
+      Ok(HostCmd::AuthSet(access_token, refresh_token, account_id, expires_at_ms, email))
+    }
+    "auth_login" => Ok(HostCmd::AuthLogin)
+    "auth_cancel_login" => Ok(HostCmd::AuthCancelLogin)
+    "auth_import_file" => {
+      let path = v.get_str("path").unwrap_or("")
+      Ok(HostCmd::AuthImportFile(path))
+    }
+    "auth_logout" => Ok(HostCmd::AuthLogout)
+    "start" => {
+      let prompt = v.get_str("prompt").unwrap_or("")
+      let reasoning = v.get_str("reasoning").unwrap_or("medium")
+      let voice_mode = v.get_bool("voice_mode").unwrap_or(true)
+      let dry_run = v.get_bool("dry_run").unwrap_or(false)
+      Ok(HostCmd::Start(prompt, reasoning, voice_mode, dry_run))
+    }
+    "set_dry_run" => Ok(HostCmd::SetDryRun(v.get_bool("dry_run").unwrap_or(false)))
+    "set_mic" => Ok(HostCmd::SetMic(v.get_bool("on").unwrap_or(false)))
+    "set_mic_device" => Ok(HostCmd::SetMicDevice(v.get_str("name").unwrap_or("")))
+    "list_mics" => Ok(HostCmd::ListMics)
+    "confirm_reply" => {
+      let cid = v.get_str("command_id").unwrap_or("")
+      let rev_str = v.get_str("review").unwrap_or("")
+      match confirm_review_from_str(rev_str) {
+        Some(r) => Ok(HostCmd::ConfirmReply(cid, r))
+        None => Err("invalid confirm review: " + rev_str)
+      }
+    }
+    "stop" => Ok(HostCmd::Stop)
+    "shutdown" => Ok(HostCmd::Shutdown)
+    _ => Err("unknown command type: " + kind)
+  }
+}
+
+fn str_array_json(xs : Array[String]) -> json::Json {
+  let out : Array[json::Json] = []
+  let mut i = 0
+  while i < xs.length() {
+    out.push(json::Json::Str(xs[i]))
+    i = i + 1
+  }
+  json::Json::Array(out)
+}
+
+fn stringify_obj(pairs : Array[(String, json::Json)]) -> String {
+  match json::stringify(json::Json::obj(pairs)) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+}
+
+pub fn encode_ready(version : String, platform : String, mics : Array[String]) -> String {
+  stringify_obj([
+    ("type", json::Json::Str("ready")),
+    ("version", json::Json::Str(version)),
+    ("platform", json::Json::Str(platform)),
+    ("mics", str_array_json(mics)),
+  ])
+}
+
+pub fn encode_open_url(url_str : String) -> String {
+  stringify_obj([
+    ("type", json::Json::Str("open_url")),
+    ("url", json::Json::Str(url_str)),
+  ])
+}
+
+pub fn encode_auth_state(
+  signed_in : Bool,
+  status : String,
+  email : String,
+  account_id : String,
+  error : String,
+) -> String {
+  stringify_obj([
+    ("type", json::Json::Str("auth_state")),
+    ("signed_in", json::Json::Bool(signed_in)),
+    ("status", json::Json::Str(status)),
+    ("email", json::Json::Str(email)),
+    ("account_id", json::Json::Str(account_id)),
+    ("error", json::Json::Str(error)),
+  ])
+}
+
+pub fn encode_auth_tokens(tokens : OAuthTokens) -> String {
+  stringify_obj([
+    ("type", json::Json::Str("auth_tokens")),
+    ("access_token", json::Json::Str(tokens.access_token)),
+    ("refresh_token", json::Json::Str(tokens.refresh_token)),
+    ("account_id", json::Json::Str(tokens.account_id)),
+    ("expires_at_ms", json::Json::Int(tokens.expires_at_ms)),
+    ("email", json::Json::Str(tokens.email)),
+  ])
+}
+
+fn encode_annotation(a : Annotation) -> json::Json {
+  json::Json::obj([
+    ("kind", json::Json::Str(a.kind)),
+    ("x", json::Json::Float(a.x)),
+    ("y", json::Json::Float(a.y)),
+    ("w", json::Json::Float(a.w)),
+    ("h", json::Json::Float(a.h)),
+    ("x2", json::Json::Float(a.x2)),
+    ("y2", json::Json::Float(a.y2)),
+    ("text", json::Json::Str(a.text)),
+    ("color", json::Json::Str(a.color)),
+  ])
+}
+
+fn annotation_array(items : Array[Annotation]) -> json::Json {
+  let anns : Array[json::Json] = []
+  let mut i = 0
+  while i < items.length() {
+    anns.push(encode_annotation(items[i]))
+    i = i + 1
+  }
+  json::Json::Array(anns)
+}
+
+pub fn encode_annotations_json(anns : Array[Annotation]) -> String {
+  match json::stringify(annotation_array(anns)) {
+    Ok(s) => s
+    Err(_) => "[]"
+  }
+}
+
+pub fn encode_snapshot(s : SessionSnapshot) -> String {
+  stringify_obj([
+    ("type", json::Json::Str("snapshot")),
+    ("session_gen", json::Json::Int(s.session_gen)),
+    ("rev", json::Json::Int(s.rev.to_int64())),
+    ("phase", json::Json::Str(s.phase)),
+    ("agent_message", json::Json::Str(s.agent_message)),
+    ("activity", json::Json::Str(s.activity)),
+    ("dry_run", json::Json::Bool(s.dry_run)),
+    ("mic_on", json::Json::Bool(s.mic_on)),
+    ("voice_mode", json::Json::Bool(s.voice_mode)),
+    ("reasoning", json::Json::Str(s.reasoning)),
+    ("mic_device", json::Json::Str(s.mic_device)),
+    ("mic_rms", json::Json::Float(s.mic_rms)),
+    ("frames_sent", json::Json::Int(s.frames_sent)),
+    ("cursor_visible", json::Json::Bool(s.cursor_visible)),
+    ("cursor_x", json::Json::Float(s.cursor_x)),
+    ("cursor_y", json::Json::Float(s.cursor_y)),
+    ("confirm_id", json::Json::Str(s.confirm_id)),
+    ("confirm_action", json::Json::Str(s.confirm_action)),
+    ("confirm_remaining_ms", json::Json::Int(s.confirm_remaining_ms)),
+    ("confirm_total_ms", json::Json::Int(s.confirm_total_ms)),
+    ("annotations", annotation_array(s.annotations)),
+    ("last_error", json::Json::Str(s.last_error)),
+  ])
+}
+
+pub fn encode_mics(devices : Array[String], active : String) -> String {
+  stringify_obj([
+    ("type", json::Json::Str("mics")),
+    ("devices", str_array_json(devices)),
+    ("active", json::Json::Str(active)),
+  ])
+}

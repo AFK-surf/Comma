@@ -1,0 +1,2078 @@
+// SkydiveHost: shared Pion + thin C/ObjC daemon for Comma Desktop (Pion) and Electron.
+// Speaks the frozen Stdio JSON-Lines IPC protocol on a non-blocking 20ms event/media pump
+// and supports `--selftest` offline WebRTC verification.
+
+import "comma_skydive"
+import "json"
+
+struct HostState {
+  mut last_overlay_sig : String
+  mut mock_mode : Bool
+  mut signaling_url : String
+  mut dry_run : Bool
+  mut tokens : comma_skydive::OAuthTokens
+  mut auth_status : String
+  mut auth_error : String
+  mut login_listener : Int
+  mut login_pkce : Option[comma_skydive::PkceChallenge]
+  mut snap : comma_skydive::SessionSnapshot
+  mut rtc : Ptr
+  mut running : Bool
+  mut connected : Bool
+  mut connecting_since_ms : Int64
+  mut shutdown : Bool
+  mut queue : comma_skydive::CommandQueue
+  mut assembler : comma_skydive::CommandAssembler
+  mut batch_seq : comma_skydive::BatchSeqTracker
+  mut archive : comma_skydive::Archive
+  mut pending_history : Array[json::Json]
+  mut geom : comma_skydive::Geometry
+  mut seq_id : Int64
+  // Active session cadence & takeover tracking
+  mut last_video_ms : Int64
+  mut last_activity_ms : Int64
+  mut last_rms_emit_ms : Int64
+  mut last_confirm_emit_ms : Int64
+  mut pending_cursors : Array[(Int, Int, Int64)]
+  mut agent_message_buf : String
+  mut expected_cursor : Option[(Int, Int)]
+  mut bgra_buf : Ptr
+  mut bgra_cap : Int
+  mut pcm_tx_buf : Ptr
+  mut pcm_rx_buf : Ptr
+  mut dc_bin_ptr : Ptr
+  mut dc_len_ptr : Ptr
+  mut capture_dc : Bool
+  mut dc_log : Array[String]
+}
+
+fn HostState::new() -> HostState {
+  HostState::{
+    last_overlay_sig: "",
+    mock_mode: false,
+    signaling_url: comma_skydive::DEFAULT_SIGNALING_URL,
+    dry_run: false,
+    tokens: comma_skydive::OAuthTokens::empty(),
+    auth_status: "signed_out",
+    auth_error: "",
+    login_listener: -1,
+    login_pkce: None,
+    snap: comma_skydive::SessionSnapshot::default(),
+    rtc: ptr_null(),
+    running: false,
+    connected: false,
+    connecting_since_ms: 0L,
+    shutdown: false,
+    queue: comma_skydive::CommandQueue::new(),
+    assembler: comma_skydive::CommandAssembler::new(),
+    batch_seq: comma_skydive::BatchSeqTracker::new(),
+    archive: comma_skydive::Archive::new(),
+    pending_history: [],
+    geom: os_screen_geometry(),
+    seq_id: 0L,
+    last_video_ms: 0L,
+    last_activity_ms: 0L,
+    last_rms_emit_ms: 0L,
+    last_confirm_emit_ms: 0L,
+    expected_cursor: None,
+    pending_cursors: [],
+    agent_message_buf: "",
+    bgra_buf: ptr_null(),
+    bgra_cap: 0,
+    pcm_tx_buf: ptr_alloc(1920L),
+    pcm_rx_buf: ptr_alloc(1920L),
+    dc_bin_ptr: ptr_alloc(4L),
+    dc_len_ptr: ptr_alloc(8L),
+    capture_dc: false,
+    dc_log: [],
+  }
+}
+
+fn HostState::cleanup_buffers(self : HostState) -> Unit {
+  if !ptr_is_null(self.bgra_buf) {
+    ptr_free(self.bgra_buf)
+    self.bgra_buf = ptr_null()
+    self.bgra_cap = 0
+  }
+  if !ptr_is_null(self.pcm_tx_buf) {
+    ptr_free(self.pcm_tx_buf)
+    self.pcm_tx_buf = ptr_null()
+  }
+  if !ptr_is_null(self.pcm_rx_buf) {
+    ptr_free(self.pcm_rx_buf)
+    self.pcm_rx_buf = ptr_null()
+  }
+  if !ptr_is_null(self.dc_bin_ptr) {
+    ptr_free(self.dc_bin_ptr)
+    self.dc_bin_ptr = ptr_null()
+  }
+  if !ptr_is_null(self.dc_len_ptr) {
+    ptr_free(self.dc_len_ptr)
+    self.dc_len_ptr = ptr_null()
+  }
+}
+
+fn HostState::ensure_bgra_buf(self : HostState, need : Int) -> Ptr {
+  if self.bgra_cap < need || ptr_is_null(self.bgra_buf) {
+    if !ptr_is_null(self.bgra_buf) {
+      ptr_free(self.bgra_buf)
+    }
+    self.bgra_buf = ptr_alloc(need.to_int64())
+    self.bgra_cap = need
+  }
+  self.bgra_buf
+}
+
+fn HostState::next_id(self : HostState, prefix : String) -> String {
+  self.seq_id = self.seq_id + 1L
+  prefix + "_" + self.seq_id.to_string()
+}
+
+fn HostState::emit_snapshot(self : HostState) -> Unit {
+  self.snap.rev = self.snap.rev + 1
+  emit_line(comma_skydive::encode_snapshot(self.snap))
+}
+
+fn HostState::emit_auth_state(self : HostState) -> Unit {
+  let signed_in = self.tokens.access_token != "" && self.auth_status == "signed_in"
+  emit_line(
+    comma_skydive::encode_auth_state(
+      signed_in,
+      self.auth_status,
+      self.tokens.email,
+      self.tokens.account_id,
+      self.auth_error,
+    ),
+  )
+}
+
+fn HostState::close_login_listener(self : HostState) -> Unit {
+  if self.login_listener >= 0 {
+    sd_loopback_close(self.login_listener)
+    self.login_listener = -1
+  }
+  self.login_pkce = None
+}
+
+fn HostState::send_dc_text(self : HostState, text : String) -> Unit {
+  if self.capture_dc {
+    self.dc_log.push(text)
+  }
+  if !ptr_is_null(self.rtc) {
+    let _ = rtc_dc_send_bytes(self.rtc, 0, text.to_bytes())
+  }
+}
+
+fn HostState::send_dc_texts(self : HostState, texts : Array[String]) -> Unit {
+  let mut i = 0
+  while i < texts.length() {
+    self.send_dc_text(texts[i])
+    i = i + 1
+  }
+}
+
+fn HostState::clear_confirm_fields(self : HostState) -> Unit {
+  self.snap.confirm_id = ""
+  self.snap.confirm_action = ""
+  self.snap.confirm_remaining_ms = 0L
+  self.snap.confirm_total_ms = 0L
+}
+
+// The platform the signaling service knows: "windows", else "macos" (as skydive-pion's
+// `protocol::platform_name()`). `ready.platform` and the User-Agent keep `host_platform_name()`.
+fn signaling_platform_name() -> String {
+  if sd_platform_code() == 2 { "windows" } else { "macos" }
+}
+
+fn uuid_hex_digit(n : Int) -> Byte {
+  if n < 10 { (48 + n).to_byte() } else { (87 + n).to_byte() }
+}
+
+// Lower-case RFC 4122 UUIDv4 text from 16 random bytes.
+fn uuid_v4_from_bytes(b : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(36)
+  let mut i = 0
+  while i < 16 {
+    let mut v = b[i].to_int() & 0xFF
+    if i == 6 {
+      v = (v & 0x0F) | 0x40
+    } else if i == 8 {
+      v = (v & 0x3F) | 0x80
+    }
+    if i == 4 || i == 6 || i == 8 || i == 10 {
+      sb.write_byte((45).to_byte()) // '-'
+    }
+    sb.write_byte(uuid_hex_digit((v >> 4) & 0x0F))
+    sb.write_byte(uuid_hex_digit(v & 0x0F))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn next_uuid_v4() -> String {
+  uuid_v4_from_bytes(random_bytes(16))
+}
+
+// The media library's state line as " (...)", or "" when it has none.
+fn rtc_diag_suffix(h : Ptr) -> String {
+  if ptr_is_null(h) {
+    return ""
+  }
+  match read_cstr_and_free(sd_rtc_diag(h)) {
+    Some(s) if s != "" => " (" + s + ")"
+    _ => ""
+  }
+}
+
+fn overlay_signature(anns : String, visible : Bool, x : Double, y : Double) -> String {
+  if !visible && anns == "[]" { return "" }
+  let px = (x * 1000.0 + 0.5).to_int()
+  let py = (y * 1000.0 + 0.5).to_int()
+  anns + (if visible { ":1:" } else { ":0:" }) + px.to_string() + ":" + py.to_string()
+}
+
+fn HostState::sync_overlay(self : HostState) -> Unit {
+  let s = self.snap
+  let active = self.running && !self.mock_mode && (s.cursor_visible || s.annotations.length() > 0)
+  let anns = if active { comma_skydive::encode_annotations_json(s.annotations) } else { "[]" }
+  let sig = overlay_signature(anns, active && s.cursor_visible, s.cursor_x, s.cursor_y)
+  if sig == self.last_overlay_sig { return }
+  self.last_overlay_sig = sig
+  if sig == "" {
+    sd_os_overlay_clear()
+  } else {
+    sd_os_overlay_update(anns.as_cstr(), if s.cursor_visible { 1 } else { 0 }, s.cursor_x, s.cursor_y)
+  }
+}
+
+fn HostState::set_overlay_cursor(self : HostState, x : Double, y : Double) -> Unit {
+  self.snap.cursor_visible = true
+  self.snap.cursor_x = x
+  self.snap.cursor_y = y
+  self.sync_overlay()
+}
+
+fn HostState::apply_overlay_annotation(self : HostState, msg : json::Json, now : Int64) -> Unit {
+  comma_skydive::apply_annotation_at(self.snap, self.geom, msg, now)
+  self.sync_overlay()
+}
+
+fn HostState::reset_overlay(self : HostState) -> Unit {
+  self.snap.annotations = []
+  self.snap.cursor_visible = false
+  self.snap.cursor_x = 0.5
+  self.snap.cursor_y = 0.5
+  self.sync_overlay()
+}
+
+fn HostState::teardown_runtime(self : HostState) -> Unit {
+  self.running = false
+  self.reset_overlay()
+  self.agent_message_buf = ""
+  if !ptr_is_null(self.rtc) {
+    sd_rtc_close(self.rtc)
+    self.rtc = ptr_null()
+  }
+  sd_os_mic_close()
+  sd_os_audio_close()
+  let _ = sd_os_release_all()
+  self.connected = false
+  self.connecting_since_ms = 0L
+  self.expected_cursor = None
+  self.pending_cursors = []
+  self.pending_history = []
+  self.snap.mic_on = false
+  self.snap.mic_rms = 0.0
+  self.clear_confirm_fields()
+}
+
+fn HostState::stop_session(self : HostState) -> Unit {
+  if !ptr_is_null(self.rtc) {
+    let replies = self.queue.stop(sd_now_ms())
+    self.send_dc_texts(replies)
+  }
+  self.teardown_runtime()
+  self.snap.phase = "idle"
+  self.snap.activity = ""
+  self.snap.agent_message = ""
+  self.emit_snapshot()
+}
+
+fn HostState::refresh_token_if_needed(self : HostState, w : World) -> Result[Unit, String] {
+  if self.mock_mode {
+    return Ok(())
+  }
+  let now = sd_now_ms()
+  if !comma_skydive::needs_refresh(self.tokens, now) {
+    return Ok(())
+  }
+  if self.tokens.refresh_token == "" {
+    if self.tokens.access_token != "" {
+      return Ok(())
+    }
+    return Err("not signed in")
+  }
+  let cfg = comma_skydive::OAuthConfig::default()
+  let form = comma_skydive::token_refresh_form(cfg, self.tokens.refresh_token)
+  let headers = [
+    ("Content-Type", "application/x-www-form-urlencoded"),
+    ("Accept", "application/json"),
+  ]
+  let (status, body) = match http_post(w, cfg.token_url, headers, form) {
+    Ok(r) => r
+    Err(e) => return Err("token refresh failed: " + e)
+  }
+  match comma_skydive::parse_token_response(status, body, sd_now_ms(), self.tokens.refresh_token) {
+    Ok(next_tok) => {
+      self.tokens = next_tok
+      self.auth_status = "signed_in"
+      self.auth_error = ""
+      emit_line(comma_skydive::encode_auth_tokens(self.tokens))
+      self.emit_auth_state()
+      Ok(())
+    }
+    Err(e) => Err("token refresh error: " + e)
+  }
+}
+
+fn HostState::handle_auth_login(self : HostState) -> Unit {
+  self.close_login_listener()
+  let lh = sd_loopback_listen(1455)
+  if lh == -2 {
+    self.auth_status = "error"
+    self.auth_error = "authorization_port_in_use"
+    self.emit_auth_state()
+    return
+  }
+  if lh < 0 {
+    self.auth_status = "error"
+    self.auth_error = "authorization_listener_failed"
+    self.emit_auth_state()
+    return
+  }
+  let pkce = comma_skydive::pkce_from_random_bytes(random_bytes(32), random_bytes(16))
+  let cfg = comma_skydive::OAuthConfig::default()
+  let auth_url = comma_skydive::oauth_authorize_url(cfg, pkce)
+  self.login_listener = lh
+  self.login_pkce = Some(pkce)
+  self.auth_status = "pending"
+  self.auth_error = ""
+  emit_line(comma_skydive::encode_open_url(auth_url))
+  self.emit_auth_state()
+}
+
+fn write_http_resp(fd : Int, resp : String) -> Unit {
+  let b = resp.to_bytes()
+  let p = ptr_alloc(b.length().to_int64())
+  bytes_copy_to_ptr(b, 0, p, b.length())
+  let _ = sd_loopback_write(fd, p, b.length())
+  ptr_free(p)
+}
+
+fn HostState::poll_oauth_callback(self : HostState, w : World) -> Unit {
+  if self.login_listener < 0 {
+    return
+  }
+  let cfd = sd_loopback_accept(self.login_listener, 0)
+  if cfd < 0 {
+    return
+  }
+  let req_p = ptr_alloc(8192L)
+  let n = sd_loopback_read(cfd, req_p, 8192, 1000)
+  if n <= 0 {
+    ptr_free(req_p)
+    sd_loopback_close(cfd)
+    return
+  }
+  let req_str = bytes_from_ptr(req_p, n).to_string()
+  ptr_free(req_p)
+
+  let first_nl = req_str.index_of("\r\n")
+  let req_line = if first_nl >= 0 { req_str.slice(0, first_nl) } else { req_str }
+  let parts = req_line.split(" ")
+  if parts.length() < 2 {
+    write_http_resp(cfd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request")
+    sd_loopback_close(cfd)
+    return
+  }
+  let raw_target = parts[1]
+  let qpos = raw_target.index_of("?")
+  let path_only = if qpos >= 0 { raw_target.slice(0, qpos) } else { raw_target }
+
+  // Ignore unrelated browser probes (e.g. /favicon.ico) with 404 and KEEP listener open.
+  if path_only != "/auth/callback" {
+    write_http_resp(cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+    sd_loopback_close(cfd)
+    return
+  }
+
+  let pkce = match self.login_pkce {
+    Some(p) => p
+    None => {
+      write_http_resp(cfd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 16\r\nConnection: close\r\n\r\nNo active login")
+      sd_loopback_close(cfd)
+      return
+    }
+  }
+
+  match comma_skydive::parse_oauth_callback(raw_target, pkce.state) {
+    Err(e) => {
+      if e.contains("state mismatch") || e.contains("missing OAuth state") || e.contains("missing authorization code") {
+        // Reject invalid/stale callback with 400 and KEEP listener open for the real callback.
+        write_http_resp(
+          cfd,
+          "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body><h3>Invalid OAuth callback state.</h3></body></html>",
+        )
+        sd_loopback_close(cfd)
+        return
+      }
+      // Explicit OAuth error= from provider: report failure and close listener.
+      write_http_resp(
+        cfd,
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body><h3>Sign-in failed. You may close this tab.</h3></body></html>",
+      )
+      sd_loopback_close(cfd)
+      self.close_login_listener()
+      self.auth_status = "error"
+      self.auth_error = e
+      self.emit_auth_state()
+    }
+    Ok(code) => {
+      write_http_resp(
+        cfd,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body><h3>Sign-in complete. You may close this tab.</h3></body></html>",
+      )
+      sd_loopback_close(cfd)
+      self.close_login_listener()
+
+      let cfg = comma_skydive::OAuthConfig::default()
+      let form = comma_skydive::token_exchange_form(cfg, code, pkce.verifier)
+      let headers = [
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Accept", "application/json"),
+      ]
+      match http_post(w, cfg.token_url, headers, form) {
+        Ok((status, body)) => match comma_skydive::parse_token_response(status, body, sd_now_ms(), "") {
+          Ok(tok) => {
+            self.tokens = tok
+            self.auth_status = "signed_in"
+            self.auth_error = ""
+            emit_line(comma_skydive::encode_auth_tokens(self.tokens))
+            self.emit_auth_state()
+          }
+          Err(e) => {
+            self.auth_status = "error"
+            self.auth_error = e
+            self.emit_auth_state()
+          }
+        }
+        Err(e) => {
+          self.auth_status = "error"
+          self.auth_error = e
+          self.emit_auth_state()
+        }
+      }
+    }
+  }
+}
+
+fn HostState::handle_auth_import_file(self : HostState, path : String) -> Unit {
+  if comma_skydive::is_blocked_default_codex_auth_path(path) {
+    self.auth_status = "error"
+    self.auth_error = "default_codex_auth_path_blocked"
+    self.emit_auth_state()
+    return
+  }
+  let canon = match canonicalize_path_opt(path) {
+    Some(p) => p
+    None => {
+      self.auth_status = "error"
+      self.auth_error = "auth_file_not_found"
+      self.emit_auth_state()
+      return
+    }
+  }
+  if comma_skydive::is_blocked_default_codex_auth_path(canon) {
+    self.auth_status = "error"
+    self.auth_error = "default_codex_auth_path_blocked"
+    self.emit_auth_state()
+    return
+  }
+  let raw = match read_file_string(canon) {
+    Some(s) => s
+    None => {
+      self.auth_status = "error"
+      self.auth_error = "auth_file_read_failed"
+      self.emit_auth_state()
+      return
+    }
+  }
+  match comma_skydive::parse_isolated_auth_json(raw) {
+    Ok(tok) => {
+      self.tokens = tok
+      self.auth_status = "signed_in"
+      self.auth_error = ""
+      emit_line(comma_skydive::encode_auth_tokens(self.tokens))
+      self.emit_auth_state()
+    }
+    Err(e) => {
+      self.auth_status = "error"
+      self.auth_error = e
+      self.emit_auth_state()
+    }
+  }
+}
+
+fn HostState::enable_mic_best_effort(self : HostState) -> Unit {
+  self.snap.mic_on = true
+  let _ = sd_os_mic_open(self.snap.mic_device.as_cstr())
+}
+
+fn HostState::start_session(
+  self : HostState,
+  w : World,
+  prompt : String,
+  reasoning : String,
+  voice_mode : Bool,
+  dry_run : Bool,
+) -> Unit {
+  self.agent_message_buf = ""
+  self.snap.agent_message = ""
+  self.reset_overlay()
+  diag_log("start_session", self.rtc)
+  // If already running, do NOT tear down WebRTC: send follow-up prompt or toggle mic.
+  if self.running && !ptr_is_null(self.rtc) {
+    self.dry_run = dry_run
+    self.snap.dry_run = dry_run
+    self.snap.reasoning = reasoning
+    self.snap.voice_mode = voice_mode
+    self.queue.unpause()
+    self.expected_cursor = None
+    self.pending_cursors = []
+    self.last_activity_ms = sd_now_ms()
+    let trimmed = prompt.trim()
+    if trimmed != "" {
+      self.queue.follow_up()
+      self.send_dc_text(
+        comma_skydive::text_append(trimmed, self.next_id("ev"), self.next_id("sub")),
+      )
+      self.snap.phase = "working"
+      self.snap.activity = "Working"
+    } else if voice_mode {
+      self.enable_mic_best_effort()
+      self.snap.phase = "listening"
+      self.snap.activity = "Listening"
+    }
+    self.emit_snapshot()
+    return
+  }
+
+  self.dry_run = dry_run
+  self.geom = os_screen_geometry()
+  self.snap.session_gen = self.snap.session_gen + 1L
+  self.snap.phase = "connecting"
+  self.snap.dry_run = dry_run
+  self.snap.voice_mode = voice_mode
+  self.snap.reasoning = reasoning
+  self.snap.frames_sent = 0L
+  self.snap.last_error = ""
+  self.snap.activity = if voice_mode { "Listening" } else { "Connecting" }
+  self.queue = comma_skydive::CommandQueue::new()
+  self.assembler = comma_skydive::CommandAssembler::new()
+  self.batch_seq = comma_skydive::BatchSeqTracker::new()
+  self.archive = comma_skydive::Archive::new()
+  self.pending_history = []
+  self.expected_cursor = None
+  self.pending_cursors = []
+  self.emit_snapshot()
+
+  if !self.mock_mode {
+    match comma_skydive::validate_signaling_url(self.signaling_url) {
+      Ok(_) => ()
+      Err(e) => {
+        diag_log("invalid_signaling_url", self.rtc)
+        self.snap.phase = "error"
+        self.snap.last_error = e
+        self.emit_snapshot()
+        return
+      }
+    }
+    match self.refresh_token_if_needed(w) {
+      Ok(_) => ()
+      Err(e) => {
+        diag_log("authentication_failed", self.rtc)
+        self.snap.phase = "error"
+        self.snap.last_error = e
+        self.emit_snapshot()
+        return
+      }
+    }
+  }
+
+  let h = sd_rtc_new(if self.mock_mode { 1 } else { 0 }, self.geom.video_w, self.geom.video_h)
+  if ptr_is_null(h) {
+    diag_log("skydive_rtc_unavailable", self.rtc)
+    self.snap.phase = "error"
+    self.snap.last_error = "skydive_rtc_unavailable"
+    self.emit_snapshot()
+    return
+  }
+  let offer_sdp = match read_cstr_and_free(sd_rtc_create_offer(h)) {
+    Some(s) => s
+    None => {
+      diag_log("create_offer_failed", h)
+      sd_rtc_close(h)
+      self.snap.phase = "error"
+      self.snap.last_error = "create_offer_failed"
+      self.emit_snapshot()
+      return
+    }
+  }
+
+  let answer_sdp = if self.mock_mode {
+    match read_cstr_and_free(sd_rtc_mock_answer(h, offer_sdp.as_cstr())) {
+      Some(s) => s
+      None => {
+        diag_log("mock_answer_failed", h)
+        sd_rtc_close(h)
+        self.snap.phase = "error"
+        self.snap.last_error = "mock_answer_failed"
+        self.emit_snapshot()
+        return
+      }
+    }
+  } else {
+    let plat = host_platform_name()
+    let sess_json = comma_skydive::bootstrap_session(
+      if voice_mode { "" } else { prompt },
+      reasoning,
+      signaling_platform_name(),
+      next_uuid_v4(),
+      next_uuid_v4(),
+    )
+    let body = comma_skydive::signaling_body(sess_json, offer_sdp)
+    let headers = comma_skydive::signaling_headers(
+      self.tokens.access_token,
+      self.tokens.account_id,
+      plat,
+    )
+    match http_post(w, self.signaling_url, headers, body) {
+      Ok((status, resp_body)) if status >= 200 && status < 300 => {
+        match comma_skydive::parse_signaling_answer_sdp(resp_body) {
+          Ok(s) => s
+          Err(e) => {
+            diag_log("invalid_signaling_answer", h)
+            sd_rtc_close(h)
+            self.snap.phase = "error"
+            self.snap.last_error = e
+            self.emit_snapshot()
+            return
+          }
+        }
+      }
+      Ok((status, _)) => {
+        diag_log("signaling_http_" + status.to_string(), h)
+        sd_rtc_close(h)
+        self.snap.phase = "error"
+        self.snap.last_error = "signaling_http_" + status.to_string()
+        self.emit_snapshot()
+        return
+      }
+      Err(e) => {
+        diag_log("signaling_failed", h)
+        sd_rtc_close(h)
+        self.snap.phase = "error"
+        self.snap.last_error = e
+        self.emit_snapshot()
+        return
+      }
+    }
+  }
+
+  if sd_rtc_set_answer(h, answer_sdp.as_cstr()) != 0 {
+    diag_log("set_answer_failed", h)
+    sd_rtc_close(h)
+    self.snap.phase = "error"
+    self.snap.last_error = "set_answer_failed"
+    self.emit_snapshot()
+    return
+  }
+
+  let mut waited = 0
+  while waited < 1500 && sd_rtc_is_connected(h) == 0 {
+    sd_sleep_ms(20)
+    waited = waited + 20
+  }
+
+  self.rtc = h
+  self.running = true
+  let now = sd_now_ms()
+  self.connecting_since_ms = now
+  self.last_video_ms = 0L
+  self.last_activity_ms = now
+  self.last_rms_emit_ms = now
+  self.last_confirm_emit_ms = now
+
+  if sd_rtc_is_connected(h) != 0 {
+    self.connected = true
+    if voice_mode {
+      self.enable_mic_best_effort()
+    }
+    self.snap.phase = if voice_mode { "listening" } else { "working" }
+    self.snap.activity = if voice_mode { "Listening" } else { "Connected" }
+  } else {
+    self.connected = false
+    self.snap.phase = "connecting"
+    self.snap.activity = "Connecting"
+  }
+  self.emit_snapshot()
+}
+
+fn is_annotation_cmd(t : String) -> Bool {
+  t == "computer.box" ||
+    t == "computer.rect" ||
+    t == "computer.fill" ||
+    t == "computer.platter" ||
+    t == "computer.circle" ||
+    t == "computer.label" ||
+    t == "computer.line" ||
+    t == "computer.polyline" ||
+    t == "computer.ink" ||
+    t == "computer.annotations.clear"
+}
+
+fn button_code(name : String) -> Int {
+  match comma_skydive::ascii_lower(name) {
+    "right" => 1
+    "middle" => 2
+    _ => 0
+  }
+}
+
+fn cursor_near(a : (Int, Int), b : (Int, Int)) -> Bool {
+  let dx = a.0.to_double() - b.0.to_double()
+  let dy = a.1.to_double() - b.1.to_double()
+  dx * dx + dy * dy <= 784.0
+}
+
+// SendInput may still be delivering an earlier move when the click or next drag step runs.
+pub fn check_pointer_intervened(
+  expected : Option[(Int, Int)],
+  pending : Array[(Int, Int, Int64)],
+  actual : Option[(Int, Int)],
+  now : Int64,
+) -> (Bool, Array[(Int, Int, Int64)]) {
+  let active : Array[(Int, Int, Int64)] = []
+  let mut moved = match (expected, actual) {
+    (Some(target), Some(pos)) => !cursor_near(target, pos)
+    _ => false
+  }
+  for p in pending {
+    if now - p.2 < 150L {
+      active.push(p)
+      match actual {
+        Some(pos) if moved && cursor_near((p.0, p.1), pos) => moved = false
+        _ => ()
+      }
+    }
+  }
+  (moved, active)
+}
+
+fn HostState::move_cursor_to(self : HostState, pt : (Int, Int), now : Int64) -> Bool {
+  let prev = match self.expected_cursor {
+    Some(p) => Some(p)
+    None => os_cursor_pos_opt()
+  }
+  if sd_os_mouse_move(pt.0, pt.1) != 0 { return false }
+  match prev {
+    Some(p) => self.pending_cursors.push((p.0, p.1, now))
+    None => ()
+  }
+  self.pending_cursors.push((pt.0, pt.1, now))
+  let n = self.pending_cursors.length()
+  if n > 128 {
+    let recent : Array[(Int, Int, Int64)] = []
+    for i in (n - 128)..<n { recent.push(self.pending_cursors[i]) }
+    self.pending_cursors = recent
+  }
+  self.expected_cursor = Some(pt)
+  true
+}
+
+fn HostState::user_intervened(self : HostState) -> Bool {
+  let (moved, active) = check_pointer_intervened(self.expected_cursor, self.pending_cursors, os_cursor_pos_opt(), sd_now_ms())
+  self.pending_cursors = active
+  moved
+}
+
+fn HostState::trigger_takeover(self : HostState, cid : String, now : Int64) -> Unit {
+  let _ = sd_os_release_all()
+  self.dry_run = true
+  self.snap.dry_run = true
+  self.expected_cursor = None
+  self.pending_cursors = []
+  self.send_dc_texts(self.queue.pause(now))
+  self.send_dc_text(comma_skydive::command_result(cid, "interrupted", now, self.next_id("ev")))
+  self.snap.activity = "Paused (user took over)"
+  self.emit_snapshot()
+}
+
+fn HostState::current_normalized_cursor(self : HostState) -> (Double, Double) {
+  let (cx, cy) = match self.expected_cursor {
+    Some(pt) => pt
+    None => os_cursor_pos_opt().unwrap_or((self.geom.screen_x, self.geom.screen_y))
+  }
+  let sw = if self.geom.screen_w > 1 { (self.geom.screen_w - 1).to_double() } else { 1.0 }
+  let sh = if self.geom.screen_h > 1 { (self.geom.screen_h - 1).to_double() } else { 1.0 }
+  let nx = (cx - self.geom.screen_x).to_double() / sw
+  let ny = (cy - self.geom.screen_y).to_double() / sh
+  let cxn = if nx < 0.0 { 0.0 } else if nx > 1.0 { 1.0 } else { nx }
+  let cyn = if ny < 0.0 { 0.0 } else if ny > 1.0 { 1.0 } else { ny }
+  (cxn, cyn)
+}
+
+fn HostState::execute_computer_cmd(self : HostState, cmd : json::Json, now : Int64) -> Unit {
+  let cid = comma_skydive::cmd_id(cmd)
+  let kind = comma_skydive::cmd_kind(cmd)
+
+  if kind == "computer.move" || kind == "computer.click" || kind == "computer.scroll" || kind == "computer.drag" {
+    let btn_name = match comma_skydive::parse_mouse_button(cmd) {
+      Ok(b) => b
+      Err(_) => {
+        self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+        return
+      }
+    }
+    let btn = button_code(btn_name)
+
+    if kind == "computer.drag" {
+      let (from_opt, to_opt) = match comma_skydive::parse_drag(cmd) {
+        Some(pair) => pair
+        None => {
+          self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+          return
+        }
+      }
+      let preview_pt = match to_opt {
+        Some(p) => Some(p)
+        None => from_opt
+      }
+      match preview_pt {
+        Some((px, py)) => {
+          let (nx, ny) = self.geom.to_normalized(px, py)
+          self.set_overlay_cursor(nx, ny)
+        }
+        None => ()
+      }
+      if self.dry_run {
+        self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+        return
+      }
+      if self.user_intervened() {
+        self.trigger_takeover(cid, now)
+        return
+      }
+      let mut ok = true
+      let mut cur_pt = match self.expected_cursor {
+        Some(p) => p
+        None => os_cursor_pos_opt().unwrap_or((self.geom.screen_x, self.geom.screen_y))
+      }
+      match from_opt {
+        Some((fx, fy)) => {
+          let sp = self.geom.video_to_screen(fx, fy)
+          ok = self.move_cursor_to(sp, sd_now_ms())
+          if ok {
+            cur_pt = sp
+          }
+        }
+        None => ()
+      }
+      if ok {
+        ok = sd_os_mouse_button(btn, 1, cur_pt.0, cur_pt.1) == 0
+      }
+      if ok {
+        match to_opt {
+          Some((tx, ty)) => {
+            let dst = self.geom.video_to_screen(tx, ty)
+            let mut step = 1
+            while step <= 12 && ok {
+              if self.user_intervened() {
+                self.trigger_takeover(cid, now)
+                return
+              }
+              let ix = cur_pt.0 + ((dst.0 - cur_pt.0) * step) / 12
+              let iy = cur_pt.1 + ((dst.1 - cur_pt.1) * step) / 12
+              ok = self.move_cursor_to((ix, iy), sd_now_ms())
+              sd_sleep_ms(8)
+              step = step + 1
+            }
+            if ok {
+              ok = sd_os_mouse_button(btn, 0, dst.0, dst.1) == 0
+            }
+            if self.user_intervened() {
+              self.trigger_takeover(cid, now)
+              return
+            }
+          }
+          None => ()
+        }
+      }
+      if ok {
+        self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      } else {
+        self.send_dc_text(comma_skydive::input_failed(cid, now, self.next_id("ev")))
+      }
+      return
+    }
+
+    let is_scroll = kind == "computer.scroll"
+    let (dx, dy) = if is_scroll {
+      match comma_skydive::parse_scroll_delta(cmd) {
+        Ok(d) => d
+        Err(_) => {
+          self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+          return
+        }
+      }
+    } else {
+      (0.0, 0.0)
+    }
+    let count = match comma_skydive::parse_click_count(cmd) {
+      Ok(c) => c
+      Err(_) => {
+        self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+        return
+      }
+    }
+    let motion_opt = match comma_skydive::parse_motion(cmd, is_scroll) {
+      Ok(m) => m
+      Err(_) => {
+        self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+        return
+      }
+    }
+    if kind == "computer.move" {
+      match motion_opt {
+        None => {
+          self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+          return
+        }
+        Some(_) => ()
+      }
+    }
+
+    let mut resolved_screen : Option[(Int, Int)] = None
+    match motion_opt {
+      Some(m) => {
+        let base = if self.dry_run {
+          (self.snap.cursor_x, self.snap.cursor_y)
+        } else {
+          self.current_normalized_cursor()
+        }
+        let (nx, ny) = m.resolve(self.geom, base)
+        self.set_overlay_cursor(nx, ny)
+        resolved_screen = Some(self.geom.normalized_to_screen(nx, ny))
+      }
+      None => ()
+    }
+
+    if self.dry_run {
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      return
+    }
+    if self.user_intervened() {
+      self.trigger_takeover(cid, now)
+      return
+    }
+
+    let mut ok = true
+    match resolved_screen {
+      Some((sx, sy)) => {
+        ok = self.move_cursor_to((sx, sy), sd_now_ms())
+      }
+      None => ()
+    }
+    if ok && is_scroll {
+      let dx_100 = (dx * 100.0).to_int()
+      let dy_100 = (dy * 100.0).to_int()
+      ok = sd_os_mouse_scroll(dx_100, dy_100) == 0
+    }
+    if ok && kind == "computer.click" {
+      let (sx, sy) = match resolved_screen {
+        Some(pt) => pt
+        None => match self.expected_cursor {
+          Some(pt) => pt
+          None => os_cursor_pos_opt().unwrap_or((self.geom.screen_x, self.geom.screen_y))
+        }
+      }
+      let mut i = 0
+      while i < count && ok {
+        if self.user_intervened() {
+          self.trigger_takeover(cid, now)
+          return
+        }
+        ok = sd_os_mouse_button(btn, 1, sx, sy) == 0
+        if ok {
+          sd_sleep_ms(12)
+          ok = sd_os_mouse_button(btn, 0, sx, sy) == 0
+        }
+        if i + 1 < count && ok {
+          sd_sleep_ms(44)
+        }
+        i = i + 1
+      }
+      if ok {
+        self.expected_cursor = Some((sx, sy))
+      }
+    }
+    if ok {
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+    } else {
+      self.send_dc_text(comma_skydive::input_failed(cid, now, self.next_id("ev")))
+    }
+    return
+  }
+
+  if kind == "computer.text" {
+    let text = match cmd.get("text") {
+      Some(json::Json::Str(s)) => s
+      _ => {
+        self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+        return
+      }
+    }
+    if self.dry_run {
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      return
+    }
+    if self.user_intervened() {
+      self.trigger_takeover(cid, now)
+      return
+    }
+    if sd_os_type_utf8(text.as_cstr()) == 0 {
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+    } else {
+      self.send_dc_text(comma_skydive::input_failed(cid, now, self.next_id("ev")))
+    }
+    return
+  }
+
+  if kind == "computer.press" || kind == "computer.hotkey" || kind == "computer.hold" || kind == "computer.release" {
+    let names = match comma_skydive::parse_keys(cmd) {
+      Ok(v) => v
+      Err(_) => {
+        self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+        return
+      }
+    }
+    let is_release = kind == "computer.release"
+    if is_release && comma_skydive::is_release_all_cmd(cmd, names) {
+      let _ = sd_os_release_all()
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      return
+    }
+    let is_hold = kind == "computer.hold"
+    let (keys, buttons) = match comma_skydive::plan_keys(names, is_hold || is_release) {
+      Ok(pair) => pair
+      Err(_) => {
+        self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+        return
+      }
+    }
+    if is_release {
+      let cur = os_cursor_pos_opt().unwrap_or((self.geom.screen_x, self.geom.screen_y))
+      let mut bi = 0
+      while bi < buttons.length() {
+        let _ = sd_os_mouse_button(button_code(buttons[bi]), 0, cur.0, cur.1)
+        bi = bi + 1
+      }
+      let mut ki = keys.length() - 1
+      while ki >= 0 {
+        let _ = sd_os_key_event(keys[ki].as_cstr(), 0)
+        ki = ki - 1
+      }
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      return
+    }
+    if self.dry_run {
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      return
+    }
+    if self.user_intervened() {
+      self.trigger_takeover(cid, now)
+      return
+    }
+    let mut ok = true
+    let pressed : Array[String] = []
+    let mut ki = 0
+    while ki < keys.length() && ok {
+      if sd_os_key_event(keys[ki].as_cstr(), 1) == 0 {
+        pressed.push(keys[ki])
+      } else {
+        ok = false
+      }
+      ki = ki + 1
+    }
+    let cur = match self.expected_cursor {
+      Some(p) => p
+      None => os_cursor_pos_opt().unwrap_or((self.geom.screen_x, self.geom.screen_y))
+    }
+    let mut bi = 0
+    while bi < buttons.length() && ok {
+      ok = sd_os_mouse_button(button_code(buttons[bi]), 1, cur.0, cur.1) == 0
+      bi = bi + 1
+    }
+    if !is_hold {
+      sd_sleep_ms(12)
+      let mut pi = pressed.length() - 1
+      while pi >= 0 {
+        let _ = sd_os_key_event(pressed[pi].as_cstr(), 0)
+        pi = pi - 1
+      }
+    }
+    if ok {
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+    } else {
+      self.send_dc_text(comma_skydive::input_failed(cid, now, self.next_id("ev")))
+    }
+    return
+  }
+
+  self.send_dc_text(comma_skydive::invalid_command(cid, now, self.next_id("ev")))
+}
+
+fn HostState::send_history_response(self : HostState, req : json::Json) -> Unit {
+  let resps = self.archive.encode_history_response(req, self.next_id("hist"))
+  let mut i = 0
+  while i < resps.length() {
+    match resps[i] {
+      comma_skydive::HistoryMessage::Binary(b) => {
+        let _ = rtc_dc_send_bytes(self.rtc, 1, b)
+      }
+      comma_skydive::HistoryMessage::Text(t) => self.send_dc_text(t)
+    }
+    i = i + 1
+  }
+}
+
+fn HostState::resume_done_task(self : HostState) -> Unit {
+  if self.snap.phase == "done" {
+    self.snap.phase = if self.snap.voice_mode { "listening" } else { "working" }
+  }
+}
+
+fn speech_text(value : json::Json) -> String {
+  let transcript = value.get_str("transcript").unwrap_or("")
+  if transcript.trim() != "" { transcript } else { value.get_str("text").unwrap_or("") }
+}
+
+fn assistant_message(item : json::Json) -> String {
+  let direct = speech_text(item).trim()
+  if direct != "" { return direct }
+  let mut words = ""
+  match item.get_array("content") {
+    Some(parts) => {
+      for part in parts { words = words + speech_text(part) }
+    }
+    None => ()
+  }
+  words.trim()
+}
+
+fn latest_assistant(update : json::Json) -> String {
+  match update.get_array("upsert_items") {
+    Some(items) => {
+      let mut i = items.length()
+      while i > 0 {
+        i = i - 1
+        if items[i].get_str("role") == Some("assistant") {
+          let text = assistant_message(items[i])
+          if text.length() > 0 { return text }
+        }
+      }
+    }
+    None => ()
+  }
+  ""
+}
+
+// Return the next partial reply and the text to publish. Empty text keeps the previous card.
+fn speech_event(kind : String, msg : json::Json, buf : String) -> Option[(String, String)] {
+  match kind {
+    "response.created" => Some(("", ""))
+    "response.audio_transcript.delta" | "response.output_audio_transcript.delta" |
+    "response.text.delta" | "response.output_text.delta" | "output.text.delta" => {
+      let next = buf + msg.get_str("delta").unwrap_or("")
+      Some((next, next.trim()))
+    }
+    "response.audio_transcript.done" | "response.output_audio_transcript.done" |
+    "response.text.done" | "response.output_text.done" | "output.text.done" => {
+      let final_text = speech_text(msg).trim()
+      Some(("", if final_text != "" { final_text } else { buf.trim() }))
+    }
+    "conversation.item.created" | "conversation.item.done" | "response.output_item.done" => {
+      let item = msg.get("item").unwrap_or(msg)
+      let role = item.get_str("role").unwrap_or(msg.get_str("role").unwrap_or(""))
+      Some((buf, if role == "assistant" { assistant_message(item) } else { "" }))
+    }
+    _ => None
+  }
+}
+
+// Only fixed event names, known error categories and the RTC state/counters
+// belong on disk. Server messages and even unknown codes can echo user input.
+fn diag_log(event : String, rtc : Ptr) -> Unit {
+  let line = event + rtc_diag_suffix(rtc)
+  sd_os_diag_log(line.as_cstr())
+}
+
+fn silent_turn_error(code : String) -> Bool {
+  match code {
+    "response_cancel_not_active" | "conversation_already_has_active_response" |
+    "item_truncate_invalid_item_id" | "input_audio_buffer_commit_empty" => true
+    _ => false
+  }
+}
+
+fn fatal_server_code(code : String) -> Bool {
+  match code {
+    "session_expired" | "session_closed" | "unauthorized" | "forbidden" | "invalid_session" |
+    "protocol_error" | "insufficient_quota" | "rate_limit_exceeded" | "quota_exceeded" |
+    "service_unavailable_error" => true
+    _ => false
+  }
+}
+
+fn server_error_diag(code : String, fatal : Bool) -> String {
+  let category = if fatal_server_code(code) || silent_turn_error(code) { code } else { "other" }
+  let detail = if fatal { "session failed" } else if silent_turn_error(code) { "turn interrupted" } else { "session continues" }
+  "error " + category + " " + detail
+}
+
+fn HostState::handle_dc_json(self : HostState, msg : json::Json, now : Int64) -> Unit {
+  let kind = msg.get_str("type").unwrap_or("")
+  self.last_activity_ms = now
+
+  if kind == "audio_clear" {
+    sd_rtc_clear_rx_audio(self.rtc)
+    sd_os_audio_close()
+    return
+  }
+
+  match speech_event(kind, msg, self.agent_message_buf) {
+    Some((partial, words)) => {
+      self.agent_message_buf = partial
+      if words != "" {
+        self.snap.agent_message = words
+        self.emit_snapshot()
+      }
+      return
+    }
+    None => ()
+  }
+
+  if kind == "input.text.append" {
+    self.reset_overlay()
+    self.emit_snapshot()
+    return
+  }
+
+  if kind == "memory.update" || kind == "memory.update.chunk" {
+    let (uid, u) = match self.archive.receive_update(msg) {
+      Some(pair) => pair
+      None => return
+    }
+    if uid != "" {
+      self.send_dc_text(comma_skydive::memory_updated(uid, self.archive.revision, self.next_id("ev")))
+    }
+    if self.pending_history.length() > 0 {
+      let queued = self.pending_history
+      self.pending_history = []
+      let mut hi = 0
+      while hi < queued.length() {
+        self.send_history_response(queued[hi])
+        hi = hi + 1
+      }
+    }
+    let reply = latest_assistant(u)
+    let mut dirty = self.agent_message_buf == "" && reply != ""
+    if dirty { self.snap.agent_message = reply }
+    match u.get_array("upsert_tasks") {
+      Some(tasks) if tasks.length() > 0 => {
+        let last_task = tasks[tasks.length() - 1]
+        match last_task.get_str("title") {
+          Some(title) if title.trim() != "" => {
+            self.snap.activity = title.trim()
+            dirty = true
+          }
+          _ => ()
+        }
+        match last_task.get_str("state") {
+          Some(st) if st == "done" => {
+            self.snap.phase = if self.snap.voice_mode { "listening" } else { "done" }
+            dirty = true
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+    if dirty {
+      self.emit_snapshot()
+    }
+    return
+  }
+
+  if kind == "memory.history.request" {
+    if self.archive.is_empty() {
+      if self.pending_history.length() < 64 {
+        self.pending_history.push(msg)
+      }
+    } else {
+      self.send_history_response(msg)
+    }
+    return
+  }
+
+  if kind == "memory.attachment.request" {
+    let aid = msg.get_str("attachment_id").unwrap_or("")
+    let tid = msg.get_str("transfer_id").unwrap_or("")
+    self.send_dc_text(comma_skydive::attachment_unavailable(aid, tid, self.next_id("ev")))
+    return
+  }
+
+  if kind == "computer.inspect" || kind == "computer.inspect.started" {
+    self.resume_done_task()
+    self.snap.activity = "Looking closely"
+    let cid = comma_skydive::cmd_id(msg)
+    if cid != "" {
+      self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+    }
+    self.emit_snapshot()
+    return
+  }
+
+  if is_annotation_cmd(kind) {
+    self.resume_done_task()
+    self.apply_overlay_annotation(msg, now)
+    self.emit_snapshot()
+    return
+  }
+
+  if kind == "computer.label.updated" {
+    let lbl = match msg.get_str("title") {
+      Some(s) if s.trim() != "" => s.trim()
+      _ => match msg.get_str("label") {
+        Some(s) if s.trim() != "" => s.trim()
+        _ => msg.get_str("text").unwrap_or("").trim()
+      }
+    }
+    if lbl != "" {
+      self.resume_done_task()
+      self.snap.activity = lbl
+      self.emit_snapshot()
+    }
+    return
+  }
+
+  if kind == "computer.safety.started" {
+    self.snap.activity = msg.get_str("message").unwrap_or("Safety check")
+    self.emit_snapshot()
+    return
+  }
+
+  if kind == "computer.safety.finished" {
+    let detail = match msg.get_str("explanation") {
+      Some(s) if s.trim() != "" => s.trim()
+      _ => msg.get_str("message").unwrap_or("Working")
+    }
+    self.snap.activity = detail
+    self.emit_snapshot()
+    return
+  }
+
+  if kind == "error" {
+    let err = msg.get("error").unwrap_or(msg)
+    let code = err.get_str("code").unwrap_or(msg.get_str("code").unwrap_or(""))
+    let message = err.get_str("message").unwrap_or(msg.get_str("message").unwrap_or(""))
+    let fatal = msg.get_bool("fatal").unwrap_or(false) || err.get_bool("fatal").unwrap_or(false) || fatal_server_code(code)
+    diag_log(server_error_diag(code, fatal), self.rtc)
+    if !fatal && silent_turn_error(code) { return }
+    let detail = if message != "" && code != "" {
+      code + ": " + message
+    } else if message != "" {
+      message
+    } else if code != "" {
+      code
+    } else {
+      "server_error"
+    }
+    if fatal {
+      self.teardown_runtime()
+      self.snap.phase = "error"
+      self.snap.last_error = detail
+    } else {
+      self.snap.activity = detail
+    }
+    self.emit_snapshot()
+    return
+  }
+
+  if kind == "session.closed" {
+    let reason = msg.get_str("reason").unwrap_or("")
+    let closed = match reason {
+      "" | "client_closed" | "normal" | "session_expired" => "session.closed " + reason
+      _ => "session.closed unexpected closure"
+    }
+    diag_log(closed, self.rtc)
+    let was_done = self.snap.phase == "done"
+    self.teardown_runtime()
+    if reason != "" && reason != "client_closed" && reason != "normal" && !was_done {
+      self.snap.phase = "error"
+      self.snap.last_error = "session.closed: " + reason
+    } else {
+      self.snap.phase = "done"
+      if self.snap.activity == "" {
+        self.snap.activity = "Done"
+      }
+    }
+    self.emit_snapshot()
+    return
+  }
+
+  if kind == "computer.commands" {
+    if !self.batch_seq.accept(msg) {
+      return
+    }
+    let (ready, preview, cancelled_ids) = self.assembler.push(msg)
+    match preview {
+      Some((px, py)) => {
+        let (nx, ny) = self.geom.to_normalized(px, py)
+        self.set_overlay_cursor(nx, ny)
+      }
+      None => ()
+    }
+    let mut ci = 0
+    while ci < cancelled_ids.length() {
+      let replies = self.queue.cancel_command(cancelled_ids[ci], now)
+      self.send_dc_texts(replies)
+      ci = ci + 1
+    }
+    let mut ri = 0
+    while ri < ready.length() {
+      let cmd = ready[ri]
+      let ck = comma_skydive::cmd_kind(cmd)
+      let cid = comma_skydive::cmd_id(cmd)
+      if ck == "computer.stop" || ck == "computer.hangup" {
+        let _ = sd_os_release_all()
+        self.clear_confirm_fields()
+        self.send_dc_texts(self.queue.stop(now))
+        self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+        let mut tail = ri + 1
+        while tail < ready.length() {
+          let tid = comma_skydive::cmd_id(ready[tail])
+          self.send_dc_text(comma_skydive::command_result(tid, "interrupted", now, self.next_id("ev")))
+          tail = tail + 1
+        }
+        if ck == "computer.hangup" {
+          self.teardown_runtime()
+          self.snap.phase = "done"
+          self.snap.activity = "Done"
+          self.emit_snapshot()
+        } else {
+          self.emit_snapshot()
+        }
+        break
+      }
+      let mut dirty = self.snap.phase == "done"
+      self.resume_done_task()
+      if ck == "computer.confirm.cancel" {
+        let target = cmd.get_str("target_command_id")
+        self.send_dc_texts(self.queue.cancel(target, now))
+        self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      } else if ck == "computer.inspect" || ck == "computer.inspect.started" {
+        dirty = true
+        self.snap.activity = "Looking closely"
+        self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      } else if is_annotation_cmd(ck) {
+        dirty = true
+        self.apply_overlay_annotation(cmd, now)
+        self.send_dc_text(comma_skydive::command_result(cid, "succeeded", now, self.next_id("ev")))
+      } else {
+        let immediate = self.queue.push(cmd, self.geom, now)
+        self.send_dc_texts(immediate)
+      }
+      if dirty {
+        self.emit_snapshot()
+      }
+      ri = ri + 1
+    }
+    return
+  }
+
+  if kind == "session.created" {
+    self.emit_snapshot()
+  }
+}
+
+fn HostState::finish_disconnected(self : HostState) -> Unit {
+  diag_log("webrtc_disconnected", self.rtc)
+  if self.snap.phase != "done" {
+    self.snap.phase = "error"
+    self.snap.last_error = "webrtc_disconnected" + rtc_diag_suffix(self.rtc)
+  }
+  self.teardown_runtime()
+  self.emit_snapshot()
+}
+
+fn HostState::audio_activity(self : HostState, now : Int64, rms : Double, rx_n : Int) -> Unit {
+  if rms > 0.02 || rx_n > 0 { self.last_activity_ms = now }
+}
+
+fn HostState::idle_timeout(self : HostState, now : Int64) -> Bool {
+  let limit = if self.snap.voice_mode { 900000L } else { 300000L }
+  now - self.last_activity_ms > limit
+}
+
+fn HostState::tick_session(self : HostState) -> Unit {
+  if !self.running || ptr_is_null(self.rtc) {
+    return
+  }
+  let now = sd_now_ms()
+  if !self.connected {
+    if sd_rtc_is_connected(self.rtc) != 0 {
+      self.connected = true
+      self.last_activity_ms = now
+      if self.snap.voice_mode {
+        self.enable_mic_best_effort()
+      }
+      self.snap.phase = if self.snap.voice_mode { "listening" } else { "working" }
+      self.snap.activity = if self.snap.voice_mode { "Listening" } else { "Connected" }
+      self.emit_snapshot()
+    } else if sd_rtc_is_failed(self.rtc) != 0 {
+      let diag = rtc_diag_suffix(self.rtc)
+      self.teardown_runtime()
+      self.snap.phase = "error"
+      self.snap.last_error = "webrtc_connect_failed" + diag
+      sd_os_diag_log(self.snap.last_error.as_cstr())
+      self.emit_snapshot()
+      return
+    } else if (now - self.connecting_since_ms) >= 15000L {
+      let diag = rtc_diag_suffix(self.rtc)
+      self.teardown_runtime()
+      self.snap.phase = "error"
+      self.snap.last_error = "webrtc_connect_timeout" + diag
+      sd_os_diag_log(self.snap.last_error.as_cstr())
+      self.emit_snapshot()
+      return
+    } else {
+      return
+    }
+  } else {
+    if sd_rtc_is_failed(self.rtc) != 0 || sd_rtc_is_connected(self.rtc) == 0 {
+      self.finish_disconnected()
+      return
+    }
+  }
+  let mut snap_dirty = false
+  if comma_skydive::prune_expired_annotations(self.snap, now) {
+    self.sync_overlay()
+    snap_dirty = true
+  }
+
+  // 1. Drain available 20ms audio frames (up to 5 per tick) to eliminate drift
+  if self.snap.mic_on {
+    let mut tx_loops = 0
+    while tx_loops < 5 && sd_os_mic_available_samples() >= 960 {
+      let _ = sd_os_mic_read_pcm(self.pcm_tx_buf, 960)
+      let rms = compute_pcm16_rms(bytes_from_ptr(self.pcm_tx_buf, 1920), 960)
+      let _ = sd_rtc_push_audio_pcm(self.rtc, self.pcm_tx_buf, 960)
+      self.audio_activity(now, rms, 0)
+      if (rms - self.snap.mic_rms) > 0.01 || (self.snap.mic_rms - rms) > 0.01 {
+        self.snap.mic_rms = rms
+        if now - self.last_rms_emit_ms >= 80L {
+          self.last_rms_emit_ms = now
+          snap_dirty = true
+        }
+      }
+      tx_loops = tx_loops + 1
+    }
+  } else {
+    let _ = sd_rtc_push_audio_pcm(self.rtc, ptr_null(), 0)
+  }
+
+  let mut rx_loops = 0
+  while rx_loops < 5 {
+    let rx_n = sd_rtc_pull_audio_pcm(self.rtc, self.pcm_rx_buf, 960)
+    if rx_n > 0 {
+      self.audio_activity(now, 0.0, rx_n)
+      let _ = sd_os_audio_play_pcm(self.pcm_rx_buf, rx_n)
+      rx_loops = rx_loops + 1
+    } else {
+      break
+    }
+  }
+
+  if self.idle_timeout(now) {
+    diag_log("idle_timeout", self.rtc)
+    self.teardown_runtime()
+    self.snap.phase = "done"
+    self.snap.activity = "Idle timeout"
+    self.emit_snapshot()
+    return
+  }
+
+  // 2. Video cadence: 10fps (100ms) while active, 0.5fps (2000ms) while idle
+  let active = (now - self.last_activity_ms) < 1500L
+  let vid_interval = if active { 100L } else { 2000L }
+  // A completed text task can keep its channel open for a follow-up.
+  // Only send fresh video while a task is active.
+  if self.snap.phase != "done" && (self.last_video_ms == 0L || (now - self.last_video_ms) >= vid_interval) {
+    let bgra_len = self.geom.video_w * self.geom.video_h * 4
+    let bgra_p = self.ensure_bgra_buf(bgra_len)
+    let cap_us = sd_mono_us()
+    if sd_os_capture_bgra(bgra_p, self.geom.video_w, self.geom.video_h) > 0 {
+      let sei = comma_skydive::stime_nal_ms(now, Some(cap_us), sd_mono_us())
+      let sei_p = ptr_alloc(sei.length().to_int64())
+      bytes_copy_to_ptr(sei, 0, sei_p, sei.length())
+      let vrc = sd_rtc_push_video_bgra(
+        self.rtc,
+        bgra_p,
+        bgra_len,
+        self.geom.video_w,
+        self.geom.video_h,
+        sei_p,
+        sei.length(),
+      )
+      ptr_free(sei_p)
+      if vrc == 0 {
+        self.last_video_ms = now
+        self.snap.frames_sent = self.snap.frames_sent + 1L
+        snap_dirty = true
+      }
+    }
+  }
+
+  // 3. Non-blocking DataChannel drain
+  let mut drained = 0
+  while drained < 32 && self.running && !ptr_is_null(self.rtc) {
+    let p = sd_rtc_dc_poll(self.rtc, self.dc_bin_ptr, self.dc_len_ptr, 0)
+    if ptr_is_null(p) {
+      break
+    }
+    let is_bin = ptr_read_i32(self.dc_bin_ptr, 0L)
+    let sz = ptr_read_i64(self.dc_len_ptr, 0L)
+    if is_bin == 0 && sz > 0L {
+      let raw = bytes_from_ptr(p, sz.to_int()).to_string()
+      match json::parse(raw) {
+        Ok(v) => self.handle_dc_json(v, now)
+        Err(_) => ()
+      }
+    }
+    sd_rtc_free_bytes(p, sz)
+    drained = drained + 1
+  }
+  if !self.running || ptr_is_null(self.rtc) {
+    return
+  }
+
+  // 4. Command queue timers, confirm countdown, and execution
+  match self.queue.tick_wait(now) {
+    Some(reply) => self.send_dc_text(reply)
+    None => ()
+  }
+
+  let expired_replies = self.queue.tick_confirm_timeout(now)
+  if expired_replies.length() > 0 {
+    self.send_dc_texts(expired_replies)
+    self.snap.confirm_id = ""
+    self.snap.confirm_action = ""
+    self.snap.confirm_remaining_ms = 0L
+    self.snap.confirm_total_ms = 0L
+    self.snap.phase = "working"
+    snap_dirty = true
+  }
+
+  match self.queue.current() {
+    Some(c) => {
+      let elapsed = now - c.started_at_ms
+      let rem = if c.total_ms > elapsed { c.total_ms - elapsed } else { 0L }
+      self.snap.phase = "confirming"
+      self.snap.confirm_id = c.command_id
+      self.snap.confirm_action = c.action
+      self.snap.confirm_remaining_ms = rem
+      self.snap.confirm_total_ms = c.total_ms
+      if now - self.last_confirm_emit_ms >= 100L {
+        self.last_confirm_emit_ms = now
+        snap_dirty = true
+      }
+    }
+    None => ()
+  }
+
+  let mut exec_budget = 8
+  while exec_budget > 0 && self.queue.ready() {
+    match self.queue.pop(now) {
+      None => break
+      Some(cmd) => {
+        let ck = comma_skydive::cmd_kind(cmd)
+        let cid = comma_skydive::cmd_id(cmd)
+        if ck == "computer.confirm" {
+          match self.queue.current() {
+            Some(c) => {
+              self.snap.phase = "confirming"
+              self.snap.confirm_id = c.command_id
+              self.snap.confirm_action = c.action
+              self.snap.confirm_remaining_ms = c.total_ms
+              self.snap.confirm_total_ms = c.total_ms
+              self.last_confirm_emit_ms = now
+              snap_dirty = true
+            }
+            None => ()
+          }
+          break
+        } else if ck == "computer.wait" || ck == "computer.sleep" {
+          let ms = cmd.get_i64("ms").unwrap_or(500L)
+          self.queue.delay(cid, ms, now)
+          break
+        } else {
+          self.execute_computer_cmd(cmd, now)
+        }
+      }
+    }
+    exec_budget = exec_budget - 1
+  }
+
+  if snap_dirty {
+    self.emit_snapshot()
+  }
+}
+
+fn HostState::handle_cmd(self : HostState, w : World, cmd : comma_skydive::HostCmd) -> Unit {
+  match cmd {
+    comma_skydive::HostCmd::Configure(mock_mode, signaling_url, dry_run) => {
+      self.mock_mode = mock_mode
+      self.sync_overlay()
+      if signaling_url != "" {
+        self.signaling_url = signaling_url
+      }
+      self.dry_run = dry_run
+      self.snap.dry_run = dry_run
+      self.emit_snapshot()
+    }
+    comma_skydive::HostCmd::AuthSet(access, refresh, acct, exp_ms, email) => {
+      self.tokens = comma_skydive::OAuthTokens::{
+        access_token: access,
+        refresh_token: refresh,
+        account_id: acct,
+        email,
+        expires_at_ms: exp_ms,
+      }
+      self.auth_status = if access != "" { "signed_in" } else { "signed_out" }
+      self.auth_error = ""
+      self.emit_auth_state()
+    }
+    comma_skydive::HostCmd::AuthLogin => self.handle_auth_login()
+    comma_skydive::HostCmd::AuthCancelLogin => {
+      self.close_login_listener()
+      self.auth_status = if self.tokens.access_token != "" { "signed_in" } else { "signed_out" }
+      self.auth_error = ""
+      self.emit_auth_state()
+    }
+    comma_skydive::HostCmd::AuthImportFile(path) => self.handle_auth_import_file(path)
+    comma_skydive::HostCmd::AuthLogout => {
+      self.close_login_listener()
+      self.tokens = comma_skydive::OAuthTokens::empty()
+      self.auth_status = "signed_out"
+      self.auth_error = ""
+      self.emit_auth_state()
+    }
+    comma_skydive::HostCmd::Start(prompt, reasoning, voice_mode, dry_run) => {
+      self.start_session(w, prompt, reasoning, voice_mode, dry_run)
+    }
+    comma_skydive::HostCmd::SetDryRun(dry_run) => {
+      self.dry_run = dry_run
+      self.snap.dry_run = dry_run
+      if dry_run {
+        let _ = sd_os_release_all()
+      } else {
+        self.queue.unpause()
+        self.expected_cursor = None
+        self.pending_cursors = []
+      }
+      self.emit_snapshot()
+    }
+    comma_skydive::HostCmd::SetMic(on) => {
+      self.snap.mic_on = on
+      if on {
+        let _ = sd_os_mic_open(self.snap.mic_device.as_cstr())
+      } else {
+        sd_os_mic_close()
+        self.snap.mic_rms = 0.0
+      }
+      self.emit_snapshot()
+    }
+    comma_skydive::HostCmd::SetMicDevice(name) => {
+      self.snap.mic_device = name
+      if self.snap.mic_on {
+        let _ = sd_os_mic_open(name.as_cstr())
+      }
+      emit_line(comma_skydive::encode_mics(list_os_mics(), self.snap.mic_device))
+    }
+    comma_skydive::HostCmd::ListMics => {
+      emit_line(comma_skydive::encode_mics(list_os_mics(), self.snap.mic_device))
+    }
+    comma_skydive::HostCmd::ConfirmReply(cid, review) => {
+      match self.queue.current() {
+        Some(c) if cid == "" || c.command_id == cid => {
+          let replies = self.queue.finish(review, sd_now_ms())
+          self.send_dc_texts(replies)
+          self.snap.confirm_id = ""
+          self.snap.confirm_action = ""
+          self.snap.confirm_remaining_ms = 0L
+          self.snap.confirm_total_ms = 0L
+          if self.running {
+            self.snap.phase = "working"
+          }
+          self.emit_snapshot()
+        }
+        _ => ()
+      }
+    }
+    comma_skydive::HostCmd::Stop => self.stop_session()
+    comma_skydive::HostCmd::Shutdown => {
+      self.close_login_listener()
+      if self.running {
+        self.stop_session()
+      }
+      self.shutdown = true
+    }
+  }
+}
+
+fn run_selftest() -> Int {
+  let g = os_screen_geometry()
+  let h = sd_rtc_new(1, 320, 192)
+  if ptr_is_null(h) {
+    emit_line("{\"selftest\":\"fail\",\"error\":\"skydive_rtc_load_failed\"}")
+    return 1
+  }
+  let offer = match read_cstr_and_free(sd_rtc_create_offer(h)) {
+    Some(s) => s
+    None => {
+      sd_rtc_close(h)
+      emit_line("{\"selftest\":\"fail\",\"error\":\"create_offer_failed\"}")
+      return 2
+    }
+  }
+  let answer = match read_cstr_and_free(sd_rtc_mock_answer(h, offer.as_cstr())) {
+    Some(s) => s
+    None => {
+      sd_rtc_close(h)
+      emit_line("{\"selftest\":\"fail\",\"error\":\"mock_answer_failed\"}")
+      return 3
+    }
+  }
+  if sd_rtc_set_answer(h, answer.as_cstr()) != 0 {
+    sd_rtc_close(h)
+    emit_line("{\"selftest\":\"fail\",\"error\":\"set_answer_failed\"}")
+    return 4
+  }
+  let mut waited = 0
+  while waited < 8000 && sd_rtc_is_connected(h) == 0 {
+    sd_sleep_ms(20)
+    waited = waited + 20
+  }
+  if sd_rtc_is_connected(h) == 0 {
+    sd_rtc_close(h)
+    emit_line("{\"selftest\":\"fail\",\"error\":\"webrtc_connect_timeout\"}")
+    return 5
+  }
+
+  let bgra_len = 320 * 192 * 4
+  let bgra_p = ptr_alloc(bgra_len.to_int64())
+  let pcm_p = ptr_alloc(1920L)
+  let mut frames = 0
+  while frames < 3 {
+    let cap_ms = sd_now_ms()
+    let cap_us = sd_mono_us()
+    let _ = sd_os_capture_bgra(bgra_p, 320, 192)
+    let sei = comma_skydive::stime_nal_ms(cap_ms, Some(cap_us), sd_mono_us())
+    if !comma_skydive::contains_valid_stime(sei) {
+      ptr_free(bgra_p)
+      ptr_free(pcm_p)
+      sd_rtc_close(h)
+      emit_line("{\"selftest\":\"fail\",\"error\":\"invalid_stime_sei\"}")
+      return 6
+    }
+    let sei_p = ptr_alloc(sei.length().to_int64())
+    bytes_copy_to_ptr(sei, 0, sei_p, sei.length())
+    let vrc = sd_rtc_push_video_bgra(h, bgra_p, bgra_len, 320, 192, sei_p, sei.length())
+    ptr_free(sei_p)
+    if vrc != 0 {
+      ptr_free(bgra_p)
+      ptr_free(pcm_p)
+      sd_rtc_close(h)
+      emit_line("{\"selftest\":\"fail\",\"error\":\"push_video_failed\"}")
+      return 7
+    }
+    let _ = sd_os_mic_read_pcm(pcm_p, 960)
+    if sd_rtc_push_audio_pcm(h, pcm_p, 960) != 0 {
+      ptr_free(bgra_p)
+      ptr_free(pcm_p)
+      sd_rtc_close(h)
+      emit_line("{\"selftest\":\"fail\",\"error\":\"push_audio_failed\"}")
+      return 8
+    }
+    sd_sleep_ms(25)
+    frames = frames + 1
+  }
+  ptr_free(bgra_p)
+  ptr_free(pcm_p)
+
+  let ping = "{\"type\":\"selftest.ping\",\"seq\":1}"
+  let _ = rtc_dc_send_bytes(h, 0, ping.to_bytes())
+
+  let arch = comma_skydive::Archive::new()
+  let bin_frames = arch.encode_history_page(1L, 0L)
+  if bin_frames.length() > 0 {
+    let _ = rtc_dc_send_bytes(h, 1, bin_frames[0])
+  }
+
+  let out_bin_p = ptr_alloc(4L)
+  let out_len_p = ptr_alloc(8L)
+  let mut got_text = false
+  let mut got_bin = false
+  let mut tries = 0
+  while tries < 20 && (!got_text || !got_bin) {
+    let p = sd_rtc_dc_poll(h, out_bin_p, out_len_p, 250)
+    if !ptr_is_null(p) {
+      let is_bin = ptr_read_i32(out_bin_p, 0L)
+      let sz = ptr_read_i64(out_len_p, 0L)
+      if is_bin == 0 {
+        let s = bytes_from_ptr(p, sz.to_int()).to_string()
+        if s.contains("selftest.ping") {
+          got_text = true
+        }
+      } else if sz > 24L {
+        got_bin = true
+      }
+      sd_rtc_free_bytes(p, sz)
+    }
+    tries = tries + 1
+  }
+  ptr_free(out_bin_p)
+  ptr_free(out_len_p)
+
+  let rx_p = ptr_alloc(1920L)
+  let mut pulled = 0
+  let mut ptry = 0
+  while ptry < 20 && pulled == 0 {
+    let n = sd_rtc_pull_audio_pcm(h, rx_p, 960)
+    if n > 0 {
+      pulled = pulled + n
+      let _ = sd_os_audio_play_pcm(rx_p, n)
+    } else {
+      sd_sleep_ms(25)
+    }
+    ptry = ptry + 1
+  }
+  ptr_free(rx_p)
+
+  sd_rtc_close(h)
+  if !got_text || !got_bin || pulled == 0 {
+    emit_line(
+      "{\"selftest\":\"fail\",\"got_text\":" + got_text.to_string() +
+        ",\"got_bin\":" + got_bin.to_string() +
+        ",\"pulled_pcm\":" + pulled.to_string() + "}",
+    )
+    return 9
+  }
+  emit_line(
+    "{\"selftest\":\"ok\",\"platform\":\"" + host_platform_name() +
+      "\",\"video_w\":" + g.video_w.to_string() +
+      ",\"video_h\":" + g.video_h.to_string() +
+      ",\"frames_sent\":" + frames.to_string() +
+      ",\"dc_text\":true,\"dc_gzip_bin\":true,\"pulled_pcm\":" + pulled.to_string() + "}",
+  )
+  0
+}
+
+fn main(w : World) -> Unit {
+  let args = args_get(w)
+  let mut i = 1
+  while i < args.length() {
+    if args[i] == "--selftest" {
+      let rc = run_selftest()
+      if rc != 0 {
+        sd_exit(rc)
+      }
+      return
+    }
+    i = i + 1
+  }
+
+  diag_log("host_started", ptr_null())
+  let st = HostState::new()
+  let mics = list_os_mics()
+  emit_line(comma_skydive::encode_ready("1", host_platform_name(), mics))
+
+  while !st.shutdown {
+    let tick_start = sd_now_ms()
+
+    // Drain all queued stdin commands without blocking active work.
+    let wait_ms = if st.running || st.login_listener >= 0 { 0 } else { 20 }
+    let mut first = true
+    let mut eof = false
+    while !st.shutdown {
+      let poll_res = poll_stdin_line(if first { wait_ms } else { 0 })
+      first = false
+      match poll_res {
+        StdinPoll::Line(line) => {
+          let trimmed = line.trim()
+          if trimmed != "" {
+            match comma_skydive::parse_host_cmd(trimmed) {
+              Ok(cmd) => st.handle_cmd(w, cmd)
+              Err(e) => {
+                st.snap.last_error = e
+                st.emit_snapshot()
+              }
+            }
+          }
+        }
+        StdinPoll::Timeout => break
+        StdinPoll::Eof => {
+          eof = true
+          break
+        }
+      }
+    }
+    if eof || st.shutdown {
+      break
+    }
+
+    st.poll_oauth_callback(w)
+    if st.running {
+      st.tick_session()
+    }
+
+    if st.running || st.last_overlay_sig != "" { sd_os_overlay_pump() }
+
+    // Pace to ~20ms ticks when active so audio runs at 50Hz without busy-spinning.
+    if st.running || st.login_listener >= 0 {
+      let elapsed = (sd_now_ms() - tick_start).to_int()
+      if elapsed < 20 {
+        sd_sleep_ms(20 - elapsed)
+      }
+    }
+  }
+
+  st.close_login_listener()
+  if st.running {
+    st.stop_session()
+  }
+  st.reset_overlay()
+  st.cleanup_buffers()
+  sd_exit(0)
+}

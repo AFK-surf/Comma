@@ -80,6 +80,7 @@ pub fn slider_node(
         })
       })
     })
+    disabled_cursor_overlay(root, disabled)
   })
 }
 

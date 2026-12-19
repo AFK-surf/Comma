@@ -45,6 +45,10 @@ public struct QuickCuaModel: Sendable {
     /// The title of the Task Main's run is in now, which the capsule shows in place of "Listening": none once nothing
     /// runs or while it stops. Main's status alone says it, so an earlier listening's or opening's never shows.
     public var taskTitle: String? { status.running > 0 && !stopping ? status.taskTitle : nil }
+    public var speech: String? { status.speech }
+    public var statusLabel: String? { !stopping ? status.statusLabel : nil }
+    /// Skydive: an action waiting for the person's Continue or Cancel.
+    public var confirm: QuickCuaConfirm? { stopping ? nil : status.confirm }
 
     /// The shortcut opens it: listening for a request, with nothing of an earlier opening.
     public mutating func compose() {
@@ -115,6 +119,7 @@ public struct QuickCuaModel: Sendable {
         // What Main ran is the stop's now: neither its count nor its title shows again, even before Main's answer.
         status.running = 0
         status.taskTitle = nil
+        status.confirm = nil
         sent = [:]
         stopping = true
         return true

@@ -320,8 +320,10 @@ fn device_list_row(card : view::View, m : comma_app_state::AppModel, feed : comm
   let dim = !r.connected && !device_is_local(feed, r)
   let (line, attention) = device_line(feed, r)
   let id = r.id
-  let _ = plain_button(card, fn() { msg("settings_devices_open", args=[("name", r.name)]) }, fn() { settings_push_subpage(comma_app_state::SettingsTab::Devices, SettingsSubpage::Device(id)) }, fn(b : view::View) {
+  let row_btn = plain_button(card, fn() { msg("settings_devices_open", args=[("name", r.name)]) }, fn() { settings_push_subpage(comma_app_state::SettingsTab::Devices, SettingsSubpage::Device(id)) }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    .ground(view::Live::By(fn() { let s = hand.shown(b); if s <= 0.001 { 0L } else { comma_ui::alpha(comma_ui::colors().bg_secondary, s) } }))
     if !first {
       device_rule(b)
     }
@@ -341,7 +343,13 @@ fn device_list_row(card : view::View, m : comma_app_state::AppModel, feed : comm
       device_state_words(b, device_status(feed, r, held~), if r.connected && !held { "good" } else { "neutral" })
     }
     let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
-  })
+    let _ = b.box(fn(ring : view::View) -> Unit {
+      let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).edge(view::Live::By(fn() {
+        if b.focus_shown() { (2.0, comma_ui::colors().border_brand) } else { (0.0, 0L) }
+      }))
+    })
+  }, hover_ground=false)
+  let _ = row_btn.focus_ring(view::Live::Is(None))
 }
 
 // (the page's one error line: the list's failed read, else a local Connector error or refused access change)
@@ -711,6 +719,7 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
         Some(p) => compute_device_section(page, compute_port_here(m, p))
         None => ()
       }
+      device_local_cli_section(page, m, r)
     }
     // (Manage: Rename, and Delete device (a still.fail station's Disconnect); this computer and the Cloud VM are not
     // removed here)
@@ -743,6 +752,135 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
         let _ = words_node(e, fn() { err }, comma_tokens::type_small, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
       })
     }
+  })
+}
+
+// (LocalCliRuntimeIcon: vendor brand mark at 16px, else ConsoleSimpleIcon in text-tertiary)
+fn device_local_cli_icon(parent : view::View, runtime : String, side : Double) -> Unit {
+  if runtime == "cursor" {
+    let _ = comma_ui::brand_logo_node(parent, "CursorProviderLogo", side, ink=fn() { comma_ui::colors().text_secondary })
+    return
+  }
+  let icon = match runtime {
+    "claude" => "ClaudeAiIcon"
+    "codex" => "OpenAiIcon"
+    "dsh" => "DeepSeekBrandIcon"
+    "agy" => "GeminiBrandIcon"
+    _ => "ConsoleSimpleIcon"
+  }
+  let ink = fn() { if icon == "ConsoleSimpleIcon" { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_secondary } }
+  let _ = comma_ui::icon_node(parent, ic(icon), side, ink)
+}
+
+// (localCliAccountLine: one line on whose account and quota a local coding tool run uses)
+fn device_local_cli_account_line(runtime : String, source : String) -> String {
+  let name = comma_app_state::proactivity_local_tool_name(runtime)
+  if source == "local_cli" {
+    msg("ui_local_cli_account_own", args=[("runtime", name)])
+  } else if source == "workspace" {
+    msg("ui_local_cli_account_workspace")
+  } else {
+    msg("ui_local_cli_account_set_up", args=[("runtime", name)])
+  }
+}
+
+// (DeviceLocalCliSection in useDeviceSettingsCategory.tsx:62-128: coding tools on this Mac, under Devices › This Mac)
+fn device_local_cli_section(parent : view::View, m : comma_app_state::AppModel, r : comma_app_state::DeviceRow) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() {
+      let rt = m.proactivity_runtime()
+      (rt.reported, rt.local_cli, locale())
+    }, fn(wrap : view::View, k : (Bool, Option[comma_app_state::ProactivityLocalCli], comma_i18n::Locale)) -> Unit {
+      let (supported, maybe_cli, _) = k
+      let cli = match maybe_cli {
+        Some(c) if supported => c
+        _ => return
+      }
+      let cli_locked = !cli.loaded
+      let listed_tools : Array[String] = []
+      if cli.loaded {
+        for t in cli.tools {
+          listed_tools.push(t.runtime)
+        }
+      } else {
+        for rt in comma_app_state::proactivity_local_runtimes {
+          listed_tools.push(rt)
+        }
+      }
+      device_section(wrap, msg("settings_proactivity_local_cli"), fn(_a : view::View) { () }, fn(s : view::View) {
+        device_card(s, fn(card : view::View) {
+          for idx, tool in listed_tools {
+            let rt_name = tool
+            let mut pref : Option[comma_app_state::ProactivityLocalTool] = None
+            for p in cli.tools {
+              if p.runtime == rt_name {
+                pref = Some(p)
+                break
+              }
+            }
+            let mut wanted : Option[Bool] = None
+            for w in cli.wanted {
+              if w.0 == rt_name {
+                wanted = Some(w.1)
+                break
+              }
+            }
+            let unavailable = match pref { Some(p) => !p.available; None => false }
+            let enabled = match pref { Some(p) => p.enabled; None => false }
+            let checked = match wanted { Some(w) => w; None => enabled }
+            let title = comma_app_state::proactivity_local_tool_name(rt_name)
+            let desc = if unavailable {
+              msg("settings_proactivity_local_cli_unavailable")
+            } else {
+              let src = match pref { Some(p) => p.account_source; None => "" }
+              device_local_cli_account_line(rt_name, src)
+            }
+            let err = if cli.failed_runtime == rt_name {
+              msg("settings_proactivity_local_cli_save_failed")
+            } else if idx == 0 && cli.failed {
+              msg("settings_proactivity_local_cli_load_failed")
+            } else {
+              ""
+            }
+            let disabled = cli_locked || wanted.is_some() || (unavailable && !checked)
+            let _ = card.box(fn(row_v : view::View) -> Unit {
+              let _ = row_v.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+              if idx > 0 {
+                device_rule(row_v)
+              }
+              let _ = row_v.box(fn(top : view::View) -> Unit {
+                let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
+                device_tile(top, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { device_local_cli_icon(t, rt_name, comma_tokens::space_xl) })
+                let _ = top.box(fn(idn : view::View) -> Unit {
+                  let _ = idn.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+                  let _ = words_node(idn, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+                  let _ = words_node(idn, fn() { desc }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+                })
+                model_toggle(top, fn() { checked }, fn(next : Bool) {
+                  proactivity_ask(m, comma_app_state::ProactivityCmd::SetLocalToolEnabled(rt_name, next))
+                }, title, disabled=fn() { disabled })
+              })
+              if err != "" {
+                let _ = row_v.box(fn(ev : view::View) -> Unit {
+                  let _ = ev.padding(view::Live::Is((comma_tokens::space_4xl + comma_tokens::space_xl, 0.0, 0.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=err))))
+                  let _ = words_node(ev, fn() { err }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+                })
+              }
+            })
+          }
+        })
+        let dev = if cli.device_name != "" { cli.device_name } else { r.name }
+        let note = if dev != "" {
+          msg("settings_proactivity_local_cli_rule_device", args=[("device", dev)])
+        } else {
+          msg("settings_proactivity_local_cli_rule")
+        }
+        let _ = s.box(fn(nv : view::View) -> Unit {
+          let _ = nv.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0)))
+          let _ = words_node(nv, fn() { note }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      })
+    })
   })
 }
 

@@ -272,6 +272,29 @@ defmodule SalixIM.ProviderHTTP do
     ReadScope.run(fn -> do_handle_slack_request(app_id, envelope, headers, raw_body) end)
   end
 
+  @doc """
+  Verify a Slack `url_verification` challenge against a registered Slack connect
+  when `api_app_id` is present on the envelope.
+  """
+  def verify_slack_url_verification(app_id, headers, raw_body) do
+    ReadScope.run(fn ->
+      app_id = if is_binary(app_id), do: String.trim(app_id), else: ""
+
+      with true <- app_id != "" || {:error, :not_found},
+           {:ok, connect} <- ProviderIdentity.find_slack_im_connect_by_app_id(app_id),
+           {:ok, connect} <- current_slack_ingress_connect(connect),
+           :ok <- ensure_slack_provider_connect(connect),
+           :ok <- verify_slack_signature(headers, raw_body, connect) do
+        :ok
+      else
+        {:error, :not_found} -> {:error, :not_found}
+        {:error, :invalid_signature} -> {:error, :invalid_signature}
+        {:error, :signing_secret_missing} -> {:error, :invalid_signature}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
   defp do_handle_slack_request(app_id, envelope, headers, raw_body) do
     started = SystemsClock.monotonic_time()
     # The app id is caller-controlled JSON: a non-binary shape must classify

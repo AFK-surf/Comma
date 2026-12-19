@@ -1261,7 +1261,12 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
       let _ = headless::button(s, fn() { msg("common_close") }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
         let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_overlay, 0.7) })).alpha(view::Live::By(fn() { fade.shown(c) }))
       })
-      let _ = s.box(fn(wrap : view::View) -> Unit {
+      let wrap = s.box(fn(_ : view::View) -> Unit { () })
+      let modal_overlay = s.box(fn(ov : view::View) -> Unit {
+        let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+      })
+      comma_ui::provide_modal_layer(s, modal_overlay)
+      {
         let _ = wrap.over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), Some(comma_tokens::space_xl))).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         let _ = wrap.box(fn(surf : view::View) -> Unit {
           let _ = surf
@@ -1409,7 +1414,7 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
             }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("DownloadIcon"), disabled=fn() { sh_share_image_saving.get() })
           })
         })
-      })
+      }
     })
   })
 }

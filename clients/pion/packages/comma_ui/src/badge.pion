@@ -222,6 +222,7 @@ pub fn tag_node(
           let _ = x
           .padding(view::Live::Is((tw(0.5), tw(0.5), tw(0.5), tw(0.5))))
           .radius(view::Live::Is(comma_tokens::radius_xs))
+          .cursor(view::Live::By(fn() { interactive_cursor() }))
           .ground(view::Live::By(fn() { alpha(colors().bg_secondary, hand.shown(x)) }))
           let _ = icon_node(x, comma_icons::outlined_cross_small, tw(3.0), fn() {
             let c = colors()

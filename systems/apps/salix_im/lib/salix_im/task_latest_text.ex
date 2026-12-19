@@ -9,6 +9,7 @@ defmodule SalixIM.TaskLatestText do
   alias SalixIM.ReplyPreview
 
   @field "latest_agent_text"
+  @latest_message_field "latest_message"
 
   @doc """
   The Task after `message` is appended to it. An Agent Message that shows
@@ -19,7 +20,9 @@ defmodule SalixIM.TaskLatestText do
   """
   @spec project(map(), map()) :: map()
   def project(%{"kind" => "agent_task"} = conversation, message) when is_map(message) do
-    put(conversation, excerpt(message) || current(conversation))
+    conversation
+    |> put(excerpt(message) || current(conversation))
+    |> project_latest_message(message)
   end
 
   def project(conversation, _message), do: conversation
@@ -56,4 +59,61 @@ defmodule SalixIM.TaskLatestText do
   end
 
   defp excerpt(_message), do: nil
+
+  defp project_latest_message(conversation, %{"seq" => seq} = message)
+       when is_integer(seq) and seq > 0 do
+    existing_seq =
+      case conversation[@latest_message_field] do
+        %{"seq" => existing} when is_integer(existing) -> existing
+        _ -> 0
+      end
+
+    if seq < existing_seq do
+      conversation
+    else
+      cond do
+        is_binary(excerpt(message)) ->
+          Map.put(conversation, @latest_message_field, %{
+            "actor_type" => "agent",
+            "seq" => seq
+          })
+
+        message["actor_type"] == "user" and message["kind"] in [nil, "message"] and
+            message["visibility"] != "hidden" ->
+          case ReplyPreview.build_preview(message, "agent_task") do
+            %{"text" => text} when is_binary(text) and text != "" ->
+              user_name =
+                nonempty_string(message["user_name"]) ||
+                  nonempty_string(get_in(message, ["metadata", "author_name"]))
+
+              entry =
+                %{"actor_type" => "user", "seq" => seq, "text" => text}
+                |> put_optional("user_id", nonempty_string(message["user_id"]))
+                |> put_optional("user_name", user_name)
+
+              Map.put(conversation, @latest_message_field, entry)
+
+            _ ->
+              conversation
+          end
+
+        true ->
+          conversation
+      end
+    end
+  end
+
+  defp project_latest_message(conversation, _message), do: conversation
+
+  defp put_optional(map, _key, nil), do: map
+  defp put_optional(map, key, value), do: Map.put(map, key, value)
+
+  defp nonempty_string(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp nonempty_string(_), do: nil
 end

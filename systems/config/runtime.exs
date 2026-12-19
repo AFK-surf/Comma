@@ -921,6 +921,13 @@ if comma_photon_enabled? do
     end
   end
 
+  comma_photon_group_replies? =
+    case System.get_env("COMMA_PHOTON_GROUP_REPLIES") do
+      "true" -> true
+      "false" -> false
+      _ -> SalixStore.ConfigJson.get(salix_config, ~w(comma photon group_replies)) == true
+    end
+
   config :salix_im, :imessage_photon,
     enabled: true,
     project_id: photon_value.("COMMA_PHOTON_PROJECT_ID", "project_id"),
@@ -928,7 +935,8 @@ if comma_photon_enabled? do
     webhook_secret: photon_value.("COMMA_PHOTON_WEBHOOK_SECRET", "webhook_secret"),
     identity:
       System.get_env("COMMA_PHOTON_IDENTITY") ||
-        SalixStore.ConfigJson.string(salix_config, ~w(comma photon identity)) || "Comma"
+        SalixStore.ConfigJson.string(salix_config, ~w(comma photon identity)) || "Comma",
+    group_replies: comma_photon_group_replies?
 end
 
 # OAuth/OIDC IdP endpoint flag (docs/identity-security.md). Off by

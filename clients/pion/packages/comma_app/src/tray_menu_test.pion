@@ -893,8 +893,17 @@ test "quick cua (P-84): its row only while it runs, on the signed-in Mac, after 
   let on = TrayMenuExtras::{ ..tray_test_extras(), quick_cua: Some("Alt+Space") }
   let win = comma_app_state::AppModel::new(route=.Home, platform=.Windows)
   let login = comma_app_state::AppModel::new(route=.Login, platform=.MacOS)
-  for other in [win, login] {
-    debug_assert(!tray_menu_snapshot(other, on).row_ids.contains("action:quick-cua"), "only the signed-in Mac")
+  debug_assert(!tray_menu_snapshot(login, on).row_ids.contains("action:quick-cua"), "signed out")
+  for chord in ["Alt+Shift+K", ""] {
+    let custom = TrayMenuExtras::{ ..on, quick_cua: Some(chord) }
+    let hints : Array[String] = []
+    for r in tray_menu_snapshot(win, custom).rows {
+      match r {
+        TrayRowKind::ActionRow(_, h, TrayMenuAction::QuickCua, _, _, _, _, _, _) => hints.push(h)
+        _ => ()
+      }
+    }
+    debug_assert(hints == [chord], "one Windows entry showing the registered chord or no hint")
   }
   let order = tray_menu_snapshot(m, on).row_ids
   debug_assert(order[1] == "action:quick-chat" && order[2] == "action:quick-cua", "after Quick Chat: \{order.join(",")}")

@@ -148,6 +148,7 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.tasks.paged = false
   self.tasks.first_ids = []
   self.forget_live()
+  self.rt_reset_for_account_change()
   self.stations_forget()
   self.ver_account = self.ver_account + 1
   self.ver_chats = self.ver_chats + 1

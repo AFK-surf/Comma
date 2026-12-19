@@ -835,6 +835,11 @@ defmodule SalixIM.Conversations do
     end
   end
 
+  def get_group_conversation_origin_thread_previews(group_id, conversation_id, parent_message_ids) do
+    pg_scope = ConversationPGStore.new(group_id, conversation_id)
+    ConversationPGStore.origin_thread_previews(pg_scope, parent_message_ids)
+  end
+
   def count_group_conversation_unread_threads(
         group_id,
         conversation_id,

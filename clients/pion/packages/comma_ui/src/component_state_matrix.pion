@@ -1,0 +1,707 @@
+// Permanent Component × State visual matrix and invariant suite for `comma_ui`:
+// 12 core interactive component families × 6 real `ui::Tester`-driven interaction states
+// (Rest, Hover, Pressed, Focus, Open / Selected, Disabled), shared by pure `comma_ui`
+// tests (Linux CI) and `comma_ui_shots` (2× native Metal overview boards).
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The 6 real interaction states driven via `ui::Tester`.
+#derive(Eq)
+pub enum MatrixState {
+  Rest
+  Hover
+  Pressed
+  Focus
+  OpenSelected
+  Disabled
+}
+
+///|
+/// The 12 core interactive component rows in the matrix.
+#derive(Eq)
+pub enum MatrixRow {
+  Button
+  IconButton
+  PlainButton
+  SelectDropdown
+  ModelPicker
+  Menu
+  Input
+  ToggleCheckRadio
+  BadgeTag
+  PopupTooltip
+  Dialog
+  SettingsAndRail
+}
+
+///|
+/// All 12 component rows in display order.
+pub fn matrix_rows() -> Array[MatrixRow] {
+  [
+    MatrixRow::Button,
+    MatrixRow::IconButton,
+    MatrixRow::PlainButton,
+    MatrixRow::SelectDropdown,
+    MatrixRow::ModelPicker,
+    MatrixRow::Menu,
+    MatrixRow::Input,
+    MatrixRow::ToggleCheckRadio,
+    MatrixRow::BadgeTag,
+    MatrixRow::PopupTooltip,
+    MatrixRow::Dialog,
+    MatrixRow::SettingsAndRail,
+  ]
+}
+
+///|
+/// All 6 interaction state columns in display order.
+pub fn matrix_states() -> Array[MatrixState] {
+  [
+    MatrixState::Rest,
+    MatrixState::Hover,
+    MatrixState::Pressed,
+    MatrixState::Focus,
+    MatrixState::OpenSelected,
+    MatrixState::Disabled,
+  ]
+}
+
+///|
+/// Short row title shown in the matrix header column.
+pub fn matrix_row_title(row : MatrixRow) -> String {
+  match row {
+    MatrixRow::Button => "01 · Button"
+    MatrixRow::IconButton => "02 · Icon & Pill"
+    MatrixRow::PlainButton => "03 · PlainButton"
+    MatrixRow::SelectDropdown => "04 · Select / Dropdown"
+    MatrixRow::ModelPicker => "05 · ModelPicker"
+    MatrixRow::Menu => "06 · Menu"
+    MatrixRow::Input => "07 · Input / Search"
+    MatrixRow::ToggleCheckRadio => "08 · Toggle · Check · Radio"
+    MatrixRow::BadgeTag => "09 · Badge / Tag"
+    MatrixRow::PopupTooltip => "10 · Popup / Tooltip"
+    MatrixRow::Dialog => "11 · Dialog"
+    MatrixRow::SettingsAndRail => "12 · SettingsRow & Rail"
+  }
+}
+
+///|
+/// Compact row subtitle describing variants covered in each row.
+pub fn matrix_row_subtitle(row : MatrixRow) -> String {
+  match row {
+    MatrixRow::Button => "Primary · Secondary · Tertiary · Destructive"
+    MatrixRow::IconButton => "IconButton · Close · Circle · Capsule"
+    MatrixRow::PlainButton => "Card · Circle swatch · Text link"
+    MatrixRow::SelectDropdown => "Trigger & expanded radio menu"
+    MatrixRow::ModelPicker => "Trigger & model/effort popover"
+    MatrixRow::Menu => "Normal · Danger · Submenu"
+    MatrixRow::Input => "Search field · focus ring · filled"
+    MatrixRow::ToggleCheckRadio => "Toggle sm/md · Checkbox · Radio"
+    MatrixRow::BadgeTag => "Badges · removable Tag action"
+    MatrixRow::PopupTooltip => "Hover Tooltip · Open Popup"
+    MatrixRow::Dialog => "2-button & 3-button footer"
+    MatrixRow::SettingsAndRail => "SettingsRow · LeftRailItem"
+  }
+}
+
+///|
+/// Column header label for a matrix state.
+pub fn matrix_state_label(state : MatrixState) -> String {
+  match state {
+    MatrixState::Rest => "Rest"
+    MatrixState::Hover => "Hover"
+    MatrixState::Pressed => "Pressed"
+    MatrixState::Focus => "Focus"
+    MatrixState::OpenSelected => "Open / Selected"
+    MatrixState::Disabled => "Disabled"
+  }
+}
+
+///|
+/// Uniform logical cell width across all 6 columns (spacious enough for two-column
+/// ModelPicker popover, Menu + Submenu, Popup, and 3-button Dialog without clipping).
+pub let matrix_cell_w : Double = 436.0
+
+///|
+/// Logical cell dimensions `(w, h)` for a matrix row. Overlay-heavy rows get taller cells
+/// so menus, popovers, tooltips, and dialogs render cleanly without clipping.
+pub fn matrix_cell_size(row : MatrixRow) -> (Double, Double) {
+  match row {
+    MatrixRow::SelectDropdown => (matrix_cell_w, 212.0)
+    MatrixRow::ModelPicker => (matrix_cell_w, 256.0)
+    MatrixRow::Menu => (matrix_cell_w, 224.0)
+    MatrixRow::PopupTooltip => (matrix_cell_w, 200.0)
+    MatrixRow::Dialog => (matrix_cell_w, 236.0)
+    MatrixRow::ToggleCheckRadio => (matrix_cell_w, 148.0)
+    MatrixRow::SettingsAndRail => (matrix_cell_w, 148.0)
+    _ => (matrix_cell_w, 132.0)
+  }
+}
+
+fn cell_host(root : view::View, top_aligned : Bool, body : (view::View, Layer) -> Unit) -> Unit {
+  let layer = Layer::new()
+  layer_node(root, layer)
+  let _ = root.box(fn(page : view::View) -> Unit {
+    let _ = page
+    .fill()
+    .padding(view::Live::Is((16.0, if top_aligned { 14.0 } else { 16.0 }, 16.0, 16.0)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .lines_up(view::Live::Is(Some(if top_aligned { view::Along::Start } else { view::Along::Middle })))
+    .lies_along(view::Live::Is(if top_aligned { view::Lies::Start } else { view::Lies::Middle }))
+    .ground(view::Live::By(fn() { colors().bg_primary }))
+    body(page, layer)
+  })
+}
+
+fn matrix_settings_row(parent : view::View, checked : signals::Signal[Bool], disabled : Bool) -> Unit {
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card.width(view::Live::Is(Some(260.0))).clips(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+    face(card, fn() { comma_tokens::radius_xl }, fn() { colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) })
+    let _ = card.box(fn(r : view::View) -> Unit {
+      let _ = r
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      .alpha(view::Live::Is(if disabled { comma_tokens::opacity_disabled } else { 1.0 }))
+      let _ = r.box(fn(copy : view::View) -> Unit {
+        let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = text_node(copy, fn() { "Alerts" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium, one_line=true)
+        let _ = text_node(copy, fn() { "Desktop chime" }, role=comma_tokens::type_mini, ink=fn() { colors().text_quaternary }, one_line=true)
+      })
+      let _ = toggle_node(r, fn() { checked.get() }, fn(v : Bool) { cause(fn() { checked.set(v) }) }, fn() { "Alerts toggle" }, size=ControlSize::ControlSm, disabled=fn() { disabled })
+    })
+  })
+}
+
+///|
+/// Build the component tree for a `(row, state)` cell. Public so `comma_ui_shots` can pass
+/// it directly to `film::picture` for native 2× Metal rendering.
+pub fn build_matrix_cell(root : view::View, row : MatrixRow, state : MatrixState) -> Unit {
+  let is_disabled = state == MatrixState::Disabled
+  let is_open = state == MatrixState::OpenSelected
+  match row {
+    MatrixRow::Button =>
+      cell_host(root, false, fn(p : view::View, _layer : Layer) {
+        if is_open {
+          let chosen = signals::signal(1)
+          let _ = p.box(fn(col : view::View) -> Unit {
+            let _ = col.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = button_group_node(col, ["List", "Board", "Feed"], chosen, dot=1, label="View")
+            let _ = button_node(col, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary, size=Size::Xs, dot=true)
+          })
+        } else {
+          let _ = p.box(fn(grid : view::View) -> Unit {
+            let _ = grid.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = grid.box(fn(r1 : view::View) -> Unit {
+              let _ = r1.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = button_node(r1, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary, size=Size::Xs, disabled=fn() { is_disabled })
+              let _ = button_node(r1, fn() { "Cancel" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Xs, disabled=fn() { is_disabled })
+            })
+            let _ = grid.box(fn(r2 : view::View) -> Unit {
+              let _ = r2.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = button_node(r2, fn() { "More" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, size=Size::Xs, disabled=fn() { is_disabled })
+              let _ = button_node(r2, fn() { "Delete" }, fn() { () }, hierarchy=Hierarchy::Destructive, size=Size::Xs, disabled=fn() { is_disabled })
+            })
+          })
+        }
+      })
+    MatrixRow::IconButton =>
+      cell_host(root, false, fn(p : view::View, _layer : Layer) {
+        let _ = p.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = button_node(r, fn() { "Round add" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, leading=comma_icons::outlined_plus_large, icon_only=true, corner=comma_tokens::radius_full, disabled=fn() { is_disabled })
+          let _ = icon_button_node(r, comma_icons::outlined_settings_gear_2, fn() { "Settings" }, fn() { () }, disabled=fn() { is_disabled })
+          let _ = close_button_node(r, fn() { "Close" }, fn() { () }, size=CloseSize::CloseLg, disabled=fn() { is_disabled })
+          let _ = shell_icon_button_node_toggle(r, comma_icons::outlined_home_roof, comma_icons::filled_home_roof, fn() { is_open }, fn() { "Home toggle" }, fn() { () }, disabled=fn() { is_disabled })
+          let _ = button_node(r, fn() { "Pill" }, fn() { () }, hierarchy=if is_open { Hierarchy::Primary } else { Hierarchy::SecondaryGray }, size=Size::Xs, corner=comma_tokens::radius_full, disabled=fn() { is_disabled })
+        })
+      })
+    MatrixRow::PlainButton =>
+      cell_host(root, false, fn(p : view::View, _layer : Layer) {
+        let _ = p.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          // 1. Circular color swatch (must keep circular radius for focus ring, zero gray hover box)
+          let _ = plain_button_node(r, fn() { "Accent swatch" }, fn() { () }, fn(b : view::View) {
+            let _ = b
+            .width(view::Live::Is(Some(28.0)))
+            .height(view::Live::Is(Some(28.0)))
+            .radius(view::Live::Is(14.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .alpha(view::Live::Is(if is_disabled { comma_tokens::opacity_disabled } else { 1.0 }))
+            face(b, fn() { 14.0 }, fn() { colors().bg_brand_solid }, edge=fn() { if is_open { (2.0, colors().border_brand) } else { (0.0, 0L) } })
+            if is_open {
+              let _ = icon_node(b, comma_icons::outlined_checkmark_1, 14.0, fn() { colors().text_white })
+            }
+          }, disabled=fn() { is_disabled }, hover_ground=false)
+          // 2. Rounded card wrapped in plain_button_node (face() suppresses default gray hover box)
+          let _ = plain_button_node(r, fn() { "Card item" }, fn() { () }, fn(b : view::View) {
+            let _ = b
+            .padding(view::Live::Is((10.0, 7.0, 10.0, 7.0)))
+            .alpha(view::Live::Is(if is_disabled { comma_tokens::opacity_disabled } else { 1.0 }))
+            face(b, fn() { comma_tokens::radius_lg }, fn() { if is_open { colors().bg_brand_primary } else { colors().bg_secondary } }, edge=fn() { (comma_tokens::border_width_default, if is_open { colors().border_brand } else { colors().border_primary }) })
+            let _ = text_node(b, fn() { "Card" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium, one_line=true)
+          }, disabled=fn() { is_disabled })
+          // 3. Plain text link (hover_ground=false -> zero gray hover box)
+          let _ = plain_button_node(r, fn() { "Text link" }, fn() { () }, fn(b : view::View) {
+            let _ = b.padding(view::Live::Is((2.0, 2.0, 2.0, 2.0)))
+            let _ = text_node(b, fn() { "Details" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium, ink=fn() { let c = colors(); if is_disabled { c.text_disabled } else { c.text_brand_secondary } }, one_line=true)
+          }, disabled=fn() { is_disabled }, hover_ground=false)
+        })
+      })
+    MatrixRow::SelectDropdown =>
+      cell_host(root, true, fn(p : view::View, layer : Layer) {
+        let chosen = signals::signal(if is_open { 1 } else { 0 })
+        let _ = dropdown_node(p, layer, ["Auto detect", "English", "Simplified Chinese"], chosen, label="Language", width=220.0, disabled=fn() { is_disabled }, size=ControlSize::ControlSm)
+      })
+    MatrixRow::ModelPicker =>
+      cell_host(root, true, fn(p : view::View, layer : Layer) {
+        let pk = ModelPicker::new([
+          picker_model("opus", "Opus 5", family="Opus", efforts=["low", "high"]),
+          picker_model("sonnet", "Sonnet 5", family="Sonnet", efforts=["low", "high"]),
+        ])
+        let chosen = signals::signal(model_choice(Some("opus"), effort=Some("high")))
+        let _ = model_picker_node(p, layer, pk, fn() { chosen.get() }, label="Agent model", fixed=true, disabled=fn() { is_disabled }, builtin=false)
+      })
+    MatrixRow::Menu =>
+      cell_host(root, true, fn(p : view::View, layer : Layer) {
+        let open = signals::signal(false)
+        let trig = button_node(p, fn() { "Actions" }, fn() { cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, trailing=comma_icons::outlined_chevron_down_small, disabled=fn() { is_disabled })
+        menu_node(layer, trig, open, fn() {
+          [
+            menu_item("Rename", fn() { () }, icon=comma_icons::outlined_edit_big),
+            menu_submenu("Move to", [menu_item("Backlog", fn() { () }), menu_item("Done", fn() { () })]),
+            menu_item("Delete", fn() { () }, danger=true, divided=true),
+          ]
+        }, label="Actions menu", width=164.0)
+      })
+    MatrixRow::Input =>
+      cell_host(root, false, fn(p : view::View, _layer : Layer) {
+        let initial = if is_open { "release notes" } else { "" }
+        let field = ui::Field::new(text=initial)
+        let _ = p.box(fn(w : view::View) -> Unit {
+          let _ = w.width(view::Live::Is(Some(232.0)))
+          let _ = input_node(w, field, placeholder="Search tasks…", label="Search", size=ControlSize::ControlSm, leading=comma_icons::outlined_magnifying_glass, disabled=fn() { is_disabled })
+        })
+      })
+    MatrixRow::ToggleCheckRadio =>
+      cell_host(root, false, fn(p : view::View, _layer : Layer) {
+        let sm_on = signals::signal(is_open)
+        let md_on = signals::signal(is_open)
+        let ck_on = signals::signal(is_open)
+        let rad = signals::signal(if is_open { 1 } else { 0 })
+        let _ = p.box(fn(col : view::View) -> Unit {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Start)))
+          let _ = col.box(fn(r1 : view::View) -> Unit {
+            let _ = r1.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = toggle_node(r1, fn() { sm_on.get() }, fn(v : Bool) { cause(fn() { sm_on.set(v) }) }, fn() { "Sync" }, size=ControlSize::ControlSm, show_label=true, disabled=fn() { is_disabled })
+            let _ = toggle_node(r1, fn() { md_on.get() }, fn(v : Bool) { cause(fn() { md_on.set(v) }) }, fn() { "Auto" }, size=ControlSize::ControlMd, show_label=true, disabled=fn() { is_disabled })
+          })
+          let _ = col.box(fn(r2 : view::View) -> Unit {
+            let _ = r2.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = check_node(r2, fn() { ck_on.get() }, fn(v : Bool) { cause(fn() { ck_on.set(v) }) }, fn() { "Pin" }, size=ControlSize::ControlSm, show_label=true, disabled=fn() { is_disabled })
+            let _ = r2.box(fn(rad_row : view::View) -> Unit {
+              let _ = rad_row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = radio_node(rad_row, fn() { rad.get() == 1 }, fn() { cause(fn() { rad.set(1) }) }, fn() { "Strict" }, disabled=fn() { is_disabled })
+              let _ = text_node(rad_row, fn() { "Strict" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium, ink=fn() { colors().text_secondary })
+            })
+          })
+        })
+      })
+    MatrixRow::BadgeTag =>
+      cell_host(root, false, fn(p : view::View, _layer : Layer) {
+        let _ = p.box(fn(col : view::View) -> Unit {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = col.box(fn(r1 : view::View) -> Unit {
+            let _ = r1.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = badge_node(r1, fn() { if is_open { "Active" } else { "Brand" } }, tone=if is_disabled { Tone::Gray } else if is_open { Tone::Success } else { Tone::Brand }, kind=if is_open { BadgeKind::Status } else { BadgeKind::PillColor }, dot=true)
+            let _ = badge_node(r1, fn() { "Outline" }, tone=if is_disabled { Tone::Gray } else { Tone::Warning }, kind=BadgeKind::PillOutline)
+            let _ = badge_node(r1, fn() { "Error" }, tone=if is_disabled { Tone::Gray } else { Tone::Error }, kind=BadgeKind::BadgeModern)
+          })
+          let _ = col.box(fn(r2 : view::View) -> Unit {
+            let _ = r2.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            if is_disabled {
+              let _ = tag_node(r2, fn() { "Locked" }, tone=Tone::Gray)
+            } else {
+              let _ = tag_node(r2, fn() { "Design" }, tone=if is_open { Tone::Brand } else { Tone::Gray }, remove=fn() { () })
+              let _ = tag_node(r2, fn() { "Ready" }, tone=Tone::Success)
+            }
+          })
+        })
+      })
+    MatrixRow::PopupTooltip =>
+      cell_host(root, true, fn(p : view::View, layer : Layer) {
+        let pop_open = signals::signal(false)
+        let _ = p.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let tip_btn = button_node(r, fn() { "Info" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, disabled=fn() { is_disabled })
+          tooltip_node(layer, tip_btn, fn() { "Quick hint" }, side=view::Side::Bottom, shortcut=["⌘", "I"], disabled=fn() { is_disabled })
+          let pop_btn = button_node(r, fn() { "Details" }, fn() { cause(fn() { pop_open.set(!signals::untracked(fn() { pop_open.get() })) }) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, disabled=fn() { is_disabled })
+          popup_node(layer, pop_btn, pop_open, fn(body : view::View) {
+            let _ = body.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = text_node(body, fn() { "Popup panel" }, role=comma_tokens::type_small, weight=comma_tokens::weight_semibold)
+            let _ = text_node(body, fn() { "Anchored below trigger." }, role=comma_tokens::type_mini, ink=fn() { colors().text_tertiary })
+          }, label="Details popup", width=PopupWidth::PopupSm)
+        })
+      })
+    MatrixRow::Dialog =>
+      cell_host(root, false, fn(_p : view::View, layer : Layer) {
+        let open = signals::signal(true)
+        dialog_node(
+          layer,
+          open,
+          fn() { if is_open { "Save changes?" } else { "Publish draft" } },
+          description=fn() { if is_open { "Three-action footer layout." } else { "Team members can view it." } },
+          actions=fn(f : view::View) {
+            if is_open {
+              let _ = dialog_action_node(f, fn() { "Reset" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, keycap=false)
+            }
+            let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { () }, keycap=false)
+            let _ = dialog_action_node(f, fn() { "Confirm" }, fn() { () }, hierarchy=Hierarchy::Primary, disabled=fn() { is_disabled }, keycap=false)
+          },
+          width=320.0,
+        )
+      })
+    MatrixRow::SettingsAndRail =>
+      cell_host(root, false, fn(p : view::View, _layer : Layer) {
+        let chosen = signals::signal(if is_open { 1 } else { 0 })
+        let alerts = signals::signal(is_open)
+        let _ = p.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = r.box(fn(rail_box : view::View) -> Unit {
+            let _ = rail_box.padding(view::Live::Is((4.0, 4.0, 4.0, 4.0))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { colors().bg_window }))
+            let _ = left_rail_node(rail_box, [
+              rail_item("Home", comma_icons::outlined_home_roof, filled=comma_icons::filled_home_roof),
+              rail_item("Inbox", comma_icons::outlined_box_2, badge=true),
+            ], chosen)
+          })
+          matrix_settings_row(r, alerts, is_disabled)
+        })
+      })
+  }
+}
+
+fn target_role_and_label(row : MatrixRow, state : MatrixState) -> Option[(view::Role, String)] {
+  match row {
+    MatrixRow::Button => Some((view::Role::Button, "Save"))
+    MatrixRow::IconButton => Some((view::Role::Button, "Round add"))
+    MatrixRow::PlainButton => Some((view::Role::Button, "Accent swatch"))
+    MatrixRow::SelectDropdown => Some((view::Role::Button, if state == MatrixState::OpenSelected { "Language: English" } else { "Language: Auto detect" }))
+    MatrixRow::ModelPicker => Some((view::Role::Button, "Agent model"))
+    MatrixRow::Menu => Some((view::Role::Button, "Actions"))
+    MatrixRow::Input => Some((view::Role::TextField, "Search"))
+    MatrixRow::ToggleCheckRadio => Some((view::Role::Switch, "Sync"))
+    MatrixRow::BadgeTag => if state == MatrixState::Disabled { None } else { Some((view::Role::Button, "Remove")) }
+    MatrixRow::PopupTooltip =>
+      if state == MatrixState::Hover {
+        Some((view::Role::Button, "Info"))
+      } else {
+        Some((view::Role::Button, "Details"))
+      }
+    MatrixRow::Dialog => Some((view::Role::Button, "Confirm"))
+    MatrixRow::SettingsAndRail =>
+      if state == MatrixState::Disabled {
+        Some((view::Role::Switch, "Alerts toggle"))
+      } else {
+        Some((view::Role::Button, "Inbox"))
+      }
+  }
+}
+
+///|
+/// Compute the real `film::picture` drive `(script, at_ms, frame_opt)` for a `(row, state)` cell
+/// by laying out the cell once in a pure `ui::Tester` to get exact target centers.
+pub fn matrix_cell_drive(row : MatrixRow, state : MatrixState, dark~ : Bool = false) -> (String, Double, Option[Int]) {
+  set_dark(Some(dark))
+  set_theme(Some(comma_tokens::default_theme))
+  let (w, h) = matrix_cell_size(row)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_matrix_cell(root, row, state) },
+    w=w,
+    h=h,
+    theme=ui_theme,
+    platform=0,
+    dark=dark,
+  )
+  t.run_shown(300.0)
+  let center = fn() -> Option[(Int, Int)] {
+    match target_role_and_label(row, state) {
+      Some((role, label)) => {
+        let r = t.get(role, label=label).rect
+        Some(((r.0 + r.2 / 2.0).round().to_int(), (r.1 + r.3 / 2.0).round().to_int()))
+      }
+      None => None
+    }
+  }
+  let res = match state {
+    MatrixState::Rest => ("", 300.0, None)
+    MatrixState::Hover =>
+      match center() {
+        Some((cx, cy)) => ("move \{cx} \{cy}\nwait 450", 0.0, None)
+        None => ("", 300.0, None)
+      }
+    MatrixState::Pressed =>
+      match center() {
+        Some((cx, cy)) => ("move \{cx} \{cy}\ndrag \{cx} \{cy} 0 0 600", 0.0, Some(15))
+        None => ("", 300.0, None)
+      }
+    MatrixState::Focus =>
+      if row == MatrixRow::PopupTooltip || row == MatrixRow::Dialog {
+        ("key tab\nkey tab\nwait 250", 0.0, None)
+      } else {
+        ("key tab\nwait 250", 0.0, None)
+      }
+    MatrixState::OpenSelected =>
+      match row {
+        MatrixRow::SelectDropdown | MatrixRow::ModelPicker | MatrixRow::PopupTooltip =>
+          match center() {
+            Some((cx, cy)) => ("tapxy \{cx} \{cy}\nwait 450", 0.0, None)
+            None => ("", 300.0, None)
+          }
+        MatrixRow::Menu =>
+          match center() {
+            Some((cx, cy)) => ("tapxy \{cx} \{cy}\nwait 450\nhover Move to\nwait 450", 0.0, None)
+            None => ("", 300.0, None)
+          }
+        _ => ("", 300.0, None)
+      }
+    MatrixState::Disabled =>
+      match center() {
+        Some((cx, cy)) => ("move \{cx} \{cy}\nwait 400", 0.0, None)
+        None => ("", 300.0, None)
+      }
+  }
+  t.dispose()
+  res
+}
+
+///|
+/// Build and genuinely drive a `(row, state)` cell using `ui::Tester`.
+/// Caller owns the returned `ui::Tester` and must call `t.dispose()`.
+pub fn run_matrix_cell(row : MatrixRow, state : MatrixState, dark~ : Bool = false) -> ui::Tester {
+  set_dark(Some(dark))
+  set_theme(Some(comma_tokens::default_theme))
+  let (w, h) = matrix_cell_size(row)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_matrix_cell(root, row, state) },
+    w=w,
+    h=h,
+    theme=ui_theme,
+    platform=0,
+    dark=dark,
+  )
+  t.run_shown(300.0)
+  match state {
+    MatrixState::Rest => ()
+    MatrixState::Hover =>
+      match target_role_and_label(row, state) {
+        Some((role, label)) => {
+          let (x, y, rw, rh) = t.get(role, label=label).rect
+          t.move_to(x + rw / 2.0, y + rh / 2.0)
+          t.run_shown(450.0)
+        }
+        None => ()
+      }
+    MatrixState::Pressed =>
+      match target_role_and_label(row, state) {
+        Some((role, label)) => {
+          let (x, y, rw, rh) = t.get(role, label=label).rect
+          t.move_to(x + rw / 2.0, y + rh / 2.0)
+          t.press_at(x + rw / 2.0, y + rh / 2.0)
+          t.run_shown(250.0)
+        }
+        None => ()
+      }
+    MatrixState::Focus => {
+      // Real keyboard Tab navigation to focus the primary target control.
+      t.tab()
+      t.run_shown(250.0)
+      if row == MatrixRow::PopupTooltip {
+        // Tab once more from "Info" to "Details".
+        t.tab()
+        t.run_shown(250.0)
+      } else if row == MatrixRow::Dialog {
+        // Tab from "Cancel" to "Confirm" so the primary action shows its focus ring.
+        t.tab()
+        t.run_shown(250.0)
+      }
+    }
+    MatrixState::OpenSelected =>
+      match row {
+        MatrixRow::SelectDropdown => {
+          t.click(view::Role::Button, label="Language: English")
+          t.run_shown(450.0)
+        }
+        MatrixRow::ModelPicker => {
+          t.click(view::Role::Button, label="Agent model")
+          t.run_shown(450.0)
+        }
+        MatrixRow::Menu => {
+          t.click(view::Role::Button, label="Actions")
+          t.run_shown(450.0)
+          // Move pointer onto "Move to" submenu row to open submenu beside the menu.
+          let (sx, sy, sw, sh) = t.get(view::Role::MenuItem, label="Move to").rect
+          t.move_to(sx + sw / 2.0, sy + sh / 2.0)
+          t.run_shown(450.0)
+        }
+        MatrixRow::PopupTooltip => {
+          t.click(view::Role::Button, label="Details")
+          t.run_shown(450.0)
+        }
+        _ => ()
+      }
+    MatrixState::Disabled =>
+      // Hover the disabled target to prove disabled controls never paint hover fills.
+      match target_role_and_label(row, state) {
+        Some((role, label)) => {
+          let (x, y, rw, rh) = t.get(role, label=label).rect
+          t.move_to(x + rw / 2.0, y + rh / 2.0)
+          t.run_shown(400.0)
+        }
+        None => ()
+      }
+  }
+  t
+}
+
+fn drawn_rect_matches(d : view::Drawn, r : (Double, Double, Double, Double)) -> Bool {
+  (d.x - r.0).abs() <= 1.5 && (d.y - r.1).abs() <= 1.5 && (d.w - r.2).abs() <= 1.5 && (d.h - r.3).abs() <= 1.5
+}
+
+///|
+/// Run mechanical geometry, focus-ring, hover-ground, and disabled-state invariant checks
+/// on a driven matrix cell. Returns an empty array when every invariant holds.
+pub fn check_matrix_cell(row : MatrixRow, state : MatrixState, t : ui::Tester, _dark : Bool) -> Array[String] {
+  let faults : Array[String] = []
+  let (cw, ch) = matrix_cell_size(row)
+  let c = colors()
+  let ds = t.drawn()
+  // 1. No visible text or opaque surface should overflow outside the cell viewport.
+  for d in ds {
+    if d.alpha <= 0.01 {
+      continue
+    }
+    if d.words != "" && (d.x < -2.0 || d.y < -2.0 || d.x + d.w > cw + 2.0 || d.y + d.h > ch + 2.0) {
+      faults.push("text overflow '\{d.words}': (\{d.x},\{d.y},\{d.w},\{d.h}) > (\{cw},\{ch})")
+    }
+  }
+  // 2. State-specific invariants.
+  match state {
+    MatrixState::Hover =>
+      match row {
+        MatrixRow::Button => {
+          let r = t.get(view::Role::Button, label="Save").rect
+          let mut hit = false
+          for d in ds {
+            if drawn_rect_matches(d, r) && d.ground == c.button_primary_bg_hover {
+              hit = true
+            }
+          }
+          if !hit {
+            faults.push("Button Primary hover ground != button_primary_bg_hover")
+          }
+        }
+        MatrixRow::PlainButton => {
+          // None of the three PlainButton variants (circle swatch, face() card, hover_ground=false link)
+          // may leak a default gray `bg_secondary_hover` backdrop.
+          for lbl in ["Accent swatch", "Card item", "Text link"] {
+            let r = t.get(view::Role::Button, label=lbl).rect
+            for d in ds {
+              if drawn_rect_matches(d, r) && d.ground == c.bg_secondary_hover {
+                faults.push("PlainButton '\{lbl}' leaked unwanted bg_secondary_hover")
+              }
+            }
+          }
+        }
+        MatrixRow::PopupTooltip =>
+          if t.query(view::Role::Tooltip, label="Quick hint") is None {
+            faults.push("Tooltip did not open on real pointer hover")
+          }
+        _ => ()
+      }
+    MatrixState::Focus => {
+      // Every focused interactive control must show a visible focus ring (or brand focus border for Input).
+      let mut has_ring = false
+      let mut ring_radius = 0.0
+      for d in ds {
+        if d.ring.0 > 0.0 && d.ring.2 != 0L {
+          has_ring = true
+          if d.radius > ring_radius {
+            ring_radius = d.radius
+          }
+        }
+      }
+      if row == MatrixRow::Input {
+        let mut has_brand_edge = false
+        for d in ds {
+          if d.edge.0 >= 1.9 && d.edge.1 == c.border_brand {
+            has_brand_edge = true
+          }
+        }
+        if !has_ring && !has_brand_edge {
+          faults.push("Input Focus missing brand border/ring (focus_said='\{t.focus_said()}')")
+        }
+      } else if !has_ring {
+        faults.push("\{matrix_row_title(row)} Focus missing visible focus ring after Tab")
+      }
+      // Circular / pill controls must NEVER fall back to a square (radius == 0) focus ring.
+      if (row == MatrixRow::IconButton || row == MatrixRow::PlainButton || row == MatrixRow::ToggleCheckRadio) && ring_radius <= 0.0 {
+        faults.push("\{matrix_row_title(row)} circular/pill focus ring has square radius=0")
+      }
+    }
+    MatrixState::OpenSelected =>
+      match row {
+        MatrixRow::SelectDropdown =>
+          if t.query(view::Role::MenuItemRadio, label="English") is None {
+            faults.push("SelectDropdown menu did not open")
+          }
+        MatrixRow::ModelPicker =>
+          if t.find("Opus 5") is None || t.find("Sonnet 5") is None {
+            faults.push("ModelPicker popover did not open")
+          }
+        MatrixRow::Menu =>
+          if t.query(view::Role::MenuItem, label="Delete") is None || t.query(view::Role::MenuItem, label="Backlog") is None {
+            faults.push("Menu or submenu did not open")
+          }
+        MatrixRow::PopupTooltip =>
+          if t.query(view::Role::Dialog, label="Details popup") is None {
+            faults.push("Popup did not open on click")
+          }
+        MatrixRow::Dialog =>
+          if t.query(view::Role::Button, label="Reset") is None || t.query(view::Role::Button, label="Cancel") is None || t.query(view::Role::Button, label="Confirm") is None {
+            faults.push("Dialog 3-button footer missing action button")
+          }
+        _ => ()
+      }
+    MatrixState::Disabled =>
+      match target_role_and_label(row, state) {
+        Some((role, label)) => {
+          let node = t.get(role, label=label)
+          if !node.disabled {
+            faults.push("\{matrix_row_title(row)} disabled target not marked disabled")
+          }
+          let r = node.rect
+          for d in ds {
+            if drawn_rect_matches(d, r) {
+              if row == MatrixRow::Button && d.ground == c.button_primary_bg_hover {
+                faults.push("01 · Button disabled target painted button_primary_bg_hover")
+              } else if row == MatrixRow::PlainButton && d.ground == c.bg_secondary_hover {
+                faults.push("03 · PlainButton disabled target painted bg_secondary_hover")
+              } else if row == MatrixRow::IconButton && d.ground == c.sidebar_bg_item && c.sidebar_bg_item != c.bg_disabled {
+                faults.push("02 · IconButton disabled target painted sidebar_bg_item")
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    _ => ()
+  }
+  faults
+}

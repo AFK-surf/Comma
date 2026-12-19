@@ -615,8 +615,20 @@ defmodule CommaWeb.RecommendationRenderer do
   with an explicit round id.
   """
   def proactive_prd(workspace, model, input, max_tokens, timeout_ms, owner_id \\ nil) do
+    system_prompt =
+      case input do
+        %{"mode" => "steer"} ->
+          CommaWeb.ProactivePrd.steer_instructions()
+
+        %{"deliverableFormat" => fmt} when is_binary(fmt) ->
+          CommaWeb.ProactivePrd.instructions(fmt)
+
+        _ ->
+          CommaWeb.ProactivePrd.instructions()
+      end
+
     messages = [
-      %{role: "system", content: CommaWeb.ProactivePrd.instructions()},
+      %{role: "system", content: system_prompt},
       %{role: "user", content: Jason.encode!(input)}
     ]
 

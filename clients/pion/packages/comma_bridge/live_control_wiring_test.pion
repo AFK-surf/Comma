@@ -1351,3 +1351,585 @@ test "live_control 17D R2-B2: cancel after sealed audio sends user.cancel to eli
   r.q.lc.cancel(r.clock[0])
   debug_assert(lc_frame_count(r, "user.cancel") == 1, "cancel emits user.cancel when audio is in-flight/sealed")
 }
+
+test "live_control 19B: dismiss cancels sealed audio unconditionally and starts 15s idle timer" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-19b1")
+  let n = r.q.heard_n
+  r.q.audio_begin(n, 0, Bytes::new(1280))
+  r.q.audio_end(n, 0)
+  debug_assert(r.q.lc.audio_cmd_id == "" && r.q.lc.audio_sealed_ids.length() == 1, "sealed utterance awaiting final")
+
+  // Dismiss while sealed utterance is pending must send unconditional audio.cancel and start 15s idle timer.
+  r.q.close()
+  let last = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1)
+  debug_assert(last.get_str("type") == Some("audio.cancel") && last.get("command_id") is None, "unconditional audio.cancel sent")
+  debug_assert(r.q.lc.audio_cmd_id == "" && r.q.lc.audio_sealed_ids.is_empty(), "audio slots cleared")
+  debug_assert(!r.host.live_control_closes.contains(cid), "keeps socket during 15s idle window")
+  debug_assert(r.q.lc.next_due() == r.clock[0] + 15000L, "15s idle disconnect timer armed")
+  r.clock[0] = r.clock[0] + 14999L
+  r.q.tick()
+  debug_assert(!r.host.live_control_closes.contains(cid), "still open before 15s")
+  r.clock[0] = r.clock[0] + 1L
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid), "closed at 15s idle deadline")
+
+  // Pre-start dismiss clears buffered audio so session.started never flushes pre-dismiss audio.
+  let r2 = cua_rig()
+  r2.q.set_live_control(true)
+  debug_assert(r2.q.summon(), "summoned pre-start")
+  let b2 = "{\"key_id\":\"vk-19b1b\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r2.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, b2), "minted")
+  let cid2 = r2.host.live_control_opens[0].0
+  r2.host.lc_open(cid2)
+  let n2 = r2.q.heard_n
+  r2.q.audio_begin(n2, 0, Bytes::new(2560))
+  r2.q.audio_end(n2, 0)
+  r2.q.close()
+  debug_assert(!r2.host.live_control_closes.contains(cid2), "pre-start dismiss keeps socket open")
+  r2.host.lc_frame(cid2, "{\"type\":\"session.started\",\"session_id\":\"s19b\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r2.q.tick()
+  debug_assert(r2.host.live_control_sends.is_empty() && r2.host.live_control_binaries.is_empty(), "pre-dismiss audio never flushed")
+  r2.clock[0] = r2.clock[0] + 14999L
+  r2.q.tick()
+  debug_assert(!r2.host.live_control_closes.contains(cid2), "pre-start dismissed socket stays open before 15s")
+  r2.clock[0] = r2.clock[0] + 1L
+  r2.q.tick()
+  debug_assert(r2.host.live_control_closes.contains(cid2), "pre-start dismissed socket closes after 15s")
+}
+
+test "live_control 19B: dismissed TranscriptFinal sends user.cancel without ghost-executing" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-19b2")
+  let n = r.q.heard_n
+  r.q.audio_begin(n, 0, Bytes::new(1280))
+  r.q.audio_end(n, 0)
+  let cmd1 = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  debug_assert(cmd1 != "", "captured sealed command_id")
+
+  r.q.close()
+  debug_assert(lc_frame_count(r, "audio.cancel") == 1 && lc_frame_count(r, "user.cancel") == 0, "dismiss sent audio.cancel")
+
+  // Racing late TranscriptFinal arrives after dismiss: must send user.cancel and never set cmd_id/running.
+  r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + cmd1 + "\",\"text\":\"open settings\"}")
+  r.q.tick()
+  debug_assert(lc_frame_count(r, "user.cancel") == 1, "late dismissed TranscriptFinal sends user.cancel")
+  debug_assert(r.q.lc.cmd_id == "" && !r.q.lc.reducer.running && r.q.lc.running_count() == 0, "never enters running state")
+  debug_assert(r.q.lc.steps().is_empty(), "no ghost steps")
+
+  // Unexpected transport close before cancel settles flags uncertain_halt (consumed by sync_lc -> heard_n++ + interrupted step).
+  let heard_before_drop = r.q.heard_n
+  r.host.lc_close(cid, 1006, "")
+  r.q.tick()
+  let drop_steps = r.q.lc.steps()
+  debug_assert(
+    r.q.heard_n == heard_before_drop + 1 &&
+      drop_steps.length() == 1 &&
+      drop_steps[0].text == LC_INTERRUPTED_TEXT &&
+      drop_steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed,
+    "transport loss during dismissed cancel triggers uncertain_halt",
+  )
+
+  // Pre-start (not started) dismissed TranscriptFinal cannot send user.cancel -> uncertain_halt + close_conn.
+  let r2 = cua_rig()
+  r2.q.set_live_control(true)
+  debug_assert(r2.q.summon(), "summoned r2")
+  let b2 = "{\"key_id\":\"vk-19b2b\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r2.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, b2), "minted r2")
+  let cid2 = r2.host.live_control_opens[0].0
+  r2.host.lc_open(cid2)
+  r2.q.close()
+  let heard_before_pre = r2.q.heard_n
+  r2.host.lc_frame(cid2, "{\"type\":\"transcript.final\",\"command_id\":\"u-pre\",\"text\":\"click ok\"}")
+  r2.q.tick()
+  let pre_steps = r2.q.lc.steps()
+  debug_assert(
+    r2.q.heard_n == heard_before_pre + 1 &&
+      r2.host.live_control_closes.contains(cid2) &&
+      pre_steps.length() == 1 &&
+      pre_steps[0].text == LC_INTERRUPTED_TEXT &&
+      pre_steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed,
+    "unsendable dismissed final halts and closes",
+  )
+
+  // Dismissed TranscriptFinal while an earlier command is still running sends targeted user.cancel(u-race)
+  // without prematurely clearing c-old or arming 15s; authoritative status(idle, c-old) or done(c-old) settles it.
+  let r3 = cua_rig()
+  r3.q.set_live_control(true)
+  debug_assert(r3.q.summon(), "summoned r3")
+  let cid3 = lc_answer_open(r3, key_id="vk-19b2c")
+  debug_assert(r3.q.lc.submit("c-old", "click ok", "ws-1", "dev-1", r3.clock[0]), "old cmd running")
+  r3.q.close()
+  r3.host.lc_frame(cid3, "{\"type\":\"transcript.final\",\"command_id\":\"u-race\",\"text\":\"open mail\"}")
+  r3.q.tick()
+  let r3_cancel = lc_json(r3.host.live_control_sends[r3.host.live_control_sends.length() - 1].1)
+  debug_assert(lc_frame_count(r3, "user.cancel") == 1 && r3_cancel.get_str("command_id") == Some("u-race"), "sends targeted user.cancel(u-race)")
+  debug_assert(r3.q.lc.cmd_id == "c-old" && r3.q.lc.running_count() == 1 && r3.q.lc.deadline_at == -1L, "keeps running c-old and waits to arm 15s")
+  r3.host.lc_frame(cid3, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"c-old\"}")
+  r3.q.tick()
+  debug_assert(r3.q.lc.cmd_id == "" && !r3.q.lc.reducer.running && r3.q.lc.running_count() == 0, "scoped idle settles c-old")
+  // u-race cancel is still pending: must NOT arm 15s idle timer or close after 20s until status(idle, u-race) arrives.
+  debug_assert(r3.q.lc.deadline_at == -1L, "waits for u-race cancel to settle before arming 15s")
+  r3.clock[0] = r3.clock[0] + 20000L
+  r3.q.tick()
+  debug_assert(!r3.host.live_control_closes.contains(cid3), "r3 stays open past 15s while u-race cancel unsettled")
+  let r3_heard = r3.q.heard_n
+  r3.host.lc_frame(cid3, "{\"type\":\"pong\"}")
+  r3.host.lc_frame(cid3, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"u-race\"}")
+  r3.q.tick()
+  debug_assert(r3.q.lc.next_due() == r3.clock[0] + 15000L, "arms 15s idle timer after u-race settles")
+  r3.clock[0] = r3.clock[0] + 15000L
+  r3.q.tick()
+  debug_assert(r3.host.live_control_closes.contains(cid3) && r3.q.heard_n == r3_heard, "r3 closes cleanly at 15s without uncertain_halt")
+
+  let r4 = cua_rig()
+  r4.q.set_live_control(true)
+  debug_assert(r4.q.summon(), "summoned r4")
+  let cid4 = lc_answer_open(r4, key_id="vk-19b2d")
+  debug_assert(r4.q.lc.submit("c-old", "click ok", "ws-1", "dev-1", r4.clock[0]), "r4 old cmd running")
+  r4.q.close()
+  r4.host.lc_frame(cid4, "{\"type\":\"transcript.final\",\"command_id\":\"u-race\",\"text\":\"open mail\"}")
+  r4.q.tick()
+  debug_assert(r4.q.lc.cmd_id == "c-old" && r4.q.lc.running_count() == 1 && r4.q.lc.deadline_at == -1L, "r4 keeps c-old running until done")
+  r4.host.lc_frame(cid4, "{\"type\":\"done\",\"command_id\":\"c-old\",\"say\":\"Clicked\",\"steps\":1}")
+  r4.q.tick()
+  debug_assert(r4.q.lc.cmd_id == "" && !r4.q.lc.reducer.running && r4.q.lc.running_count() == 0, "done settles c-old")
+  debug_assert(r4.q.lc.deadline_at == -1L, "r4 waits for u-race cancel to settle before arming 15s")
+  r4.clock[0] = r4.clock[0] + 20000L
+  r4.q.tick()
+  debug_assert(!r4.host.live_control_closes.contains(cid4), "r4 stays open past 15s while u-race cancel unsettled")
+  let r4_heard = r4.q.heard_n
+  r4.host.lc_frame(cid4, "{\"type\":\"pong\"}")
+  r4.host.lc_frame(cid4, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"u-race\"}")
+  r4.q.tick()
+  debug_assert(r4.q.lc.next_due() == r4.clock[0] + 15000L, "r4 arms 15s idle timer after u-race settles")
+  r4.clock[0] = r4.clock[0] + 15000L
+  r4.q.tick()
+  debug_assert(r4.host.live_control_closes.contains(cid4) && r4.q.heard_n == r4_heard, "r4 closes cleanly at 15s without uncertain_halt")
+}
+
+test "live_control 20A: seal -> dismiss -> reopen same workspace drops late partial/error and sends targeted user.cancel without polluting or killing c2" {
+  // 1) seal(c1) -> dismiss -> summon/reopen(sameWs) -> late TranscriptPartial(c1) + TranscriptFinal(c1).
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-20a1")
+  let n1 = r.q.heard_n
+  r.q.audio_begin(n1, 0, Bytes::new(1280))
+  r.q.audio_end(n1, 0)
+  let c1 = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  debug_assert(c1 != "", "captured sealed c1")
+
+  r.q.close()
+  debug_assert(r.q.summon(), "reopened same workspace")
+  debug_assert(!r.host.live_control_closes.contains(cid) && r.host.live_control_opens.length() == 1, "reuses same WS")
+
+  // Late partial for c1 is ignored and keeps c1 tracked as cancelled.
+  r.host.lc_frame(cid, "{\"type\":\"transcript.partial\",\"command_id\":\"" + c1 + "\",\"text\":\"open mail\"}")
+  r.q.tick()
+  debug_assert(lc_frame_count(r, "user.cancel") == 0 && r.q.lc.running_count() == 0 && r.q.lc.steps().is_empty(), "late partial dropped")
+
+  // Late final for c1 sends targeted user.cancel(c1), never executes c1, and never arms 15s idle timer while open.
+  r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + c1 + "\",\"text\":\"open mail\"}")
+  r.q.tick()
+  debug_assert(lc_frame_count(r, "user.cancel") == 1, "targeted user.cancel sent")
+  let cancel1 = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1)
+  debug_assert(cancel1.get_str("type") == Some("user.cancel") && cancel1.get_str("command_id") == Some(c1), "user.cancel carries exact c1 command_id")
+  debug_assert(r.q.lc.cmd_id == "" && !r.q.lc.reducer.running && r.q.lc.running_count() == 0, "reopened turn stays idle")
+  debug_assert(r.q.lc.steps().is_empty(), "no ghost steps in reopened turn")
+  debug_assert(r.q.lc.deadline_at == -1L, "open session does not arm 15s dismiss timer")
+
+  // Late TranscriptError for dismissed audio after reopen is silently dropped.
+  let n2 = r.q.heard_n
+  r.q.audio_begin(n2, 0, Bytes::new(1280))
+  r.q.audio_end(n2, 0)
+  let c_err = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  r.q.close()
+  debug_assert(r.q.summon(), "reopened before error")
+  let cancels_before_err = lc_frame_count(r, "user.cancel")
+  r.host.lc_frame(cid, "{\"type\":\"transcript.error\",\"command_id\":\"" + c_err + "\",\"code\":\"asr_failed\"}")
+  r.q.tick()
+  debug_assert(lc_frame_count(r, "user.cancel") == cancels_before_err && r.q.lc.steps().is_empty(), "late error for cancelled audio dropped silently")
+
+  // 2) Same sequence when c2 is already running in reopened turn: late final(c1) sends targeted user.cancel(c1) and keeps c2 intact.
+  let n3 = r.q.heard_n
+  r.q.audio_begin(n3, 0, Bytes::new(1280))
+  r.q.audio_end(n3, 0)
+  let c_stale = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  r.q.close()
+  debug_assert(r.q.summon(), "reopened for c2")
+  debug_assert(r.q.lc.submit("c2", "scroll down", "ws-1", "dev-1", r.clock[0]), "c2 running")
+  r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + c_stale + "\",\"text\":\"open mail\"}")
+  r.q.tick()
+  let cancel2 = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1)
+  debug_assert(cancel2.get_str("type") == Some("user.cancel") && cancel2.get_str("command_id") == Some(c_stale), "targeted cancel sent for c_stale while c2 runs")
+  debug_assert(r.q.lc.cmd_id == "c2" && r.q.lc.reducer.running && r.q.lc.running_count() == 1, "c2 stays running untouched")
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"c2\",\"say\":\"Scrolled\",\"steps\":1}")
+  r.q.tick()
+  let done_steps = r.q.lc.steps()
+  debug_assert(r.q.lc.running_count() == 0 && done_steps.length() == 1 && done_steps[0].state == comma_app_state::QuickCuaStepState::CuaDone, "c2 finishes normally")
+
+  // 3) Pre-start seal -> dismiss -> reopen -> late TranscriptFinal(c_pre) fails closed (uncertain_halt + close_conn).
+  let r2 = cua_rig()
+  r2.q.set_live_control(true)
+  debug_assert(r2.q.summon(), "summoned r2")
+  let b2 = "{\"key_id\":\"vk-20a2\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r2.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, b2), "minted r2")
+  let cid2 = r2.host.live_control_opens[0].0
+  r2.host.lc_open(cid2)
+  let n_pre = r2.q.heard_n
+  r2.q.audio_begin(n_pre, 0, Bytes::new(1280))
+  let c_pre = r2.q.lc.audio_cmd_id
+  r2.q.audio_end(n_pre, 0)
+  r2.q.close()
+  debug_assert(r2.q.summon(), "reopened r2 before session.started")
+  let heard_before = r2.q.heard_n
+  r2.host.lc_frame(cid2, "{\"type\":\"transcript.final\",\"command_id\":\"" + c_pre + "\",\"text\":\"open mail\"}")
+  r2.q.tick()
+  let pre_steps = r2.q.lc.steps()
+  debug_assert(
+    r2.q.heard_n == heard_before + 1 &&
+      r2.host.live_control_closes.contains(cid2) &&
+      pre_steps.length() == 1 &&
+      pre_steps[0].text == LC_INTERRUPTED_TEXT &&
+      pre_steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed,
+    "reopened unstarted cancelled final fails closed",
+  )
+}
+
+test "live_control 20A R2: scoped idle settles superseded cmdA for 15s dismiss and 65 sealed utterances never evict u1" {
+  // 1) A running -> seal B -> close -> summon -> TranscriptFinal(B) then status(idle, command_id: A) (real server order) -> A settles & 15s dismiss works.
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-20ar2a")
+  debug_assert(r.q.lc.submit("cA", "click settings", "ws-1", "dev-1", r.clock[0]), "cA running")
+  let n1 = r.q.heard_n
+  r.q.audio_begin(n1, 0, Bytes::new(1280))
+  r.q.audio_end(n1, 0)
+  let cB = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  r.q.close()
+  debug_assert(r.q.summon(), "reopened")
+  r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + cB + "\",\"text\":\"open mail\"}")
+  r.q.tick()
+  let last_cancel = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1)
+  debug_assert(last_cancel.get_str("type") == Some("user.cancel") && last_cancel.get_str("command_id") == Some(cB), "targeted cancel sent for cB")
+  debug_assert(r.q.lc.cmd_id == "cA" && r.q.lc.running_count() == 1, "cA stays tracked until scoped idle arrives")
+  r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"cA\"}")
+  r.q.tick()
+  debug_assert(r.q.lc.cmd_id == "" && r.q.lc.running_count() == 0 && !r.q.lc.reducer.running, "cA settled on scoped idle status")
+  r.q.close()
+  debug_assert(r.q.lc.deadline_at == -1L, "dismiss waits for cB cancel to settle before arming 15s")
+  r.clock[0] = r.clock[0] + 20000L
+  r.q.tick()
+  debug_assert(!r.host.live_control_closes.contains(cid), "stays open past 15s while cB cancel pending")
+  let r_heard = r.q.heard_n
+  r.host.lc_frame(cid, "{\"type\":\"pong\"}")
+  r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cB + "\"}")
+  r.q.tick()
+  debug_assert(r.q.lc.next_due() == r.clock[0] + 15000L, "arms 15s idle timer after cB settles")
+  r.clock[0] = r.clock[0] + 15000L
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid) && r.q.heard_n == r_heard, "idle socket closes after 15s without uncertain_halt")
+
+  // 2) Receipt-barrier frame order from A across >15s delay (stay dismissed & reopen-then-dismiss),
+  //    verifying B settles, cancelled_cid clears on status(idle, C), and 15s idle close triggers cleanly.
+  for reopen in [false, true] {
+    let r3 = cua_rig()
+    r3.q.set_live_control(true)
+    debug_assert(r3.q.summon(), "summoned r3")
+    let cid3 = lc_answer_open(r3, key_id=if reopen { "vk-20ar3b" } else { "vk-20ar3a" })
+    debug_assert(r3.q.lc.submit("cA", "click settings", "ws-1", "dev-1", r3.clock[0]), "cA running")
+    let n3 = r3.q.heard_n
+    r3.q.audio_begin(n3, 0, Bytes::new(1280))
+    r3.q.audio_end(n3, 0)
+    let cB3 = lc_json(r3.host.live_control_sends[r3.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    r3.host.lc_frame(cid3, "{\"type\":\"transcript.final\",\"command_id\":\"" + cB3 + "\",\"text\":\"open notes\"}")
+    r3.q.tick()
+    debug_assert(r3.q.lc.cmd_id == cB3 && r3.q.lc.running_count() == 1, "B displayed")
+    r3.q.audio_begin(n3, 1, Bytes::new(1280))
+    r3.q.audio_end(n3, 1)
+    let cC3 = lc_json(r3.host.live_control_sends[r3.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    r3.q.close()
+    if reopen { debug_assert(r3.q.summon(), "reopened r3") }
+    r3.host.lc_frame(cid3, "{\"type\":\"transcript.final\",\"command_id\":\"" + cC3 + "\",\"text\":\"open mail\"}")
+    r3.q.tick()
+    let cancel_c3 = lc_json(r3.host.live_control_sends[r3.host.live_control_sends.length() - 1].1)
+    debug_assert(cancel_c3.get_str("type") == Some("user.cancel") && cancel_c3.get_str("command_id") == Some(cC3), "targeted cancel sent for cC3")
+    debug_assert(r3.q.lc.cancelled_cids.contains(cC3) && r3.q.lc.cmd_id == cB3 && r3.q.lc.running_count() == 1, "cB3 still running and cC3 tracked")
+    if reopen { r3.q.close() }
+    // Delay A's receipt past 15s (advance 20s + pong): must NOT idle-close before receipt barrier.
+    r3.clock[0] = r3.clock[0] + 20000L
+    r3.q.tick()
+    debug_assert(!r3.host.live_control_closes.contains(cid3) && r3.q.lc.running_count() == 1 && r3.q.lc.deadline_at == -1L, "stays alive past 15s awaiting receipt")
+    r3.host.lc_frame(cid3, "{\"type\":\"pong\"}")
+    r3.host.lc_frame(cid3, "{\"type\":\"step\",\"command_id\":\"cA\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+    r3.host.lc_frame(cid3, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cB3 + "\"}")
+    r3.host.lc_frame(cid3, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cC3 + "\"}")
+    r3.host.lc_frame(cid3, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"cA\"}")
+    r3.q.tick()
+    let heard_before_close = r3.q.heard_n
+    debug_assert(r3.q.lc.cmd_id == "" && r3.q.lc.running_count() == 0 && !r3.q.lc.reducer.running, "B settled after receipt barrier")
+    debug_assert(r3.q.lc.cancelled_cids.is_empty(), "status(idle, cC3) clears cancelled_cids")
+    debug_assert(r3.q.lc.next_due() == r3.clock[0] + 15000L, "15s idle timer armed after receipt barrier")
+    if reopen {
+      // Behavioral proof: socket drop after status(idle, cC3) cleared cancelled_cid must not trigger uncertain_halt.
+      r3.host.lc_close(cid3, 1006, "")
+      r3.q.tick()
+      debug_assert(r3.q.heard_n == heard_before_close, "no uncertain_halt after cancelled_cid cleared")
+    } else {
+      r3.clock[0] = r3.clock[0] + 15000L
+      r3.q.tick()
+      debug_assert(r3.host.live_control_closes.contains(cid3) && r3.q.heard_n == heard_before_close, "clean 15s idle close without uncertain_halt")
+    }
+  }
+
+  // 3) Same >15s delay followed by outcome_unknown receipt/error halts uncertain immediately.
+  for unknown_frame in [
+    "{\"type\":\"step\",\"command_id\":\"cA\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"unknown\",\"reason\":\"transport_error\"},\"elapsed_ms\":10}",
+    "{\"type\":\"error\",\"code\":\"outcome_unknown\",\"message\":\"unknown\"}",
+  ] {
+    let ru = cua_rig()
+    ru.q.set_live_control(true)
+    debug_assert(ru.q.summon(), "summoned ru")
+    let cidu = lc_answer_open(ru, key_id="vk-20ar3u")
+    debug_assert(ru.q.lc.submit("cA", "click settings", "ws-1", "dev-1", ru.clock[0]), "ru cA running")
+    let nu = ru.q.heard_n
+    ru.q.audio_begin(nu, 0, Bytes::new(1280))
+    ru.q.audio_end(nu, 0)
+    let cBu = lc_json(ru.host.live_control_sends[ru.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    ru.host.lc_frame(cidu, "{\"type\":\"transcript.final\",\"command_id\":\"" + cBu + "\",\"text\":\"open notes\"}")
+    ru.q.tick()
+    ru.q.audio_begin(nu, 1, Bytes::new(1280))
+    ru.q.audio_end(nu, 1)
+    let cCu = lc_json(ru.host.live_control_sends[ru.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    ru.q.close()
+    ru.host.lc_frame(cidu, "{\"type\":\"transcript.final\",\"command_id\":\"" + cCu + "\",\"text\":\"open mail\"}")
+    ru.q.tick()
+    ru.clock[0] = ru.clock[0] + 20000L
+    ru.q.tick()
+    debug_assert(!ru.host.live_control_closes.contains(cidu), "ru still connected past 15s")
+    let heard_before_u = ru.q.heard_n
+    ru.host.lc_frame(cidu, "{\"type\":\"pong\"}")
+    ru.host.lc_frame(cidu, unknown_frame)
+    ru.q.tick()
+    let u_steps = ru.q.lc.steps()
+    debug_assert(
+      ru.host.live_control_closes.contains(cidu) &&
+        ru.q.heard_n == heard_before_u + 1 &&
+        u_steps.length() > 0 &&
+        u_steps[u_steps.length() - 1].text == LC_UNCERTAIN_TEXT,
+      "outcome_unknown halts uncertain after >15s delay",
+    )
+  }
+
+  // 4) Reopened owned final(D) is never cleared by late status(idle, B/C/A).
+  let rd = cua_rig()
+  rd.q.set_live_control(true)
+  debug_assert(rd.q.summon(), "summoned rd")
+  let cidd = lc_answer_open(rd, key_id="vk-20ar3d")
+  debug_assert(rd.q.lc.submit("cA", "click settings", "ws-1", "dev-1", rd.clock[0]), "rd cA running")
+  let nd1 = rd.q.heard_n
+  rd.q.audio_begin(nd1, 0, Bytes::new(1280))
+  rd.q.audio_end(nd1, 0)
+  let cBd = lc_json(rd.host.live_control_sends[rd.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  rd.host.lc_frame(cidd, "{\"type\":\"transcript.final\",\"command_id\":\"" + cBd + "\",\"text\":\"open notes\"}")
+  rd.q.tick()
+  rd.q.audio_begin(nd1, 1, Bytes::new(1280))
+  rd.q.audio_end(nd1, 1)
+  let cCd = lc_json(rd.host.live_control_sends[rd.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  rd.q.close()
+  debug_assert(rd.q.summon(), "reopened rd")
+  rd.host.lc_frame(cidd, "{\"type\":\"transcript.final\",\"command_id\":\"" + cCd + "\",\"text\":\"open mail\"}")
+  rd.q.tick()
+  let nd2 = rd.q.heard_n
+  rd.q.audio_begin(nd2, 0, Bytes::new(1280))
+  rd.q.audio_end(nd2, 0)
+  let cDd = lc_json(rd.host.live_control_sends[rd.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  rd.host.lc_frame(cidd, "{\"type\":\"transcript.final\",\"command_id\":\"" + cDd + "\",\"text\":\"scroll down\"}")
+  rd.q.tick()
+  debug_assert(rd.q.lc.cmd_id == cDd && rd.q.lc.running_count() == 1, "owned final(D) running")
+  rd.host.lc_frame(cidd, "{\"type\":\"step\",\"command_id\":\"cA\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+  rd.host.lc_frame(cidd, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cBd + "\"}")
+  rd.host.lc_frame(cidd, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cCd + "\"}")
+  rd.host.lc_frame(cidd, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"cA\"}")
+  rd.q.tick()
+  debug_assert(rd.q.lc.cmd_id == cDd && rd.q.lc.running_count() == 1 && rd.q.lc.reducer.running, "late stale idle(B/C/A) never clears owned D")
+  rd.host.lc_frame(cidd, "{\"type\":\"done\",\"command_id\":\"" + cDd + "\",\"say\":\"Scrolled\",\"steps\":1}")
+  rd.q.tick()
+  debug_assert(rd.q.lc.cmd_id == "" && rd.q.lc.running_count() == 0, "D completes normally")
+
+  // 5) 65 sealed utterances -> close -> summon -> late TranscriptFinal(u1) still sends targeted user.cancel(u1).
+  let r2 = cua_rig()
+  r2.q.set_live_control(true)
+  debug_assert(r2.q.summon(), "summoned r2")
+  let cid2 = lc_answer_open(r2, key_id="vk-20ar2b")
+  let n2 = r2.q.heard_n
+  let mut u1 = ""
+  for i in 0..<65 {
+    r2.q.audio_begin(n2, i, Bytes::new(1280))
+    r2.q.audio_end(n2, i)
+    if i == 0 {
+      u1 = lc_json(r2.host.live_control_sends[r2.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    }
+  }
+  debug_assert(u1 != "", "captured u1")
+  r2.q.close()
+  debug_assert(r2.q.summon(), "reopened r2")
+  r2.host.lc_frame(cid2, "{\"type\":\"transcript.final\",\"command_id\":\"" + u1 + "\",\"text\":\"open mail\"}")
+  r2.q.tick()
+  let cancel_u1 = lc_json(r2.host.live_control_sends[r2.host.live_control_sends.length() - 1].1)
+  debug_assert(cancel_u1.get_str("type") == Some("user.cancel") && cancel_u1.get_str("command_id") == Some(u1), "1st of 65 dismissed utterances still sends user.cancel(u1)")
+  debug_assert(r2.q.lc.running_count() == 0 && r2.q.lc.cmd_id == "", "reopened turn stays idle after 65-utterance late final")
+}
+
+test "live_control 20A R4: pending targeted cancel blocks 15s idle close and disarms existing idle timer until C settles or halts uncertain" {
+  // 1) A -> B -> C where A settles at 200ms while C already entered acting (both stay-dismissed and reopen-then-dismiss).
+  for reopen in [false, true] {
+    let r = cua_rig()
+    r.q.set_live_control(true)
+    debug_assert(r.q.summon(), "summoned r")
+    let cid = lc_answer_open(r, key_id=if reopen { "vk-20ar4b" } else { "vk-20ar4a" })
+    debug_assert(r.q.lc.submit("cA", "click settings", "ws-1", "dev-1", r.clock[0]), "cA running")
+    let n = r.q.heard_n
+    r.q.audio_begin(n, 0, Bytes::new(1280))
+    r.q.audio_end(n, 0)
+    let cB = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + cB + "\",\"text\":\"open notes\"}")
+    r.q.tick()
+    r.q.audio_begin(n, 1, Bytes::new(1280))
+    r.q.audio_end(n, 1)
+    let cC = lc_json(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    r.q.close()
+    if reopen { debug_assert(r.q.summon(), "reopened r") }
+    r.host.lc_frame(cid, "{\"type\":\"transcript.final\",\"command_id\":\"" + cC + "\",\"text\":\"open mail\"}")
+    r.q.tick()
+    if reopen { r.q.close() }
+    r.clock[0] = r.clock[0] + 200L
+    r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"cA\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+    r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cB + "\"}")
+    r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"cA\"}")
+    r.q.tick()
+    debug_assert(r.q.lc.cmd_id == "" && r.q.lc.running_count() == 0 && r.q.lc.deadline_at == -1L, "B settled but C cancel keeps idle timer disarmed")
+    r.clock[0] = r.clock[0] + 20000L
+    r.q.tick()
+    debug_assert(!r.host.live_control_closes.contains(cid), "stays connected past 15s awaiting C receipt")
+    let heard_before = r.q.heard_n
+    r.host.lc_frame(cid, "{\"type\":\"pong\"}")
+    r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"" + cC + "\",\"step\":1,\"action_id\":\"a2\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"posted\"},\"elapsed_ms\":12}")
+    r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cC + "\"}")
+    r.q.tick()
+    debug_assert(r.q.lc.next_due() == r.clock[0] + 15000L, "arms 15s only after status(idle, C)")
+    r.clock[0] = r.clock[0] + 14999L
+    r.q.tick()
+    debug_assert(!r.host.live_control_closes.contains(cid), "open at 14999ms")
+    r.clock[0] = r.clock[0] + 1L
+    r.q.tick()
+    debug_assert(r.host.live_control_closes.contains(cid) && r.q.heard_n == heard_before, "clean 15s close without uncertain_halt")
+  }
+
+  // 2) Same early-A-settle path followed by >15s delay then outcome_unknown for C halts uncertain while dismissed.
+  for unknown_frame in [
+    "{\"type\":\"step\",\"command_id\":\"cC-u\",\"step\":1,\"action_id\":\"a2\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"unknown\",\"reason\":\"transport_error\"},\"elapsed_ms\":12}",
+    "{\"type\":\"error\",\"code\":\"outcome_unknown\",\"message\":\"unknown\"}",
+  ] {
+    let ru = cua_rig()
+    ru.q.set_live_control(true)
+    debug_assert(ru.q.summon(), "summoned ru")
+    let cidu = lc_answer_open(ru, key_id="vk-20ar4u")
+    debug_assert(ru.q.lc.submit("cA", "click settings", "ws-1", "dev-1", ru.clock[0]), "ru cA")
+    let nu = ru.q.heard_n
+    ru.q.audio_begin(nu, 0, Bytes::new(1280))
+    ru.q.audio_end(nu, 0)
+    let cBu = lc_json(ru.host.live_control_sends[ru.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+    ru.host.lc_frame(cidu, "{\"type\":\"transcript.final\",\"command_id\":\"" + cBu + "\",\"text\":\"open notes\"}")
+    ru.q.tick()
+    ru.q.close()
+    ru.host.lc_frame(cidu, "{\"type\":\"transcript.final\",\"command_id\":\"cC-u\",\"text\":\"open mail\"}")
+    ru.q.tick()
+    ru.clock[0] = ru.clock[0] + 200L
+    ru.host.lc_frame(cidu, "{\"type\":\"step\",\"command_id\":\"cA\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+    ru.host.lc_frame(cidu, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cBu + "\"}")
+    ru.host.lc_frame(cidu, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"cA\"}")
+    ru.q.tick()
+    ru.clock[0] = ru.clock[0] + 20000L
+    ru.q.tick()
+    debug_assert(!ru.host.live_control_closes.contains(cidu), "ru stays connected past 15s awaiting C")
+    let heard_u = ru.q.heard_n
+    ru.host.lc_frame(cidu, "{\"type\":\"pong\"}")
+    ru.host.lc_frame(cidu, unknown_frame)
+    ru.q.tick()
+    let u_steps = ru.q.lc.steps()
+    debug_assert(
+      ru.host.live_control_closes.contains(cidu) &&
+        ru.q.heard_n == heard_u + 1 &&
+        u_steps.length() > 0 &&
+        u_steps[u_steps.length() - 1].text == LC_UNCERTAIN_TEXT,
+      "C outcome_unknown halts uncertain while dismissed with no displayed cmd",
+    )
+  }
+
+  // 3) No local command: seal C -> dismiss (arms 15s) -> 200ms late final(C) sends user.cancel(C) & disarms 15s.
+  let rn = cua_rig()
+  rn.q.set_live_control(true)
+  debug_assert(rn.q.summon(), "summoned rn")
+  let cidn = lc_answer_open(rn, key_id="vk-20ar4n")
+  let nn = rn.q.heard_n
+  rn.q.audio_begin(nn, 0, Bytes::new(1280))
+  rn.q.audio_end(nn, 0)
+  let cCn = lc_json(rn.host.live_control_sends[rn.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  rn.q.close()
+  debug_assert(rn.q.lc.next_due() == rn.clock[0] + 15000L, "dismiss arms 15s initially")
+  rn.clock[0] = rn.clock[0] + 200L
+  rn.host.lc_frame(cidn, "{\"type\":\"transcript.final\",\"command_id\":\"" + cCn + "\",\"text\":\"open mail\"}")
+  rn.q.tick()
+  debug_assert(rn.q.lc.deadline_at == -1L, "late final(C) disarms existing 15s idle timer")
+  rn.clock[0] = rn.clock[0] + 20000L
+  rn.q.tick()
+  debug_assert(!rn.host.live_control_closes.contains(cidn), "rn stays open past 15s awaiting C")
+  let heard_n = rn.q.heard_n
+  rn.host.lc_frame(cidn, "{\"type\":\"pong\"}")
+  rn.host.lc_frame(cidn, "{\"type\":\"step\",\"command_id\":\"" + cCn + "\",\"step\":1,\"action_id\":\"a3\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a3\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+  rn.host.lc_frame(cidn, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null,\"command_id\":\"" + cCn + "\"}")
+  rn.q.tick()
+  debug_assert(rn.q.lc.next_due() == rn.clock[0] + 15000L, "rn re-arms 15s after status(idle, C)")
+  rn.clock[0] = rn.clock[0] + 14999L
+  rn.q.tick()
+  debug_assert(!rn.host.live_control_closes.contains(cidn), "rn open at 14999ms")
+  rn.clock[0] = rn.clock[0] + 1L
+  rn.q.tick()
+  debug_assert(rn.host.live_control_closes.contains(cidn) && rn.q.heard_n == heard_n, "rn closes cleanly without uncertain_halt")
+
+  // 4) No local command + disarm -> >15s -> step(C, unknown) halts uncertain immediately.
+  let rnu = cua_rig()
+  rnu.q.set_live_control(true)
+  debug_assert(rnu.q.summon(), "summoned rnu")
+  let cidnu = lc_answer_open(rnu, key_id="vk-20ar4nu")
+  let nnu = rnu.q.heard_n
+  rnu.q.audio_begin(nnu, 0, Bytes::new(1280))
+  rnu.q.audio_end(nnu, 0)
+  let cCnu = lc_json(rnu.host.live_control_sends[rnu.host.live_control_sends.length() - 1].1).get_str("command_id").unwrap_or("")
+  rnu.q.close()
+  rnu.clock[0] = rnu.clock[0] + 200L
+  rnu.host.lc_frame(cidnu, "{\"type\":\"transcript.final\",\"command_id\":\"" + cCnu + "\",\"text\":\"open mail\"}")
+  rnu.q.tick()
+  rnu.clock[0] = rnu.clock[0] + 20000L
+  rnu.q.tick()
+  debug_assert(!rnu.host.live_control_closes.contains(cidnu), "rnu stays open past 15s awaiting C")
+  let heard_nu = rnu.q.heard_n
+  rnu.host.lc_frame(cidnu, "{\"type\":\"pong\"}")
+  rnu.host.lc_frame(cidnu, "{\"type\":\"step\",\"command_id\":\"" + cCnu + "\",\"step\":1,\"action_id\":\"a4\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a4\",\"outcome\":\"unknown\",\"reason\":\"transport_error\"},\"elapsed_ms\":10}")
+  rnu.q.tick()
+  let nu_steps = rnu.q.lc.steps()
+  debug_assert(
+    rnu.host.live_control_closes.contains(cidnu) &&
+      rnu.q.heard_n == heard_nu + 1 &&
+      nu_steps.length() > 0 &&
+      nu_steps[nu_steps.length() - 1].text == LC_UNCERTAIN_TEXT,
+    "rnu step(C, unknown) halts uncertain after disarming 15s",
+  )
+}

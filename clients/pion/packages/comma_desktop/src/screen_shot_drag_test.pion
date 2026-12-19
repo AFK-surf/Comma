@@ -248,12 +248,12 @@ test "screen shot drag: the quit closes the disk's thread and waits for it, its 
     // its time no bound here: it returns once the thread has ended)
     worker.close()
     worker.close()
-    quit_waiter(up, up, 9223372036854775807L, also=[(stopped, "the screenshots' files")])
+    quit_wait_all([(up, "the station"), (up, "the Drive node"), (stopped, "the screenshots' files")], 9223372036854775807L)
     if stopped.load() != 1 || fs_list_dir(w, temp).length() != 0 { bad.push("waited for: its files gone as the waiter returns: \{fs_list_dir(w, temp).length()}") }
   })
   // (one that never says it stopped: the waiter gives up at its time (here gone already), saying what is left)
   let said : Array[String] = []
-  quit_waiter(up, up, 0L, say=fn(l : String) { said.push(l) }, also=[(AtomicInt::new(0), "the screenshots' files")])
+  quit_wait_all([(up, "the station"), (up, "the Drive node"), (AtomicInt::new(0), "the screenshots' files")], 0L, say=fn(l : String) { said.push(l) })
   if said.length() != 1 || !said[0].contains("the screenshots' files") { bad.push("given up in time, said: \{said.join("; ")}") }
   let _ = native_rmdir_ok(temp)
   if fs_exists(w, temp) { bad.push("the test's folder is left") }

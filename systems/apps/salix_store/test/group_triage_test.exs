@@ -884,5 +884,42 @@ defmodule SalixStore.GroupTriageTest do
                "oc_rd",
                since_later
              )
+
+    # 5. Low-signal cmft_router_low_signal batch is isolated into its own reason_codes bucket
+    {:ok, :appended, b5} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("b5", 6, "green ci"), %{sender_id: "B0MAIL", sender_type: "app"}),
+        at(40_000)
+      )
+
+    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(49_000))
+
+    :ok =
+      GroupTriage.complete_batch(
+        b5,
+        "w1",
+        %{state: "applied", decision_kind: "delegate", reason_code: "cmft_router_low_signal"},
+        at(49_100)
+      )
+
+    assert {:ok, 2} =
+             GroupTriage.count_recent_operator_bot_wakes(
+               @tenant,
+               "lark",
+               "con_rd",
+               "oc_rd",
+               since_all
+             )
+
+    assert {:ok, 1} =
+             GroupTriage.count_recent_operator_bot_wakes(
+               @tenant,
+               "lark",
+               "con_rd",
+               "oc_rd",
+               since_all,
+               reason_codes: ["cmft_router_low_signal"]
+             )
   end
 end

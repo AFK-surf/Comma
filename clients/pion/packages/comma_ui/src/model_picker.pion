@@ -363,8 +363,9 @@ fn picker_choice_trigger(parent : view::View, picker : ModelPicker, value : () -
     if fixed {
       let _ = t.width(view::Live::Is(Some(tw(64.0))))
     }
-    // (`hover:bg-primary_hover`)
-    face(t, fn() { comma_tokens::radius_lg }, fn() { let c = colors(); mix(c.bg_secondary_hover, hand.shown(t), c.bg_primary) }, edge=fn() { let c = colors(); if picker.open.get() { (2.0, c.border_primary) } else { (comma_tokens::border_width_default, c.border_primary) } }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    // (`bg-primary hover:bg-primary_hover ring-1 ring-primary`: the ring stays 1px while the panel is open; only
+    // `focus-visible:ring-2`, the focus ring below, is wider)
+    face(t, fn() { comma_tokens::radius_lg }, fn() { let c = colors(); mix(c.bg_secondary, hand.shown(t), c.bg_primary) }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let _ = t.box(fn(slot : view::View) -> Unit {
       slot.pick(fn() { value().model }, fn(s : view::View, id : Option[String]) {
         match picker.model(id) {
@@ -441,7 +442,7 @@ fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker,
     let e = opening(p, fn() { picker.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
     let _ = p.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=label))))
-    panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { picker.open.get() })
+    panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { picker.open.get() }, edge_width=comma_tokens::border_width_default)
     // (its ground whole before its words come, going after them: never its words over the page's)
     let _ = p.alpha(view::Live::By(fn() { ground_share(e.shown(p)) }))
     let words = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { words_share(e.shown(p)) })) }
@@ -565,7 +566,7 @@ fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker,
           // (MenuPopover `placement="right bottom"`, `offset spacing.md`)
           let _ = ap.beside(acct.id(), side=view::Side::Right, along=view::Along::End, offset=comma_tokens::space_md)
           let _ = ap.width(view::Live::Is(Some(tw(72.0)))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=labels.account))))
-          panel_look(ap, ae, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, open=fn() { accounts_open.get() })
+          panel_look(ap, ae, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, open=fn() { accounts_open.get() }, edge_width=comma_tokens::border_width_default)
           let _ = ap.alpha(view::Live::By(fn() { ground_share(ae.shown(ap)) }))
           let outer = ap
           // (its rows in one group, shown once its ground is whole)

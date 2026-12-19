@@ -44,6 +44,8 @@ fn test_focus(
       frame: elem_frame,
       marked_text_length: marked,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
     cjk_input_source: false,
     focus_change_epoch: epoch,
@@ -141,6 +143,7 @@ test "proactivity FileCardHost wire contract: golden showProposals parity and ge
         dismiss_label: en.dismiss,
         draft_id: Some("draft-1"),
         draft_rev: Some(2),
+        artifact_kind: None,
         intent_epoch: "ie-1",
         source_kind: "slack",
         state: None,
@@ -157,6 +160,7 @@ test "proactivity FileCardHost wire contract: golden showProposals parity and ge
         dismiss_label: en.dismiss,
         draft_id: None,
         draft_rev: None,
+        artifact_kind: None,
         intent_epoch: "ie-1",
         source_kind: "github",
         state: None,
@@ -173,6 +177,7 @@ test "proactivity FileCardHost wire contract: golden showProposals parity and ge
       remaining_ms: 10000,
     }),
     anchor_rect: test_rect(1800.0, 40.0, 1200.0, 800.0),
+    selection_bounds: None,
     target_window_number: 1,
     appearance: "system",
   })
@@ -432,6 +437,94 @@ test "proactivity scope/veto chain and sensitive text redaction" {
   debug_assert(!clean.contains("abcdef123456") && clean.contains("[token]"), "bearer redacted")
   debug_assert(!clean.contains("sk_live_") && clean.contains("[secret]"), "api key redacted")
   debug_assert(!clean.contains("415-555-0199") && clean.contains("[phone]"), "phone redacted")
+
+  // W0-3: PEM private keys, URL sensitive params, extended cloud prefixes, Luhn cards, and fail-closed residual check
+  let pem = "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\n-----END RSA PRIVATE KEY----- after"
+  debug_assert(
+    redact_sensitive_text_safe(pem) == RedactionOutcome::Redacted("before [secret] after", 1),
+    "PEM private key redacted with count 1",
+  )
+  let unterminated_pem = "leak -----BEGIN PRIVATE KEY-----\nabcdef123456"
+  debug_assert(
+    redact_sensitive_text_safe(unterminated_pem) == RedactionOutcome::Redacted("leak [secret]", 1),
+    "unterminated PEM private key redacted",
+  )
+  let pgp_pem = "pgp -----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n-----END PGP PRIVATE KEY BLOCK----- end"
+  debug_assert(
+    redact_sensitive_text_safe(pgp_pem) == RedactionOutcome::Redacted("pgp [secret] end", 1),
+    "PGP private key block redacted with count 1",
+  )
+  let url = "see https://example.com/cb?page=2&token=abc123&api_key=my_secret_key&code=oauth_code_123&X-Amz-Signature=deadbeef#sig=xyz789&tab=info"
+  debug_assert(
+    redact_sensitive_text_safe(url) ==
+      RedactionOutcome::Redacted("see https://example.com/cb?page=2&token=[secret]&api_key=[secret]&code=[secret]&X-Amz-Signature=[secret]#sig=[secret]&tab=info", 5),
+    "URL sensitive query/fragment params redacted with count 5",
+  )
+  for bypass_url in [
+    "https://example.com/?token=[secret]REAL_LEAK_123",
+    "https://example.com/?token=[secret]]REALTOKEN",
+  ] {
+    debug_assert(has_residual_secret(bypass_url), "prefix [secret] bypass flagged as residual: " + bypass_url)
+    debug_assert(
+      redact_sensitive_text_safe(bypass_url) == RedactionOutcome::Redacted("https://example.com/?token=[secret]", 1),
+      "prefix [secret] bypass fully redacted with count 1: " + bypass_url,
+    )
+  }
+  let pad_sb = StringBuilder::new()
+  for _ in 0..<96 {
+    pad_sb.write_string("word ")
+  }
+  let boundary_text = pad_sb.to_string() + "https://x.test/?token=rawsecret123"
+  match redact_outbound_text_safe(boundary_text) {
+    RedactionOutcome::Redacted(out, _) => {
+      let out_len = proactivity_decode_codepoints(out).length()
+      debug_assert(out_len >= 470 && out_len <= MAX_TEXT_CHARS, "boundary clipped in 470..500 chars")
+      debug_assert(!out.contains("rawsecret123"), "boundary clipped excludes raw secret")
+      debug_assert(!has_residual_secret(out), "boundary clipped has no residual secret")
+    }
+    RedactionOutcome::Blocked(_) => debug_assert(false, "500-char boundary crossing ?token=[secret] should not block")
+  }
+  let ext_secrets = [
+    "glpat-abcdefghijkl1234",
+    "npm_1234567890abcdef12",
+    "AIzaSyA1234567890abcdefghijk",
+    "ya29.a0AfH6SMBx1234567890",
+    "hf_abcdefghijklmnopqrstuvwxyz",
+    "whsec_1234567890abcdef+/==",
+    "SG.abcdefghijklmnop.1234567890abcdef",
+  ]
+  for secret in ext_secrets {
+    debug_assert(
+      redact_sensitive_text_safe("token " + secret + " done") == RedactionOutcome::Redacted("token [secret] done", 1),
+      "extended prefix redacted: " + secret,
+    )
+  }
+  debug_assert(
+    redact_sensitive_text_safe("pay with 4111-1111-1111-1111 today") ==
+      RedactionOutcome::Redacted("pay with [card] today", 1),
+    "Luhn-valid card redacted as [card]",
+  )
+  match redact_sensitive_text_safe("order 4111-1111-1111-1112") {
+    RedactionOutcome::Redacted(out, _) => debug_assert(!out.contains("[card]"), "non-Luhn order ID never labeled [card]")
+    RedactionOutcome::Blocked(_) => debug_assert(false, "non-Luhn order ID should not block")
+  }
+  debug_assert(
+    redact_sensitive_text_safe("ship the Q4 release notes") == RedactionOutcome::Redacted("ship the Q4 release notes", 0),
+    "plain text has 0 redactions",
+  )
+  debug_assert(!has_residual_secret("https://example.com/?token=[secret]"), "already-redacted URL param is clean")
+  debug_assert(has_residual_secret("https://example.com/?token=rawvalue"), "raw URL param flagged as residual")
+  debug_assert(has_residual_secret("card 4111 1111 1111 1111"), "Luhn card flagged as residual")
+  debug_assert(
+    redact_sensitive_text_safe("sk_live_1234567890abcdef1234", transform=Some(fn(s) { (s, 0) })) ==
+      RedactionOutcome::Blocked("residual_secret"),
+    "residual secret triggers fail-closed Blocked",
+  )
+  debug_assert(
+    redact_outbound_text_safe("https://example.com/?api_key=rawkey123", transform=Some(fn(s) { (s, 0) })) ==
+      RedactionOutcome::Blocked("residual_secret"),
+    "outbound residual secret triggers fail-closed Blocked",
+  )
 }
 
 test "proactivity safe paste: 5 TOCTOU checks downgrade and U+FFFC draft confirmation" {
@@ -605,8 +698,8 @@ test "proactivity service: Lane R claim backoff, 409 open existing task, discard
     TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneR), root_key: Some("rk-1"), proposal: None },
     47_100L,
   )
-  debug_assert(svc.tick(51_000L).length() == 0, "no claim before 4s backoff")
-  let claim_fx = svc.tick(51_100L)
+  debug_assert(svc.tick(59_000L).length() == 0, "no claim before 12s offline fallback")
+  let claim_fx = svc.tick(59_100L)
   let mut has_claim = false
   for e in claim_fx {
     match e {
@@ -614,7 +707,7 @@ test "proactivity service: Lane R claim backoff, 409 open existing task, discard
       _ => ()
     }
   }
-  debug_assert(has_claim, "Lane R same-visit claim fires at +4s")
+  debug_assert(has_claim, "Lane R same-visit fallback claim fires at +12s")
 
   // Claim delivers a Lane T proposal; user clicks Apply -> server returns 409 already_accepted -> opens existing task
   let prop = ProposalWire::{
@@ -624,6 +717,7 @@ test "proactivity service: Lane R claim backoff, 409 open existing task, discard
     intent_epoch: "ie-1",
     draft_id: None,
     draft_rev: None,
+    artifact_kind: None,
     title: "Fix AX lifecycle",
     source_kind: Some(AnchorType::Github),
     expires_at_ms: 120_000L,
@@ -1148,6 +1242,7 @@ test "proactivity P2-10: another account in the same workspace bumps auth_epoch 
     intent_epoch: "ie-1",
     draft_id: None,
     draft_rev: None,
+    artifact_kind: None,
     title: "Lin's card",
     source_kind: Some(AnchorType::Github),
     expires_at_ms: 120_000L,
@@ -1297,6 +1392,7 @@ test "proactivity failed apply: terminal errors clear primary action label, tran
       intent_epoch: "ie-1",
       draft_id: None,
       draft_rev: None,
+      artifact_kind: None,
       title: "Invoice bulk export",
       source_kind: Some(AnchorType::Github),
       expires_at_ms: 120_000L,
@@ -1337,6 +1433,7 @@ test "proactivity_api_request_bytes encodes POST body, GET empty body, bearer au
   debug_assert(post_raw.starts_with("POST /v1/comma/proactive/file-decide HTTP/1.1\r\n"), "POST request line")
   debug_assert(post_raw.contains("authorization: Bearer test-token\r\n"), "POST authorization header")
   debug_assert(post_raw.contains("connection: keep-alive\r\n"), "POST keep-alive header")
+  debug_assert(post_raw.contains("\r\nx-comma-client-capabilities: proactive-image\r\n"), "POST capabilities header exact")
   debug_assert(post_raw.ends_with("\r\n\r\n{\"input_text\":\"send file\"}"), "POST JSON body")
 
   let get_cmd = ProactivityApiCmd::ListDrafts("ws-1")
@@ -1347,6 +1444,7 @@ test "proactivity_api_request_bytes encodes POST body, GET empty body, bearer au
   debug_assert(get_raw.starts_with("GET /v1/comma/proactive/drafts?workspace_id=ws-1 HTTP/1.1\r\n"), "GET request line")
   debug_assert(get_raw.contains("authorization: Bearer test-token\r\n"), "GET authorization header")
   debug_assert(get_raw.contains("connection: keep-alive\r\n"), "GET keep-alive header")
+  debug_assert(get_raw.contains("\r\nx-comma-client-capabilities: proactive-image\r\n"), "GET capabilities header exact")
   debug_assert(get_raw.ends_with("\r\n\r\n"), "GET has empty body")
 }
 
@@ -1381,6 +1479,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_slack), now)
@@ -1402,6 +1502,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: Some(3),
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_ime), now)
@@ -1451,6 +1553,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_obs), now)
@@ -1466,6 +1570,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: Some(2),
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_obs_ime), now)
@@ -1482,6 +1588,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_gh), now)
@@ -1497,6 +1605,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: Some(2),
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_gh_ime), now)
@@ -1522,6 +1632,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_t1), now)
@@ -1554,6 +1666,8 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
       frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_q), now)
@@ -1575,7 +1689,7 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
   let f_q_ime = SensorFocus::{
     ..f_q,
     veto: Some(SensorVeto::ImeComposing),
-    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: None, frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: Some(2), text_bounds: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: None, frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: Some(2), text_bounds: None, selected_text: None, selection_bounds: None }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_q_ime), now)
   api_ctx.emit(ProactivityApiEv::SlackResolved("T123456", "C777777", host.service.governance.auth_epoch, Some(42), SlackResolveResult::Ok(SlackChannelInfo::{ team: "T123456", host: "acme", channel: "C777777" })))
@@ -1617,7 +1731,7 @@ test "proactivity PR1: IME composing pauses without bumping contextEpoch or hidi
   let slack_cfg = "https://app.slack.com/client/T123456/C666666/thread/C666666-1700000000.000600"
   let f_cfg = SensorFocus::{
     ..test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some(slack_cfg)),
-    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("看看我刚截的图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("看看我刚截的图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_cfg), now)
   debug_assert(host.service.pending_slack.is_some(), "pending_slack armed before apply_config")
@@ -1730,7 +1844,7 @@ test "proactivity PR2: dual clock wall_ms (2026-12-15) vs mono_ms (60000), async
   let f_composer = SensorFocus::{
     ..test_focus("com.tinyspeck.slackmacgap", role=Some("AXTextArea")),
     window: Some(SensorWindow::{ window_id: Some(11), title: Some("General - Slack"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), document_path: Some(home + "/Docs/draft.pdf"), page_origin: None, fullscreen: false, anchor_url: None }),
-    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("please check this doc"), frame: Some(SensorRect::{ x: 20.0, y: 600.0, width: 400.0, height: 60.0 }), marked_text_length: Some(0), text_bounds: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("please check this doc"), frame: Some(SensorRect::{ x: 20.0, y: 600.0, width: 400.0, height: 60.0 }), marked_text_length: Some(0), text_bounds: None, selected_text: None, selection_bounds: None }),
     focus_change_epoch: 2,
     element_hash: Some(2L),
   }
@@ -2065,7 +2179,7 @@ test "proactivity PR3: prewarm, async fs_worker thumbnail backfill with stale ca
 
   let f1 = SensorFocus::{
     ..test_focus("com.tinyspeck.slackmacgap", role=Some("AXTextArea")),
-    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f1), now)
   now += 260L
@@ -2105,16 +2219,16 @@ test "proactivity PR3: prewarm, async fs_worker thumbnail backfill with stale ca
   debug_assert(upd_lines.length() == 1 && upd_lines[0].contains("\"type\":\"updateThumbnail\"") && upd_lines[0].contains("iVBORw0KGgo="), "matching cardId sends updateThumbnail and stale ignored")
 
   // 2. Benign append keeps unnamed L0 card alive; new filename, clause, or media conflict hides it
-  let f2 = SensorFocus::{ ..f1, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  let f2 = SensorFocus::{ ..f1, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }) }
   host.handle_sensor_event(SensorToMain::Focus(f2), now)
   debug_assert(host.visible_card().is_some(), "benign append keeps unnamed L0 card alive")
-  let f3 = SensorFocus::{ ..f1, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看，等下再说"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  let f3 = SensorFocus::{ ..f1, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看，等下再说"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }) }
   host.handle_sensor_event(SensorToMain::Focus(f3), now)
   debug_assert(host.visible_card().is_none(), "clause break hides card immediately")
 
   // 2b. Screenshot L0 card hides on "给你看这个文件" -> "给你看这个文件的合同" and in-flight L0 verify blocks commit
   let _ = host.hot_pool.admit(HotFileAdmission::new(home + "/Desktop/shot.png", HotFileSource::Screenshot))
-  let f_ss = SensorFocus::{ ..f1, focus_change_epoch: 2, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  let f_ss = SensorFocus::{ ..f1, focus_change_epoch: 2, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }) }
   host.handle_sensor_event(SensorToMain::Focus(f_ss), now)
   now += 260L
   host.drain()
@@ -2124,7 +2238,7 @@ test "proactivity PR3: prewarm, async fs_worker thumbnail backfill with stale ca
   }
   host.drain()
   debug_assert(host.visible_card().is_some(), "screenshot L0 card shown on 给你看这个文件")
-  let f_ss_conflict = SensorFocus::{ ..f_ss, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件的合同"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  let f_ss_conflict = SensorFocus::{ ..f_ss, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件的合同"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }) }
   host.handle_sensor_event(SensorToMain::Focus(f_ss_conflict), now)
   debug_assert(host.visible_card().is_none(), "benign append introducing doc noun hides L0 screenshot card")
   // In-flight L0 verify blocked when "给你看这个文件的合同" arrives before StatBatchResult
@@ -2133,7 +2247,7 @@ test "proactivity PR3: prewarm, async fs_worker thumbnail backfill with stale ca
   host.handle_sensor_event(SensorToMain::Focus(f_ss2), now)
   now += 260L
   host.drain()
-  let f_ss2_conflict = SensorFocus::{ ..f_ss2, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件的合同"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  let f_ss2_conflict = SensorFocus::{ ..f_ss2, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件的合同"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }) }
   host.handle_sensor_event(SensorToMain::Focus(f_ss2_conflict), now)
   match fs_ctx.recv() {
     Some(ProactivityFsCmd::StatBatch(bid, _)) => fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })])))
@@ -2157,7 +2271,7 @@ test "proactivity PR3: prewarm, async fs_worker thumbnail backfill with stale ca
     ..test_focus("com.google.Chrome", role=Some("AXTextArea")),
     focus_change_epoch: 10,
     window: Some(SensorWindow::{ window_id: Some(99), title: Some("Work Chat"), document_path: None, page_origin: Some("https://secret.example.com"), anchor_url: None, frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), fullscreen: false }),
-    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }),
   }
   host.handle_sensor_event(SensorToMain::Focus(f_orig), now)
   now += 260L; host.drain()
@@ -2181,9 +2295,9 @@ test "proactivity PR3: prewarm, async fs_worker thumbnail backfill with stale ca
     debug_assert(prod_upd.length() == 1 && prod_upd[0].contains("\"type\":\"updateThumbnail\"") && prod_upd[0].contains("\"thumbnailPngBase64\":\"iVBOR"), "proactivity_fs_prod_step emits real PNG UpdateThumbnail")
   }
   // Stepwise backspace: "发你截图" -> "发你截图看看" -> "发你截图看" hides card
-  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_orig, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }), now)
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_orig, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }) }), now)
   debug_assert(host.visible_card().is_some(), "step append keeps card")
-  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_orig, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }), now)
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_orig, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }) }), now)
   debug_assert(host.visible_card().is_none(), "stepwise backspace hides card")
   // Re-show on secret.example.com and dynamically exclude origin via apply_config -> hides immediately
   let f_orig2 = SensorFocus::{ ..f_orig, focus_change_epoch: 11 }
@@ -2461,4 +2575,545 @@ test "proactivity protocol: windowCorner encodes placement string and omits anch
   debug_assert(line.contains("\"placement\":\"windowCorner\""), "windowCorner encodes string placement")
   debug_assert(!line.contains("\"anchorRect\""), "windowCorner omits anchorRect")
   debug_assert(!line.contains("\"targetWindowNumber\""), "windowCorner omits targetWindowNumber")
+}
+
+test "proactivity artifact_kind: wire parsing, encoding, and localized subtitles" {
+  // 1. ProposalLabels::subtitle parity (EN + ZH)
+  let en = proposal_labels("en")
+  let zh = proposal_labels("zh-CN")
+  debug_assert(en.subtitle("slack", ProposalLane::LaneR, None, artifact_kind=Some("prd")) == "PRD draft from Slack thread", "en prd")
+  debug_assert(en.subtitle("slack", ProposalLane::LaneR, None, artifact_kind=Some("image")) == "Image draft from Slack thread", "en image")
+  debug_assert(en.subtitle("slack", ProposalLane::LaneR, None, artifact_kind=Some("demo")) == "Interactive demo from Slack thread", "en demo")
+  debug_assert(en.subtitle("slack", ProposalLane::LaneR, None) == "PRD draft from Slack thread", "en default prd")
+  debug_assert(zh.subtitle("slack", ProposalLane::LaneR, None, artifact_kind=Some("prd")) == "根据 Slack 讨论起草的 PRD", "zh prd")
+  debug_assert(zh.subtitle("slack", ProposalLane::LaneR, None, artifact_kind=Some("image")) == "根据 Slack 讨论生成的图片", "zh image")
+  debug_assert(zh.subtitle("slack", ProposalLane::LaneR, None, artifact_kind=Some("demo")) == "根据 Slack 讨论生成的交互原型", "zh demo")
+  debug_assert(zh.subtitle("slack", ProposalLane::LaneR, None) == "根据 Slack 讨论起草的 PRD", "zh default prd")
+
+  // 2. parse_trigger_answer_json / parse_proposal_wire_json
+  let body_img = "{\"ok\":true,\"proposal\":{\"key\":\"r-img\",\"lane\":\"R\",\"root_key\":\"rk-1\",\"intent_epoch\":\"ie-1\",\"draft_id\":\"d-1\",\"draft_rev\":1,\"artifact_kind\":\"image\",\"title\":\"Arch diagram\",\"source_kind\":\"slack\",\"expires_at_ms\":999999}}"
+  let ans_img = parse_trigger_answer_json(200, body_img)
+  let kind_img = match ans_img.proposal { Some(p) => p.artifact_kind; None => None }
+  debug_assert(kind_img == Some("image"), "parses image artifact_kind")
+
+  let body_demo = "{\"ok\":true,\"proposal\":{\"key\":\"r-demo\",\"lane\":\"R\",\"root_key\":\"rk-1\",\"intent_epoch\":\"ie-1\",\"draft_id\":\"d-2\",\"draft_rev\":1,\"artifact_kind\":\"demo\",\"title\":\"Checkout demo\",\"source_kind\":\"slack\",\"expires_at_ms\":999999}}"
+  let ans_demo = parse_trigger_answer_json(200, body_demo)
+  let kind_demo = match ans_demo.proposal { Some(p) => p.artifact_kind; None => None }
+  debug_assert(kind_demo == Some("demo"), "parses demo artifact_kind")
+
+  let body_unknown = "{\"ok\":true,\"proposal\":{\"key\":\"r-unk\",\"lane\":\"R\",\"root_key\":\"rk-1\",\"intent_epoch\":\"ie-1\",\"draft_id\":\"d-3\",\"draft_rev\":1,\"artifact_kind\":\"video\",\"title\":\"Unknown\",\"source_kind\":\"slack\",\"expires_at_ms\":999999}}"
+  let ans_unk = parse_trigger_answer_json(200, body_unknown)
+  let kind_unk = match ans_unk.proposal { Some(p) => p.artifact_kind; None => Some("missing") }
+  debug_assert(kind_unk == None, "unknown artifact_kind becomes None")
+
+  // 3. encode_main_to_file_card_host emits artifactKind only when Some
+  let cmd = MainToFileCardHost::ShowProposals(ProactiveProposalsShow::{
+    items: [
+      ProactiveProposalFloatItem::{
+        id: "r-img#1",
+        mail_key: "r-img",
+        lane: ProposalLane::LaneR,
+        title: "Arch diagram",
+        subtitle: en.subtitle("slack", ProposalLane::LaneR, None, artifact_kind=Some("image")),
+        primary_action_label: en.preview,
+        dismiss_label: en.dismiss,
+        draft_id: Some("d-1"),
+        draft_rev: Some(1),
+        artifact_kind: Some("image"),
+        intent_epoch: "ie-1",
+        source_kind: "slack",
+        state: None,
+        status_text: None,
+        auto_dismiss_ms: Some(30000),
+      },
+      ProactiveProposalFloatItem::{
+        id: "r-none#1",
+        mail_key: "r-none",
+        lane: ProposalLane::LaneR,
+        title: "PRD",
+        subtitle: en.subtitle("slack", ProposalLane::LaneR, None),
+        primary_action_label: en.preview,
+        dismiss_label: en.dismiss,
+        draft_id: Some("d-0"),
+        draft_rev: Some(1),
+        artifact_kind: None,
+        intent_epoch: "ie-1",
+        source_kind: "slack",
+        state: None,
+        status_text: None,
+        auto_dismiss_ms: Some(30000),
+      },
+    ],
+    undo_banner: None,
+    anchor_rect: test_rect(0.0, 0.0, 1200.0, 800.0),
+    selection_bounds: None,
+    target_window_number: 1,
+    appearance: "system",
+  })
+  let encoded = encode_main_to_file_card_host(cmd)
+  debug_assert(encoded.contains("\"artifactKind\":\"image\""), "emits artifactKind when Some")
+  debug_assert(encoded.contains("\"subtitle\":\"Image draft from Slack thread\""), "emits image subtitle")
+  debug_assert(!encoded.contains("\"artifactKind\":null"), "omits artifactKind when None")
+}
+
+test "proactivity Wave 1b: multi-intent classifier, browser doc selection_pause, SSE parser & push claim, and new API endpoints" (w : World) {
+  // 1. Multi-intent classifier parity
+  debug_assert(classify_local_writing_intent("对比方案 A vs 方案 B 的优缺点") == Some(LocalWritingIntent::Comparison), "comparison CN")
+  debug_assert(classify_local_writing_intent("Compare Postgres vs SQLite trade-offs") == Some(LocalWritingIntent::Comparison), "comparison EN")
+  debug_assert(classify_local_writing_intent("帮我总结一下今天的会议纪要和 Action Items") == Some(LocalWritingIntent::Summary), "summary CN")
+  debug_assert(classify_local_writing_intent("帮我回复这封客户邮件，说明延期原因") == Some(LocalWritingIntent::ReplyDraft), "reply CN")
+  debug_assert(classify_local_writing_intent("画一个登录页的交互稿和低保真原型") == Some(LocalWritingIntent::Prototype), "prototype CN")
+  debug_assert(classify_local_writing_intent("写一份结算页的需求文档 PRD") == Some(LocalWritingIntent::Prd), "prd CN")
+  debug_assert(classify_local_writing_intent("不要自动起草这个 PRD 方案") == None, "refusal rejected")
+  debug_assert(classify_local_writing_intent("PRD") == None, "short text rejected")
+  debug_assert(
+    classify_local_writing_intent("The quarterly rollout moved our migration window to Friday evening after staging checks finished cleanly.", selection_mode=true) == Some(LocalWritingIntent::Summary),
+    "selectionMode prose summary fallback"
+  )
+  debug_assert(
+    classify_local_writing_intent("export function computeTotal(items: number[]) {\n  return 0;\n}", selection_mode=true) == None,
+    "selectionMode rejects code snippet"
+  )
+
+  // 2. Allowlisted browser doc hosts (NB1: Feishu/Lark doc paths only) & selection_pause (1.5s)
+  debug_assert(is_allowed_browser_doc_origin(Some("https://www.notion.so")), "notion allowlisted")
+  debug_assert(is_allowed_browser_doc_origin(Some("https://docs.google.com")), "docs.google.com allowlisted")
+  debug_assert(!is_allowed_browser_doc_origin(Some("http://notion.so")), "http notion rejected")
+  debug_assert(!is_allowed_browser_doc_origin(Some("https://user@notion.so")), "userinfo notion rejected")
+  debug_assert(!is_allowed_browser_doc_origin(Some("javascript://notion.so")), "javascript origin rejected")
+  debug_assert(!is_allowed_browser_doc_origin(Some("https://bank.example.com")), "bank rejected")
+  debug_assert(
+    is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://acme.feishu.cn/docx/abc123")),
+    "feishu docx allowlisted"
+  )
+  debug_assert(
+    !is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://acme.feishu.cn/messenger/")),
+    "feishu messenger rejected"
+  )
+  debug_assert(
+    !is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://acme.feishu.cn/mail/")),
+    "feishu mail rejected"
+  )
+  debug_assert(
+    !is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=None),
+    "feishu without anchorUrl rejected"
+  )
+
+  // NB2: Notion AXWebArea remains vetoed for Lane F (`evaluate_scope`)
+  let notion_web_focus = SensorFocus::{
+    request_id: None,
+    seq: 1,
+    app: Some(SensorApp::{ bundle_id: "com.google.Chrome", name: "Google Chrome", pid: 10, app_version: None }),
+    window: Some(SensorWindow::{
+      title: Some("Q3 Spec"),
+      window_id: Some(77),
+      fullscreen: false,
+      page_origin: Some("https://www.notion.so"),
+      anchor_url: Some("https://www.notion.so/0123456789abcdef0123456789abcdef"),
+      document_path: None,
+      frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }),
+    }),
+    element: Some(SensorElement::{
+      role: Some("AXWebArea"),
+      subrole: None,
+      editable: true,
+      value: Some("drafting Q3 spec"),
+      frame: Some(SensorRect::{ x: 100.0, y: 200.0, width: 800.0, height: 400.0 }),
+      marked_text_length: None,
+      text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
+    }),
+    cjk_input_source: false,
+    focus_change_epoch: 1,
+    element_hash: Some(77L),
+    veto: None,
+  }
+  debug_assert(
+    evaluate_scope(notion_web_focus, DeviceEnvironment::{ locked: false, session_active: true, screen_sharing: false }, VetoSettings::{ blocked_app_bundle_ids: [], blocked_window_patterns: [] }).is_some(),
+    "NB2: browser AXWebArea stays vetoed for Lane F"
+  )
+
+  let notion_anchor = StrongAnchor::{ anchor_type: AnchorType::Notion, key: "notion:0123456789abcdef0123456789abcdef", document_edge: true }
+  let trig = DesktopNoteTrigger::new()
+  trig.observe(Some(LocalWritingObservation::{
+    has_strong_url_anchor: true,
+    doc_anchor: Some(notion_anchor),
+    page_origin: Some("https://www.notion.so"),
+    anchor_url: Some("https://www.notion.so/0123456789abcdef0123456789abcdef"),
+    window_id: Some(77L),
+    bundle_id: "com.google.Chrome",
+    app_name: "Google Chrome",
+    title: Some("Q3 Spec"),
+    element_hash: Some("e77"),
+    text: "对比方案 A vs 方案 B 的延迟和成本",
+    selection_mode: true,
+  }), 10_000L)
+  debug_assert(trig.poll_due(11_400L, true, false, true) is None, "selection_pause waits 1500ms")
+  match trig.poll_due(11_500L, true, false, true) {
+    Some(fired) => {
+      debug_assert(fired.anchor.anchor_type == AnchorType::Notion, "uses notion anchor")
+      debug_assert(fired.breakpoint_kind == BreakpointKind::SelectionPause, "uses selection_pause")
+      debug_assert(fired.payload.selection_mode, "selection_mode true")
+      debug_assert(fired.payload.intent_hint == Some(LocalWritingIntent::Comparison), "intent_hint comparison")
+    }
+    None => debug_assert(false, "expected selection_pause fire at 1500ms")
+  }
+
+  // Non-allowlisted browser host still excluded
+  trig.observe(Some(LocalWritingObservation::{
+    has_strong_url_anchor: false,
+    doc_anchor: None,
+    page_origin: Some("https://bank.example.com"),
+    anchor_url: Some("https://bank.example.com/checking"),
+    window_id: Some(78L),
+    bundle_id: "com.google.Chrome",
+    app_name: "Google Chrome",
+    title: Some("Checking"),
+    element_hash: Some("e78"),
+    text: "对比方案 A vs 方案 B 的利率",
+    selection_mode: true,
+  }), 20_000L)
+  debug_assert(!trig.has_pending(), "non-allowlisted browser host stays excluded")
+
+  // 3. SSE frame parser + draft_ready with rk1:<32hex> root_key triggers zero-wait claim using real anchor_type/anchor_key
+  let server_root_key = "rk1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let parser = SseFrameParser::new()
+  debug_assert(parser.feed(": keepalive\n\nevent: connec").length() == 0, "partial frame buffered")
+  let f1 = parser.feed("ted\r\ndata: {}\r\n\r\nevent: draft_ready\ndata: {\"workspace_id\":\"ws-1\",\"root_key\":\"" + server_root_key + "\",\"draft_id\":\"d-1\",\"draft_rev\":2,\"artifact_kind\":\"prd\",\"title\":\"Comparison\",\"expires_at_ms\":999999}\n\n")
+  debug_assert(f1.length() == 2 && f1[0].event == "connected" && f1[1].event == "draft_ready", "parses connected & draft_ready")
+  let ev = match parse_draft_ready_event(f1[1].data) {
+    Some(e) => e
+    None => { debug_assert(false, "expected valid DraftReadyEvent"); panic() }
+  }
+  debug_assert(ev.draft_id == "d-1" && ev.draft_rev == 2 && ev.artifact_kind == Some("prd"), "DraftReadyEvent fields")
+
+  let svc = ProactivityService::new(true, 1_000L)
+  let cfg = ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+  let _ = svc.sync_config(cfg)
+  let _ = svc.on_sensor_admitted(1_000L)
+  let _ = svc.on_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1_000L)
+  svc.set_active_local_writing_anchor(Some(notion_anchor.key))
+  svc.set_sse_connected(true, 1_000L)
+  let _ = svc.on_trigger_answer(
+    notion_anchor,
+    BreakpointKind::SelectionPause,
+    svc.governance.auth_epoch,
+    TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneR), root_key: Some(server_root_key), proposal: None },
+    2_000L,
+    has_local_writing=true,
+  )
+  // Healthy SSE -> zero polling timers even after 30s
+  debug_assert(svc.tick(32_000L).length() == 0, "no polling timers when SSE connected")
+  // Unknown rk1 root_key is ignored
+  let unknown_ev = DraftReadyEvent::{ ..ev, root_key: "rk1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+  debug_assert(svc.on_sse_draft_ready(unknown_ev).length() == 0, "unknown rk1 root_key ignored")
+  // Push draft_ready with rk1:<32hex> -> immediate claim with canonical AnchorType::Notion + notion_anchor.key!
+  let push_fx = svc.on_sse_draft_ready(ev)
+  let mut pushed_claim = false
+  for e in push_fx {
+    match e {
+      ProactivityEffect::CallClaimProposal("ws-1", AnchorType::Notion, "notion:0123456789abcdef0123456789abcdef", _) => pushed_claim = true
+      _ => ()
+    }
+  }
+  debug_assert(pushed_claim, "SSE draft_ready with rk1 root_key triggers immediate claim with canonical anchor")
+
+  // StreamDraft non-2xx preserves server error code (e.g. draft_rev_changed)
+  match interpret_proactivity_api_response(ProactivityApiCmd::StreamDraft(9, "ws-1", "d-1", Some(1)), 409, "{\"error\":\"draft_rev_changed\"}") {
+    Some(ProactivityApiEv::PreviewDone(9, Err(err))) => debug_assert(err.error_code == "draft_rev_changed", "StreamDraft preserves server error code")
+    _ => debug_assert(false, "expected PreviewDone error for StreamDraft 409")
+  }
+
+  // 4. New API request builders
+  debug_assert(events_sse_path("ws-1") == "/v1/comma/proactive/events?workspace_id=ws-1", "events SSE path")
+  let (sm, sp, _) = encode_proactivity_api_request(ProactivityApiCmd::StreamDraft(1, "ws-1", "d-1", Some(2)))
+  debug_assert(sm == "GET" && sp == "/v1/comma/proactive/drafts/d-1/stream?workspace_id=ws-1&expected_draft_rev=2", "streamDraft request")
+  let (stm, stp, stb) = encode_proactivity_api_request(ProactivityApiCmd::SteerDraft(2, "ws-1", "d-1", 2, "shorter", true))
+  debug_assert(stm == "POST" && stp == "/v1/comma/proactive/drafts/d-1/steer" && stb.contains("\"stream\":true"), "steerDraft request")
+  let (mm, mp, mb) = encode_proactivity_api_request(ProactivityApiCmd::MuteScope("ws-1", "notion:abc", ScopeMuteMode::BriefOnly, Some("Q3")))
+  debug_assert(mm == "POST" && mp == "/v1/comma/proactive/scopes/mute" && mb.contains("\"mode\":\"brief_only\""), "muteScope request")
+
+  // 5. B2 + NB4 + NB7: Real SSE worker transport -> ProactivityHost::drain -> CallClaimProposal,
+  //    403 latch, immediate-200-close backoff, and blocked-app/non-allowlisted browser selection exclusion.
+  let mut host_now = 100_000L
+  let (sse_w, sse_ctx) : (ui::Worker[ProactivitySseCmd, ProactivitySseEv], ui::WorkerCtx[ProactivitySseCmd, ProactivitySseEv]) = ui::Worker::pair()
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let live = proactivity_live_gate()
+  let intr_slot = proactivity_sse_interrupt_slot()
+  let host = ProactivityHost::new(
+    None,
+    None,
+    api_worker=Some(api_w),
+    sse_worker=Some(sse_w),
+    sse_interrupt=intr_slot,
+    live~,
+    supported=true,
+    now_ms=fn() { host_now },
+    wall_ms=Some(fn() { host_now }),
+  )
+  let _ = host.service.sync_config(ProactivityConfig::{
+    ..cfg,
+    blocked_app_bundle_ids: ["com.example.BlockedNotes"],
+    blocked_window_patterns: ["Confidential"],
+  })
+  let _ = host.service.on_sensor_admitted(host_now)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), host_now)
+
+  // NB7: blocked app and non-allowlisted browser tab never enter selection_mode
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{
+    request_id: None,
+    seq: 2,
+    app: Some(SensorApp::{ bundle_id: "com.example.BlockedNotes", name: "Blocked", pid: 21, app_version: None }),
+    window: Some(SensorWindow::{ title: Some("Secret"), window_id: Some(21), fullscreen: false, page_origin: None, anchor_url: None, document_path: None, frame: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: None, frame: None, marked_text_length: None, text_bounds: None, selected_text: Some("对比方案 A vs 方案 B 的延迟"), selection_bounds: None }),
+    cjk_input_source: false,
+    focus_change_epoch: 2,
+    element_hash: Some(21L),
+    veto: None,
+  }), host_now)
+  debug_assert(!host.desktop_note.has_pending(), "NB7: user-blocked app excluded from selection_mode")
+
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{
+    request_id: None,
+    seq: 3,
+    app: Some(SensorApp::{ bundle_id: "com.google.Chrome", name: "Chrome", pid: 22, app_version: None }),
+    window: Some(SensorWindow::{ title: Some("Feishu Messenger"), window_id: Some(22), fullscreen: false, page_origin: Some("https://acme.feishu.cn"), anchor_url: Some("https://acme.feishu.cn/messenger/"), document_path: None, frame: None }),
+    element: Some(SensorElement::{ role: Some("AXWebArea"), subrole: None, editable: false, value: None, frame: None, marked_text_length: None, text_bounds: None, selected_text: Some("对比方案 A vs 方案 B 的延迟"), selection_bounds: None }),
+    cjk_input_source: false,
+    focus_change_epoch: 3,
+    element_hash: Some(22L),
+    veto: None,
+  }), host_now)
+  debug_assert(!host.desktop_note.has_pending(), "NB7: feishu messenger excluded from selection_mode")
+
+  // Private window & user-excluded window never enter selection_mode even on allowlisted Notion doc
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{
+    request_id: None,
+    seq: 4,
+    app: Some(SensorApp::{ bundle_id: "com.google.Chrome", name: "Chrome", pid: 23, app_version: None }),
+    window: Some(SensorWindow::{ title: Some("Q3 Spec — Incognito"), window_id: Some(23), fullscreen: false, page_origin: Some("https://www.notion.so"), anchor_url: Some("https://www.notion.so/0123456789abcdef0123456789abcdef"), document_path: None, frame: None }),
+    element: Some(SensorElement::{ role: Some("AXWebArea"), subrole: None, editable: true, value: None, frame: None, marked_text_length: None, text_bounds: None, selected_text: Some("对比方案 A vs 方案 B 的延迟"), selection_bounds: None }),
+    cjk_input_source: false,
+    focus_change_epoch: 4,
+    element_hash: Some(23L),
+    veto: None,
+  }), host_now)
+  debug_assert(!host.desktop_note.has_pending(), "private window excluded from selection_mode")
+
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{
+    request_id: None,
+    seq: 5,
+    app: Some(SensorApp::{ bundle_id: "com.apple.Notes", name: "Notes", pid: 24, app_version: None }),
+    window: Some(SensorWindow::{ title: Some("Board Confidential Notes"), window_id: Some(24), fullscreen: false, page_origin: None, anchor_url: None, document_path: None, frame: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: None, frame: None, marked_text_length: None, text_bounds: None, selected_text: Some("对比方案 A vs 方案 B 的延迟"), selection_bounds: None }),
+    cjk_input_source: false,
+    focus_change_epoch: 5,
+    element_hash: Some(24L),
+    veto: None,
+  }), host_now)
+  debug_assert(!host.desktop_note.has_pending(), "blocked_window_patterns excluded from selection_mode")
+  // Restore clean non-vetoed focus before SSE test
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{
+    request_id: None,
+    seq: 6,
+    app: Some(SensorApp::{ bundle_id: "com.google.Chrome", name: "Chrome", pid: 25, app_version: None }),
+    window: Some(SensorWindow::{ title: Some("Q3 Spec"), window_id: Some(25), fullscreen: false, page_origin: Some("https://www.notion.so"), anchor_url: Some("https://www.notion.so/0123456789abcdef0123456789abcdef"), document_path: None, frame: None }),
+    element: Some(SensorElement::{ role: Some("AXWebArea"), subrole: None, editable: false, value: None, frame: None, marked_text_length: None, text_bounds: None, selected_text: None, selection_bounds: None }),
+    cjk_input_source: false,
+    focus_change_epoch: 6,
+    element_hash: Some(25L),
+    veto: None,
+  }), host_now)
+
+  // Prime in-front notion anchor & rk1 root_key mapping
+  host.service.set_active_local_writing_anchor(Some(notion_anchor.key))
+  let _ = host.service.on_trigger_answer(
+    notion_anchor,
+    BreakpointKind::SelectionPause,
+    host.service.governance.auth_epoch,
+    TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneR), root_key: Some(server_root_key), proposal: None },
+    host_now,
+    has_local_writing=true,
+  )
+
+  // Drive SSE connect via host.drain() -> sse_ctx receives Connect -> run proactivity_sse_step with fake split-chunk transport
+  let place = comma_host::Place::{ memory: true, dir: "", keychain_service: "" }
+  host.drain()
+  let cmd1 = match sse_ctx.recv() {
+    Some(c) => c
+    None => { debug_assert(false, "expected ProactivitySseCmd::Connect"); panic() }
+  }
+  // Stale conn_gen Closed must NOT clobber the active generation's sse_in_flight / sse_connected
+  let stale_gen = host.sse_conn_gen - 1
+  sse_ctx.emit(ProactivitySseEv::Closed(stale_gen, host.service.governance.auth_epoch, 0, "stale_aborted"))
+  host.drain()
+  debug_assert(host.sse_in_flight, "stale conn_gen Closed does not clear active sse_in_flight")
+  let mut saw_sse_path = false
+  proactivity_sse_step(
+    w,
+    "https://api.example.com",
+    place,
+    cmd1,
+    fn(ev) { sse_ctx.emit(ev) },
+    live,
+    intr_slot,
+    read_identity=Some(fn() { Some(("tok-test", "u1", "u1@example.com")) }),
+    transport=Some(fn(_origin, req, on_ev) {
+      saw_sse_path = req.contains("GET /v1/comma/proactive/events?workspace_id=ws-1")
+      let _ = on_ev(comma_net::ResponseEvent::Head(200, []))
+      let _ = on_ev(comma_net::ResponseEvent::Body("event: draft_re".to_bytes()))
+      let _ = on_ev(comma_net::ResponseEvent::Body(("ady\ndata: {\"workspace_id\":\"ws-1\",\"root_key\":\"" + server_root_key + "\",\"draft_id\":\"d-2\",\"draft_rev\":1,\"artifact_kind\":\"prd\",\"title\":\"Q3 Comparison\",\"expires_at_ms\":999999}\n\n").to_bytes()))
+      let _ = on_ev(comma_net::ResponseEvent::End)
+    }),
+  )
+  debug_assert(saw_sse_path, "SSE worker requests /v1/comma/proactive/events")
+  host.drain()
+  let claimed_via_sse = match api_ctx.recv() {
+    Some(ProactivityApiCmd::ClaimProposal("ws-1", AnchorType::Notion, "notion:0123456789abcdef0123456789abcdef", _, _, _)) => true
+    _ => false
+  }
+  debug_assert(claimed_via_sse, "B2: SSE split-chunk draft_ready triggers canonical ClaimProposal via ProactivityHost::drain")
+
+  // NB4: immediate 200 close (no draft_ready, <10s) escalates backoff to 5s (attempt 1)
+  host_now = host_now + 2_000L
+  host.drain()
+  let cmd2 = match sse_ctx.recv() {
+    Some(c) => c
+    None => { debug_assert(false, "expected reconnect after 2s"); panic() }
+  }
+  proactivity_sse_step(
+    w,
+    "https://api.example.com",
+    place,
+    cmd2,
+    fn(ev) { sse_ctx.emit(ev) },
+    live,
+    intr_slot,
+    read_identity=Some(fn() { Some(("tok-test", "u1", "u1@example.com")) }),
+    transport=Some(fn(_origin, _req, on_ev) {
+      let _ = on_ev(comma_net::ResponseEvent::Head(200, []))
+      let _ = on_ev(comma_net::ResponseEvent::End)
+    }),
+  )
+  host.drain()
+  // At +1s (before 5s escalated backoff), no reconnect yet
+  host_now = host_now + 1_000L
+  host.drain()
+  debug_assert(!host.sse_in_flight && host.service.sse_next_connect_ms == host_now + 4_000L, "NB4: immediate 200 close escalates backoff to 5s")
+
+  // B2/B1: 403 proactivity_unavailable latches sse_refused so repeated focus/drain never reconnects
+  host_now = host_now + 4_000L
+  host.drain()
+  let cmd3 = match sse_ctx.recv() {
+    Some(c) => c
+    None => { debug_assert(false, "expected reconnect after backoff elapsed"); panic() }
+  }
+  proactivity_sse_step(
+    w,
+    "https://api.example.com",
+    place,
+    cmd3,
+    fn(ev) { sse_ctx.emit(ev) },
+    live,
+    intr_slot,
+    read_identity=Some(fn() { Some(("tok-test", "u1", "u1@example.com")) }),
+    transport=Some(fn(_origin, _req, on_ev) {
+      let _ = on_ev(comma_net::ResponseEvent::Head(403, []))
+      let _ = on_ev(comma_net::ResponseEvent::Body("{\"error\":\"proactivity_unavailable\"}".to_bytes()))
+      let _ = on_ev(comma_net::ResponseEvent::End)
+    }),
+  )
+  host.drain()
+  for _ in 0..<5 {
+    host_now = host_now + 5_000L
+    host.drain()
+    debug_assert(!host.sse_in_flight && host.service.sse_refused, "B1/B2: 403 proactivity_unavailable latches SSE refusal across repeated ticks")
+  }
+  sse_w.close()
+  debug_assert(sse_ctx.recv() is None, "B1/B2: zero extra Connect commands sent after 403 latch")
+
+  // B2-b + NB #1: switching session_id while sse_in_flight==true must NOT enqueue a Disconnect that invalidates
+  // the new Connect; and non-followUp draft_ready deduplicates by draft_id:draft_rev without conflicting with 60s idle cooldown.
+  let mut sw_now = 200_000L
+  let (sw_sse_w, sw_sse_ctx) : (ui::Worker[ProactivitySseCmd, ProactivitySseEv], ui::WorkerCtx[ProactivitySseCmd, ProactivitySseEv]) = ui::Worker::pair()
+  let (sw_api_w, sw_api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let sw_live = proactivity_live_gate()
+  let sw_intr = proactivity_sse_interrupt_slot()
+  let sw_host = ProactivityHost::new(
+    None,
+    None,
+    api_worker=Some(sw_api_w),
+    sse_worker=Some(sw_sse_w),
+    sse_interrupt=sw_intr,
+    live=sw_live,
+    supported=true,
+    now_ms=fn() { sw_now },
+    wall_ms=Some(fn() { sw_now }),
+  )
+  sw_host.apply_service_effects(sw_host.service.sync_config(cfg))
+  let _ = sw_host.service.on_sensor_admitted(sw_now)
+  sw_host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), sw_now)
+  sw_host.drain()
+  debug_assert(sw_host.sse_in_flight, "B2-b: initial SSE connect in flight")
+
+  // Switch session_id while sse_in_flight == true -> aborts old gen and queues new Connect (no Disconnect poisoning!)
+  sw_host.apply_service_effects(sw_host.service.sync_config(ProactivityConfig::{ ..cfg, session_id: "sess-2" }))
+  sw_host.drain()
+  // Prime anchor + rk1 mapping (non-followUp path: follow_up cleared, idle cooldown occupied)
+  sw_host.service.set_active_local_writing_anchor(Some(notion_anchor.key))
+  let _ = take_cooldown_map(sw_host.service.claimed_cooldowns, notion_anchor.key, CLAIM_COOLDOWN_MS, sw_now)
+  let _ = sw_host.service.on_trigger_answer(
+    notion_anchor,
+    BreakpointKind::IdlePause,
+    sw_host.service.governance.auth_epoch,
+    TriggerAnswer::{ ok: true, skipped_reason: Some("abstain"), lane: Some(ProposalLane::LaneR), root_key: Some(server_root_key), proposal: None },
+    sw_now,
+    has_local_writing=true,
+  )
+  // Close worker input and drain ALL queued commands in order through proactivity_sse_step
+  sw_sse_w.close()
+  while true {
+    match sw_sse_ctx.recv() {
+      Some(cmd) =>
+        proactivity_sse_step(
+          w,
+          "https://api.example.com",
+          place,
+          cmd,
+          fn(ev) { sw_sse_ctx.emit(ev) },
+          sw_live,
+          sw_intr,
+          read_identity=Some(fn() { Some(("tok-test", "u2", "u2@example.com")) }),
+          transport=Some(fn(_origin, _req, on_ev) {
+            let _ = on_ev(comma_net::ResponseEvent::Head(200, []))
+            let _ = on_ev(comma_net::ResponseEvent::Body(("event: draft_ready\ndata: {\"workspace_id\":\"ws-1\",\"root_key\":\"" + server_root_key + "\",\"draft_id\":\"d-sw\",\"draft_rev\":1,\"artifact_kind\":\"prd\",\"title\":\"After Switch\",\"expires_at_ms\":999999}\n\n").to_bytes()))
+            // Duplicate same draft_id:draft_rev must be ignored
+            let _ = on_ev(comma_net::ResponseEvent::Body(("event: draft_ready\ndata: {\"workspace_id\":\"ws-1\",\"root_key\":\"" + server_root_key + "\",\"draft_id\":\"d-sw\",\"draft_rev\":1,\"artifact_kind\":\"prd\",\"title\":\"After Switch\",\"expires_at_ms\":999999}\n\n").to_bytes()))
+            let _ = on_ev(comma_net::ResponseEvent::End)
+          }),
+        )
+      None => break
+    }
+  }
+  sw_host.drain()
+  sw_api_w.close()
+  let mut sw_claims = 0
+  while true {
+    match sw_api_ctx.recv() {
+      Some(ProactivityApiCmd::ClaimProposal("ws-1", AnchorType::Notion, "notion:0123456789abcdef0123456789abcdef", _, _, _)) => sw_claims = sw_claims + 1
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(sw_claims == 1, "B2-b + NB #1: switched-session Connect succeeds (not poisoned by Disconnect) and claims once despite 60s idle cooldown")
 }

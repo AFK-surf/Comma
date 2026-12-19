@@ -428,8 +428,10 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
             team_icon_picking.set(signals::untracked(fn() { team_admin_now(m).workspace }))
             m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAvatar)))
           }, fn(b : view::View) {
+            // (`rounded-md` as its square AvatarMd tile, so its focus ring is)
+            let _ = b.radius(view::Live::Is(comma_tokens::radius_md))
             draw_tile(b)
-          })
+          }, hover_ground=false)
           x.show(fn() { team_admin_now(m).has_icon }, fn(mo : view::View) -> Unit {
             let trig = comma_ui::icon_button_node(mo, ic("MoreHorizontalIcon"), fn() { msg("team_settings_icon_actions") }, fn() {
               comma_ui::cause(fn() { icon_menu_open.set(!signals::untracked(fn() { icon_menu_open.get() })) })

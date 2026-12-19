@@ -37,13 +37,16 @@ fn pft_pill(t : ui::Tester, label : String) -> ((Double, Double, Double, Double)
     if (d.x - x).abs() < 0.5 && (d.y - y).abs() < 0.5 && (d.w - w).abs() < 0.5 && (d.h - h).abs() < 0.5 && d.ground != 0L {
       ground = d.ground
     }
-    // (`face` draws a layered shadow on boxes of its own round the face: their blur and drop, summed, and how many)
-    let (cx, cy) = (x + w / 2.0, y + h / 2.0)
-    if d.shadow.0 > 0.0 && d.x <= cx && d.x + d.w >= cx && d.y <= cy && d.y + d.h >= cy {
-      shadow = (shadow.0 + d.shadow.0, shadow.1 + d.shadow.1, shadow.2 + 1L)
-    }
     if d.words == label {
       ink = d.ink
+    }
+  }
+  // (`face` casts outer shadows via native `View::shadows`: their blur and vertical offset, summed, and how many)
+  let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+  for s in t.drawn_shadows() {
+    let (sx, sy, sw, sh, _, sblur, _) = s
+    if sblur > 0.0 && sx <= cx && sx + sw >= cx && sy <= cy && sy + sh >= cy {
+      shadow = (shadow.0 + sblur, shadow.1 + (sy - y), shadow.2 + 1L)
     }
   }
   ((x, y, w, h), ground, shadow, ink)

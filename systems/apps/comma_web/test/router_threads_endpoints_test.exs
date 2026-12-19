@@ -839,4 +839,71 @@ defmodule CommaWeb.RouterThreadsEndpointsTest do
     assert CommaWeb.GuestRoutes.allowed?("POST", "#{base}/threads/#{root["message_id"]}/read")
     assert CommaWeb.GuestRoutes.allowed?("PUT", "#{base}/threads/#{root["message_id"]}/mute")
   end
+
+  test "HTTP /threads, /threads/:root/messages, and /messages thread_summary expose live task_title and task_conversation_id",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    task_scope = ConversationPGStore.new(ctx.group, task_id)
+    now = SystemsClock.system_time(:millisecond)
+
+    {:ok, :inserted, _, task_rev} =
+      ConversationPGStore.create(task_scope, %{
+        "agent_group_id" => ctx.group,
+        "conversation_id" => task_id,
+        "kind" => "agent_task",
+        "title" => "Initial Deploy Task",
+        "status" => "active",
+        "created_at" => now,
+        "updated_at" => now
+      })
+
+    root = append_msg!(ctx, %{"content" => [%{"type" => "text", "text" => "Ship the fix"}]})
+
+    _reply =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "agent_name" => "Comma",
+        "reply_to_message_id" => root["message_id"],
+        "thread_root_message_id" => root["message_id"],
+        "content" => [
+          %{"type" => "text", "text" => "On it:"},
+          %{
+            "type" => "conversation_ref",
+            "kind" => "agent_task",
+            "conversation_id" => task_id
+          }
+        ]
+      })
+
+    # Rename task to verify real-time title across all 3 endpoints
+    {:ok, _, _, _} =
+      ConversationPGStore.update(task_scope, task_rev, fn conv ->
+        Map.put(conv, "title", "Live Renamed Deploy Task")
+      end)
+
+    base = "/v1/comma/groups/#{ctx.group}/conversations/#{ctx.router_id}"
+
+    conn_list = authed_conn(:get, "#{base}/threads", ctx.session)
+    assert conn_list.status == 200
+    [thread_item] = Jason.decode!(conn_list.resp_body)["data"]
+    assert thread_item["task_conversation_id"] == task_id
+    assert thread_item["task_title"] == "Live Renamed Deploy Task"
+
+    conn_thread = authed_conn(:get, "#{base}/threads/#{root["message_id"]}/messages", ctx.session)
+    assert conn_thread.status == 200
+    thread_summary = Jason.decode!(conn_thread.resp_body)["thread_summary"]
+    assert thread_summary["task_conversation_id"] == task_id
+    assert thread_summary["task_title"] == "Live Renamed Deploy Task"
+
+    conn_msgs = authed_conn(:get, "#{base}/messages?scope=main", ctx.session)
+    assert conn_msgs.status == 200
+
+    root_in_main =
+      Jason.decode!(conn_msgs.resp_body)["data"]
+      |> Enum.find(&(&1["message_id"] == root["message_id"]))
+
+    assert root_in_main["thread_summary"]["task_conversation_id"] == task_id
+    assert root_in_main["thread_summary"]["task_title"] == "Live Renamed Deploy Task"
+  end
 end

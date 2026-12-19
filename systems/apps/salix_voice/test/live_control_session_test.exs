@@ -3483,4 +3483,213 @@ defmodule SalixVoice.LiveControl.SessionTest do
     assert first =~ "device_rtt_ms=nil "
     assert second =~ "device_rtt_ms=37 "
   end
+
+  test "targeted user.cancel validates command_id and cancels only matching running or queued commands" do
+    id128 = String.duplicate("x", 128)
+    id129 = String.duplicate("x", 129)
+    assert {:ok, _} = Protocol.client(Jason.encode!(%{"type" => "user.cancel"}))
+
+    assert {:ok, _} =
+             Protocol.client(Jason.encode!(%{"type" => "user.cancel", "command_id" => nil}))
+
+    assert {:ok, _} =
+             Protocol.client(Jason.encode!(%{"type" => "user.cancel", "command_id" => id128}))
+
+    for bad <- ["", "  ", id129, 42] do
+      assert :error =
+               Protocol.client(Jason.encode!(%{"type" => "user.cancel", "command_id" => bad}))
+    end
+
+    # 1) Matching targeted cancel stops cmd1 while non-acting; stale cmd1 does not kill cmd2 or idle prefetch.
+    pid = warm([:block, :block, @done], "Prefetch")
+    settle_receive({:model, spec, "Prefetch", []})
+    Session.cancel_command(pid, "stale-old")
+    settle()
+    assert Proc.alive?(spec)
+    Session.command(pid, "cmd1", "First")
+    settle_receive({:model, w1, "First", []})
+    ref1 = watch_worker(w1)
+    Session.cancel_command(pid, "other")
+    settle()
+    assert Proc.alive?(w1)
+    Session.cancel_command(pid, "cmd1")
+    settle_receive({:DOWN, ^ref1, :process, ^w1, :killed})
+    settle_receive({:event, ^pid, %{state: "idle", command_id: "cmd1"}})
+    Session.command(pid, "cmd2", "Second")
+    settle_receive({:frame, _})
+    settle_receive({:model, _, "Second", []})
+    settle_receive({:event, ^pid, %{type: "done", command_id: "cmd2"}})
+    stop(pid)
+
+    # 2) While cmd1 is acting: matching targeted cancel waits for receipt then returns to idle.
+    {p2, w2, id2} = holding_act(@terminal_click)
+    Session.cancel_command(p2, "cmd-other")
+    Session.cancel_command(p2, "first")
+    settle()
+    refute_received {:event, ^p2, %{state: "idle"}}
+    Proc.send(w2, {:release, @posted})
+    settle_receive({:event, ^p2, %{type: "step", command_id: "first", action_id: ^id2}})
+    settle_receive({:event, ^p2, %{state: "idle", command_id: "first"}})
+    refute_received {:event, ^p2, %{type: "done", command_id: "first"}}
+    stop(p2)
+
+    # 3) While cmd1 is acting with cmd2 queued in s.pending: stale cancel("first") MUST NOT drop cmd2.
+    {p3, w3, _} = holding_act(@terminal_click)
+    Session.command(p3, "cmd2", "Second")
+    Session.cancel_command(p3, "first")
+    settle()
+    Proc.send(w3, {:release, @posted})
+    settle_receive({:frame, _})
+    settle_receive({:model, _, "Second", []})
+    settle_receive({:act, _})
+    settle_receive({:frame, _})
+    settle_receive({:model, _, "Second", [_]})
+    settle_receive({:event, ^p3, %{type: "done", command_id: "cmd2"}})
+    stop(p3)
+
+    # 4) Single-command monotonicity + receipt barrier: while "first" is acting and "cmd1" is queued,
+    #    canceling "cmd1" defers idle until @posted, emits step(first) -> idle(cmd1) -> idle(first),
+    #    and never resurrects "first" for step 2.
+    {p4, w4, id4} = holding_act(@click)
+    settle_receive({:event, ^p4, %{state: "observing"}})
+    settle_receive({:event, ^p4, %{state: "acting"}})
+    Session.command(p4, "cmd1", "Queued")
+    Session.cancel_command(p4, "cmd1")
+    settle()
+    refute_received {:event, ^p4, %{state: "idle"}}
+    Proc.send(w4, {:release, @posted})
+    settle()
+    assert_received {:event, ^p4, ev4_1}
+    assert_received {:event, ^p4, ev4_2}
+    assert_received {:event, ^p4, ev4_3}
+    assert %{type: "step", command_id: "first", action_id: ^id4} = ev4_1
+    assert %{type: "status", state: "idle", step: 0, detail: nil, command_id: "cmd1"} = ev4_2
+    assert %{type: "status", state: "idle", step: 0, detail: nil, command_id: "first"} = ev4_3
+    refute_received {:event, ^p4, _}
+    refute_received {:frame, _}
+    refute_received {:model, _, _, _}
+    refute_received {:act, _}
+    refute_received {:event, ^p4, %{type: "done"}}
+    stop(p4)
+  end
+
+  test "double-cancel during acting never resurrects A, and replacing A with B emits scoped idle status" do
+    # 1) Double-cancel during acting: canceling A and queued B in either order defers idle until @posted,
+    #    then emits step(first) -> idle(cmdB) -> idle(first) and never resurrects A for step 2.
+    for order <- [:b_then_a, :a_then_b] do
+      {p5, w5, id5} = holding_act(@click)
+      settle_receive({:event, ^p5, %{state: "observing"}})
+      settle_receive({:event, ^p5, %{state: "acting"}})
+
+      if order == :b_then_a do
+        Session.command(p5, "cmdB", "Queued B")
+        Session.cancel_command(p5, "first")
+      else
+        Session.cancel_command(p5, "first")
+        Session.command(p5, "cmdB", "Queued B")
+      end
+
+      Session.cancel_command(p5, "cmdB")
+      settle()
+      refute_received {:event, ^p5, %{state: "idle"}}
+      Proc.send(w5, {:release, @posted})
+      settle()
+      assert_received {:event, ^p5, ev5_1}
+      assert_received {:event, ^p5, ev5_2}
+      assert_received {:event, ^p5, ev5_3}
+      assert %{type: "step", command_id: "first", action_id: ^id5} = ev5_1
+      assert %{type: "status", state: "idle", step: 0, detail: nil, command_id: "cmdB"} = ev5_2
+      assert %{type: "status", state: "idle", step: 0, detail: nil, command_id: "first"} = ev5_3
+      refute_received {:event, ^p5, _}
+      refute_received {:frame, _}
+      refute_received {:model, _, _, _}
+      refute_received {:act, _}
+      refute_received {:event, ^p5, %{type: "done"}}
+      stop(p5)
+    end
+
+    # 2) Replacing an observing/inferring command A with B emits status(idle, command_id: "A").
+    p6 = start(%{actions: [:block, @done]})
+    settle_receive({:event, ^p6, %{type: "session.started"}})
+    settle_receive({:event, ^p6, %{state: "idle"}})
+    settle_receive({:frame, _})
+    Session.command(p6, "cmdA", "Wait A")
+    settle_receive({:model, _, "Wait A", []})
+    Session.command(p6, "cmdB", "Run B")
+
+    settle_receive(
+      {:event, ^p6, %{type: "status", state: "idle", step: 0, detail: nil, command_id: "cmdA"}}
+    )
+
+    settle_receive({:frame, _})
+    settle_receive({:model, _, "Run B", []})
+    settle_receive({:event, ^p6, %{type: "done", command_id: "cmdB"}})
+    stop(p6)
+
+    # 3) While A is acting: B queued -> C overwrites B -> cancel(C) defers all idle until @posted,
+    #    then emits step(first) -> idle(cmdB) -> idle(cmdC) -> idle(first) without running step 2 of A.
+    {p7, w7, id7} = holding_act(@click)
+    settle_receive({:event, ^p7, %{state: "observing"}})
+    settle_receive({:event, ^p7, %{state: "acting"}})
+    Session.command(p7, "cmdB", "Queued B")
+    Session.command(p7, "cmdC", "Queued C")
+    Session.cancel_command(p7, "cmdC")
+    settle()
+    refute_received {:event, ^p7, %{state: "idle"}}
+    Proc.send(w7, {:release, @posted})
+    settle()
+    assert_received {:event, ^p7, ev7_1}
+    assert_received {:event, ^p7, ev7_2}
+    assert_received {:event, ^p7, ev7_3}
+    assert_received {:event, ^p7, ev7_4}
+    assert %{type: "step", command_id: "first", action_id: ^id7} = ev7_1
+    assert %{type: "status", state: "idle", step: 0, detail: nil, command_id: "cmdB"} = ev7_2
+    assert %{type: "status", state: "idle", step: 0, detail: nil, command_id: "cmdC"} = ev7_3
+    assert %{type: "status", state: "idle", step: 0, detail: nil, command_id: "first"} = ev7_4
+    refute_received {:event, ^p7, _}
+    refute_received {:frame, _}
+    refute_received {:model, _, _, _}
+    refute_received {:act, _}
+    refute_received {:event, ^p7, %{type: "done"}}
+    stop(p7)
+
+    # 4) outcome_unknown control: A -> B -> C -> cancel(C) followed by unknown receipt halts with
+    #    outcome_unknown and never emits idle(B), idle(C), or idle(A).
+    {p8, w8, id8} = holding_act(@click)
+    settle_receive({:event, ^p8, %{state: "observing"}})
+    settle_receive({:event, ^p8, %{state: "acting"}})
+    Session.command(p8, "cmdB", "Queued B")
+    Session.command(p8, "cmdC", "Queued C")
+    Session.cancel_command(p8, "cmdC")
+    settle()
+    refute_received {:event, ^p8, %{state: "idle"}}
+    Proc.send(w8, {:release, %{"outcome" => "unknown"}})
+
+    settle_receive(
+      {:event, ^p8, %{type: "step", action_id: ^id8, receipt: %{"outcome" => "unknown"}}}
+    )
+
+    settle_receive({:event, ^p8, %{code: "outcome_unknown"}})
+    settle_receive(:closed)
+    refute_received {:event, ^p8, %{state: "idle"}}
+    refute_received {:act, _}
+    refute_received {:event, ^p8, %{type: "done"}}
+
+    # 5) Rejected command (duplicate_command_id) during acting never sets cancel_current; A continues step 2.
+    {p9, w9, _} = holding_act(@click)
+    Session.command(p9, "first", "Duplicate")
+
+    settle_receive(
+      {:event, ^p9, %{type: "error", code: "duplicate_command_id", command_id: "first"}}
+    )
+
+    Proc.send(w9, {:release, @posted})
+    settle_receive({:frame, _})
+    settle_receive({:model, _, "Open", [_]})
+    settle_receive({:act, _})
+    settle_receive({:event, ^p9, %{type: "done", command_id: "first"}})
+    settle_receive({:event, ^p9, %{type: "status", state: "idle"} = done_idle})
+    refute Map.has_key?(done_idle, :command_id)
+    stop(p9)
+  end
 end

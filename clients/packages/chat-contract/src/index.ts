@@ -701,6 +701,8 @@ export const chatThreadSummarySchema = lazySchema(() =>
     unread: z.boolean(),
     muted: z.boolean(),
     readSeq: z.number().int().nonnegative(),
+    taskConversationId: z.string().min(1).optional(),
+    taskTitle: z.string().optional(),
   })
 );
 export type ChatThreadSummary = z.infer<typeof chatThreadSummarySchema>;

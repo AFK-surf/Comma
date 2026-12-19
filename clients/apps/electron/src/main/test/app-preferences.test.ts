@@ -336,6 +336,49 @@ describe("AppPreferencesService", () => {
     await reopened.close();
   });
 
+  it("persists Quick Control Computer shortcut edits, publishes unavailable status, and permits explicit retry", async () => {
+    const filePath = await temporaryPreferencesPath();
+    const custom = {
+      key: "p" as const,
+      modifiers: { alt: true, control: false, meta: true, shift: false },
+    };
+    const setQuickControlComputerShortcut = vi.fn(() => "registered" as const);
+    const platform = { ...createPlatform(), setQuickControlComputerShortcut };
+    const service = await AppPreferencesService.open({ filePath, platform });
+    expect(setQuickControlComputerShortcut).not.toHaveBeenCalled();
+
+    await service.setQuickControlComputerShortcutStatus("unavailable");
+    expect(service.state().quickControlComputerShortcutStatus).toBe("unavailable");
+
+    await service.update({
+      clientSettings: {
+        quickControlComputerShortcut:
+          defaultCommaClientSettings.quickControlComputerShortcut,
+      },
+    });
+    expect(service.state().quickControlComputerShortcutStatus).toBe("registered");
+
+    setQuickControlComputerShortcut.mockImplementationOnce(() => {
+      throw new Error("Occupied");
+    });
+    await expect(
+      service.update({ clientSettings: { quickControlComputerShortcut: custom } })
+    ).rejects.toThrow("Occupied");
+    expect(service.state().clientSettings?.quickControlComputerShortcut).toEqual(
+      defaultCommaClientSettings.quickControlComputerShortcut
+    );
+
+    await service.update({ clientSettings: { quickControlComputerShortcut: custom } });
+    await service.close();
+    const reopened = await AppPreferencesService.open({ filePath, platform });
+    expect(reopened.state().clientSettings?.quickControlComputerShortcut).toEqual(
+      custom
+    );
+    await reopened.update({ clientSettings: { quickControlComputerShortcut: null } });
+    expect(reopened.state().clientSettings?.quickControlComputerShortcut).toBeNull();
+    await reopened.close();
+  });
+
   it("persists initializeClientSettings when Point to Ask shortcut is refused and rolls back failed edits cleanly", async () => {
     const filePath = await temporaryPreferencesPath();
     const custom = {

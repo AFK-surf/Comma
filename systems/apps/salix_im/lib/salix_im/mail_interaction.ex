@@ -218,6 +218,135 @@ defmodule SalixIM.MailInteraction do
     end
   end
 
+  @doc "Whether `scope_key` has an active `muted` or `brief_only` rule for `owner`."
+  def scope_muted_or_brief_only?(conversation, owner, scope_key)
+      when is_binary(owner) and owner != "" and is_binary(scope_key) and scope_key != "" do
+    case Map.get(active_scope_rules(conversation, owner), scope_key) do
+      %{"mode" => mode} when mode in ~w(muted brief_only) -> true
+      _ -> false
+    end
+  end
+
+  def scope_muted_or_brief_only?(_conversation, _owner, _scope_key), do: false
+
+  @doc """
+  Whether the owner dismissed a desktop T/R proposal matching `root_or_url`
+  (by `thread_id`/`root_key` or normalized `source_url`) at or after `since_ms`.
+  """
+  def tr_dismissed_recently?(conversation, owner, root_or_url, since_ms)
+      when is_binary(owner) and owner != "" and is_binary(root_or_url) and root_or_url != "" and
+             is_integer(since_ms) do
+    norm_target = normalize_dismiss_url(root_or_url)
+
+    tr_entries(conversation)
+    |> Map.values()
+    |> Enum.any?(fn entry ->
+      dismissed_at = entry["dismissed_at"] || entry["changed_at"]
+
+      entry["owner_id"] == owner and
+        entry["state"] == "handled" and
+        entry["resolution"] == "dismissed" and
+        is_integer(dismissed_at) and
+        dismissed_at >= since_ms and
+        (entry["thread_id"] == root_or_url or
+           entry["source_url"] == root_or_url or
+           (is_binary(norm_target) and
+              normalize_dismiss_url(entry["source_url"]) == norm_target))
+    end)
+  end
+
+  def tr_dismissed_recently?(_conversation, _owner, _root_or_url, _since_ms), do: false
+
+  defp normalize_dismiss_url(url) when is_binary(url) do
+    trimmed = String.trim(url)
+
+    case URI.parse(trimmed) do
+      %URI{scheme: scheme, host: host, path: path, query: query, fragment: fragment}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        down_host = String.downcase(host)
+        clean_path = String.trim_trailing(path || "", "/")
+
+        cond do
+          String.ends_with?(down_host, ".slack.com") ->
+            case Regex.run(~r</archives/([CGDW][A-Z0-9]{7,31})/p(\d+)>, clean_path) do
+              [_, channel, p_digits] -> "slack:#{down_host}:#{channel}:#{p_digits}"
+              _ -> nil
+            end
+
+          feishu_or_lark_host?(down_host) ->
+            params = URI.decode_query(query || "")
+            id = first_non_empty_param(params, ~w(openChatId id))
+
+            cond do
+              is_binary(id) ->
+                "feishu:#{down_host}:#{clean_path}:#{id}"
+
+              Regex.match?(
+                ~r/\A\/(?:docx|docs|wiki|sheets|base|minutes|chat)\/[A-Za-z0-9_-]{8,}\z/,
+                clean_path
+              ) ->
+                "feishu:#{down_host}:#{clean_path}"
+
+              true ->
+                nil
+            end
+
+          down_host == "mail.google.com" ->
+            frag = if is_binary(fragment), do: String.trim(fragment), else: ""
+
+            if Regex.match?(~r/\A[^\/#]+\/[A-Za-z0-9_-]{4,}\z/, frag),
+              do: "gmail:#{down_host}:#{clean_path}##{frag}",
+              else: nil
+
+          true ->
+            norm_query = normalize_non_tracking_query(query)
+
+            frag =
+              if is_binary(fragment) and String.trim(fragment) != "",
+                do: "#" <> String.trim(fragment),
+                else: ""
+
+            "#{scheme}://#{down_host}#{clean_path}#{norm_query}#{frag}"
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp normalize_dismiss_url(_), do: nil
+
+  defp feishu_or_lark_host?(host) do
+    host in ["applink.feishu.cn", "applink.larksuite.com"] or
+      String.ends_with?(host, ".feishu.cn") or
+      String.ends_with?(host, ".larksuite.com")
+  end
+
+  defp first_non_empty_param(params, keys) do
+    Enum.find_value(keys, fn k ->
+      case Map.get(params, k) do
+        v when is_binary(v) and v != "" -> String.trim(v)
+        _ -> nil
+      end
+    end)
+  end
+
+  defp normalize_non_tracking_query(nil), do: ""
+  defp normalize_non_tracking_query(""), do: ""
+
+  defp normalize_non_tracking_query(query) when is_binary(query) do
+    pairs =
+      query
+      |> URI.decode_query()
+      |> Enum.reject(fn {k, _v} -> String.starts_with?(String.downcase(k), "utm_") end)
+      |> Enum.sort()
+
+    case pairs do
+      [] -> ""
+      list -> "?" <> URI.encode_query(list)
+    end
+  end
+
   @doc """
   Whether a just-dismissed automatic reminder in `scope` should emit a gentle
   one-tap mute/brief-only follow-up prompt (strictly on the 2nd+ distinct
@@ -252,8 +381,7 @@ defmodule SalixIM.MailInteraction do
           cleared_at = rule["cleared_at"] || 0
 
           dismiss_count =
-            entries(conversation)
-            |> Map.values()
+            (Map.values(entries(conversation)) ++ Map.values(tr_entries(conversation)))
             |> Enum.count(fn entry ->
               entry["owner_id"] == owner and
                 entry["automatic"] == true and
@@ -1348,6 +1476,7 @@ defmodule SalixIM.MailInteraction do
   defp close_advice_eligible?(_current), do: false
 
   @doc "Whether a `MailInteraction` resolution records an owner card dismissal or skip."
+  def dismissed_resolution?("dismissed"), do: true
   def dismissed_resolution?(%{"dismissed" => true}), do: true
   def dismissed_resolution?(%{"advice_closed" => true}), do: false
 
@@ -1560,6 +1689,7 @@ defmodule SalixIM.MailInteraction do
 
   @tr_max_reopens 1
   @tr_rewrites_per_window 2
+  @tr_steers_per_window 10
   @tr_window_ms 24 * 60 * 60 * 1000
   @tr_max_edges 4
   # `proactive_tr` holds at most this many proposals and bytes in all, and
@@ -1568,6 +1698,17 @@ defmodule SalixIM.MailInteraction do
   @tr_limit 64
   @tr_max_bytes 64_000
   @tr_max_entries 16
+
+  @doc "Count of owner in-place steers recorded on `entry` within the 24h rolling window."
+  def tr_steered_count(entry, now_ms) when is_map(entry) and is_integer(now_ms) do
+    (get_in(entry, ["tr", "steered"]) || [])
+    |> Enum.count(&(is_integer(&1) and now_ms - &1 < @tr_window_ms))
+  end
+
+  def tr_steered_count(_entry, _now_ms), do: 0
+
+  @doc "Maximum in-place steers allowed per 24h rolling window."
+  def tr_steers_per_window, do: @tr_steers_per_window
 
   @doc "The key of the T/R proposal of `root_key` in `tr_entries/1`."
   def tr_key(root_key) when is_binary(root_key), do: key(@tr_account, root_key)
@@ -1648,7 +1789,8 @@ defmodule SalixIM.MailInteraction do
       is_map(current) and not tr_entry?(current) ->
         {:error, :invalid_mail_source}
 
-      action in ~w(tr_observe tr_propose tr_draft tr_claim) and not enabled?(conversation, owner) ->
+      action in ~w(tr_observe tr_propose tr_draft tr_claim tr_stage_intent) and
+          not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}
 
       is_nil(current) and action != "tr_observe" ->
@@ -1656,7 +1798,8 @@ defmodule SalixIM.MailInteraction do
 
       # Night quiet is judged here, by the actor's clock at the write: the
       # sender's deadline is when quiet starts for the owner.
-      action in ~w(tr_propose tr_claim) and is_integer(command["deliver_before_ms"]) and
+      action in ~w(tr_propose tr_claim tr_stage_intent) and
+        is_integer(command["deliver_before_ms"]) and
           now >= command["deliver_before_ms"] ->
         {:error, :tr_delivery_expired}
 
@@ -1797,7 +1940,8 @@ defmodule SalixIM.MailInteraction do
            %{"anchor" => command["anchor"], "rev" => command["evidence_rev"], "reopens" => 0}
            |> Map.put("edges", tr_edges(command["edges"]))
            |> tr_put_eval(command["eval"])
-       }}
+       }
+       |> maybe_put_tr_scope(command["scope"])}
     end
   end
 
@@ -1806,9 +1950,13 @@ defmodule SalixIM.MailInteraction do
     tr = current["tr"] || %{}
 
     # A dismissal reopens at most once. A draft whose row expired or burned
-    # (`draft_gone`) holds its epoch only until substantive news reopens it;
-    # that reopen does not use the dismissal's one.
-    gone? = command["draft_gone"] == true and is_map(tr["draft"]) and not view["dismissed"]
+    # (`draft_gone`), or an unclicked on-demand intent that expired without a
+    # draft, holds its epoch only until substantive news reopens it; that
+    # reopen does not use the dismissal's one.
+    gone? =
+      command["draft_gone"] == true and
+        (is_map(tr["draft"]) or (not is_map(tr["draft"]) and is_map(tr["intent"]))) and
+        not view["dismissed"]
 
     reopen? =
       command["reopen"] == true and not view["accepted"] and
@@ -1823,6 +1971,7 @@ defmodule SalixIM.MailInteraction do
     next =
       if reopen? do
         current
+        |> Map.drop(~w(resolution dismissed_at))
         |> Map.merge(%{
           "message_id" => new_intent_epoch(),
           "state" => "active",
@@ -1830,7 +1979,7 @@ defmodule SalixIM.MailInteraction do
           "tr" =>
             tr
             |> Map.drop(
-              ~w(dismissed lane draft delivered delivered_rev delivered_device r_failed saved drafted)
+              ~w(dismissed lane draft intent delivered delivered_rev delivered_device r_failed saved drafted steered)
             )
             |> Map.put("reopens", (tr["reopens"] || 0) + if(gone?, do: 0, else: 1))
         })
@@ -1838,7 +1987,10 @@ defmodule SalixIM.MailInteraction do
         Map.put(current, "tr", tr)
       end
 
-    {:ok, Map.put(next, "request_id", command["request_id"] || current["request_id"])}
+    {:ok,
+     next
+     |> maybe_put_tr_scope(command["scope"])
+     |> Map.put("request_id", command["request_id"] || current["request_id"])}
   end
 
   defp tr_transition(current, _owner, %{"action" => action} = command, now) do
@@ -1874,7 +2026,10 @@ defmodule SalixIM.MailInteraction do
         {:ok,
          current
          |> Map.put("state", "handled")
-         |> Map.put("tr", tr |> Map.drop(~w(lane draft)) |> Map.put("dismissed", epoch))}
+         |> Map.put("resolution", "dismissed")
+         |> Map.put("dismissed_at", now)
+         |> Map.put("changed_at", now)
+         |> Map.put("tr", tr |> Map.drop(~w(lane draft intent)) |> Map.put("dismissed", epoch))}
 
       view["dismissed"] ->
         {:error, :mail_source_handled}
@@ -1888,6 +2043,9 @@ defmodule SalixIM.MailInteraction do
             {:ok, Map.put(current, "tr", Map.merge(tr, %{"lane" => "T", "delivered" => epoch}))}
         end
 
+      action == "tr_stage_intent" ->
+        tr_stage_intent(current, tr, command, epoch, now)
+
       action == "tr_draft" ->
         tr_draft(current, tr, command, now)
 
@@ -1897,15 +2055,16 @@ defmodule SalixIM.MailInteraction do
       # A ready draft whose evidence changed before delivery is withdrawn: the
       # epoch stays, and a later breakpoint may draft again within the rerun cap.
       action == "tr_withdraw" ->
-        if tr_draft?(tr, "draft_id", command["draft_id"]),
-          do:
-            {:ok,
-             Map.put(
-               current,
-               "tr",
-               Map.drop(tr, ~w(lane draft delivered delivered_rev delivered_device))
-             )},
-          else: {:ok, current}
+        if tr_draft?(tr, "draft_id", command["draft_id"]) or
+             get_in(tr, ["intent", "draft_id"]) == command["draft_id"],
+           do:
+             {:ok,
+              Map.put(
+                current,
+                "tr",
+                Map.drop(tr, ~w(lane draft intent delivered delivered_rev delivered_device))
+              )},
+           else: {:ok, current}
 
       # A draft revision of an epoch is shown proactively once, on one
       # device: no later claim (same device or another, lease or not) shows
@@ -1954,25 +2113,135 @@ defmodule SalixIM.MailInteraction do
     end
   end
 
+  defp maybe_put_tr_scope(entry, scope) do
+    case SalixIM.ProactiveScope.compact(scope) do
+      %{} = compact -> Map.put(entry, "scope", compact)
+      nil -> entry
+    end
+  end
+
+  defp tr_stage_intent(current, tr, command, epoch, now) do
+    device = command["device_id"]
+    rev = command["evidence_rev"]
+    exp = command["expires_at_ms"]
+    kind = command["artifact_kind"] || "prd"
+    fmt = command["deliverable_format"]
+    effective_now = if is_integer(command["now_ms"]), do: command["now_ms"], else: now
+
+    expired_intent? =
+      not is_map(tr["draft"]) and is_map(tr["intent"]) and
+        is_integer(tr["intent"]["expires_at_ms"]) and
+        effective_now >= tr["intent"]["expires_at_ms"] and
+        tr["intent"]["evidence_rev"] != rev
+
+    with {:ok, draft_id} <- tr_text(command["draft_id"], 128),
+         true <- is_binary(device) and device != "",
+         true <- is_binary(rev) and rev != "",
+         true <- is_integer(exp) and exp > 0,
+         true <- kind in ~w(prd image demo) do
+      cond do
+        is_map(tr["draft"]) or (tr["delivered"] == epoch and not expired_intent?) ->
+          {:error, :tr_already_delivered}
+
+        true ->
+          intent_handle =
+            %{
+              "draft_id" => draft_id,
+              "artifact_kind" => kind,
+              "evidence_rev" => rev,
+              "expires_at_ms" => exp,
+              "device_id" => device
+            }
+            |> then(fn m ->
+              if kind == "prd" and fmt in ~w(comparison summary reply_draft),
+                do: Map.put(m, "deliverable_format", fmt),
+                else: m
+            end)
+
+          {:ok,
+           Map.put(
+             current,
+             "tr",
+             tr
+             |> Map.merge(%{
+               "lane" => "R",
+               "intent" => intent_handle,
+               "rev" => rev,
+               "delivered" => epoch,
+               "delivered_rev" => 0,
+               "delivered_device" => device
+             })
+             |> Map.drop(~w(r_failed withdrawn))
+           )}
+      end
+    else
+      _ -> {:error, :invalid_mail_action}
+    end
+  end
+
   # The first draft of an epoch and at most two reruns (a rewrite, or a new
   # draft after a stale one was withdrawn) in 24 hours.
   defp tr_draft(current, tr, command, now) do
     with {:ok, draft_id} <- tr_text(command["draft_id"], 128),
          rev when is_integer(rev) and rev > 0 <- command["draft_rev"] do
+      steer? = command["steer"] == true
       drafted = Enum.filter(tr["drafted"] || [], &(is_integer(&1) and now - &1 < @tr_window_ms))
+      steered = Enum.filter(tr["steered"] || [], &(is_integer(&1) and now - &1 < @tr_window_ms))
       same? = is_map(tr["draft"]) and tr["draft"]["draft_id"] == draft_id
+
+      limit_exceeded? =
+        if steer?,
+          do: length(steered) >= @tr_steers_per_window,
+          else: length(drafted) > @tr_rewrites_per_window
 
       cond do
         same? and tr["draft"]["draft_rev"] == rev ->
           {:ok, current}
 
-        length(drafted) > @tr_rewrites_per_window ->
+        limit_exceeded? ->
           {:error, :tr_rewrite_limit}
 
         (same? and rev != tr["draft"]["draft_rev"] + 1) or (not same? and rev != 1) ->
           {:error, :tr_draft_changed}
 
         true ->
+          draft_handle =
+            %{"draft_id" => draft_id, "draft_rev" => rev}
+            |> then(fn handle ->
+              case command["deliverable_format"] do
+                fmt when fmt in ~w(comparison summary reply_draft) ->
+                  Map.put(handle, "deliverable_format", fmt)
+
+                _ ->
+                  handle
+              end
+            end)
+
+          tr_updates =
+            %{
+              "lane" => "R",
+              "draft" => draft_handle,
+              "rev" => command["evidence_rev"] || tr["rev"]
+            }
+            |> then(fn map ->
+              if steer?,
+                do: Map.put(map, "steered", [now | steered]),
+                else: Map.put(map, "drafted", [now | drafted])
+            end)
+            |> then(fn map ->
+              if command["already_delivered"] == true do
+                device = command["device_id"] || tr["delivered_device"] || "on_demand"
+
+                Map.merge(map, %{
+                  "delivered" => current["message_id"],
+                  "delivered_rev" => rev,
+                  "delivered_device" => device
+                })
+              else
+                map
+              end
+            end)
+
           {:ok,
            current
            # A new draft revision gets a new request id; an accepted one never
@@ -1981,13 +2250,8 @@ defmodule SalixIM.MailInteraction do
            |> Map.put(
              "tr",
              tr
-             |> Map.merge(%{
-               "lane" => "R",
-               "draft" => %{"draft_id" => draft_id, "draft_rev" => rev},
-               "rev" => command["evidence_rev"] || tr["rev"],
-               "drafted" => [now | drafted]
-             })
-             |> Map.drop(~w(r_failed withdrawn))
+             |> Map.merge(tr_updates)
+             |> Map.drop(~w(r_failed withdrawn intent))
            )}
       end
     else

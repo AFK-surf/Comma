@@ -1,0 +1,156 @@
+// Regression tests for Wave P-PM-FIX (D-17, D-18, D-19).
+
+test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and aligns ChatGPT 4-state row" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(w=1280.0, h=840.0, platform=comma_app_state::Platform::Windows)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat"]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(comma_app_state::SkydiveAuthState::{
+    status: "error",
+    email: "",
+    error: "token expired",
+  }))))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1280.0, h=840.0)
+  t.run_for(400.0)
+  let eng_label = msg("settings_debug_quick_control_computer_engine") + ": " + msg("settings_debug_quick_control_computer_engine_skydive")
+  debug_assert(t.query(view::Role::Button, label=eng_label) is Some(_), "Windows defaults fallback engine to Skydive")
+  t.act(view::Role::Button, view::Action::Activate, label=eng_label)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_debug_quick_control_computer_engine_live_control"), disabled=true) is Some(_), "Live Control disabled on Windows")
+  // Close engine menu
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  // Error state: original signed-out description kept + independent error message + Failed badge + Connect/Import buttons
+  debug_assert(shows(t, msg("settings_debug_skydive_account_signed_out")), "error state preserves signed-out description")
+  debug_assert(shows(t, msg("settings_debug_skydive_account_error", args=[("error", "token expired")])), "error message rendered")
+  debug_assert(shows(t, msg("settings_debug_skydive_status_failed")), "failed status badge")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_connect")) is Some(_), "Connect button shown")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_import")) is Some(_), "Import button shown")
+  // Signed-in state: Connected badge + Disconnect button
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(comma_app_state::SkydiveAuthState::{
+    status: "signed_in",
+    email: "lin@example.com",
+    error: "",
+  }))))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("settings_debug_skydive_status_connected")), "connected status badge")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_disconnect")) is Some(_), "Disconnect button shown")
+  // Pending state: Waiting badge + Cancel button
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(comma_app_state::SkydiveAuthState::{
+    status: "pending",
+    email: "",
+    error: "",
+  }))))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("settings_debug_skydive_status_waiting")), "waiting status badge")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_cancel")) is Some(_), "Cancel button shown")
+  // Unavailable state: no action buttons
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(comma_app_state::SkydiveAuthState::{
+    status: "unavailable",
+    email: "",
+    error: "",
+  }))))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_connect")) is None, "unavailable hides Connect")
+  t.dispose()
+}
+
+test "D-18: reset_shortcuts refuses when a default app shortcut conflicts with activeQuickControlShortcut" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(w=1280.0, h=840.0, platform=comma_app_state::Platform::MacOS)
+  // Customise app shortcuts so Reset all is meaningful, and bind QCC to Cmd+K (default Search)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([
+    (comma_app_state::shortcuts_pref, "go-search=-"),
+    (comma_app_state::quick_cua_pref, "true"),
+    (comma_app_state::quick_cua_shortcut_pref, "Cmd+K"),
+  ])))
+  reset_shortcuts(m)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::ShortcutError("app:go-search", "conflict"), "conflict detected against activeQuickControlShortcut")
+  debug_assert(m.pref(comma_app_state::shortcuts_pref, "") == "go-search=-", "app shortcuts not reset on conflict")
+  // Turning QCC off removes activeQuickControlShortcut so reset succeeds
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "false"))
+  reset_shortcuts(m)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "reset succeeds when QCC disabled")
+  debug_assert(m.pref(comma_app_state::shortcuts_pref, "x") == "", "app shortcuts reset to default")
+}
+
+test "D-19: every comma_app source file with .modal( calls provide_modal_layer" (w : World) {
+  let dirs = ["packages/comma_app/src", "clients/pion/packages/comma_app/src", "src"]
+  let mut found_dir = ""
+  for d in dirs {
+    if fs_is_dir(w, d) {
+      found_dir = d
+      break
+    }
+  }
+  debug_assert(found_dir != "", "located comma_app/src directory")
+  let missing : Array[String] = []
+  let mut checked = 0
+  for name in fs_list_dir(w, found_dir) {
+    if !name.ends_with(".pion") || name.ends_with("_test.pion") {
+      continue
+    }
+    match fs_read_bytes(w, found_dir + "/" + name) {
+      Ok(raw) => {
+        let src = raw.to_string()
+        if src.contains(".modal(") {
+          checked += 1
+          if !src.contains("provide_modal_layer") {
+            missing.push(name)
+          }
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  debug_assert(checked >= 3, "scanned modal files in comma_app/src: " + checked.to_string())
+  debug_assert(missing.length() == 0, "modal files missing provide_modal_layer: " + missing.join(", "))
+}
+
+test "D-19: Layer::holder inside Settings, New Task, and Palette mounts on modal_overlay above modal content" {
+  set_locale(comma_i18n::Locale::En)
+  let cases : Array[(String, comma_app_state::AppAction)] = [
+    ("Settings", comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)),
+    ("New Task", comma_app_state::AppAction::OpenNewTask),
+    ("Palette", comma_app_state::AppAction::OpenPalette),
+  ]
+  for c in cases {
+    let (name, open_act) = c
+    let m = comma_app_state::AppModel::new(w=1280.0, h=840.0, platform=comma_app_state::Platform::MacOS)
+    let _ = m.dispatch(open_act)
+    let outer = comma_ui::Layer::new()
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root_ref.v = Some(root)
+      comma_ui::layer_node(root, outer)
+      app_root(root, m)
+    }, w=1280.0, h=840.0)
+    t.run_for(200.0)
+    let dlg = match t.query(view::Role::Dialog) {
+      Some(d) => d
+      None => { debug_assert(false, name + ": expected Dialog"); t.dispose(); return }
+    }
+    let root_v = match root_ref.v {
+      Some(r) => r
+      None => { debug_assert(false, name + ": expected root"); t.dispose(); return }
+    }
+    let focused = root_v.tree.focus_order()
+    debug_assert(focused.length() > 0, name + ": expected focusable node inside modal")
+    let owner = match root_v.tree.view_of(focused[0].id) {
+      Some(v) => v
+      None => { debug_assert(false, name + ": expected modal child view"); t.dispose(); return }
+    }
+    let holder = outer.holder(owner)
+    debug_assert(!root_v.tree.holds(outer.node().id(), holder.id()), name + ": holder must mount on modal_overlay, not outer layer")
+    let hits = [0]
+    let _ = holder.box(fn(btn : view::View) -> Unit {
+      let _ = btn.over(view::Live::Is(true)).presses(view::Live::Is(true)).on_press(fn() { hits[0] = hits[0] + 1 })
+    })
+    t.run_for(50.0)
+    let (x, y, w, h) = dlg.rect
+    t.tap(x + w * 0.5, y + h * 0.5)
+    t.run_for(50.0)
+    debug_assert(hits[0] == 1, name + ": modal_overlay holder must paint and hit-test above modal content (got " + hits[0].to_string() + ")")
+    t.dispose()
+  }
+}

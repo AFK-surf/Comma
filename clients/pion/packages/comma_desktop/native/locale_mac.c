@@ -10,6 +10,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <dns_sd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -797,4 +798,92 @@ int comma_os_listen_any(int *port_out) {
   }
   if (port_out) *port_out = (int)ntohs(a.sin6_port);
   return fd;
+}
+
+/* --- In-process Bonjour advertisement (DNSServiceRegister, mDNSResponder IPC) ----------------------------------- */
+
+static pthread_mutex_t comma_bonjour_mu = PTHREAD_MUTEX_INITIALIZER;
+static DNSServiceRef comma_bonjour_ref = NULL;
+
+/* Registers a Bonjour service in-process (replaces `/usr/bin/dns-sd -R` child).
+ * Sets FD_CLOEXEC on the mDNSResponder IPC socket so long-lived children (e.g. synch) cannot inherit it and keep the
+ * advertisement alive after Comma exits or is killed. Returns 1 on success, 0 on error. */
+int comma_os_bonjour_start(const char *name, const char *regtype, int port, const char *lan_id, const char *airdrop) {
+  if (!name || !name[0] || !regtype || !regtype[0] || port <= 0 || port > 65535) return 0;
+
+  pthread_mutex_lock(&comma_bonjour_mu);
+  if (comma_bonjour_ref) {
+    DNSServiceRefDeallocate(comma_bonjour_ref);
+    comma_bonjour_ref = NULL;
+  }
+
+  TXTRecordRef txt;
+  TXTRecordCreate(&txt, 0, NULL);
+  DNSServiceErrorType txt_err = TXTRecordSetValue(&txt, "v", 1, "1");
+  if (txt_err == kDNSServiceErr_NoError && lan_id && lan_id[0]) {
+    size_t id_len = strlen(lan_id);
+    if (id_len <= 255) {
+      txt_err = TXTRecordSetValue(&txt, "id", (uint8_t)id_len, lan_id);
+    } else {
+      txt_err = kDNSServiceErr_BadParam;
+    }
+  }
+  if (txt_err == kDNSServiceErr_NoError && airdrop && airdrop[0]) {
+    size_t ad_len = strlen(airdrop);
+    if (ad_len <= 255) {
+      txt_err = TXTRecordSetValue(&txt, "airdrop", (uint8_t)ad_len, airdrop);
+    } else {
+      txt_err = kDNSServiceErr_BadParam;
+    }
+  }
+  if (txt_err != kDNSServiceErr_NoError) {
+    TXTRecordDeallocate(&txt);
+    pthread_mutex_unlock(&comma_bonjour_mu);
+    return 0;
+  }
+
+  DNSServiceRef ref = NULL;
+  DNSServiceErrorType err = DNSServiceRegister(
+      &ref,
+      0,
+      kDNSServiceInterfaceIndexAny,
+      name,
+      regtype,
+      "local.",
+      NULL,
+      htons((uint16_t)port),
+      TXTRecordGetLength(&txt),
+      TXTRecordGetBytesPtr(&txt),
+      NULL,
+      NULL);
+  TXTRecordDeallocate(&txt);
+  if (err != kDNSServiceErr_NoError || !ref) {
+    if (ref) DNSServiceRefDeallocate(ref);
+    pthread_mutex_unlock(&comma_bonjour_mu);
+    return 0;
+  }
+
+  int fd = DNSServiceRefSockFD(ref);
+  if (fd >= 0) {
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) {
+      (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    } else {
+      (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+  }
+
+  comma_bonjour_ref = ref;
+  pthread_mutex_unlock(&comma_bonjour_mu);
+  return 1;
+}
+
+int comma_os_bonjour_stop(void) {
+  pthread_mutex_lock(&comma_bonjour_mu);
+  if (comma_bonjour_ref) {
+    DNSServiceRefDeallocate(comma_bonjour_ref);
+    comma_bonjour_ref = NULL;
+  }
+  pthread_mutex_unlock(&comma_bonjour_mu);
+  return 1;
 }

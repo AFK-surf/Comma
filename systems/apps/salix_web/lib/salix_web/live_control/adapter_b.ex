@@ -41,7 +41,7 @@ defmodule SalixWeb.LiveControl.AdapterB do
   def model_id(s) do
     terra = VoiceCuaModel.model_id()
 
-    if s[:model_override] == terra || s[:fallback] || (s[:stuck] || 0) >= 1 ||
+    if s[:model_override] == terra || s[:fallback] || s[:recheck] || (s[:stuck] || 0) >= 1 ||
          (s[:rejected] || 0) >= 1 ||
          ((s[:ax_empty?] == true || s[:no_effect?] == true) and s[:model_override] != @haiku),
        do: terra,
@@ -103,11 +103,20 @@ defmodule SalixWeb.LiveControl.AdapterB do
       ms = prior_ms + (meta[:elapsed_ms] || now() - start)
       meta_res = meta |> Map.merge(route) |> Map.merge(%{model_ms: ms, fallback: fallback})
 
-      if recheck_done?(space, s, a) do
-        t0 = now()
+      meta_res =
+        if fallback and s[:fallback] == true,
+          do: Map.put(meta_res, :sticky_fallback, true),
+          else: meta_res
 
-        with {:error, _} <- select(Map.put(s, :fallback, true), resolve, call, ms),
-             do: {:ok, a, Map.put(meta_res, :model_ms, ms + now() - t0)}
+      if recheck_done?(space, s, a) do
+        if s[:speculating?] == true do
+          {:ok, a, Map.put(meta_res, :recheck_pending, true)}
+        else
+          t0 = now()
+
+          with {:error, _} <- select(Map.put(s, :recheck, true), resolve, call, ms),
+               do: {:ok, a, Map.put(meta_res, :model_ms, ms + now() - t0)}
+        end
       else
         {:ok, a, meta_res}
       end

@@ -8,15 +8,21 @@ defmodule SalixIM.ProactiveScope do
     * `slack_channel:<channel_id>` — Slack group/public/private channels (`C*` / `G*`, never `D*` DMs)
     * `github_repo:<owner>/<repo>` — GitHub repositories (lowercase)
     * `mail_sender:<email>` — single untruncated RFC 5322 email sender (`< 160` chars)
+    * `site_host:<host>` — normalized lowercase web host (e.g. `notion.so`, `docs.google.com`)
   """
 
   @slack_host_re ~r/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+slack\.com$/i
   @slack_group_channel_re ~r</archives/([CG][A-Z0-9]{7,31})/p\d+(?:$|[/?#])>
+  @slack_channel_id_re ~r/^[CG][A-Z0-9]{7,31}$/
   @raw_slack_id_re ~r/^[CDGWU][A-Z0-9]{7,31}$/
   @github_repo_re ~r/^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/(?:issues|pull|discussions|actions|commit|releases)(?:\/|$)|$)/i
   @angle_mailbox_re ~r/^(?:"(?:[^"\\]|\\.)*"|[^<>,"]*)\s*<([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>\s*$/u
   @bare_mailbox_re ~r/^\s*([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*$/
-  @valid_key_re ~r/^(?:slack_channel:[CG][A-Z0-9]{7,31}|github_repo:[a-z0-9_.-]+\/[a-z0-9_.-]+|mail_sender:[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,})$/
+  @site_host_re ~r/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\z/
+  @doc_site_hosts MapSet.new(~w(notion.so docs.google.com drive.google.com))
+  @feishu_lark_doc_path_re ~r/\A\/(?:docx|docs|wiki|sheets|base|minutes|mindnotes)(?:\/|$)/i
+  @feishu_lark_non_doc_path_re ~r/\A\/(?:messenger|mail|client\/chat|client\/message)(?:\/|$)/i
+  @valid_key_re ~r/\A(?:slack_channel:[CG][A-Z0-9]{7,31}|github_repo:[a-z0-9_.-]+\/[a-z0-9_.-]+|mail_sender:[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}|site_host:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\z/
   @sender_display_slice_limit 160
 
   @doc "Whether `key` is a valid canonical proactive scope key."
@@ -87,6 +93,9 @@ defmodule SalixIM.ProactiveScope do
             nil
         end
 
+      doc_key = doc_site_key_from_url(url) ->
+        compact(%{"key" => doc_key, "label" => String.replace_prefix(doc_key, "site_host:", "")})
+
       true ->
         nil
     end
@@ -123,6 +132,9 @@ defmodule SalixIM.ProactiveScope do
             nil
         end
 
+      doc_key = doc_site_key_from_url(url) ->
+        doc_key
+
       true ->
         nil
     end
@@ -156,6 +168,12 @@ defmodule SalixIM.ProactiveScope do
           repo = parse_github_repo(url) ->
             compact(%{"key" => "github_repo:" <> String.downcase(repo), "label" => repo})
 
+          doc_key = doc_site_key_from_url(url) ->
+            compact(%{
+              "key" => doc_key,
+              "label" => String.replace_prefix(doc_key, "site_host:", "")
+            })
+
           true ->
             nil
         end
@@ -182,6 +200,12 @@ defmodule SalixIM.ProactiveScope do
             key = "github_repo:" <> String.downcase(repo)
             if valid_key?(key), do: key
 
+          doc_key = doc_site_key_from_url(url) ->
+            doc_key
+
+          is_map(entry["tr"]) ->
+            tr_entry_site_key(entry)
+
           true ->
             nil
         end
@@ -189,6 +213,255 @@ defmodule SalixIM.ProactiveScope do
   end
 
   def key_from_entry(_), do: nil
+
+  @doc """
+  Extracts a `site_host:<host>` key for supported web document workspaces
+  (`notion.so`, `docs.google.com`, `drive.google.com`, and Feishu/Lark document paths).
+  Rejects Feishu/Lark non-document routes such as `/messenger`, `/mail`, `/client/chat`, and `/client/message`.
+  """
+  @spec doc_site_key_from_url(term()) :: String.t() | nil
+  def doc_site_key_from_url(url) when is_binary(url) do
+    case URI.parse(String.trim(url)) do
+      %URI{scheme: scheme, host: host, userinfo: nil, path: path}
+      when is_binary(scheme) and is_binary(host) ->
+        if String.downcase(scheme) == "https" do
+          clean = host |> String.trim() |> String.downcase() |> String.replace_prefix("www.", "")
+
+          cond do
+            MapSet.member?(@doc_site_hosts, clean) ->
+              "site_host:" <> clean
+
+            feishu_or_lark_host?(clean) and feishu_lark_doc_path?(path) ->
+              normalize_site_host_key(clean)
+
+            true ->
+              nil
+          end
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def doc_site_key_from_url(_), do: nil
+
+  @doc """
+  Normalizes a valid `https://` origin without userinfo, query, fragment, or non-root path
+  to a lowercase host string, returning `nil` for invalid values.
+  """
+  @spec site_host_from_origin(term()) :: String.t() | nil
+  def site_host_from_origin(origin) when is_binary(origin) do
+    trimmed = String.trim(origin)
+
+    if byte_size(trimmed) in 1..512 and String.valid?(trimmed) and
+         not String.contains?(trimmed, <<0>>) do
+      case URI.parse(trimmed) do
+        %URI{
+          scheme: scheme,
+          host: host,
+          userinfo: nil,
+          path: path,
+          query: nil,
+          fragment: nil
+        }
+        when is_binary(scheme) and is_binary(host) and path in [nil, "", "/"] ->
+          if String.downcase(scheme) == "https" do
+            clean =
+              host |> String.trim() |> String.downcase() |> String.replace_prefix("www.", "")
+
+            if Regex.match?(@site_host_re, clean), do: clean
+          end
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  def site_host_from_origin(_), do: nil
+
+  defp feishu_or_lark_host?(host) do
+    host == "feishu.cn" or String.ends_with?(host, ".feishu.cn") or
+      host == "larksuite.com" or String.ends_with?(host, ".larksuite.com")
+  end
+
+  defp feishu_lark_doc_path?(path) when is_binary(path) do
+    down = String.downcase(path)
+
+    not String.contains?(down, ["..", "\\", "%2e"]) and
+      not Regex.match?(@feishu_lark_non_doc_path_re, path) and
+      Regex.match?(@feishu_lark_doc_path_re, path)
+  end
+
+  defp feishu_lark_doc_path?(_), do: false
+
+  defp tr_entry_site_key(entry) do
+    cond do
+      match?("notion:" <> _, get_in(entry, ["tr", "anchor"])) ->
+        "site_host:notion.so"
+
+      match?("drive:" <> _, get_in(entry, ["tr", "anchor"])) ->
+        "site_host:docs.google.com"
+
+      true ->
+        nil
+    end
+  end
+
+  @doc "Extracts a `site_host:<host>` scope key from an `https` URL, or `nil` if invalid."
+  @spec key_from_url(term()) :: String.t() | nil
+  def key_from_url(url) when is_binary(url) do
+    case URI.parse(String.trim(url)) do
+      %URI{scheme: "https", host: host} when is_binary(host) ->
+        normalize_site_host_key(host)
+
+      _ ->
+        nil
+    end
+  end
+
+  def key_from_url(_), do: nil
+
+  @doc """
+  Extracts the canonical scope key from a parsed desktop anchor (`ProactiveRootIdentity.anchor/3`).
+  Never returns a scope key for 1:1 Slack DMs (`D*`).
+  """
+  @spec key_from_anchor(term()) :: String.t() | nil
+  def key_from_anchor(%{"type" => "slack"} = anchor) do
+    chan =
+      case anchor["channel"] do
+        c when is_binary(c) ->
+          c
+
+        _ ->
+          case anchor["key"] do
+            "slack:" <> rest ->
+              case String.split(rest, "/") do
+                [_host, c | _] -> c
+                _ -> nil
+              end
+
+            _ ->
+              nil
+          end
+      end
+
+    if is_binary(chan) and Regex.match?(@slack_channel_id_re, chan) do
+      "slack_channel:" <> chan
+    end
+  end
+
+  def key_from_anchor(%{"type" => type} = anchor) when type in ~w(github github_run) do
+    repo =
+      case {anchor["owner"], anchor["repo"]} do
+        {o, r} when is_binary(o) and is_binary(r) and o != "" and r != "" ->
+          "#{o}/#{r}"
+
+        _ ->
+          case anchor["key"] do
+            key when is_binary(key) ->
+              prefix = type <> ":"
+
+              if String.starts_with?(key, prefix) do
+                rest = String.replace_prefix(key, prefix, "")
+
+                case String.split(rest, "/") do
+                  [o, r | _] when o != "" and r != "" -> "#{o}/#{r}"
+                  _ -> nil
+                end
+              end
+
+            _ ->
+              nil
+          end
+      end
+
+    if is_binary(repo) do
+      key = "github_repo:" <> String.downcase(repo)
+      if valid_key?(key), do: key
+    end
+  end
+
+  def key_from_anchor(%{"type" => type} = anchor) when type in ~w(notion drive) do
+    cond do
+      is_binary(anchor["site_host"]) ->
+        normalize_site_host_key(anchor["site_host"])
+
+      is_binary(anchor["url"]) ->
+        key_from_url(anchor["url"])
+
+      type == "notion" ->
+        "site_host:notion.so"
+
+      type == "drive" ->
+        "site_host:docs.google.com"
+    end
+  end
+
+  def key_from_anchor(%{"type" => "desktop_note", "site_host" => host}) when is_binary(host),
+    do: normalize_site_host_key(host)
+
+  def key_from_anchor(%{"url" => url}) when is_binary(url), do: key_from_url(url)
+  def key_from_anchor(_), do: nil
+
+  @doc """
+  Returns all canonical scope keys governing `anchor`.
+  Bare Google Drive anchors match both `site_host:docs.google.com` and `site_host:drive.google.com`.
+  Desktop note anchors carrying a normalized `site_host` match both the exact host and its parent doc domain (e.g. `acme.feishu.cn` and `feishu.cn`).
+  """
+  @spec keys_from_anchor(term()) :: [String.t()]
+  def keys_from_anchor(%{"type" => "drive"} = anchor) do
+    cond do
+      is_binary(anchor["site_host"]) ->
+        anchor["site_host"] |> normalize_site_host_key() |> List.wrap()
+
+      is_binary(anchor["url"]) ->
+        anchor["url"] |> key_from_url() |> List.wrap()
+
+      true ->
+        ["site_host:docs.google.com", "site_host:drive.google.com"]
+    end
+  end
+
+  def keys_from_anchor(%{"type" => "desktop_note", "site_host" => host}) when is_binary(host) do
+    case normalize_site_host_key(host) do
+      "site_host:" <> clean = exact ->
+        case parent_site_host(clean) do
+          parent when is_binary(parent) -> [exact, "site_host:" <> parent]
+          nil -> [exact]
+        end
+
+      _ ->
+        []
+    end
+  end
+
+  def keys_from_anchor(anchor), do: anchor |> key_from_anchor() |> List.wrap()
+
+  defp parent_site_host(clean) do
+    cond do
+      String.ends_with?(clean, ".feishu.cn") -> "feishu.cn"
+      String.ends_with?(clean, ".larksuite.com") -> "larksuite.com"
+      String.ends_with?(clean, ".notion.so") -> "notion.so"
+      true -> nil
+    end
+  end
+
+  defp normalize_site_host_key(host) when is_binary(host) do
+    clean =
+      host
+      |> String.trim()
+      |> String.downcase()
+      |> String.replace_prefix("www.", "")
+
+    if Regex.match?(@site_host_re, clean) do
+      key = "site_host:" <> clean
+      if valid_key?(key), do: key
+    end
+  end
+
+  defp normalize_site_host_key(_), do: nil
 
   @doc false
   def clean_label(label) when is_binary(label) do

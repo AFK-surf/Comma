@@ -48,8 +48,10 @@ pub fn input_node(
   let icon_side = if sm { tw(4.0) } else { tw(5.0) }
   let icon_room = if sm { tw(9.0) } else { tw(10.0) }
   let typed : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let typed_ready : signals::Signal[Bool] = signals::signal(false)
   let _ = parent.box(fn(f : view::View) -> Unit {
     let writing = fn() {
+      let _ = typed_ready.get()
       match typed.v {
         Some(t) => (if quiet { t.focus_shown() } else { t.focused() }) && !disabled()
         None => false
@@ -152,6 +154,7 @@ pub fn input_node(
       .focusable(view::Live::By(fn() { !disabled() }), keys=0)
       .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::NotAllowed } else { view::Cursor::IBeam }) }))
       typed.v = Some(t)
+      typed_ready.set(true)
       if !secret {
         field_edit_menu_on(t, field, disabled~)
       }

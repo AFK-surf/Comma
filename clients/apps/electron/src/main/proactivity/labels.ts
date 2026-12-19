@@ -108,7 +108,12 @@ export interface ProposalLabels {
   dismiss: string;
   discarded: string;
   undo: string;
-  subtitle(sourceKind: AnchorType, lane: "R" | "T", state: ProposalRowState): string;
+  subtitle(
+    sourceKind: AnchorType,
+    lane: "R" | "T",
+    state: ProposalRowState,
+    artifactKind?: "prd" | "image" | "demo"
+  ): string;
   applyFailed(errorCode: string | undefined): string;
 }
 
@@ -167,13 +172,17 @@ const englishProposals: ProposalLabels = {
   dismiss: "Dismiss",
   discarded: "Draft discarded",
   undo: "Undo",
-  subtitle: (source, lane, state) =>
+  subtitle: (source, lane, state, artifactKind) =>
     state === "applying"
       ? "Creating Task…"
       : state === "created"
         ? "Task created"
         : lane === "R"
-          ? `PRD draft from ${englishSources[source]}`
+          ? artifactKind === "image"
+            ? `Image draft from ${englishSources[source]}`
+            : artifactKind === "demo"
+              ? `Interactive demo from ${englishSources[source]}`
+              : `PRD draft from ${englishSources[source]}`
           : `Task from ${englishSources[source]}`,
   applyFailed: (code) => englishFailures[code ?? ""] ?? "Couldn't create Task",
 };
@@ -185,14 +194,18 @@ const simplifiedChinese: ProposalLabels = {
   dismiss: "忽略",
   discarded: "草稿已丢弃",
   undo: "撤销",
-  subtitle: (source, lane, state) =>
+  subtitle: (source, lane, state, artifactKind) =>
     state === "applying"
       ? "正在创建任务…"
       : state === "created"
         ? "任务已创建"
         : spaced(
             lane === "R"
-              ? `根据${chineseSources[source]}起草的 PRD`
+              ? artifactKind === "image"
+                ? `根据${chineseSources[source]}生成的图片`
+                : artifactKind === "demo"
+                  ? `根据${chineseSources[source]}生成的交互原型`
+                  : `根据${chineseSources[source]}起草的 PRD`
               : `来自${chineseSources[source]}的任务`
           ),
   applyFailed: (code) => chineseFailures[code ?? ""] ?? "未能创建任务",

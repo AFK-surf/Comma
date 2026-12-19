@@ -63,11 +63,32 @@ defmodule BridgeForTeams.Schema.OrgSsoConnection do
 
   defp validate_provider_fields(changeset) do
     case get_field(changeset, :provider) do
-      "generic_oidc" -> validate_required(changeset, [:issuer])
-      "feishu" -> validate_required(changeset, [:client_secret])
-      "lark" -> validate_required(changeset, [:client_secret])
-      _ -> changeset
+      "generic_oidc" ->
+        changeset
+        |> validate_required([:issuer])
+        |> validate_issuer_url()
+
+      "feishu" ->
+        validate_required(changeset, [:client_secret])
+
+      "lark" ->
+        validate_required(changeset, [:client_secret])
+
+      _ ->
+        changeset
     end
+  end
+
+  defp validate_issuer_url(changeset) do
+    validate_change(changeset, :issuer, fn :issuer, issuer ->
+      case BridgeForTeams.Auth.OIDC.URLPolicy.validate_issuer_syntax(issuer) do
+        :ok ->
+          []
+
+        {:error, _reason} ->
+          [issuer: "must be a public https URL without query, fragment, or userinfo"]
+      end
+    end)
   end
 
   @type t :: %__MODULE__{}

@@ -153,7 +153,7 @@ fn skill_list_row(parent : view::View, s : comma_app_state::SkillCatalogRow, ope
       let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl))
       skill_artwork(b)
       summary_words(b, s.name, s.description)
-    })
+    }, hover_ground=false)
   })
 }
 

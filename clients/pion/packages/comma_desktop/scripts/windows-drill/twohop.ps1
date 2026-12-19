@@ -16,8 +16,8 @@
 # server's 404). Runs as the runner's user, an administrator (hosts file, LocalMachine\Root, firewall rules).
 param(
   [Parameter(Mandatory = $true)][string]$Work,
-  [Parameter(Mandatory = $true)][string]$ElectronExe,
-  [Parameter(Mandatory = $true)][string]$SeedBundle,
+  [string]$ElectronExe = "",
+  [string]$SeedBundle = "",
   [Parameter(Mandatory = $true)][string]$OldSetup,
   [Parameter(Mandatory = $true)][string]$OldVersion,
   [Parameter(Mandatory = $true)][string]$FeedBase,
@@ -92,6 +92,9 @@ $script:PionVersionRegex = '^2\.0\.0-pion\.([1-9][0-9]*)$'
 $script:RealExpectVersionRegex = '^2\.0\.0-pion\.[1-9][0-9]*$'
 $RealDeadline = (Get-Date).AddMinutes($RealCapMinutes).AddMinutes(-3)
 $Expect = $null
+if (-not $Real -and (-not $ElectronExe -or -not $SeedBundle)) {
+  throw "A signed-in drill needs both -ElectronExe and -SeedBundle"
+}
 if ($RestMinutes -lt 0) {
   throw "-RestMinutes must be >= 0 (got $RestMinutes)"
 }

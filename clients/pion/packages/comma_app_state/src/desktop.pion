@@ -323,6 +323,73 @@ pub fn parse_mini_app_run_link(url : String) -> Option[MiniAppRunLink] {
 }
 
 ///|
+/// A chat-account link address opened in Comma (`/#/settings?category=task-requests&link=<token>` on a hosted channel's
+/// origin or loopback): returns `Some(url)` when the origin, hash route, category and non-empty link token all hold.
+pub fn parse_task_request_link(url : String) -> Option[String] {
+  let lower = ascii_lower(url)
+  let scheme_len = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return None }
+  let body = url.slice(scheme_len, url.length())
+  let mut end = body.length()
+  for i in 0..<body.length() {
+    let u = body.code_unit_at(i)
+    if u == 0x2F || u == 0x3F || u == 0x23 {
+      end = i
+      break
+    }
+  }
+  let authority = ascii_lower(body.slice(0, end))
+  if authority == "" || authority.contains("@") {
+    return None
+  }
+  let rest = body.slice(end, body.length())
+  let (before_hash, hash) = cut_at(rest, 0x23)
+  let (path, _) = cut_at(before_hash, 0x3F)
+  if path != "" && path != "/" {
+    return None
+  }
+  let origin_auth = if scheme_len == 8 && authority.ends_with(":443") { authority.slice(0, authority.length() - 4) } else if scheme_len == 7 && authority.ends_with(":80") { authority.slice(0, authority.length() - 3) } else { authority }
+  let origin = lower.slice(0, scheme_len) + origin_auth
+  let host = if origin_auth.starts_with("[") { cut_at(origin_auth, 0x5D).0 + "]" } else { cut_at(origin_auth, 0x3A).0 }
+  let local = host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+  if !local && !run_link_origins.contains(origin) {
+    return None
+  }
+  let route = match hash {
+    Some(h) => h
+    None => return None
+  }
+  let (pathname, query) = cut_at(route, 0x3F)
+  if pathname != "/settings" && pathname != "/settings/" {
+    return None
+  }
+  let q = match query {
+    Some(s) => s
+    None => return None
+  }
+  let mut is_task_requests = false
+  let mut link_tok = ""
+  for part in q.split("&") {
+    let seg = part.to_string()
+    if seg == "" {
+      continue
+    }
+    let (k_raw, v_opt) = cut_at(seg, 0x3D)
+    let k = percent_decode(k_raw, true)
+    let v = match v_opt { Some(x) => percent_decode(x, true); None => "" }
+    if k == "category" && v == "task-requests" {
+      is_task_requests = true
+    } else if k == "link" && link_tok == "" {
+      link_tok = v.trim(" \t\r\n").to_string()
+    }
+  }
+  if is_task_requests && link_tok != "" {
+    Some(url)
+  } else {
+    None
+  }
+}
+
+///|
 /// The shell's own preferences (Settings › General): start at login (with optional macOS `requires-approval`
 /// status), and keep an icon in the menu bar (macOS) or the system tray (Windows, Linux) while the window is closed.
 #derive(Eq)

@@ -241,6 +241,8 @@ export const salixThreadSummarySchema = lazySchema(() =>
       unread: z.boolean().default(false),
       muted: z.boolean().default(false),
       read_seq: z.number().int().nonnegative().default(0),
+      task_conversation_id: z.string().max(256).nullish().catch(undefined),
+      task_title: z.string().max(2_048).nullish().catch(undefined),
     })
     .passthrough()
 );

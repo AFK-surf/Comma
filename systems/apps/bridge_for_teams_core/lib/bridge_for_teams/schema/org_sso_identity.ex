@@ -16,8 +16,8 @@ defmodule BridgeForTeams.Schema.OrgSsoIdentity do
     autogenerate: {SystemsClock, :timestamp, [:utc_datetime_usec]}
   ]
 
-  @providers ~w(feishu lark)
-  @subject_types ~w(user_id union_id open_id)
+  @providers ~w(generic_oidc feishu lark)
+  @subject_types ~w(sub user_id union_id open_id)
 
   schema "org_sso_identities" do
     field :provider, :string

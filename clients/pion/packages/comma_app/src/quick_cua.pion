@@ -19,7 +19,7 @@ import "ui"
 import "view"
 
 // (QuickCuaViews.swift `QuickCuaPill`: 42 high, at least 120 wide and for a title at most 184; the words 16 in, 10
-// before the 28 pt button, which sits 7 in from the end; a bubble 32 high, at most 380 wide: 12 in, a 16 pt icon, 8,
+// before the 28 pt button, which sits 7 in from the end; a bubble at least 32 high, at most 440 wide: 12 in, a 16 pt icon, 8,
 // its words, 14; 8 between the bubbles, 10 over the capsule, 20 around)
 let CUA_PILL_H : Double = 42.0
 
@@ -37,7 +37,7 @@ let CUA_BUTTON_IN : Double = 7.0
 
 let CUA_BUBBLE_H : Double = 32.0
 
-let CUA_BUBBLE_W : Double = 380.0
+let CUA_BUBBLE_W : Double = 440.0
 
 let CUA_MARGIN : Double = 20.0
 
@@ -52,10 +52,10 @@ let CUA_SPRING_K : Double = 420.0
 let CUA_SPRING_RATIO : Double = 0.732
 
 ///|
-/// The overlay's size (QuickCuaController.swift `present`): the widest bubble and three of them over the capsule, 20
-/// around.
+/// The overlay's size (QuickCuaController.swift `present`): the widest bubble and three of them (or a Skydive
+/// confirmation card + step bubbles) over the capsule, 20 around.
 pub fn quick_cua_size() -> (Double, Double) {
-  (CUA_BUBBLE_W + 2.0 * CUA_MARGIN, CUA_MARGIN + CUA_PILL_H + 10.0 + 3.0 * (CUA_BUBBLE_H + comma_tokens::space_md) + CUA_MARGIN)
+  (CUA_BUBBLE_W + 2.0 * CUA_MARGIN, 440.0)
 }
 
 ///|
@@ -93,37 +93,130 @@ fn cua_step_icon(parent : view::View, s : comma_app_state::QuickCuaStep) -> Unit
 
 fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, fade : Double, ui_ : comma_app_state::QuickCuaUi, fresh : Bool) -> Unit {
   let words = if s.said != "" { msg(s.said) } else { s.text }
+  let failed = s.state == comma_app_state::QuickCuaStepState::CuaFailed && words != ""
+  let role = if failed { view::Role::Button } else { view::Role::Status }
   let _ = parent.box(fn(b : view::View) -> Unit {
     let _ = b
-    .height(view::Live::Is(Some(CUA_BUBBLE_H)))
+    .min_height(view::Live::Is(Some(CUA_BUBBLE_H)))
     .max_width(view::Live::Is(Some(CUA_BUBBLE_W)))
     .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
     .gap(view::Live::Is(comma_tokens::space_md))
-    .padding(view::Live::Is((comma_tokens::space_lg, 0.0, 14.0, 0.0)))
-    .says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, 14.0, comma_tokens::space_sm)))
+    .says(view::Live::Is(Some(view::said(role, label=words))))
     cua_dress(b, CUA_BUBBLE_H)
     // (a new step rises from 14 below its place and fades in once the older ones made room: 0.3 s after 0.08; one
     // shown already stays as it was, never a copy of it fading over the moving stack)
     if fresh {
       let e = comma_ui::Eased::new(0.0)
-      e.go(b, 1.0, 300.0, comma_tokens::ease_calm_out, delay=80.0)
+      signals::untracked(fn() { e.go(b, 1.0, 300.0, comma_tokens::ease_calm_out, delay=80.0) })
       let _ = b.alpha(view::Live::By(fn() { fade * e.shown(b) })).offset(view::Live::By(fn() { (0.0, 14.0 * (1.0 - e.shown(b))) }))
     } else {
       let _ = b.alpha(view::Live::Is(fade))
     }
-    if s.task_id != "" {
+    if failed || s.task_id != "" {
       let _ = b
       .presses(view::Live::Is(true))
       .cursor(view::Live::Is(Some(view::Cursor::Hand)))
-      .on_press(fn() { (ui_.open_task)(s.task_id, s.workspace_id) })
+      .on_press(fn() {
+        if failed { (ui_.copy_text)(words) } else { (ui_.open_task)(s.task_id, s.workspace_id) }
+      })
     }
-    cua_step_icon(b, s)
+    let _ = b.box(fn(icon : view::View) -> Unit {
+      let _ = icon
+      .height(view::Live::Is(Some(comma_tokens::type_small.line)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .shrink(view::Live::Is(0.0))
+      cua_step_icon(icon, s)
+    })
     let past = s.state == comma_app_state::QuickCuaStepState::CuaPast
     let ink = fn() { if past { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_primary } }
-    let _ = words_node(b, fn() { words }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = words_node(b, fn() { words }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, wrap=true)
     .shrink(view::Live::Is(1.0))
     .min_width(view::Live::Is(Some(0.0)))
+  })
+}
+
+fn cua_speech_card(parent : view::View, speech : () -> String) -> Unit {
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .min_width(view::Live::Is(Some(200.0)))
+    .max_width(view::Live::Is(Some(CUA_BUBBLE_W)))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=speech())) }))
+    cua_dress(card, 2.0 * comma_tokens::radius_2xl)
+    let _ = card.box(fn(outer : view::View) -> Unit {
+      let _ = outer.max_height(view::Live::Is(Some(200.0 - 2.0 * comma_tokens::space_lg))).clips(view::Live::Is(true))
+      let _ = outer.scrolls(view::Scroll::new(), fn(body : view::View) {
+        let _ = words_node(body, speech, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_regular, wrap=true)
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+    })
+  })
+}
+
+fn cua_confirm_card(parent : view::View, c : comma_app_state::QuickCuaConfirm, ui_ : comma_app_state::QuickCuaUi) -> Unit {
+  let card_w = CUA_BUBBLE_W - comma_tokens::space_5xl
+  let secs = if c.remaining_ms <= 0 { 0 } else { (c.remaining_ms + 999) / 1000 }
+  let pct = if c.total_ms > 0 {
+    let raw = c.remaining_ms.to_double() / c.total_ms.to_double()
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+  } else {
+    0.0
+  }
+  let inner_w = card_w - 2.0 * comma_tokens::space_xl
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .width(view::Live::Is(Some(card_w)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+    .says(view::Live::Is(Some(view::said(view::Role::AlertDialog, label=msg("quick_control_computer_confirm_title")))))
+    comma_ui::face(
+      card,
+      fn() { comma_tokens::radius_xl },
+      fn() { comma_ui::colors().bg_popup_primary },
+      edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+    )
+    let _ = card.box(fn(head : view::View) -> Unit {
+      let _ = head
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = head.box(fn(dot : view::View) -> Unit {
+        let _ = dot
+        .width(view::Live::Is(Some(comma_tokens::space_md)))
+        .height(view::Live::Is(Some(comma_tokens::space_md)))
+        comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_warning_primary })
+      })
+      let _ = words_node(head, fn() { msg("quick_control_computer_confirm_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(head, fn() { msg("quick_control_computer_confirm_remaining", args=[("seconds", secs.to_string())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    })
+    let _ = words_node(card, fn() { c.action }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true, max_lines=2)
+    let _ = card.box(fn(track : view::View) -> Unit {
+      let _ = track
+      .width(view::Live::Is(Some(inner_w)))
+      .height(view::Live::Is(Some(comma_tokens::space_xs)))
+      .clip()
+      comma_ui::face(track, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().border_primary })
+      let _ = track.box(fn(fill : view::View) -> Unit {
+        let _ = fill
+        .width(view::Live::Is(Some((inner_w * pct).round())))
+        .height(view::Live::Is(Some(comma_tokens::space_xs)))
+        comma_ui::face(fill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().text_primary })
+      })
+    })
+    let _ = card.box(fn(acts : view::View) -> Unit {
+      let _ = acts
+      .row(view::Live::Is(true))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      let _ = comma_ui::button_node(acts, fn() { msg("quick_control_computer_confirm_cancel") }, fn() { (ui_.confirm_reply)(c.id, false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+      let _ = comma_ui::button_node(acts, fn() { msg("quick_control_computer_confirm_continue") }, fn() { (ui_.confirm_reply)(c.id, true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+    })
   })
 }
 
@@ -139,25 +232,53 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
     .over(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::End))
-    .gap(view::Live::Is(10.0))
-    .padding(view::Live::Is((CUA_MARGIN, CUA_MARGIN, CUA_MARGIN, CUA_MARGIN)))
-    // (the newest step nearest the capsule; older ones recede: 1, 0.9, 0.7)
-    stage.switch_by(fn() { over().steps }, fn(col : view::View, steps : Array[comma_app_state::QuickCuaStep]) -> Unit {
-      let _ = col
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .gap(view::Live::Is(comma_tokens::space_md))
-      .alpha(view::Live::By(fn() { steps_in.shown(col) }))
-      let before = shown_before.v
-      shown_before.v = steps
-      for i, s in steps {
-        let back = steps.length() - 1 - i
-        let mut fresh = true
-        for b in before {
-          if b.text == s.text && b.said == s.said {
-            fresh = false
+    .padding(view::Live::Is((0.0, 0.0, 0.0, CUA_MARGIN)))
+    // Keep the confirmation controls and capsule on screen even when all three steps wrap.
+    let _ = stage.box(fn(port : view::View) -> Unit {
+      let _ = port
+      .width(view::Live::Is(Some(CUA_BUBBLE_W + 2.0 * CUA_MARGIN)))
+      // The shadow extends past the 10 pt gap. Clip beyond its blur, behind the next surface.
+      .margin(view::Live::Is((0.0, 0.0, 0.0, 10.0 - comma_tokens::space_4xl)))
+      .min_height(view::Live::Is(Some(0.0)))
+      .shrink(view::Live::Is(1.0))
+      .clips(view::Live::Is(true))
+      let _ = port.scrolls(view::Scroll::new(), fn(stack : view::View) -> Unit {
+        let _ = stack
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((CUA_MARGIN, CUA_MARGIN, CUA_MARGIN, comma_tokens::space_4xl)))
+        stack.switch_by(fn() { over().steps }, fn(col : view::View, steps : Array[comma_app_state::QuickCuaStep]) -> Unit {
+          let _ = col
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_md))
+          .alpha(view::Live::By(fn() { steps_in.shown(col) }))
+          let before = shown_before.v
+          shown_before.v = steps
+          for i, s in steps {
+            let back = steps.length() - 1 - i
+            let mut fresh = true
+            for b in before {
+              if b.text == s.text && b.said == s.said {
+                fresh = false
+              }
+            }
+            cua_bubble(col, s, if back == 0 { 1.0 } else if back == 1 { 0.9 } else { 0.7 }, ui_, fresh && back == 0)
           }
+        })
+        stack.show(fn() { over().speech != "" }, fn(slot : view::View) -> Unit {
+          let _ = slot.alpha(view::Live::By(fn() { steps_in.shown(slot) }))
+          .padding(view::Live::By(fn() { (0.0, if over().steps.length() > 0 { 10.0 } else { 0.0 }, 0.0, 0.0) }))
+          cua_speech_card(slot, fn() { over().speech })
+        })
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+    })
+    stage.switch_by(fn() { over().confirm }, fn(slot : view::View, confirm : Option[comma_app_state::QuickCuaConfirm]) -> Unit {
+      let _ = slot.alpha(view::Live::By(fn() { steps_in.shown(slot) }))
+      match confirm {
+        Some(c) => {
+          let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, 10.0)))
+          cua_confirm_card(slot, c, ui_)
         }
-        cua_bubble(col, s, if back == 0 { 1.0 } else if back == 1 { 0.9 } else { 0.7 }, ui_, fresh && back == 0)
+        None => ()
       }
     })
     stage.reacts(open, fn(on : Bool) {

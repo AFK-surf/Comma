@@ -1268,6 +1268,18 @@ export class RouterThreads {
       }
     }
 
+    let knownSummary: ChatThreadSummary | undefined = detail?.summary ?? undefined;
+    if (!knownSummary) {
+      for (const entry of this.#lists.values()) {
+        if (entry.convKey !== cKey) continue;
+        const found = entry.itemsById.get(rootMessageId);
+        if (found) {
+          knownSummary = share(found, { ...found, ...patch });
+          break;
+        }
+      }
+    }
+
     for (const entry of this.#lists.values()) {
       if (entry.convKey !== cKey) continue;
       let changed = false;
@@ -1287,6 +1299,23 @@ export class RouterThreads {
           entry.items = entry.items.map((i) =>
             i.rootMessageId === rootMessageId ? updated : i
           );
+          changed = true;
+        }
+      } else if (
+        knownSummary &&
+        entry.status === "ready" &&
+        matchesFilter(knownSummary, entry.filter)
+      ) {
+        const tail = entry.items.at(-1);
+        const withinPage =
+          !entry.hasMore ||
+          !tail ||
+          knownSummary.lastReplyAt > tail.lastReplyAt ||
+          (knownSummary.lastReplyAt === tail.lastReplyAt &&
+            knownSummary.rootMessageId >= tail.rootMessageId);
+        if (withinPage) {
+          entry.itemsById.set(rootMessageId, knownSummary);
+          entry.items = sortSummaries([...entry.items, knownSummary]);
           changed = true;
         }
       }
@@ -1573,15 +1602,13 @@ export class RouterThreads {
                 }
               })
             ),
-            Effect.tapError((error) =>
+            Effect.tapError(() =>
               Effect.sync(() => {
                 if (generation !== this.#generation) return;
                 const current = this.#threads.get(tKey);
                 if (!current) return;
-                current.pending = current.pending.map((item) =>
-                  item.clientRequestId === clientRequestId
-                    ? { ...item, status: "failed", error: error.message }
-                    : item
+                current.pending = current.pending.filter(
+                  (item) => item.clientRequestId !== clientRequestId
                 );
                 // Roll back optimistic summary increment if no newer server summary superseded it.
                 if (optimisticSummary && current.summary === optimisticSummary) {

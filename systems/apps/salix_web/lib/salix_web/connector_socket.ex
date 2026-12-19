@@ -335,12 +335,6 @@ defmodule SalixWeb.ConnectorSocket do
       process_instance_id: state.process_instance_id
     })
 
-    # A still.fail workspace this connect claimed for the Group for the first
-    # time: an AI colleague of the Group catches up with its new mentor. A
-    # reconnect of a workspace claimed before claims nothing.
-    if Keyword.get(opts, :stillfail_workspace_claimed) == true,
-      do: Salix.Bindings.Operators.mentor_workspace_ready(state.tenant_id, state.group_id)
-
     Logger.info("connector socket up: env=#{env_id} group=#{state.group_id} node=#{node()}")
 
     # The station proves its iroh endpoint id against this challenge to use Salix as a relay.

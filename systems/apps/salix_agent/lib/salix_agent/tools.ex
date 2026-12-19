@@ -299,7 +299,6 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.Tailnet.defs() ++
       SalixAgent.Tools.GroupSearch.defs() ++
       SalixAgent.Tools.CrossSwarmAsk.defs() ++
-      SalixAgent.Tools.OperatorLeadBriefing.defs() ++
       SalixAgent.Tools.CxoTaskSearch.defs() ++
       SalixAgent.Tools.CxoDreaming.defs() ++
       SalixAgent.Tools.LiveActivity.defs() ++

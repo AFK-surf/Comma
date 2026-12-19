@@ -66,11 +66,11 @@ test "a menu command chosen: New Task opens the new Task panel, Keyboard Shortcu
 
 test "Voice samples: played by afplay with its process kept, a stop marked before it starts ends it, only afplay ended" {
   let play = sample_play_command("/d/sample-1.mp3", sample_pid_file("/d/sample-1.mp3"), sample_stop_file("/d/sample-1.mp3"))
-  debug_assert(play[0] == "/bin/sh" && play[2].contains("/usr/bin/afplay") && play[4] == "/d/sample-1.mp3" && play[5] == "/d/sample-1.mp3.pid" && play[6] == "/d/sample-1.mp3.stop", "afplay, its pid and stop mark")
+  debug_assert(play[0] == "/bin/sh" && play[2].contains("\"$4\" \"$1\"") && play[4] == "/d/sample-1.mp3" && play[5] == "/d/sample-1.mp3.pid" && play[6] == "/d/sample-1.mp3.stop" && play[7] == "/usr/bin/afplay", "afplay, its pid and stop mark")
   debug_assert(play[2].contains("[ -f \"$3\" ] && kill") && play[2].contains("rm -f \"$2\" \"$3\""), "a stop marked before its number was kept ends it; both files go")
   let stop = sample_stop_command(sample_pid_file("/d/sample-1.mp3"), sample_stop_file("/d/sample-1.mp3"))
-  debug_assert(stop[2].starts_with(": > \"$2\"") && stop[3] == "comma-voice-sample-stop" && stop[4] == "/d/sample-1.mp3.pid" && stop[5] == "/d/sample-1.mp3.stop", "the stop marked first")
-  debug_assert(stop[2].contains("-gt 1") && stop[2].contains("grep -q afplay"), "its own afplay only, never 0 or 1 or a number used again")
+  debug_assert(stop[2].starts_with(": > \"$2\"") && stop[3] == "comma-voice-sample-stop" && stop[4] == "/d/sample-1.mp3.pid" && stop[5] == "/d/sample-1.mp3.stop" && stop[6] == "afplay", "the stop marked first")
+  debug_assert(stop[2].contains("-gt 1") && stop[2].contains("grep -Fq \"$3\""), "its own afplay only, never 0 or 1 or a number used again")
   debug_assert(sample_ext("audio/mpeg") == ".mp3" && sample_ext("audio/wav") == ".wav" && sample_ext("audio/aac") == ".m4a" && sample_ext("application/x") == ".audio", "file types")
 }
 

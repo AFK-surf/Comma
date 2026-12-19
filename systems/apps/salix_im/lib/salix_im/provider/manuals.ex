@@ -1101,7 +1101,7 @@ defmodule SalixIM.Provider.Manuals do
           "safety" => "read",
           "roles" => ["router"],
           "description" =>
-            "List the Group's Task label catalog: every label (id, name, color, description), the palette of allowed colors, and any label proposals still waiting for the user. A label's description is its rule: \"Add when …; skip when …\". Label a Task by matching its objective against each rule and adding all matching ids in one internal.label.assign call. A Task may match several rules or none; a name alone never decides, a label with an empty description is never applied, and when in doubt apply nothing. Read this before proposing a change so you do not propose a duplicate name, a label whose rule an existing label already covers, or an unknown color.",
+            "List the Group's Task label catalog: every label (id, name, color, description), the palette of allowed colors, and any label proposals still waiting for the user. A label's description is its rule: \"Add when …; skip when …\". For a new Task, match its objective against each rule and pass all matching ids in im_api.internal.task.create's label_ids (or [] when none match); for an existing Task whose scope changed, add newly matching ids in one internal.label.assign call. A Task may match several rules or none; a name alone never decides, a label with an empty description is never applied, and when in doubt apply nothing. Read this before proposing a change so you do not propose a duplicate name, a label whose rule an existing label already covers, or an unknown color.",
           "required_params" => [],
           "example_params" => %{"connect_id" => "internal"},
           "input_schema" => %{
@@ -1123,7 +1123,7 @@ defmodule SalixIM.Provider.Manuals do
           "safety" => "write",
           "roles" => ["router"],
           "description" =>
-            "Immediately add one or more matching existing catalog labels to a Task. No approval is needed. Read internal.label.list and select by each label's description; skip labels with no applicable rule. All ids are added in one owner command, retaining existing Task labels. Unknown ids fail without changing the Task. Prefer this after Task creation or objective clarification; use a create proposal only for useful classifications missing from the catalog.",
+            "Immediately add one or more matching existing catalog labels to a Task. No approval is needed. Read internal.label.list and select by each label's description; skip labels with no applicable rule. All ids are added in one owner command, retaining existing Task labels. Unknown ids fail without changing the Task. Use this for an existing Task after objective clarification or scope change (for a new Task, pass matching label_ids directly in im_api.internal.task.create instead); use a create proposal only for useful classifications missing from the catalog.",
           "required_params" => ["conversation_id", "label_ids"],
           "input_schema" => %{
             "type" => "object",

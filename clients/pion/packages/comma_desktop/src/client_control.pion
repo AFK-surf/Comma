@@ -134,12 +134,14 @@ fn cc_client_patch_schema() -> json::Json {
   let appearance = cs_obj([("customChroma", cs_num(0.0, 0.16)), ("customHue", cs_num(0.0, 360.0)), ("customLightness", cs_num(0.36, 0.64)), ("customScheme", cs_enum(["system", "light", "dark"])), ("fontFamily", cs_null(fam)), ("fontSize", cs_enum(["small", "default", "large"])), ("pointerCursors", cs_t("boolean")), ("reducedMotion", cs_t("boolean")), ("theme", cs_enum(["default", "light", "dark", "signal-light", "signal-dark", "custom"])), ("windowTranslucency", cs_t("boolean")), ("windowTransparency", cs_num(0.0, 100.0, int=true))])
   let proactivity = cs_obj([("sensorEnabled", cs_t("boolean")), ("fileLocalMatchEnabled", cs_t("boolean")), ("fileCloudRankEnabled", cs_t("boolean")), ("authorizedDocRoots", cs_strs(max_items=16, max_len=1024)), ("blockedAppBundleIds", cs_strs(max_items=256, max_len=255)), ("blockedWindowPatterns", cs_strs(max_items=128, max_len=255))])
   let props : Array[(String, json::Json)] = [("appShortcutOverrides", cs_obj(overrides)), ("appearance", appearance), ("localePreference", cs_enum(["system", "en", "zh-CN"])), ("defaultHomeView", cs_enum(["home", "inbox", "people", "tasks", "drive", "apps", "plugins"]))]
-  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled"] { props.push((k, cs_t("boolean"))) }
+  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun"] { props.push((k, cs_t("boolean"))) }
+  props.push(("quickControlComputerEngine", cs_enum(["live_control", "skydive"])))
   props.push(("computerMesh", cs_enum(["off", "on", "salix"])))
   props.push(("meetingStartRecording", cs_enum(["reminder", "auto"])))
   for k in ["meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"] { props.push((k, cs_t("boolean"))) }
   props.push(("openCommaShortcut", cs_null(cs_global_shortcut())))
   props.push(("pointToAskShortcut", cs_null(cs_global_shortcut())))
+  props.push(("quickControlComputerShortcut", cs_null(cs_global_shortcut())))
   props.push(("quickChatShortcut", cs_null(json::Json::obj([("anyOf", json::Json::arr([cs_obj([("tap", cs_enum(["alt", "control", "meta", "shift"]))], required=["tap"]), cs_global_shortcut()]))]))))
   props.push(("sidebarNavOrder", cs_strs()))
   props.push(("proactivity", proactivity))

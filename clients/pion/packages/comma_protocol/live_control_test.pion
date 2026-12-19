@@ -83,6 +83,9 @@ test "live control client frame encoders enforce SalixVoice.LiveControl.Protocol
   debug_assert(encode_live_control_prefetch(draft=Some(" ")) == encode_live_control_prefetch(), "blank draft omitted")
   debug_assert(encode_live_control_prefetch(draft=Some(utf8_4098)) == encode_live_control_prefetch(), "oversize draft omitted")
   debug_assert(encode_live_control_cancel() == "{\"type\":\"user.cancel\"}", "cancel command")
+  debug_assert(encode_live_control_cancel(command_id="cmd-1") == "{\"type\":\"user.cancel\",\"command_id\":\"cmd-1\"}", "targeted cancel command")
+  debug_assert(encode_live_control_cancel(command_id=" ") == "{\"type\":\"user.cancel\"}", "blank cancel command_id omitted")
+  debug_assert(encode_live_control_cancel(command_id=repeat_char("c", 129)) == "{\"type\":\"user.cancel\"}", "oversize cancel command_id omitted")
 
   let ping = encode_live_control_ping()
   let j5 = match json::parse(ping) { Ok(v) => v; Err(_) => panic("valid json") }

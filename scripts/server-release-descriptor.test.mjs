@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -172,12 +172,21 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 object="$FAKE_R2_ROOT/$key"
+# Records how many transfers run at the same time.
+transfer() {
+  touch "$FAKE_R2_INFLIGHT/$$"
+  sleep 0.2
+  ls "$FAKE_R2_INFLIGHT" | wc -l >> "$FAKE_R2_PEAKS"
+  sleep 0.1
+  rm "$FAKE_R2_INFLIGHT/$$"
+}
 case "$action" in
   head-object) test -f "$object" ;;
   get-object)
+    transfer
     cp "$object" "$destination"
     ;;
-  put-object) mkdir -p "$(dirname "$object")"; test ! -e "$object"; cp "$body" "$object" ;;
+  put-object) transfer; mkdir -p "$(dirname "$object")"; test ! -e "$object"; cp "$body" "$object" ;;
   *) exit 2 ;;
 esac
 `);
@@ -185,11 +194,22 @@ esac
   const first = descriptor.artifacts[0];
   const file = new URL(first.source).pathname.split("/").at(-1);
   const key = join("server-install-artifacts", "releases", BUILD_ID, first.component, first.platform, file);
+  const inflight = join(root, "inflight");
+  const peaks = join(root, "peaks");
+  mkdirSync(inflight);
+  const peak = () => {
+    const counts = readFileSync(peaks, "utf8").trim().split("\n").map(Number);
+    rmSync(peaks);
+    return Math.max(...counts);
+  };
   try {
     const env = {
       ...process.env,
       PATH: `${fakeBin}:${process.env.PATH}`,
       RUNNER_TEMP: runnerTemp,
+      PUBLISH_JOBS: "3",
+      FAKE_R2_INFLIGHT: inflight,
+      FAKE_R2_PEAKS: peaks,
       FAKE_R2_ROOT: transport,
       CLOUDFLARE_R2_ACCOUNT_ID: "test",
       CLOUDFLARE_R2_BUCKET: "test",
@@ -213,6 +233,20 @@ esac
       env,
     });
     assert.equal(published.status, 0, published.stderr);
+    for (const entry of descriptor.artifacts) {
+      const name = new URL(entry.source).pathname.split("/").at(-1);
+      const object = join(transport, "server-install-artifacts", "releases", BUILD_ID, entry.component, entry.platform, name);
+      assert.equal(createHash("sha256").update(readFileSync(object)).digest("hex"), entry.sha256);
+    }
+    assert.equal(peak(), 3, "uploads run three at a time");
+
+    // Existing objects with the published bytes are checked, not replaced.
+    const again = spawnSync("bash", [join(import.meta.dirname, "publish-server-install-artifacts.sh"), root], {
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal(peak(), 3, "checks run three at a time");
 
     writeFileSync(join(transport, key), "transport was mutated\n");
     const changed = spawnSync("bash", [join(import.meta.dirname, "publish-server-install-artifacts.sh"), root], {
@@ -221,6 +255,8 @@ esac
     });
     assert.notEqual(changed.status, 0);
     assert.match(changed.stderr, /immutable R2 object differs/);
+    assert.equal(peak(), 3, "the other objects are still checked");
+    assert.deepEqual(readdirSync(runnerTemp), [], "downloaded objects are removed");
 
   } finally {
     rmSync(root, { recursive: true, force: true });

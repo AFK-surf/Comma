@@ -351,6 +351,8 @@ pub struct SensorElement {
   pub frame : Option[SensorRect]
   pub marked_text_length : Option[Int]
   pub text_bounds : Option[SensorRect]
+  pub selected_text : Option[String]
+  pub selection_bounds : Option[SensorRect]
 }
 
 ///|
@@ -532,7 +534,7 @@ fn parse_sensor_window(v : json::Json) -> Option[SensorWindow] {
 }
 
 fn parse_sensor_element(v : json::Json) -> Option[SensorElement] {
-  if !json_strict_keys(v, ["role", "subrole", "editable", "value", "frame", "markedTextLength", "textBounds"]) {
+  if !json_strict_keys(v, ["role", "subrole", "editable", "value", "frame", "markedTextLength", "textBounds", "selectedText", "selectionBounds"]) {
     return None
   }
   let role = match json_req_nullable_str_max(v, "role", 64) {
@@ -564,7 +566,15 @@ fn parse_sensor_element(v : json::Json) -> Option[SensorElement] {
     Some(x) => x
     None => return None
   }
-  Some(SensorElement::{ role, subrole, editable, value, frame, marked_text_length, text_bounds })
+  let selected_text = match json_opt_nullable_str_max(v, "selectedText", SENSOR_MAX_VALUE_CHARS) {
+    Some(x) => x
+    None => return None
+  }
+  let selection_bounds = match json_opt_nullable_rect(v, "selectionBounds") {
+    Some(x) => x
+    None => return None
+  }
+  Some(SensorElement::{ role, subrole, editable, value, frame, marked_text_length, text_bounds, selected_text, selection_bounds })
 }
 
 fn parse_sensor_focus(v : json::Json) -> Option[SensorFocus] {
@@ -626,11 +636,11 @@ fn parse_sensor_focus(v : json::Json) -> Option[SensorFocus] {
     }
     _ => return None
   }
-  // Refinement: a vetoed focus carries no value or page origin, and a document or anchor URL only under ANCHOR_CARRYING_VETOES.
+  // Refinement: a vetoed focus carries no value, selection, or page origin, and a document or anchor URL only under ANCHOR_CARRYING_VETOES.
   match veto {
     Some(vv) => {
       let has_val = match element {
-        Some(el) => el.value.is_some()
+        Some(el) => el.value.is_some() || el.selected_text.is_some() || el.selection_bounds.is_some()
         None => false
       }
       let has_origin = match window {
@@ -991,6 +1001,7 @@ pub struct ProactiveProposalFloatItem {
   pub dismiss_label : String
   pub draft_id : Option[String]
   pub draft_rev : Option[Int]
+  pub artifact_kind : Option[String]
   pub intent_epoch : String
   pub source_kind : String
   pub state : Option[ProposalItemState]
@@ -1015,6 +1026,7 @@ pub struct ProactiveProposalsShow {
   pub items : Array[ProactiveProposalFloatItem]
   pub undo_banner : Option[ProactiveProposalUndoBanner]
   pub anchor_rect : SensorRect
+  pub selection_bounds : Option[SensorRect]
   pub target_window_number : Int
   pub appearance : String
 }
@@ -1117,6 +1129,10 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
           Some(r) => ip.push(("draftRev", json::Json::Int(r.to_int64())))
           None => ()
         }
+        match it.artifact_kind {
+          Some(ak) => ip.push(("artifactKind", comma_protocol::jstr(ak)))
+          None => ()
+        }
         ip.push(("intentEpoch", comma_protocol::jstr(it.intent_epoch)))
         ip.push(("sourceKind", comma_protocol::jstr(it.source_kind)))
         match it.state {
@@ -1149,6 +1165,10 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
         None => ()
       }
       pairs.push(("anchorRect", encode_sensor_rect(p.anchor_rect)))
+      match p.selection_bounds {
+        Some(sb) => pairs.push(("selectionBounds", encode_sensor_rect(sb)))
+        None => ()
+      }
       pairs.push(("targetWindowNumber", json::Json::Int(p.target_window_number.to_int64())))
       pairs.push(("appearance", comma_protocol::jstr(p.appearance)))
       comma_protocol::jobj(pairs)
@@ -1529,7 +1549,13 @@ fn zh_space_cjk_latin(text : String) -> String {
 }
 
 ///|
-pub fn ProposalLabels::subtitle(self : ProposalLabels, source_kind : String, lane : ProposalLane, state : Option[ProposalItemState]) -> String {
+pub fn ProposalLabels::subtitle(
+  self : ProposalLabels,
+  source_kind : String,
+  lane : ProposalLane,
+  state : Option[ProposalItemState],
+  artifact_kind~ : Option[String] = None,
+) -> String {
   if self.is_zh {
     match state {
       Some(ProposalItemState::Applying) => "正在创建任务…"
@@ -1537,7 +1563,11 @@ pub fn ProposalLabels::subtitle(self : ProposalLabels, source_kind : String, lan
       _ => {
         let src = proposal_source_label_zh(source_kind)
         match lane {
-          ProposalLane::LaneR => zh_space_cjk_latin("根据" + src + "起草的 PRD")
+          ProposalLane::LaneR => match artifact_kind {
+            Some("image") => zh_space_cjk_latin("根据" + src + "生成的图片")
+            Some("demo") => zh_space_cjk_latin("根据" + src + "生成的交互原型")
+            _ => zh_space_cjk_latin("根据" + src + "起草的 PRD")
+          }
           ProposalLane::LaneT => zh_space_cjk_latin("来自" + src + "的任务")
         }
       }
@@ -1549,7 +1579,11 @@ pub fn ProposalLabels::subtitle(self : ProposalLabels, source_kind : String, lan
       _ => {
         let src = proposal_source_label_en(source_kind)
         match lane {
-          ProposalLane::LaneR => "PRD draft from " + src
+          ProposalLane::LaneR => match artifact_kind {
+            Some("image") => "Image draft from " + src
+            Some("demo") => "Interactive demo from " + src
+            _ => "PRD draft from " + src
+          }
           ProposalLane::LaneT => "Task from " + src
         }
       }

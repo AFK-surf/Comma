@@ -1,0 +1,184 @@
+// Regression test for Wave P-PLAIN-HOVER-SWEEP:
+// Verifies that plain_button sites with custom outer/inner hover surfaces or link-only hover ink
+// pass hover_ground=false (no stray radius_sm bg_secondary_hover box behind the button) while their
+// real hover feedback still responds.
+
+fn phs_box_grounds_at(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for d in t.drawn() {
+    if d.ground != 0L && d.alpha > 0.0 && (d.x - rect.0).abs() < 1.0 && (d.y - rect.1).abs() < 1.0 && (d.w - rect.2).abs() < 1.0 && (d.h - rect.3).abs() < 1.0 {
+      out.push(d.ground)
+    }
+  }
+  out
+}
+
+fn phs_enclosing_ground(t : ui::Tester, inner : (Double, Double, Double, Double)) -> Int64 {
+  let mut best_area = 1000000000.0
+  let mut best_ground = 0L
+  for d in t.drawn() {
+    if d.ground != 0L && d.alpha > 0.5 && d.w > inner.2 + 8.0 && d.h > inner.3 + 4.0 && d.x <= inner.0 && d.x + d.w >= inner.0 + inner.2 && d.y <= inner.1 && d.y + d.h >= inner.1 + inner.3 {
+      let area = d.w * d.h
+      if area < best_area {
+        best_area = area
+        best_ground = d.ground
+      }
+    }
+  }
+  best_ground
+}
+
+fn phs_inner_box_ground(t : ui::Tester, outer : (Double, Double, Double, Double), expected : Int64) -> Bool {
+  for d in t.drawn() {
+    if d.ground == expected && d.alpha > 0.5 && d.x >= outer.0 - 1.0 && d.x + d.w <= outer.0 + outer.2 + 1.0 && d.y >= outer.1 - 1.0 && d.y + d.h <= outer.1 + outer.3 + 1.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn phs_words_ink(t : ui::Tester, words : String, within : (Double, Double, Double, Double)) -> Int64 {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 && d.x >= within.0 - 2.0 && d.x + d.w <= within.0 + within.2 + 2.0 && d.y >= within.1 - 2.0 && d.y + d.h <= within.1 + within.3 + 2.0 {
+      return d.ink
+    }
+  }
+  0L
+}
+
+test "plain hover sweep: file card, feed round icon, apps card, and drive sort header paint no stray plain_button gray ground" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let c = comma_ui::colors()
+
+  // 1. Chat file attachment card: outer card transitions to bg_secondary_hover, inner plain_button stays transparent.
+  let m_chat = comma_app_state::AppModel::new(tasks=[])
+  let t_chat = page(m_chat, w=1200.0, h=760.0)
+  t_chat.run_for(300.0)
+  m_chat.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "m-file", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Attached report.")] },
+  ]))
+  m_chat.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "m-file", index: 0, name: "report.pdf", mime: "application/pdf", kind: "file", path: "", size: 4096L, local: false, hosted: false },
+  ]))))
+  t_chat.run_for(400.0)
+  let file_rect = t_chat.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "report.pdf")])).rect
+  debug_assert(phs_enclosing_ground(t_chat, file_rect) == c.bg_popup_secondary, "file card rests on bg_popup_secondary")
+  t_chat.move_to(file_rect.0 + file_rect.2 * 0.5, file_rect.1 + file_rect.3 * 0.5)
+  t_chat.run_for(300.0)
+  let file_inner_grounds = phs_box_grounds_at(t_chat, file_rect)
+  debug_assert(file_inner_grounds.length() == 0, "file card inner plain_button paints no gray hover box, got \{file_inner_grounds.length()}")
+  debug_assert(phs_enclosing_ground(t_chat, file_rect) == c.bg_secondary, "file card outer container transitions to bg_secondary")
+  t_chat.dispose()
+
+  // 2. Task Feed feed_icon_action round button: only the inner radius_full circle paints bg_secondary_hover (1 box, not 2).
+  let m_feed = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
+  let entry = comma_app_state::FeedEntry::{
+    id: "e-hover", conversation: "c-hover", group: "g-1", title: "Release checklist", state: comma_app_state::TaskState::NeedsReview,
+    origin: "", is_loop: false, loop_kind: "",
+    task_updated_ms: comma_app_state::fixture_now_ms - 60000L, occurred_ms: comma_app_state::fixture_now_ms - 60000L,
+    review_version: 0L, trigger_text: "", outcome_text: "Ready to review.", outcome_message_id: "m-hover",
+    milestones: [], milestone_count: 0, media: [], files: [], pull: None,
+  }
+  let _ = m_feed.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{
+    ..comma_app_state::task_feed_none, entries: [entry], loaded: true,
+  }))))
+  let t_feed = page(m_feed, w=1200.0, h=760.0)
+  t_feed.run_for(400.0)
+  let reply_rect = t_feed.get(view::Role::Button, label=msg("task_feed_reply")).rect
+  t_feed.move_to(reply_rect.0 + reply_rect.2 * 0.5, reply_rect.1 + reply_rect.3 * 0.5)
+  t_feed.run_for(300.0)
+  let feed_grounds = phs_box_grounds_at(t_feed, reply_rect)
+  debug_assert(feed_grounds.length() == 1 && feed_grounds[0] == c.bg_secondary_hover, "feed_icon_action paints only its inner round circle (expected 1 bg_secondary_hover box, got \{feed_grounds.length()})")
+  t_feed.dispose()
+
+  // 3. Apps gallery card: outer plain_button paints no gray box, inner cover transitions bg_tertiary -> bg_quaternary.
+  let m_apps = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+  let _ = m_apps.dispatch(comma_app_state::AppAction::AppsLoaded([
+    comma_app_state::MiniApp::{ id: "app-notes", name: "Notes", state: "ready", about: "Quick notes", runnable: true },
+  ]))
+  let t_apps = page(m_apps, w=1200.0, h=760.0)
+  t_apps.run_for(400.0)
+  let app_rect = t_apps.get(view::Role::Button, label="Notes").rect
+  debug_assert(phs_inner_box_ground(t_apps, app_rect, c.bg_tertiary), "apps card cover rests on bg_tertiary")
+  t_apps.move_to(app_rect.0 + app_rect.2 * 0.5, app_rect.1 + app_rect.3 * 0.5)
+  t_apps.run_for(300.0)
+  let app_outer_grounds = phs_box_grounds_at(t_apps, app_rect)
+  debug_assert(app_outer_grounds.length() == 0, "apps card plain_button paints no gray hover box, got \{app_outer_grounds.length()}")
+  debug_assert(phs_inner_box_ground(t_apps, app_rect, c.bg_quaternary), "apps card cover transitions to bg_quaternary on hover")
+  t_apps.dispose()
+
+  // 4. Drive sort header: plain_button stays transparent while label ink transitions text_quaternary -> text_secondary.
+  let m_drive = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let t_drive = page(m_drive, w=1200.0, h=760.0)
+  t_drive.run_for(400.0)
+  let size_col = msg("drive_column_size")
+  let sort_rect = t_drive.get(view::Role::Button, label=msg("drive_sort_by", args=[("column", size_col)])).rect
+  debug_assert(phs_words_ink(t_drive, size_col, sort_rect) == c.text_quaternary, "inactive Drive sort header rests in text_quaternary")
+  t_drive.move_to(sort_rect.0 + sort_rect.2 * 0.5, sort_rect.1 + sort_rect.3 * 0.5)
+  t_drive.run_for(300.0)
+  let sort_grounds = phs_box_grounds_at(t_drive, sort_rect)
+  debug_assert(sort_grounds.length() == 0, "Drive sort header plain_button paints no gray hover box, got \{sort_grounds.length()}")
+  debug_assert(phs_words_ink(t_drive, size_col, sort_rect) == c.text_secondary, "Drive sort header transitions to text_secondary on hover")
+  t_drive.dispose()
+
+  ui::set_pointing(None)
+}
+
+// (Tab until the button at `rect` holds keyboard focus; then its focus ring's corner, drawn on the button itself)
+fn phs_focus_ring_radius(t : ui::Tester, rect : (Double, Double, Double, Double), tabs~ : Int = 80) -> Option[Double] {
+  for _ in 0..<tabs {
+    t.key(ui::key_tab)
+    t.run_shown(50.0)
+    for d in t.drawn() {
+      if d.ring.0 > 0.0 && (d.x - rect.0).abs() < 1.0 && (d.y - rect.1).abs() < 1.0 && (d.w - rect.2).abs() < 1.0 && (d.h - rect.3).abs() < 1.0 {
+        return Some(d.radius)
+      }
+    }
+  }
+  None
+}
+
+test "plain hover sweep: round feed actions and Custom Theme swatches keep a round focus ring and no gray hover box" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  // 1. Task Feed feed_icon_action: focused by Tab, its ring as round as its circle (never a square box).
+  let m_feed = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
+  let entry = comma_app_state::FeedEntry::{
+    id: "e-ring", conversation: "c-ring", group: "g-1", title: "Release checklist", state: comma_app_state::TaskState::NeedsReview,
+    origin: "", is_loop: false, loop_kind: "",
+    task_updated_ms: comma_app_state::fixture_now_ms - 60000L, occurred_ms: comma_app_state::fixture_now_ms - 60000L,
+    review_version: 0L, trigger_text: "", outcome_text: "Ready to review.", outcome_message_id: "m-ring",
+    milestones: [], milestone_count: 0, media: [], files: [], pull: None,
+  }
+  let _ = m_feed.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{
+    ..comma_app_state::task_feed_none, entries: [entry], loaded: true,
+  }))))
+  let t_feed = page(m_feed, w=1200.0, h=760.0)
+  t_feed.run_for(400.0)
+  let reply_rect = t_feed.get(view::Role::Button, label=msg("task_feed_reply")).rect
+  match phs_focus_ring_radius(t_feed, reply_rect) {
+    Some(r) => debug_assert(r * 2.0 >= reply_rect.3 - 0.5, "feed_icon_action's focus ring is round: radius \{r} for \{reply_rect.3} high")
+    None => debug_assert(false, "feed_icon_action takes keyboard focus with a ring")
+  }
+  t_feed.dispose()
+
+  // 2. Custom Theme swatch: no gray hover box behind its chip; focused by Tab, its ring round as its chip.
+  let (_m, t) = spg_studio(comma_app_state::Studio::{ hue: 10.0, chroma: 0.12, lightness: 0.5, scheme: comma_app_state::Scheme::Light })
+  let group = ssa_node(t, view::Role::Group, msg("settings_theme_custom_swatches"))
+  let swatch = t.all(view::Role::Button, within=group)[2].rect
+  t.move_to(swatch.0 + swatch.2 * 0.5, swatch.1 + swatch.3 * 0.5)
+  t.run_for(300.0)
+  let swatch_grounds = phs_box_grounds_at(t, swatch)
+  debug_assert(swatch_grounds.length() == 0, "a hovered swatch paints no gray box, got \{swatch_grounds.length()}")
+  match phs_focus_ring_radius(t, swatch) {
+    Some(r) => debug_assert(r * 2.0 >= swatch.3 - 0.5, "a swatch's focus ring is round: radius \{r} for \{swatch.3} high")
+    None => debug_assert(false, "a swatch takes keyboard focus with a ring")
+  }
+  t.dispose()
+  ssa_end()
+  ui::set_pointing(None)
+}

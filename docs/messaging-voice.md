@@ -4,7 +4,7 @@ Polling, batching, retries, and call state are tested in `comma_web` and `salix_
 
 ## Comma iMessage
 
-Two transports: Willow Mac relay (BlueBubbles; text and images) and [Photon shared lines](#photon-shared-lines) (also files and typing; phone lines may fall back to SMS). No group chats. Settings › Channels shows iMessage only with Photon configured. Sends need the binding's exact sender and chat.
+Two transports: Willow Mac relay (BlueBubbles; text and images, private chats only) and [Photon shared lines](#photon-shared-lines) (also files, typing, and opt-in group replies (for dedicated-line projects; shared-pool lines are direct-only on Photon); phone lines may fall back to SMS). Settings › Channels shows iMessage only with Photon configured. Sends need the binding's exact sender and chat.
 The relay sends once: no ack returns `imessage_delivery_unknown`, `retryable=false`; an ack is not Apple delivery. Three failed passes pause a process until restart.
 
 ### Photon shared lines
@@ -14,6 +14,8 @@ Binding: dedicated projects take `transport=photon`; shared ones need a phone or
 
 `POST /v1/comma/integrations/imessage/photon/webhook` verifies [Standard Webhooks](https://www.standardwebhooks.com/) (HMAC-SHA256, timestamp within 5 min) or returns 401; the body grants nothing, the receiver reads from the API. Messages first listed after the 2-minute overlap are not received.
 Sends: 408/502/503/504 retry under one idempotency key (3 requests, 20 s); 4xx returns `imessage_send_rejected` (`not_sent`); no ID returns `imessage_delivery_unknown` with a 24 h `resend_token`. `imessage.send_file` ≤ 100 MiB (`imessage_file_too_large`). Only 409 `SPACE_NOT_SENDABLE` allows one plain resend; reactions then return `imessage_reaction_unsupported`. Messages within 2 s form one Router input.
+
+Group replies (`COMMA_PHOTON_GROUP_REPLIES=true` or `comma.photon.group_replies: true`, default `false`): only bound non-guest users with a live paid personal subscription (`BillingCore.HostedModels.resolve/1`) trigger replies, and only on a Photon XML `<mention>` of the bot's `receivedBy.id` (plain text and `&lt;mention&gt;` never trigger) or a reply to Comma's own message in the same Space. Each trigger runs a stateless in-memory bounded loop (`SalixAgent.BoundedToolLoop`, 4 steps, 4 calls/step) with only public `web.search` and `web.read_pages`, anonymized group history (≤ 25 messages, 8 KiB), and zero writes to the user's Router Conversation, Session, Agent, or Task. Calls deduct workspace credits (`model_purpose: :imessage_group_reply`, `settlement: "deduct"`), and replies send deterministically to the triggering Space and `parentMessageId` under a SHA-256 idempotency key. Unpaid or credit-exhausted users stay silent in the group and receive at most one private-chat notice per day per kind (`subscription` or `credits`).
 
 ## Comma LINE
 

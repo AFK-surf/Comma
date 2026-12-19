@@ -628,7 +628,6 @@ config :salix_im, inbound_whitelist_mod: Salix.Bindings.InboundWhitelist
 config :salix_im, dreaming_skill_proposals_mod: Salix.Bindings.DreamingSkillProposals
 config :salix_im, cross_swarm_asks_mod: Salix.Bindings.CrossSwarmAsks
 config :salix_agent, cross_swarm_ask_mod: Salix.Bindings.CrossSwarmAsks
-config :salix_agent, operator_digest_mod: Salix.Bindings.Operators
 config :salix_agent, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 config :salix_im, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 # Group chat triage's model call and its read-only investigation Worker (SalixIM.GroupTriage).

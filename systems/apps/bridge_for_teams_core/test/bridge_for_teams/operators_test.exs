@@ -1,8 +1,8 @@
 defmodule BridgeForTeams.OperatorsTest do
   @moduledoc """
   Existing AI colleagues (`BridgeForTeams.Operators`): creation is disabled,
-  read-only badge overview, pause/resume, archive retirement, and bounded
-  retirement of router-owned schedules via outbox and release sweep.
+  pause/resume, archive retirement, and bounded retirement of router-owned
+  schedules via outbox and release sweep.
   """
   use BridgeForTeams.DataCase, async: false
   use SystemsClock.Test, scope: ["Elixir.BridgeForTeams"]
@@ -205,37 +205,7 @@ defmodule BridgeForTeams.OperatorsTest do
       )
 
     refute Operators.operator?(Repo.get!(Project, project.id))
-    assert {:error, :not_operator} = Operators.overview(org, project, owner)
     assert retire_rows(project) == []
-  end
-
-  test "read-only badge returns UTF-8 truncated plan, installed chat providers, and unavailable state on read error",
-       %{org: org, owner: owner} do
-    project = hire!(org, owner) |> settle_create_rows!()
-    plan = String.duplicate("计划", 12_000)
-    Client.write_agent_file(router(project).salix_agent_id, "/PLAN.md", plan)
-
-    Client.put_connect(%{
-      "provider" => "slack",
-      "connect_id" => "imc_slack",
-      "oauth_completed_at" => 1
-    })
-
-    {:ok, overview} = Operators.overview(org, project, owner)
-    assert %{"status" => "ready", "truncated" => true, "content" => content} = overview["plan"]
-
-    assert byte_size(content) <= 65_536 and String.valid?(content) and
-             String.starts_with?(plan, content)
-
-    assert %{"status" => "ok", "chat_providers" => ["slack"]} = overview["channels"]
-    assert {:ok, _json} = Jason.encode(overview)
-
-    Client.fail_connects(:timeout)
-
-    assert {:ok, %{"channels" => %{"status" => "unavailable"} = ch}} =
-             Operators.overview(org, project, owner)
-
-    refute Map.has_key?(ch, "chat_providers")
   end
 
   test "a schedule is retired only when owned by the Swarm's Router", %{org: org, owner: owner} do

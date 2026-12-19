@@ -35,8 +35,8 @@ import {
   MAIL_BUNDLE_IDS,
   laneFEntry,
   hasSendOrFileCue,
-  redactOutboundText,
-  redactSensitiveText,
+  redactOutboundTextSafe,
+  redactSensitiveTextSafe,
 } from "./scope-and-veto";
 import type { WorkingSet } from "./working-set";
 
@@ -604,6 +604,8 @@ export class LaneFEngine {
     if (input.mayCallCloud && !input.mayCallCloud())
       return { kind: "abstain", reason: "policy_changed" };
     if (input.signal?.aborted) return { kind: "abstain", reason: "policy_changed" };
+    const redactedInput = redactOutboundTextSafe(input.text);
+    if (!redactedInput.ok) return { kind: "abstain", reason: "redaction_blocked" };
     if (!this.#governance.takeT1Call())
       return { kind: "abstain", reason: "t1_daily_limit" };
     const callToken = at;
@@ -624,7 +626,7 @@ export class LaneFEngine {
     const now = this.#clock.now();
     const request: FileDecideRequest = {
       ...(input.anchor ? { anchor: input.anchor } : {}),
-      input_text: redactOutboundText(input.text),
+      input_text: redactedInput.text,
       app_category: appCategory(input.appBundleId),
       local_date: localDate(now),
       candidates: candidates.map(({ file, stat, viaSpotlight }, index) => ({
@@ -893,10 +895,10 @@ function frontAgoField(ms: number | null) {
 
 function candidateContextField(context?: string) {
   if (!context) return {};
+  const redacted = redactSensitiveTextSafe(context);
+  if (!redacted.ok) return {};
   const clean = clipBytes(
-    redactSensitiveText(context)
-      .replace(/[\p{Cc}\s]+/gu, " ")
-      .trim(),
+    redacted.text.replace(/[\p{Cc}\s]+/gu, " ").trim(),
     HOT_POOL_MAX_CONTEXT_BYTES
   ).trim();
   return clean ? { context: clean } : {};

@@ -43,6 +43,14 @@ export interface AppPreferencesPlatform {
     shortcut: GlobalShortcutBinding,
     status: AppPreferences["pointToAskShortcutStatus"]
   ): void;
+  setQuickControlComputerShortcut?(
+    shortcut: GlobalShortcutBinding,
+    options?: { allowUnavailable?: boolean }
+  ): AppPreferences["quickControlComputerShortcutStatus"] | void;
+  restoreQuickControlComputerShortcut?(
+    shortcut: GlobalShortcutBinding,
+    status: AppPreferences["quickControlComputerShortcutStatus"]
+  ): void;
   /**
    * Holds the global shortcut that opens Quick Chat, or none; throws when the
    * OS refuses it. A double tap is the helper's and holds nothing here.
@@ -328,6 +336,23 @@ export class AppPreferencesService {
     });
   }
 
+  async setQuickControlComputerShortcutStatus(
+    status: AppPreferences["quickControlComputerShortcutStatus"]
+  ) {
+    return this.#enqueue(async () => {
+      const previous = this.#preferences;
+      const next = appPreferencesSchema.parse({
+        ...previous,
+        quickControlComputerShortcutStatus: status,
+      });
+      if (samePreferenceValues(next, previous)) return this.state();
+      this.#preferences = withNextRevision(next, previous);
+      const snapshot = this.state();
+      this.#onStateChanged(snapshot);
+      return snapshot;
+    });
+  }
+
   /**
    * Publishes whether this Mac can run Quick Chat, which Settings offers with
    * its switch and shortcut. Like the readbacks it is never saved.
@@ -510,6 +535,10 @@ export class AppPreferencesService {
         previous.pointToAskShortcutStatus === "unavailable"
       ) &&
       !(
+        clientSettingsPatch?.quickControlComputerShortcut !== undefined &&
+        previous.quickControlComputerShortcutStatus === "unavailable"
+      ) &&
+      !(
         clientSettingsPatch?.quickChatShortcut !== undefined &&
         previous.quickChatShortcutStatus === "unavailable"
       )
@@ -570,6 +599,39 @@ export class AppPreferencesService {
             );
         });
         next.pointToAskShortcutStatus = status;
+      }
+      if (
+        clientSettingsPatch?.quickControlComputerShortcut !== undefined &&
+        this.#platform.setQuickControlComputerShortcut
+      ) {
+        const oldShortcut = (previous.clientSettings ?? defaultCommaClientSettings)
+          .quickControlComputerShortcut;
+        const newShortcut = (next.clientSettings ?? defaultCommaClientSettings)
+          .quickControlComputerShortcut;
+        let status: AppPreferences["quickControlComputerShortcutStatus"];
+        try {
+          status =
+            this.#platform.setQuickControlComputerShortcut(newShortcut, {
+              allowUnavailable: initializing,
+            }) ?? undefined;
+        } catch (error) {
+          if (!initializing) throw error;
+          status = "unavailable";
+        }
+        applied.push(async () => {
+          if (this.#platform.restoreQuickControlComputerShortcut)
+            this.#platform.restoreQuickControlComputerShortcut(
+              oldShortcut,
+              previous.quickControlComputerShortcutStatus
+            );
+          else
+            this.#platform.setQuickControlComputerShortcut!(
+              previous.quickControlComputerShortcutStatus === "registered"
+                ? oldShortcut
+                : null
+            );
+        });
+        next.quickControlComputerShortcutStatus = status;
       }
       if (
         this.#platform.setQuickChatShortcut &&
@@ -813,6 +875,8 @@ function samePreferenceValues(left: AppPreferences, right: AppPreferences) {
   return (
     sameClientSettings(left.clientSettings, right.clientSettings) &&
     left.openCommaShortcutStatus === right.openCommaShortcutStatus &&
+    left.quickControlComputerShortcutStatus ===
+      right.quickControlComputerShortcutStatus &&
     left.pointToAskShortcutStatus === right.pointToAskShortcutStatus &&
     left.quickChatShortcutStatus === right.quickChatShortcutStatus &&
     left.quickChatSupported === right.quickChatSupported &&

@@ -190,24 +190,32 @@ test "sensors: #7498 desktop_note exclusion, refusal, 2s debounce, 5m cooldown a
   // Excluded app does not schedule
   trig.observe(Some(LocalWritingObservation::{
     has_strong_url_anchor: false,
+    doc_anchor: None,
+    page_origin: None,
+    anchor_url: None,
     window_id: Some(1L),
     bundle_id: "com.microsoft.VSCode",
     app_name: "VSCode",
     title: Some("spec.md"),
     element_hash: Some("e1"),
     text: "技术方案：设计新的接口和模块结构",
+    selection_mode: false,
   }), now)
   debug_assert(!trig.has_pending(), "IDE never schedules desktop_note")
 
   // Refusal does not schedule
   trig.observe(Some(LocalWritingObservation::{
     has_strong_url_anchor: false,
+    doc_anchor: None,
+    page_origin: None,
+    anchor_url: None,
     window_id: Some(2L),
     bundle_id: "md.obsidian",
     app_name: "Obsidian",
     title: Some("Plan"),
     element_hash: Some("e2"),
     text: "技术方案：设计新的接口，别自动起草",
+    selection_mode: false,
   }), now)
   debug_assert(!trig.has_pending(), "refusal never schedules desktop_note")
 
@@ -215,12 +223,16 @@ test "sensors: #7498 desktop_note exclusion, refusal, 2s debounce, 5m cooldown a
   let expected_key = desktop_note_anchor_key("md.obsidian", "Q4 PRD", Some(10L))
   trig.observe(Some(LocalWritingObservation::{
     has_strong_url_anchor: false,
+    doc_anchor: None,
+    page_origin: None,
+    anchor_url: None,
     window_id: Some(10L),
     bundle_id: "md.obsidian",
     app_name: "Obsidian",
     title: Some("Q4 PRD"),
     element_hash: Some("e10"),
     text: "技术方案：给 lin@example.com 设计新的接口和工作流",
+    selection_mode: false,
   }), now)
   debug_assert(trig.has_pending(), "pending scheduled")
   debug_assert(trig.in_front(expected_key), "active anchor set")
@@ -235,12 +247,16 @@ test "sensors: #7498 desktop_note exclusion, refusal, 2s debounce, 5m cooldown a
   // Re-observe and verify 2s debounce fires cleanly
   trig.observe(Some(LocalWritingObservation::{
     has_strong_url_anchor: false,
+    doc_anchor: None,
+    page_origin: None,
+    anchor_url: None,
     window_id: Some(10L),
     bundle_id: "md.obsidian",
     app_name: "Obsidian",
     title: Some("Q4 PRD"),
     element_hash: Some("e10"),
     text: "技术方案：给 lin@example.com 设计新的接口和工作流",
+    selection_mode: false,
   }), now)
   debug_assert(trig.has_pending(), "pending re-scheduled")
   debug_assert(trig.poll_due(now + 1999L, true, false, true) is None, "not due before 2000ms")
@@ -259,12 +275,16 @@ test "sensors: #7498 desktop_note exclusion, refusal, 2s debounce, 5m cooldown a
     let wid = 100L + i.to_int64()
     trig.observe(Some(LocalWritingObservation::{
       has_strong_url_anchor: false,
+      doc_anchor: None,
+      page_origin: None,
+    anchor_url: None,
       window_id: Some(wid),
       bundle_id: "md.obsidian",
       app_name: "Obsidian",
       title: Some("Doc " + i.to_string()),
       element_hash: Some("e" + i.to_string()),
       text: "技术方案：新的系统架构设计文档 #" + i.to_string(),
+      selection_mode: false,
     }), now)
     let res = trig.poll_due(now + 2000L, true, false, true)
     if i <= 5 {
@@ -465,6 +485,8 @@ test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger 
       frame: Some(el_rect),
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
     cjk_input_source: false,
     focus_change_epoch: 1,
@@ -489,6 +511,8 @@ test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger 
       frame: Some(el_rect),
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
   }
   host.handle_sensor_event(SensorToMain::Focus(same_win_toolbar), now + 500L)
@@ -505,8 +529,10 @@ test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger 
     None => {
       debug_assert(false, "expected DesktopNoteFire at 2s")
       DesktopNoteFire::{
+        anchor: StrongAnchor::{ anchor_type: AnchorType::DesktopNote, key: "", document_edge: false },
         anchor_key: "",
-        payload: LocalWritingPayload::{ app_name: "", title: None, text: "" },
+        breakpoint_kind: BreakpointKind::IdlePause,
+        payload: LocalWritingPayload::{ app_name: "", title: None, text: "", selection_mode: false, intent_hint: None },
       }
     }
   }
@@ -515,7 +541,7 @@ test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger 
 
   // Feed DesktopNoteTrigger API request/response through existing T/R chain
   let auth_ep = host.service.governance.auth_epoch
-  let dn_cmd = ProactivityApiCmd::DesktopNoteTrigger("ws-1", fired.anchor_key, "dev-1", auth_ep, now + 2000L, fired.payload, trigger_context([], []))
+  let dn_cmd = ProactivityApiCmd::DesktopNoteTrigger("ws-1", fired.anchor.anchor_type, fired.anchor.key, fired.breakpoint_kind, "dev-1", auth_ep, now + 2000L, fired.payload, trigger_context([], []))
   let (m, p, b) = encode_proactivity_api_request(dn_cmd)
   debug_assert(m == "POST" && p == "/v1/comma/proactive/anchor-trigger", "desktop_note posts to anchor-trigger")
   debug_assert(b.contains("\"anchor_type\":\"desktop_note\"") && b.contains("\"local_writing\""), "local_writing encoded")

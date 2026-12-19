@@ -412,13 +412,13 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     let _ = bridge.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(local_hold_shown(station_hold, handoff_retrying), local_hold_shown(drive_hold, handoff_retrying), clock_now_ms(w).to_string())))
   }
   app.on_step(fn() { bridge.sync() })
-  let quit = QuitFlow::new()
+  let quit_ctl = QuitController::new()
   // (a sign-in's browser came back: the window to the front, unless the app is quitting)
-  app.on_return_to_app(fn() { if !quit.quitting() { window_to_front() } })
+  app.on_return_to_app(fn() { if !quit_ctl.quitting() { window_to_front() } })
   // The worker's results reach the core before each frame, all of one frame's in one batch.
   let _ = ui::on_before_frame(fn() {
     // (whether a Router reply in Home reaches the person, as it stands when a presence reading comes in: presence.pion)
-    app.core.set_home_replies_shown(desktop_home_replies_shown(bridge.model, quitting=quit.quitting()))
+    app.core.set_home_replies_shown(desktop_home_replies_shown(bridge.model, quitting=quit_ctl.quitting()))
     let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) })
   })
   // A Comma device's Bluetooth setup where this computer has it (macOS: device_setup_host.pion), its records on a thread
@@ -491,11 +491,9 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   // (set once the station worker has carried out `Shutdown`: the launcher ended, so a quit can wait for it; set from
   // the start when the station is held and no worker runs)
   let station_stopped = AtomicInt::new(if station_hold == "" { 0 } else { 1 })
-  // (the local Drive node's link; `synch_stopped` set once its worker has ended, its daemon stopped if this instance
-  // started it: a quit waits for both)
+  // (the local Drive node's link; its worker is registered with `quit_ctl.reg` so quit waits for its daemon to stop)
   let synch_link = SynchLink::new()
   let synch_abort = AtomicInt::new(0)
-  let synch_stopped = AtomicInt::new(0)
   // (the Mac apps: a thread of their own, a permission's prompt never holding the desk's work)
   let (mac_worker, mac_ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
   let mac_reset_gen = AtomicInt::new(0)
@@ -558,6 +556,13 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let lc_enabled = mac && comma_net::live_control_enabled(w, channel=opts.channel)
   let lc_model = if lc_enabled { comma_bridge::normalize_live_control_model(env_get(w, "COMMA_LIVE_CONTROL_MODEL").unwrap_or("")) } else { None }
   let cua = install_quick_cua(bridge, book, quick, cua_wake, cua_apps_worker, live_control=lc_enabled, live_control_model=lc_model)
+  let (skydive_worker, skydive_ctx) : (ui::Worker[SkydiveCmd, SkydiveEv], ui::WorkerCtx[SkydiveCmd, SkydiveEv]) = ui::Worker::pair()
+  let skydive_stop = AtomicInt::new(0)
+  let skydive_prog = match probe_helper(Helper::SkydiveHost, desktop_os(), helper_candidates(Helper::SkydiveHost, desktop_os(), env_get(w, Helper::SkydiveHost.env_name()).unwrap_or(""), resources_dir(w), "", env_get(w, "PATH").unwrap_or("")), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }) {
+    HelperState::Found(p) => p
+    HelperState::Missing(_) => ""
+  }
+  cua.skydive = Some(SkydiveHost::new(skydive_prog != "", bridge, skydive_worker))
   cua.attach_dictation(qc_dict)
   shell.cua = Some(cua)
   let _ = ui::on_before_frame(fn() { cua.follow(signals::untracked(fn() { bridge.model.pref_on("quickChatEnabled", true) })) })
@@ -572,19 +577,23 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     mac_apps.begin_reset()
   })
   desk.on_reset_done(fn() { mac_apps.reset_done() })
-  // (nearby and AirDrop: nearby_host.pion, a thread for each of its lanes)
+  // (nearby and AirDrop: nearby_host.pion, a thread for each of its lanes; `nearby_stopped` set once its critical
+  // lanes have exited, so a quit waits for Bonjour/Avahi/OpenDropKit/LAN listener to stop cleanly)
   let (nearby_lanes, nearby_ctxs) = nearby_workers()
   let nearby = install_nearby(bridge, desk, nearby_lanes, dir)
+  let nearby_stopped = AtomicInt::new(0)
   shell.nearby = Some(nearby)
   // (the client control's other modules, AirDrop's and the Mac apps' MCP among them: client_control_host.pion)
   if bl_control is Some(_) {
-    let _ = install_client_control(bridge, cc_module_calls, cc_written, fn(id, status, body, then) { let _ = bl_asks.send(if then { BlenderAsk::BlAnsweredThen(id, status, body) } else { BlenderAsk::BlAnswered(id, status, body) }) }, set_scope=fn(ws, access, done) { station_host.set_scope(ws, access, done) }, can_relaunch=fn() { !quit.quitting() }, now_ms=fn() { clock_now_ms(w) }, airdrop=Some(nearby), mac_apps=Some(mac_apps))
+    let _ = install_client_control(bridge, cc_module_calls, cc_written, fn(id, status, body, then) { let _ = bl_asks.send(if then { BlenderAsk::BlAnsweredThen(id, status, body) } else { BlenderAsk::BlAnswered(id, status, body) }) }, set_scope=fn(ws, access, done) { station_host.set_scope(ws, access, done) }, can_relaunch=fn() { !quit_ctl.quitting() }, now_ms=fn() { clock_now_ms(w) }, airdrop=Some(nearby), mac_apps=Some(mac_apps))
   }
   let (notch_worker, notch_ctx) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()
   shell.notch = Some(NotchHost::new(if mac { Some(notch_worker) } else { None }, supported=mac))
   let (proactivity_fc_worker, proactivity_fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
   let (proactivity_sensor_worker, proactivity_sensor_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
   let (proactivity_api_worker, proactivity_api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let (proactivity_sse_worker, proactivity_sse_ctx) : (ui::Worker[ProactivitySseCmd, ProactivitySseEv], ui::WorkerCtx[ProactivitySseCmd, ProactivitySseEv]) = ui::Worker::pair()
+  let proactivity_sse_interrupt = proactivity_sse_interrupt_slot()
   let (proactivity_fs_worker, proactivity_fs_ctx) : (ui::Worker[ProactivityFsCmd, ProactivityFsEv], ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv]) = ui::Worker::pair()
   // (the local run's calls to this computer's station, never on the render thread: proactivity_local_run.pion)
   let (proactivity_cli_worker, proactivity_cli_ctx) : (ui::Worker[LocalCliCmd, LocalCliEv], ui::WorkerCtx[LocalCliCmd, LocalCliEv]) = ui::Worker::pair()
@@ -598,7 +607,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   nearby.set_on_prompting(fn(active : Bool) { file_card_presenter.set_explicit_surface("nearby", active) })
   shell.file_card_presenter = Some(file_card_presenter)
   if mac { let cd = CallDeliveryPresenter::new(file_card_presenter, dir, worker=Some(call_delivery_worker)); cd.cleanup_expired(); shell.call_delivery = Some(cd) }
-  let proactivity_host = ProactivityHost::new(None, if mac { Some(proactivity_sensor_worker) } else { None }, presenter=Some(file_card_presenter), api_worker=if mac { Some(proactivity_api_worker) } else { None }, fs_worker=if mac { Some(proactivity_fs_worker) } else { None }, live=proactivity_live, local_cli_worker=if mac { Some(proactivity_cli_worker) } else { None }, supported=mac, wall_ms=Some(fn() { clock_now_ms(w) }), mono_ms=Some(fn() { clock_monotonic_us() / 1000L }), home_directory=user_home(w), downloads_dir=downloads_dir(w), watch_has_events=ls_proactivity_watch_has_events, stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } })
+  let proactivity_host = ProactivityHost::new(None, if mac { Some(proactivity_sensor_worker) } else { None }, presenter=Some(file_card_presenter), api_worker=if mac { Some(proactivity_api_worker) } else { None }, fs_worker=if mac { Some(proactivity_fs_worker) } else { None }, live=proactivity_live, local_cli_worker=if mac { Some(proactivity_cli_worker) } else { None }, sse_worker=if mac { Some(proactivity_sse_worker) } else { None }, sse_interrupt=proactivity_sse_interrupt, supported=mac, wall_ms=Some(fn() { clock_now_ms(w) }), mono_ms=Some(fn() { clock_monotonic_us() / 1000L }), home_directory=user_home(w), downloads_dir=downloads_dir(w), watch_has_events=ls_proactivity_watch_has_events, stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } })
   if mac { let gp = dir + "/proactivity-governance.json"; proactivity_host.attach_governance_store(fs_read(w, gp).unwrap_or(""), fn(g) { let _ = fs_write_atomic(gp, encode_persisted_governance(g), mode_0600=true) }) }
   shell.proactivity = Some(proactivity_host)
   follow_site_permissions(desk.sites)
@@ -607,8 +616,6 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   // (a device's debugging touches the disk on a thread of its own: an app read to install, a recording written)
   let (screen_files_worker, screen_files_ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
   let screen_files = ScreenFiles::new(screen_files_worker)
-  // (set once its thread has ended, what it wrote for drags removed: the quit waits for it)
-  let screen_files_stopped = AtomicInt::new(0)
   install_remote_screen(Some(core_screen_way(app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) })), files=Some(screen_files))
   // (a screenshot of it dragged out to the desktop: a file of its own in the temporary folder, written on the same
   // disk's thread, let go of on a clock of its own: screen_shot_drag.pion)
@@ -633,54 +640,25 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   }
   let voice_audio_core = shell.voice_call.core
   let voice_audio_ch = shell.voice_call.audio_ch
-  // The quit, a state entered once (QUIT_LIMIT_MS from it to the process's end): what a person uses stops first
-  // (Quick Chat, a meeting's recording finished to disk within its bound, a voice call), the windows and the tray's
-  // panel go and the tray says the app is quitting, the station and the Drive node are asked to stop, and a thread of
-  // its own (`quit_waiter`) waits for both on the monotonic clock while the window's loop goes on; then the process
-  // ends. The tray's Quit and Velopack's restart (its Update.exe waits for this process) enter it from the loop
-  // (`on_quit`); a window closed enters it after the loop (below). On Windows the built-in updater's "Restart now"
-  // enters it too (`on_update_quit`), its installer run as the quit ends (`UpdateAtQuit`: by the last frame, or after
-  // the loop), so the station and the Drive node are asked to stop before it, within the same bound. (The waiter's
-  // last resort cannot run it, the host's calls being the loop's thread's: it ends the process without the update, left
-  // for the next start, if it claims the end first; when the loop holds it, only after the hand-over returned or
-  // UPDATE_HAND_OVER_LIMIT_MS: 22 + 3 + 60 + 3 s at most from the click, the installer maybe not started past that.)
-  let quit_go : Channel[Int64] = Channel::new(1)
-  let quit_ready = AtomicInt::new(0)
+  // The quit (`QuitController`, entered once, QUIT_LIMIT_MS from entry to process end): `begin_quit()` sends the
+  // monotonic deadline to the background waiter first (so the hard deadline still fires even if a synchronous hook
+  // blocks), then runs every teardown hook registered in `quit_ctl.reg` (window/tray, station, Drive node, nearby,
+  // audio/voice, helper workers, clocks). While the window's loop keeps running, the waiter thread waits for all
+  // registered workers via `quit_wait_all`; once all finish or the deadline expires, the loop ends the process once.
+  // System/host-initiated quits (macOS Cmd+Q / menu bar Quit / Dock Quit, Linux tray/last-window quit, Windows
+  // tray/last-window quit) enter `quit_ctl.begin()` uniformly via `hostapi::set_before_quit` (`install_before_quit`);
+  // the tray's Quit and Velopack's restart also enter from the loop (`on_quit`), and a window close enters after
+  // `ui::run` returns. On Windows, the built-in updater's "Restart now" enters via `on_update_quit` (`UpdateAtQuit`),
+  // running the installer once all services have stopped (within UPDATE_HAND_OVER_LIMIT_MS before the last resort).
   // (told to the station worker before its Shutdown is sent: a tick that comes first starts no launcher)
   let station_quit = AtomicInt::new(0)
-  let update_at_quit = UpdateAtQuit::new()
-  let apply_at_quit = fn() { update_at_quit.apply_once(fn(v : String) { hostapi::update_apply("Comma " + v) }) }
-  let begin_quit = fn() -> Bool { quit.begin(fn() {
-    let deadline = clock_monotonic_us() / 1000L + QUIT_LIMIT_MS
-    // (usage analytics ends with the quit: nothing waiting, under way or to be tried again is sent while the rest ends)
-    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(comma_net::ANALYTICS_ENDED)))
-    station_quit.store(1)
-    station_host.shutdown()
-    synch_link.close(synch_abort)
-    hostapi::window_set_visible(0, false)
-    shell.enter_quitting()
-    cua.shutdown()
-    quick.shutdown()
-    match shell.point_ask { Some(pa) => pa.shutdown(); None => () }
-    aux.quit_close()
-    quick.leave_clock.stop()
-    meeting_wake.stop()
-    preview_wake.stop()
-    shot_wake.stop()
-    // (the screenshots' disk thread ends now, what it kept for drags gone before the process does: `quit_waiter`)
-    screen_files_worker.close()
-    shell.voice_call.stop_session()
-    voice_audio_ch.close()
-    comma_net::register_voice_audio(None)
-    let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
-    desk.awake.release()
-    let _ = quit_go.send(deadline)
-  }) }
+  let apply_at_quit = fn() { quit_ctl.update_at_quit.apply_once(fn(v : String) { hostapi::update_apply("Comma " + v) }) }
+  let begin_quit = fn() -> Bool { quit_ctl.begin() }
   // (the loop's side of the quit: the window kept hidden, even when a second launch brings it back (the host shows it
-  // before it tells the app, with the keyboard's focus, until this frame); once both have stopped, or the time is up,
-  // the process ended)
+  // before it tells the app, with the keyboard's focus, until this frame); once all registered workers have stopped, or
+  // the time is up, the process ends)
   let _ = ui::on_before_frame(fn() {
-    quit.frame(quit_ready.load() == 1, fn() { hostapi::window_set_visible(0, false) }, fn() {
+    quit_ctl.on_frame(fn() { hostapi::window_set_visible(0, false) }, fn() {
       app.quit()
       apply_at_quit()
       hostapi::exit(0)
@@ -689,7 +667,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   shell.set_on_quit(fn() { let _ = begin_quit() })
   if desktop_os() == DesktopOs::Windows {
     // (asked before the quit is entered: a quit already under way ends as it would, its update left for the next start)
-    shell.set_on_update_quit(fn(v : String) { let _ = update_at_quit.quit_for(quit, v, begin_quit) })
+    shell.set_on_update_quit(fn(v : String) { let _ = quit_ctl.update_at_quit.quit_for(quit_ctl.flow, v, begin_quit) })
   }
   audio.repair_recordings(notify=false)
   // The OS presence and grants (os_system.pion: the Dock, the privacy grants, before the shell's own effects), the
@@ -788,6 +766,88 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     }
   })
   configure_window_backdrop(desktop_os())
+  // Unified quit teardown registration: runs once inside `begin_quit()` regardless of whether quit enters from
+  // Cmd+Q / tray / updater restart (which ends the process in the frame loop) or after `ui::run()` returns.
+  // Managed workers spawned in `scope` below register their stop hooks and completion flags atomically via
+  // `quit_ctl.reg.register_slot(...)`; `window_and_shell` is registered here first so `shell.enter_quitting()`
+  // disposes notch/proactivity/file_card helpers before their worker channels close.
+  quit_ctl.reg.on_quit("analytics", fn() {
+    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(comma_net::ANALYTICS_ENDED)))
+  })
+  quit_ctl.reg.register("the station", fn() {
+    station_quit.store(1)
+    station_host.shutdown()
+    station_worker.close()
+    station_aux_worker.close()
+  }, station_stopped)
+  quit_ctl.reg.on_quit("window_and_shell", fn() {
+    hostapi::window_set_visible(0, false)
+    shell.enter_quitting()
+  })
+  quit_ctl.reg.register("nearby", fn() {
+    nearby.shutdown()
+    for nw in nearby_lanes {
+      nw.close()
+    }
+  }, nearby_stopped)
+  quit_ctl.reg.on_quit("cua_quick_aux", fn() {
+    cua.shutdown()
+    quick.shutdown()
+    match shell.point_ask { Some(pa) => pa.shutdown(); None => () }
+    aux.quit_close()
+  })
+  quit_ctl.reg.on_quit("clocks", fn() {
+    quick.leave_clock.stop()
+    meeting_wake.stop()
+    cua_wake.stop()
+    preview_wake.stop()
+    shot_wake.stop()
+    update_clock.stop()
+  })
+  quit_ctl.reg.on_quit("voice_and_audio", fn() {
+    shell.voice_call.stop_session()
+    voice_audio_ch.close()
+    comma_net::register_voice_audio(None)
+    let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
+    audio_worker.close()
+    audio_util_worker.close()
+    audio_probe_worker.close()
+    qc_dict_worker.close()
+    qc_ws_worker.close()
+    desk.awake.release()
+  })
+  quit_ctl.reg.on_quit("device_setup", fn() {
+    device_setup.close()
+    ds_store.close()
+  })
+  quit_ctl.reg.on_quit("blender_control", fn() {
+    let _ = bl_asks.send(BlenderAsk::BlStop)
+  })
+  quit_ctl.reg.on_quit("sound_player", fn() {
+    player.stop()
+    sound_worker.close()
+  })
+  quit_ctl.reg.on_quit("passkeys", fn() {
+    passkeys.close_all()
+    passkey_worker.close()
+  })
+  quit_ctl.reg.on_quit("cua_apps", fn() {
+    cua_apps_stop.store(1)
+    cua_apps_worker.close()
+  })
+  quit_ctl.reg.on_quit("auxiliary_workers", fn() {
+    mac_worker.close()
+    cal_worker.close()
+    files.close()
+    discovery_worker.close()
+    pta_worker.close()
+    point_worker.close()
+    loc_worker.close()
+    browser_import_worker.close()
+    download_worker.close()
+    drive_folder_worker.close()
+    updates.close()
+  })
   // (the net worker opens the vault and the cache only once the window is up: on Windows and Linux a second launch
   // hands over to the running app inside `ui::run` (INVAR_SINGLE_INSTANCE=gui) and never reaches it, so it touches
   // neither the session nor the cache)
@@ -809,9 +869,20 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit {
       update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
     })
-    spawn(s, fn() -> Unit { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+    let desk_slot = quit_ctl.reg.register_slot("desk", fn() {
+      keep_win_size(win_size.flush())
+      desk_worker.close()
+    })
+    spawn(s, fn() -> Unit {
+      desk_slot.run(fn() { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+    })
     match compute_thread {
-      Some(t) => spawn(s, fn() -> Unit { compute_node_worker_run(w, t, place, opts.api()) })
+      Some(t) => {
+        let compute_slot = quit_ctl.reg.register_slot("compute_node", fn() { compute_node_close() })
+        spawn(s, fn() -> Unit {
+          compute_slot.run(fn() { compute_node_worker_run(w, t, place, opts.api()) })
+        })
+      }
       None => ()
     }
     if device_setup.supported() {
@@ -886,12 +957,44 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
       None => ()
     }
     spawn(s, fn() -> Unit { discovery_ctx.run_loop(fn(cmd : DiscoveryCmd, emit : (DiscoveryEv) -> Unit) { discovery_step(w, cmd, emit) }) })
-    nearby_run(w, s, nearby_ctxs)
+    nearby_run(w, s, nearby_ctxs, stopped=Some(nearby_stopped))
+    if desktop_os() == DesktopOs::MacOS || desktop_os() == DesktopOs::Windows {
+      let skydive_slot = quit_ctl.reg.register_slot("skydive", fn() {
+        skydive_stop.store(1)
+        skydive_worker.close()
+      })
+      spawn(s, fn() -> Unit {
+        skydive_slot.run(fn() { skydive_worker_loop(w, skydive_prog, place, skydive_stop, skydive_ctx) })
+      })
+    }
     if mac {
       spawn(s, fn() -> Unit { cua_apps_ctx.run_loop(fn(cmd : CuaAppCmd, emit : (CuaAppEv) -> Unit) { quick_cua_apps_step(w, user_home(w), cua_apps_stop, cmd, emit) }) })
-      spawn(s, fn() -> Unit { notch_worker_run(w, notch_ctx) })
-      spawn(s, fn() -> Unit { file_card_worker_run(w, proactivity_fc_ctx) })
-      spawn(s, fn() -> Unit { sensor_worker_run(w, proactivity_sensor_ctx) })
+      let notch_slot = quit_ctl.reg.register_slot("notch", fn() { notch_worker.close() })
+      spawn(s, fn() -> Unit {
+        notch_slot.run(fn() { notch_worker_run(w, notch_ctx) })
+      })
+      let fc_slot = quit_ctl.reg.register_slot("proactivity_file_card", fn() { proactivity_fc_worker.close() })
+      spawn(s, fn() -> Unit {
+        fc_slot.run(fn() { file_card_worker_run(w, proactivity_fc_ctx) })
+      })
+      let sensor_slot = quit_ctl.reg.register_slot("proactivity_sensor", fn() {
+        proactivity_sensor_worker.close()
+        proactivity_api_worker.close()
+        proactivity_fs_worker.close()
+        proactivity_cli_worker.close()
+        call_delivery_worker.close()
+        ls_proactivity_watch_shutdown()
+      })
+      spawn(s, fn() -> Unit {
+        sensor_slot.run(fn() { sensor_worker_run(w, proactivity_sensor_ctx) })
+      })
+      let sse_slot = quit_ctl.reg.register_slot("proactivity_sse", fn() {
+        proactivity_sse_abort(proactivity_sse_interrupt)
+        proactivity_sse_worker.close()
+      })
+      spawn(s, fn() -> Unit {
+        sse_slot.run(fn() { proactivity_sse_worker_run(w, proactivity_sse_ctx, opts.api(), place, proactivity_live, proactivity_sse_interrupt) })
+      })
       spawn(s, fn() -> Unit { proactivity_api_worker_run(w, proactivity_api_ctx, opts.api(), place, proactivity_live) })
       spawn(s, fn() -> Unit { proactivity_fs_worker_run(w, proactivity_fs_ctx, proactivity_live) })
       spawn(s, fn() -> Unit { local_cli_worker_run(w, proactivity_cli_ctx, proactivity_live, dir + "/station") })
@@ -906,15 +1009,27 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { qc_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { sound_ctx.run_loop(fn(cmd : SoundCmd, emit : (SoundEv) -> Unit) { sound_step(w, cmd, emit) }) })
     if mac {
-      spawn(s, fn() -> Unit { sample_ctx.run_loop(fn(cmd : SampleCmd, emit : (SampleEv) -> Unit) { sample_step(w, cmd, emit) }) })
-      spawn(s, fn() -> Unit { sample_stop_ctx.run_loop(fn(cmd : SampleStopCmd, emit : (SampleEv) -> Unit) { sample_stop_step(w, cmd, emit) }) })
+      let vs_slot = quit_ctl.reg.register_slot("voice_sample", fn() {
+        match voice_sample {
+          Some(vs) => vs.stop()
+          None => ()
+        }
+        sample_stop_worker.close()
+        sample_worker.close()
+      }, count=2)
+      spawn(s, fn() -> Unit {
+        vs_slot.run(fn() { sample_ctx.run_loop(fn(cmd : SampleCmd, emit : (SampleEv) -> Unit) { sample_step(w, cmd, emit) }) })
+      })
+      spawn(s, fn() -> Unit {
+        vs_slot.run(fn() { sample_stop_ctx.run_loop(fn(cmd : SampleStopCmd, emit : (SampleEv) -> Unit) { sample_stop_step(w, cmd, emit) }) })
+      })
     }
     spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { passkey_tunnels_run(w, passkey_ctx) })
     spawn(s, fn() -> Unit { download_ctx.run_loop(fn(cmd : BrowserDownloadCmd, emit : (BrowserDownloadEv) -> Unit) { browser_download_step(cmd, emit) }) })
+    let screen_files_slot = quit_ctl.reg.register_slot("the screenshots' files", fn() { screen_files_worker.close() })
     spawn(s, fn() -> Unit {
-      screen_files_run(w, screen_files_ctx)
-      screen_files_stopped.store(1)
+      screen_files_slot.run(fn() { screen_files_run(w, screen_files_ctx) })
     })
     spawn(s, fn() -> Unit {
       let roots : Map[Int, String] = Map::new()
@@ -927,34 +1042,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
       let env = real_browser_import_env(w, desktop_os())
       browser_import_ctx.run_loop(fn(cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) { browser_import_step(env, cmd, emit) })
     })
+    let synch_slot = quit_ctl.reg.register_slot("the Drive node", fn() { synch_link.close(synch_abort) })
     spawn(s, fn() -> Unit {
-      synch_run_loop(w, SynchWorkerState::new(abort=synch_abort), synch_link)
-      synch_stopped.store(1)
+      synch_slot.run(fn() { synch_run_loop(w, SynchWorkerState::new(abort=synch_abort), synch_link) })
     })
-    // (the quit's waiter: idle until the quit, then the two services waited for to the deadline; the loop told, and if
-    // the process has not ended a little after, it is ended here: no frame is needed for the quit to finish)
-    spawn(s, fn() -> Unit {
-      match quit_go.recv() {
-        Some(deadline) => {
-          quit_waiter(station_stopped, synch_stopped, deadline, say=fn(line : String) { io_eprintln(line) }, also=[(screen_files_stopped, "the screenshots' files")])
-          quit_ready.store(1)
-          ui::wake_now()
-          sleep_ms(w, QUIT_EXIT_GRACE_MS)
-          // (the loop's side handing a "Restart now" update to its installer (the host reads it whole for its SHA-256,
-          // then starts it): not cut inside that before it returned or UPDATE_HAND_OVER_LIMIT_MS is up; past that the
-          // last resort ends the process anyway, the installer maybe not started: a plain quit)
-          if !update_at_quit.force_end_now() {
-            let until = clock_monotonic_us() / 1000L + UPDATE_HAND_OVER_LIMIT_MS
-            while !update_at_quit.handed() && clock_monotonic_us() / 1000L < until {
-              sleep_ms(w, 20)
-            }
-            sleep_ms(w, QUIT_EXIT_GRACE_MS)
-          }
-          quit_force_exit()
-        }
-        None => ()
-      }
-    })
+    // (the quit waiter: idle until `quit_ctl.begin()`, then waits for all registered workers up to the deadline,
+    // wakes the loop, and force-exits after the grace window if no frame ends the process)
+    let quit_waiter = quit_ctl.waiter_handle()
+    spawn(s, fn() -> Unit { quit_waiter.run(w) })
+    quit_ctl.install_before_quit()
     ui::run(
       "Comma",
       fn(root : view::View) {
@@ -1049,69 +1145,16 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
       },
       theme=comma_ui::ui_theme,
     )
-    // The window closed, or the loop ended under it: the quit entered here if it was not (no loop now: its waiter's
-    // word waited for here, within its deadline; an update asked by "Restart now" applied then), then the workers closed.
+    // The window closed, or the loop ended under it: enter the unified quit path if not already entered
+    // (all subsystem teardown runs inside `begin_quit()` via `quit_ctl.reg.stop_all()`), wait for `quit_wait_all`,
+    // apply any pending "Restart now" update, then let the scope join cleanly.
     let _ = begin_quit()
     let wait_until = clock_monotonic_us() / 1000L + QUIT_LIMIT_MS + 1000L
-    while quit_ready.load() == 0 && clock_monotonic_us() / 1000L < wait_until {
+    while !quit_ctl.ready() && clock_monotonic_us() / 1000L < wait_until {
       sleep_ms(w, 20)
     }
     apply_at_quit()
-    // (a resize still settling kept before the app ends: on the desk worker, after what it has been told already; its
-    // thread ends only once that is done, and the scope waits for it)
-    keep_win_size(win_size.flush())
-    station_worker.close()
-    station_aux_worker.close()
-    desk_worker.close()
-    compute_node_close()
-    device_setup.close()
-    ds_store.close()
-    mac_worker.close()
-    let _ = bl_asks.send(BlenderAsk::BlStop)
-    cal_worker.close()
-    match shell.notch {
-      Some(nh) => nh.dispose()
-      None => ()
-    }
-    notch_worker.close()
-    match shell.proactivity {
-      Some(ph) => ph.dispose()
-      None => ()
-    }
-    proactivity_fc_worker.close()
-    proactivity_sensor_worker.close()
-    proactivity_api_worker.close()
-    proactivity_fs_worker.close()
-    proactivity_cli_worker.close()
-    ls_proactivity_watch_shutdown()
-    files.close()
-    audio_worker.close()
-    audio_util_worker.close()
-    audio_probe_worker.close()
-    player.stop()
-    sound_worker.close()
-    // (a voice sample playing ended before its player's thread is let go)
-    match voice_sample {
-      Some(vs) => vs.stop()
-      None => ()
-    }
-    sample_stop_worker.close()
-    sample_worker.close()
-    pta_worker.close()
-    point_worker.close()
-    loc_worker.close()
-    browser_import_worker.close()
-    // (every phone passkey request ends, its keys wiped, before its tunnels' thread is let go)
-    passkeys.close_all()
-    passkey_worker.close()
-    download_worker.close()
-    screen_files_worker.close()
-    drive_folder_worker.close()
-    cua_apps_stop.store(1)
-    cua_apps_worker.close()
-    update_clock.stop()
-    updates.close()
-    quit_go.close()
+    quit_ctl.close()
     if said_up {
       app.quit()
     } else {
@@ -1119,54 +1162,6 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     }
   })
   0
-}
-
-/// How long the quit waits for the station and the Drive node, from entering it (a meeting's recording finished within
-/// its bound included); the process's end may take QUIT_EXIT_GRACE_MS more if no frame ends it. Velopack's Update.exe
-/// waits 60 s for this process. The station ends at once on Windows; the Drive node's own stop takes 20 s at most; a
-/// station still ending after it is the next start's HELD retry's.
-pub let QUIT_LIMIT_MS : Int64 = 22000L
-/// After the quit's waiter has told the loop: how long the loop has to end the process before the waiter does.
-pub let QUIT_EXIT_GRACE_MS : Int = 3000
-/// How long the quit's waiter lets the loop's hand-over of a "Restart now" update to its installer run (the host reads
-/// the installer whole for its SHA-256, then starts it) before its last resort ends the process.
-pub let UPDATE_HAND_OVER_LIMIT_MS : Int64 = 60000L
-
-extern "C" fn _exit(code : Int) -> Unit
-
-/// The process ended here, without the loop: the quit's last resort when no frame ended it in time.
-fn quit_force_exit() -> Unit {
-  _exit(0)
-}
-
-/// Waits for the station and the Drive node to say they stopped, and `also` (a flag set once each has, and its name),
-/// to `deadline` on the monotonic clock. What did not
-/// stop in time is said in the log (the station: its launcher not yet ended; the Drive node: its daemon's stop not
-/// returned); the quit goes on.
-fn quit_waiter(station_stopped : AtomicInt, synch_stopped : AtomicInt, deadline : Int64, say~ : (String) -> Unit = fn(_ : String) { () }, also~ : Array[(AtomicInt, String)] = []) -> Unit {
-  let others_left = fn() {
-    for a in also {
-      if a.0.load() == 0 { return true }
-    }
-    false
-  }
-  while station_stopped.load() == 0 || synch_stopped.load() == 0 || others_left() {
-    if clock_monotonic_us() / 1000L >= deadline {
-      let left : Array[String] = []
-      if station_stopped.load() == 0 {
-        left.push("the station")
-      }
-      if synch_stopped.load() == 0 {
-        left.push("the Drive node")
-      }
-      for a in also {
-        if a.0.load() == 0 { left.push(a.1) }
-      }
-      say("quit: " + left.join(" and ") + " not stopped within " + QUIT_LIMIT_MS.to_string() + " ms; the app ends anyway")
-      return
-    }
-    ls_sleep_ms(20)
-  }
 }
 
 // The Drive daemon a window's launch runs (helpers_host.pion), "" none.

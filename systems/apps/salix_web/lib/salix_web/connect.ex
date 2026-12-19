@@ -191,8 +191,7 @@ defmodule SalixWeb.Connect do
              token_hash: Map.get(scope, :token_hash),
              credential_meta: meta,
              process_instance_id: record["process_instance_id"],
-             binary_streams: get_req_header(conn, @stream_frames_header) == ["binary"],
-             stillfail_workspace_claimed: Map.get(scope, :stillfail_workspace_claim) != nil
+             binary_streams: get_req_header(conn, @stream_frames_header) == ["binary"]
            ],
            [
              compress: false,

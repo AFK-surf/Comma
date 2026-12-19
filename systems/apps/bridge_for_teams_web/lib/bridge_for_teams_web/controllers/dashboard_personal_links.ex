@@ -14,19 +14,21 @@ defmodule BridgeForTeamsWeb.DashboardPersonalLinks do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
+  alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.{CxoGlobalRead, PersonalBridge}
 
   @doc "The Comma account a link request names, and the user's organizations."
-  def describe(user, params) do
+  def describe(user, params, auth_session \\ nil) do
     case PersonalBridge.describe_personal_link_request(user, params["request"]) do
       {:ok, %{comma_email: email, orgs: orgs}} ->
         origin = SystemsRuntime.get_env(:comma_web, :web_cookie_origin)
+        allowed_orgs = Enum.filter(orgs, &Sessions.allows_org?(auth_session, &1.org_id))
 
         {:ok,
          %{
            "comma_email" => email,
            "comma_origin" => if(is_binary(origin), do: String.trim_trailing(origin, "/")),
-           "orgs" => Enum.map(orgs, &Map.new(&1, fn {k, v} -> {Atom.to_string(k), v} end))
+           "orgs" => Enum.map(allowed_orgs, &Map.new(&1, fn {k, v} -> {Atom.to_string(k), v} end))
          }}
 
       {:error, reason} ->

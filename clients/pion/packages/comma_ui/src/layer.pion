@@ -43,6 +43,16 @@ pub fn layer_node(parent : view::View, layer : Layer) -> Unit {
 let surface_layer : ui::Context[Option[view::View]] = ui::Context::new(fn() { None })
 
 ///|
+/// Dialog-scoped modal overlay host provided by `dialog_node` so every floating holder (`Layer::holder`) anchored
+/// inside a modal dialog mounts above the dialog panel within the modal subtree, regardless of which `Layer` was passed.
+let modal_layer : ui::Context[Option[view::View]] = ui::Context::new(fn() { None })
+
+pub fn provide_modal_layer(root : view::View, overlay : view::View) -> Unit {
+  modal_layer.provide(root, view::Live::Is(Some(overlay)))
+  modal_layer.provide(overlay, view::Live::Is(Some(overlay)))
+}
+
+///|
 /// Create and provide a single scoped overlay container on `self` for a retained surface `owner` driven by `active`,
 /// so every tooltip, menu, and popover anchored inside `owner` hides and silences cycles in O(1) when `active` is false.
 pub fn Layer::scope_surface(self : Layer, owner : view::View, active : () -> Bool) -> Unit {
@@ -69,9 +79,13 @@ pub fn Layer::scope_surface(self : Layer, owner : view::View, active : () -> Boo
 pub fn Layer::holder(self : Layer, owner : view::View) -> view::View {
   match self.at.v {
     Some(l) => {
-      let host = match signals::untracked(fn() { surface_layer.get(owner) }) {
-        Some(scoped) if scoped.alive() => scoped
-        _ => l
+      let host = match signals::untracked(fn() { modal_layer.get(owner) }) {
+        Some(mh) if mh.alive() => mh
+        _ =>
+          match signals::untracked(fn() { surface_layer.get(owner) }) {
+            Some(scoped) if scoped.alive() => scoped
+            _ => l
+          }
       }
       host.box(fn(h : view::View) -> Unit { let _ = h.over(view::Live::Is(true)) }).lives_with(owner)
     }

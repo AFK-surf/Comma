@@ -1,0 +1,331 @@
+// Regression tests for Wave P-SETTINGS-PARITY:
+// - P-213: Settings › Devices › This Mac renders DeviceLocalCliSection with account lines, toggles, errors & rule note.
+// - P-214: Settings › Requests supports the chat account link confirmation subpage (TaskRequestLink).
+// - P-211: Settings › Voice renders all 38 GPT-Live preset voices with localized subtitles and Presets group.
+// - P-216: Update check failure uses its own EN/ZH detail copy and ReadyOnRestart is guarded on Route::Login.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+test "P-213: Open Devices from Proactive suggestions leads to This Mac DeviceLocalCliSection with toggles and errors" {
+  set_locale(comma_i18n::Locale::En)
+  settings_clear_subpages()
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let local_row = comma_app_state::DeviceRow::{
+    id: "dev_local",
+    name: "Lin MacBook Pro",
+    kind: "computer",
+    source: "comma",
+    os: "darwin",
+    os_version: "15.4",
+    hostname: "lin-mbp",
+    cpu_model: "Apple M5 Pro",
+    memory_gb: 64,
+    connected: true,
+    access: "full",
+    tasks_readiness: "ready",
+    disconnected_at: 0L,
+    station_id: "",
+    link: "",
+    screen_view: false,
+    runtimes: [],
+    task_models: [],
+  }
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    proactivity_enabled: true,
+  })))
+  m.act(.Settings(.DevicesLoaded(comma_app_state::DevicesFeed::{
+    ..comma_app_state::devices_feed_empty,
+    workspace: "ws_1",
+    local: "dev_local",
+    rows: [local_row],
+  })))
+  let cli = comma_app_state::ProactivityLocalCli::{
+    ..comma_app_state::proactivity_local_cli_empty,
+    loaded: true,
+    tools: [
+      comma_app_state::ProactivityLocalTool::{ runtime: "claude", enabled: true, available: true, account_source: "local_cli" },
+      comma_app_state::ProactivityLocalTool::{ runtime: "codex", enabled: false, available: true, account_source: "workspace" },
+      comma_app_state::ProactivityLocalTool::{ runtime: "cursor", enabled: false, available: false, account_source: "" },
+    ].to_imm(),
+    choice: Some(("claude", "/Users/lin/Projects/comma")),
+    device_name: "Lin MacBook Pro",
+  }
+  m.act(.Settings(.ProactivityLoaded(comma_app_state::ProactivityRuntime::{
+    ..comma_app_state::proactivity_runtime_none,
+    reported: true,
+    sensor_status: "running",
+    accessibility_granted: true,
+    local_cli: Some(cli),
+  })))
+  m.act(.OpenSettings(.Proactivity))
+  let t = page(m)
+  t.run_for(500.0)
+  // Click "Open Devices" in Proactive suggestions -> lands on Devices
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_proactivity_local_cli_manage_action"))
+  t.run_for(400.0)
+  debug_assert(m.settings.get() == Some(.Devices), "Open Devices switches to Devices tab")
+  // Open This Mac detail page
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_proactivity_local_cli")), "Local CLI section heading shown")
+  debug_assert(shows(t, "Claude Code") && shows(t, msg("ui_local_cli_account_own", args=[("runtime", "Claude Code")])), "Claude row & own account line")
+  debug_assert(shows(t, "Codex") && shows(t, msg("ui_local_cli_account_workspace")), "Codex row & workspace account line")
+  debug_assert(shows(t, "Cursor") && shows(t, msg("settings_proactivity_local_cli_unavailable")), "Cursor row & unavailable description")
+  debug_assert(shows(t, msg("settings_proactivity_local_cli_rule_device", args=[("device", "Lin MacBook Pro")])), "device rule note shown")
+  debug_assert(t.get(view::Role::Switch, label="Cursor").disabled, "unavailable and unchecked tool toggle is disabled")
+  // Toggle Claude Code off -> emits SetLocalToolEnabled("claude", false)
+  t.act(view::Role::Switch, view::Action::Activate, label="Claude Code")
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Proactivity(comma_app_state::ProactivityCmd::SetLocalToolEnabled("claude", false)))), "toggle emits SetLocalToolEnabled")
+  // Save error and load error rendering
+  m.act(.Settings(.ProactivityLoaded(comma_app_state::ProactivityRuntime::{
+    ..comma_app_state::proactivity_runtime_none,
+    reported: true,
+    local_cli: Some(comma_app_state::ProactivityLocalCli::{
+      ..cli,
+      failed_runtime: "codex",
+      wanted: [("claude", false)].to_imm(),
+    }),
+  })))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_proactivity_local_cli_save_failed")), "save failed error shown on codex row")
+  debug_assert(t.get(view::Role::Switch, label="Claude Code").disabled, "in-flight wanted tool toggle is disabled")
+  t.dispose()
+}
+
+test "P-214: Settings Requests TaskRequestLink subpage previews, submits via button/Enter, blocks re-entry when busy, pops on success, and toasts on failure/gone" {
+  set_locale(comma_i18n::Locale::En)
+  settings_clear_subpages()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let base = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    incoming_requests: Some([]),
+    grants: Some([]),
+    linked_accounts: Some([]),
+  }
+  m.act(.Settings(.Loaded(base)))
+  m.act(.OpenSettings(.TaskRequests))
+  let t = page(m)
+  t.run_for(300.0)
+  let link_url = "https://comma.example/i?link=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+  settings_push_subpage(.TaskRequests, SettingsSubpage::TaskRequestLink(link_url))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::EnterInvite(link_url))), "opening link subpage triggers linkPreview via EnterInvite")
+  debug_assert(shows(t, msg("task_requests_link_title")), "link subpage title shown")
+  debug_assert(t.get(view::Role::Button, label=msg("task_requests_link_accept")).disabled, "accept button disabled before preview resolves")
+
+  // Preview fails -> link gone toast
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..base, failed: Some(("invite:enter", "not_found")) })))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("task_requests_link_gone")), "gone toast shown on preview failure")
+
+  // Preview succeeds -> confirm copy shown and button enabled
+  let ready_entered = comma_app_state::EnteredLink::{
+    kind: "link",
+    ready: true,
+    accepted: false,
+    inviter: "",
+    workspace: "",
+    own: false,
+    provider: "slack",
+    account: "Alex Chen",
+    back: None,
+    reciprocal: None,
+    read: 1,
+  }
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..base, entered: Some(ready_entered) })))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("task_requests_link_confirm", args=[("provider", "Slack"), ("name", "Alex Chen")])), "confirm description shown")
+  debug_assert(!t.get(view::Role::Button, label=msg("task_requests_link_accept")).disabled, "accept button enabled once preview ready")
+
+  // Busy blocks re-entry (button disabled & Enter ignored)
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..base, entered: Some(ready_entered), request_busy_origins: ["settings"] })))
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::Button, label=msg("task_requests_link_accept")).disabled, "accept button disabled while busy")
+  let before_busy_count = fx.length()
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(fx.length() == before_busy_count, "Enter does not re-enter while busy")
+
+  // Idle again: click button submits AcceptEntered
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..base, entered: Some(ready_entered), request_busy_origins: [] })))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("task_requests_link_accept"))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestFrom("settings", comma_app_state::SettingsCmd::AcceptEntered))), "button click dispatches AcceptEntered")
+
+  // Failure result keeps subpage open and shows refusal toast
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{
+    ..base,
+    entered: Some(ready_entered),
+    request_results: [comma_app_state::RequestResultRow::{ id: 1, place: "ws_1", key: "invite:accept", failed: "expired", origins: ["settings"], invite: None }],
+  })))
+  t.run_for(300.0)
+  debug_assert(settings_subpage_now(.TaskRequests) == Some(SettingsSubpage::TaskRequestLink(link_url)), "stays on link subpage when accept fails")
+  debug_assert(shows(t, msg("task_requests_failed")), "failure toast shown")
+
+  // Success result clears invite and pops back to Requests list
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{
+    ..base,
+    entered: Some(ready_entered),
+    request_results: [
+      comma_app_state::RequestResultRow::{ id: 1, place: "ws_1", key: "invite:accept", failed: "expired", origins: ["settings"], invite: None },
+      comma_app_state::RequestResultRow::{ id: 2, place: "ws_1", key: "invite:accept", failed: "", origins: ["settings"], invite: None },
+    ],
+  })))
+  t.run_for(300.0)
+  debug_assert(settings_subpage_now(.TaskRequests) == None, "pops back to Requests list on success")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ClearInvite)), "ClearInvite emitted on success")
+  t.dispose()
+}
+
+test "P-214: OpenExternal intercepts Comma task-requests link URL into Settings › Requests › TaskRequestLink and passes non-Comma URLs to OpenUrl" {
+  set_locale(comma_i18n::Locale::En)
+  settings_clear_subpages()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m)
+  t.run_for(300.0)
+  // Comma task-requests link -> opens Settings › Requests › TaskRequestLink, no OpenUrl
+  let link_url = "https://app.comma.surf/#/settings?category=task-requests&link=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+  m.act(.Surface(.OpenExternal(link_url)))
+  t.run_for(400.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(link_url))), "Comma link does not fall through to OpenUrl")
+  debug_assert(m.settings.get() == Some(.TaskRequests), "switches to Settings › Requests")
+  debug_assert(settings_subpage_now(.TaskRequests) == Some(SettingsSubpage::TaskRequestLink(link_url)), "pushes TaskRequestLink subpage")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::EnterInvite(link_url))), "triggers EnterInvite linkPreview")
+  debug_assert(m.ui.pending_task_request_link.get() is None, "pending link consumed")
+  // Reversed query parameter order also works
+  let rev_url = "https://app-staging.comma.surf/#/settings?link=tok_rev_123&category=task-requests"
+  debug_assert(comma_app_state::parse_task_request_link(rev_url) == Some(rev_url), "reversed param order accepted")
+  // External non-Comma domain still falls through to OpenUrl
+  let ext_url = "https://evil.example/#/settings?category=task-requests&link=tok_evil"
+  m.act(.Surface(.OpenExternal(ext_url)))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(ext_url))), "non-Comma domain opens externally")
+  t.dispose()
+}
+
+test "P-211: Voice settings has all 38 GPT-Live preset labels/subtitles (EN & ZH) and Presets group in dropdown" {
+  let all_38 = [
+    ("yomna", "Yomna", "Egyptian Arabic", "埃及阿拉伯语", true),
+    ("nader", "Nader", "Egyptian Arabic", "埃及阿拉伯语", false),
+    ("pearl", "Pearl", "Australian English", "澳大利亚英语", true),
+    ("quartz", "Quartz", "Australian English", "澳大利亚英语", true),
+    ("ripple", "Ripple", "Australian English", "澳大利亚英语", false),
+    ("halo", "Halo", "British English", "英国英语", true),
+    ("vesper", "Vesper", "British English", "英国英语", false),
+    ("aabha", "Aabha", "Indian English", "印度英语", true),
+    ("willow", "Willow", "Irish English", "爱尔兰英语", true),
+    ("stone", "Stone", "Irish English", "爱尔兰英语", false),
+    ("gleam", "Gleam", "American English", "美国英语", true),
+    ("meridian", "Meridian", "American English", "美国英语", false),
+    ("bossa", "Bossa", "Brazilian Portuguese", "巴西葡萄牙语", true),
+    ("tempo", "Tempo", "Brazilian Portuguese", "巴西葡萄牙语", false),
+    ("beacon", "Beacon", "English (Philippines)", "英语（菲律宾）", false),
+    ("delta", "Delta", "American English", "美国英语", true),
+    ("cinder", "Cinder", "American English", "美国英语", false),
+    ("calandria", "Calandria", "Spanish (Argentina)", "西班牙语（阿根廷）", true),
+    ("compas", "Compás", "Spanish (Argentina)", "西班牙语（阿根廷）", false),
+    ("hornero", "Hornero", "Spanish (Argentina)", "西班牙语（阿根廷）", false),
+    ("luciernaga", "Luciérnaga", "Mexican Spanish", "墨西哥西班牙语", true),
+    ("destello", "Destello", "Mexican Spanish", "墨西哥西班牙语", false),
+    ("senda", "Senda", "European Spanish", "欧洲西班牙语", true),
+    ("lino", "Lino", "European Spanish", "欧洲西班牙语", false),
+    ("nuri", "Nuri", "German", "德语", true),
+    ("juni", "Juni", "German", "德语", true),
+    ("flitz", "Flitz", "German", "德语", false),
+    ("brise", "Brise", "French", "法语", true),
+    ("sillage", "Sillage", "French", "法语", false),
+    ("nira", "Nira", "Hindi", "印地语", true),
+    ("harema", "Harema", "Japanese", "日语", true),
+    ("shida", "Shida", "Japanese", "日语", false),
+    ("noeul", "Noeul", "Korean", "韩语", true),
+    ("sandeul", "Sandeul", "Korean", "韩语", false),
+    ("bailin", "Bailin", "Chinese", "中文", true),
+    ("tanyang", "Tanyang", "Chinese", "中文", false),
+    ("yaz", "Yaz", "Turkish", "土耳其语", true),
+    ("orkun", "Orkun", "Turkish", "土耳其语", false),
+  ]
+  debug_assert(all_38.length() == 38, "38 preset voices")
+  set_locale(comma_i18n::Locale::En)
+  for entry in all_38 {
+    let (id, want_label, lang_en, _, female) = entry
+    debug_assert(voice_preset_label(id) == want_label, "EN label mismatch for " + id)
+    let want_sub = msg(if female { "settings_voice_voice_female" } else { "settings_voice_voice_male" }, args=[("language", lang_en)])
+    debug_assert(voice_preset_subtitle(id) == want_sub, "EN subtitle mismatch for " + id)
+  }
+  set_locale(comma_i18n::Locale::ZhCn)
+  for entry in all_38 {
+    let (id, want_label, _, lang_zh, female) = entry
+    debug_assert(voice_preset_label(id) == want_label, "ZH label mismatch for " + id)
+    let want_sub = msg(if female { "settings_voice_voice_female" } else { "settings_voice_voice_male" }, args=[("language", lang_zh)])
+    debug_assert(voice_preset_subtitle(id) == want_sub, "ZH subtitle mismatch for " + id)
+  }
+  // Open Voice settings dropdown and verify Presets group + subtitle render in menu
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    voice: Some(comma_app_state::VoiceView::{
+      ..comma_app_state::voice_view_empty,
+      ready: true,
+      call_ready: true,
+      voices: ["compas", "luciernaga", "bailin", "tanyang"],
+      custom_voice_name: "Studio Host",
+      custom_voice_desc: "Warm baritone",
+    }),
+  })))
+  m.act(.OpenSettings(.Voice))
+  let t = page(m)
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_voice_voice") + ": " + msg("settings_voice_voice_default"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_voice_voice_presets")), "Presets section header shown")
+  debug_assert(shows(t, "Compás") && shows(t, "Luciérnaga") && shows(t, "Bailin") && shows(t, "Tanyang"), "preset labels shown")
+  debug_assert(shows(t, voice_preset_subtitle("compas")) && shows(t, voice_preset_subtitle("bailin")), "preset subtitles shown")
+  debug_assert(shows(t, "Studio Host") && shows(t, "Warm baritone"), "custom voice row & subtitle shown")
+  t.dispose()
+}
+
+test "P-216: ReadyOnRestart is suppressed on Route::Login, shown after sign-in, dismissed on sign-out; failed check uses EN/ZH detail" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(.UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("update_ready_title")), "no ReadyOnRestart toast on Login route")
+  // Signing in surfaces the waiting ReadyOnRestart offer
+  m.act(.Navigate(comma_app_state::Route::Home))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("update_ready_title")), "ReadyOnRestart toast shown once signed in")
+  // Signing back out dismisses it
+  m.act(.Navigate(comma_app_state::Route::Login))
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("update_ready_title")), "ReadyOnRestart toast dismissed on sign-out")
+  t.dispose()
+
+  // Chinese locale check failure detail copy
+  set_locale(comma_i18n::Locale::ZhCn)
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  m2.act(.OpenSettings(.About))
+  let t2 = page(m2, reset_locale=false)
+  t2.run_for(500.0)
+  t2.click(view::Role::Button, label=msg("settings_about_check_updates"))
+  t2.run_for(300.0)
+  m2.act(.UpdateState(comma_app_state::UpdateView::UpdateFailed("network")))
+  t2.run_for(400.0)
+  debug_assert(shows(t2, "检查更新失败") && shows(t2, "请检查网络连接后重试。"), "ZH failed check toast detail")
+  t2.dispose()
+  set_locale(comma_i18n::Locale::En)
+}

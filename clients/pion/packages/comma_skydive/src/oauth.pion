@@ -1,0 +1,536 @@
+// Pure Pion OpenAI Codex / ChatGPT OAuth (RFC 7636 PKCE S256), JWT inspection,
+// token exchange/refresh request & response codecs, and isolated auth.json parsing.
+
+import "base64"
+import "crypto"
+import "json"
+
+pub let OAUTH_CLIENT_ID : String = "app_EMoamEEZ73f0CkXaXp7hrann"
+pub let OAUTH_AUTHORIZE_URL : String = "https://auth.openai.com/oauth/authorize"
+pub let OAUTH_TOKEN_URL : String = "https://auth.openai.com/oauth/token"
+pub let OAUTH_REDIRECT_URI : String = "http://localhost:1455/auth/callback"
+pub let OAUTH_SCOPE : String = "openid profile email offline_access"
+pub let TOKEN_REFRESH_MARGIN_MS : Int64 = 300000L // 5 minutes
+
+pub fn ascii_lower(s : String) -> String {
+  let raw = s.to_bytes()
+  let mut out = Bytes::new(raw.length())
+  let mut i = 0
+  while i < raw.length() {
+    let b = raw[i].to_int() & 0xFF
+    if b >= 65 && b <= 90 {
+      out[i] = (b + 32).to_byte()
+    } else {
+      out[i] = b.to_byte()
+    }
+    i = i + 1
+  }
+  out.to_string()
+}
+
+pub struct OAuthConfig {
+  pub authorize_url : String
+  pub token_url : String
+  pub client_id : String
+  pub redirect_uri : String
+}
+
+pub fn OAuthConfig::default() -> OAuthConfig {
+  OAuthConfig::{
+    authorize_url: OAUTH_AUTHORIZE_URL,
+    token_url: OAUTH_TOKEN_URL,
+    client_id: OAUTH_CLIENT_ID,
+    redirect_uri: OAUTH_REDIRECT_URI,
+  }
+}
+
+pub struct PkceChallenge {
+  pub verifier : String
+  pub challenge : String
+  pub state : String
+}
+
+pub struct OAuthTokens {
+  pub access_token : String
+  pub refresh_token : String
+  pub account_id : String
+  pub email : String
+  pub expires_at_ms : Int64
+}
+
+pub fn OAuthTokens::empty() -> OAuthTokens {
+  OAuthTokens::{
+    access_token: "",
+    refresh_token: "",
+    account_id: "",
+    email: "",
+    expires_at_ms: 0L,
+  }
+}
+
+/// Computes RFC 7636 S256 code challenge: BASE64URL-NOPAD(SHA256(ASCII(verifier))).
+pub fn pkce_s256(verifier : String) -> String {
+  base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
+}
+
+/// Builds a PkceChallenge from caller-supplied random bytes (32-byte verifier, 16+ byte state).
+pub fn pkce_from_random_bytes(verifier_bytes : Bytes, state_bytes : Bytes) -> PkceChallenge {
+  let verifier = base64::url_encode_no_pad(verifier_bytes)
+  let challenge = pkce_s256(verifier)
+  let state = base64::url_encode_no_pad(state_bytes)
+  PkceChallenge::{ verifier, challenge, state }
+}
+
+fn is_unreserved(b : Int) -> Bool {
+  (b >= 65 && b <= 90) ||
+  (b >= 97 && b <= 122) ||
+  (b >= 48 && b <= 57) ||
+  b == 45 || b == 46 || b == 95 || b == 126
+}
+
+fn hex_upper(n : Int) -> Byte {
+  if n < 10 { (48 + n).to_byte() } else { (55 + n).to_byte() }
+}
+
+fn pct_encode(s : String) -> String {
+  let raw = s.to_bytes()
+  let sb = StringBuilder::with_capacity(raw.length() + 16)
+  let mut i = 0
+  while i < raw.length() {
+    let b = raw[i].to_int() & 0xFF
+    if is_unreserved(b) {
+      sb.write_byte(b.to_byte())
+    } else {
+      sb.write_byte((37).to_byte()) // '%'
+      sb.write_byte(hex_upper((b >> 4) & 0x0F))
+      sb.write_byte(hex_upper(b & 0x0F))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+pub fn form_encode(pairs : Array[(String, String)]) -> String {
+  let sb = StringBuilder::with_capacity(128)
+  let mut i = 0
+  while i < pairs.length() {
+    if i > 0 {
+      sb.write_string("&")
+    }
+    let (k, v) = pairs[i]
+    sb.write_string(pct_encode(k))
+    sb.write_string("=")
+    sb.write_string(pct_encode(v))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Builds the browser authorization URL for the Codex PKCE OAuth flow.
+pub fn oauth_authorize_url(cfg : OAuthConfig, pkce : PkceChallenge) -> String {
+  let query = form_encode([
+    ("response_type", "code"),
+    ("client_id", cfg.client_id),
+    ("redirect_uri", cfg.redirect_uri),
+    ("scope", OAUTH_SCOPE),
+    ("code_challenge", pkce.challenge),
+    ("code_challenge_method", "S256"),
+    ("state", pkce.state),
+    ("id_token_add_organizations", "true"),
+    ("codex_cli_simplified_flow", "true"),
+    ("originator", "codex_cli_rs"),
+  ])
+  if cfg.authorize_url.contains("?") {
+    cfg.authorize_url + "&" + query
+  } else {
+    cfg.authorize_url + "?" + query
+  }
+}
+
+fn hex_nibble(b : Int) -> Int {
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 65 && b <= 70 {
+    b - 55
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+}
+
+fn decode_query_component(s : String) -> String {
+  let raw = s.to_bytes()
+  let sb = StringBuilder::with_capacity(raw.length())
+  let mut i = 0
+  while i < raw.length() {
+    let b = raw[i].to_int() & 0xFF
+    if b == 43 {
+      sb.write_byte((32).to_byte())
+      i = i + 1
+    } else if b == 37 && i + 2 < raw.length() {
+      let hi = hex_nibble(raw[i + 1].to_int() & 0xFF)
+      let lo = hex_nibble(raw[i + 2].to_int() & 0xFF)
+      if hi >= 0 && lo >= 0 {
+        sb.write_byte(((hi << 4) | lo).to_byte())
+        i = i + 3
+      } else {
+        sb.write_byte(raw[i])
+        i = i + 1
+      }
+    } else {
+      sb.write_byte(raw[i])
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn query_get(query : String, want : String) -> Option[String] {
+  let parts = query.split("&")
+  let mut i = 0
+  while i < parts.length() {
+    let seg = parts[i]
+    if seg != "" {
+      let eq = seg.index_of("=")
+      let key = if eq >= 0 {
+        decode_query_component(seg.slice(0, eq))
+      } else {
+        decode_query_component(seg)
+      }
+      if key == want {
+        let out = if eq >= 0 {
+          decode_query_component(seg.slice(eq + 1, seg.length()))
+        } else {
+          ""
+        }
+        return Some(out)
+      }
+    }
+    i = i + 1
+  }
+  None
+}
+
+/// Parses an OAuth callback URL/path/query and strictly validates `state`.
+pub fn parse_oauth_callback(raw : String, expected_state : String) -> Result[String, String] {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return Err("empty OAuth callback")
+  }
+  let no_frag = match trimmed.index_of("#") {
+    i if i >= 0 => trimmed.slice(0, i)
+    _ => trimmed
+  }
+  let qpos = no_frag.index_of("?")
+  let query = if qpos >= 0 {
+    no_frag.slice(qpos + 1, no_frag.length())
+  } else if no_frag.contains("=") {
+    no_frag
+  } else {
+    return Err("missing authorization code")
+  }
+  match query_get(query, "error") {
+    Some(err_code) if err_code != "" => {
+      match query_get(query, "error_description") {
+        Some(desc) if desc != "" => return Err("OAuth error: " + err_code + " (" + desc + ")")
+        _ => return Err("OAuth error: " + err_code)
+      }
+    }
+    _ => ()
+  }
+  if expected_state != "" {
+    match query_get(query, "state") {
+      Some(got) if got == expected_state => ()
+      Some(_) => return Err("OAuth state mismatch")
+      None => return Err("missing OAuth state")
+    }
+  }
+  match query_get(query, "code") {
+    Some(code) if code != "" => Ok(code)
+    _ => Err("missing authorization code")
+  }
+}
+
+/// Builds the form-encoded POST body for exchanging an authorization code for tokens.
+pub fn token_exchange_form(cfg : OAuthConfig, code : String, verifier : String) -> String {
+  form_encode([
+    ("grant_type", "authorization_code"),
+    ("code", code),
+    ("redirect_uri", cfg.redirect_uri),
+    ("client_id", cfg.client_id),
+    ("code_verifier", verifier),
+  ])
+}
+
+/// Builds the form-encoded POST body for refreshing an access token.
+pub fn token_refresh_form(cfg : OAuthConfig, refresh_token : String) -> String {
+  form_encode([
+    ("grant_type", "refresh_token"),
+    ("refresh_token", refresh_token),
+    ("client_id", cfg.client_id),
+  ])
+}
+
+/// Decodes the Base64URL payload segment of a JWT into raw UTF-8 JSON bytes.
+pub fn jwt_payload_bytes(jwt : String) -> Option[Bytes] {
+  let parts = jwt.split(".")
+  if parts.length() != 3 {
+    return None
+  }
+  let payload = parts[1]
+  if payload == "" {
+    return None
+  }
+  match base64::url_decode_no_pad(payload) {
+    Ok(b) => Some(b)
+    Err(_) => match base64::url_decode(payload) {
+      Ok(b) => Some(b)
+      Err(_) => None
+    }
+  }
+}
+
+fn jwt_payload_json(jwt : String) -> Option[json::Json] {
+  let raw = match jwt_payload_bytes(jwt) {
+    Some(b) => b
+    None => return None
+  }
+  match json::parse_bytes(raw) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}
+
+fn json_opt_non_empty(v : json::Json, key : String) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) if s != "" => Some(s)
+    _ => None
+  }
+}
+
+/// Extracts the JWT `exp` claim (Unix epoch seconds) as absolute epoch milliseconds.
+pub fn jwt_exp_ms(jwt : String) -> Option[Int64] {
+  let p = match jwt_payload_json(jwt) {
+    Some(v) => v
+    None => return None
+  }
+  match p.get_i64("exp") {
+    Some(exp_s) if exp_s > 0L && exp_s <= 9223372036854775L => Some(exp_s * 1000L)
+    _ => None
+  }
+}
+
+/// Extracts `email` claim from JWT payload (top-level or `https://api.openai.com/profile.email`).
+pub fn jwt_email(jwt : String) -> Option[String] {
+  let p = match jwt_payload_json(jwt) {
+    Some(v) => v
+    None => return None
+  }
+  match json_opt_non_empty(p, "email") {
+    Some(e) => Some(e)
+    None => match p.get("https://api.openai.com/profile") {
+      Some(prof) => json_opt_non_empty(prof, "email")
+      None => None
+    }
+  }
+}
+
+/// Extracts `https://api.openai.com/auth.chatgpt_account_id` from a JWT payload.
+pub fn jwt_chatgpt_account_id(jwt : String) -> Option[String] {
+  let p = match jwt_payload_json(jwt) {
+    Some(v) => v
+    None => return None
+  }
+  match p.get("https://api.openai.com/auth") {
+    Some(auth_obj) => json_opt_non_empty(auth_obj, "chatgpt_account_id")
+    None => None
+  }
+}
+
+fn extract_account_id(access : String, id_token : Option[String]) -> String {
+  match jwt_chatgpt_account_id(access) {
+    Some(id) => id
+    None => match id_token {
+      Some(idt) => jwt_chatgpt_account_id(idt).unwrap_or("")
+      None => ""
+    }
+  }
+}
+
+fn extract_email(access : String, id_token : Option[String]) -> String {
+  match id_token {
+    Some(idt) => match jwt_email(idt) {
+      Some(e) => e
+      None => jwt_email(access).unwrap_or("")
+    }
+    None => jwt_email(access).unwrap_or("")
+  }
+}
+
+// The `error` a token endpoint names (`"error": "invalid_grant"`, or `{"code": …, "message": …}`), if any.
+fn token_error_of(body : json::Json) -> Option[String] {
+  match json_opt_non_empty(body, "error") {
+    Some(e) =>
+    match json_opt_non_empty(body, "error_description") {
+      Some(d) => Some(e + " (" + d + ")")
+      None => Some(e)
+    }
+    None =>
+    match body.get("error") {
+      Some(eo) =>
+      match json_opt_non_empty(eo, "code") {
+        Some(c) => Some(c)
+        None => json_opt_non_empty(eo, "message")
+      }
+      None => None
+    }
+  }
+}
+
+fn json_kind(v : json::Json) -> String {
+  match v {
+    json::Json::Null => "null"
+    json::Json::Bool(_) => "bool"
+    json::Json::Int(_) => "number"
+    json::Json::Float(_) => "number"
+    json::Json::BigNum(_) => "number"
+    json::Json::Str(_) => "string"
+    json::Json::Array(_) => "array"
+    json::Json::Object(_) => "object"
+  }
+}
+
+// What a 2xx body without `access_token` holds, by its shape only: the first 8 top-level key names (never a value),
+// or its JSON type when it is not an object. A token response's values are secrets and never go into an error.
+fn token_body_shape(body : json::Json) -> String {
+  match body {
+    json::Json::Object(o) => {
+      let keys = o.keys()
+      let sb = StringBuilder::new()
+      let mut i = 0
+      while i < keys.length() && i < 8 {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(keys[i])
+        i = i + 1
+      }
+      if keys.length() > 8 {
+        sb.write_string(",...")
+      }
+      "keys=" + sb.to_string()
+    }
+    other => "type=" + json_kind(other)
+  }
+}
+
+/// Parses an OAuth token endpoint JSON response (for both code exchange and refresh). An error never carries the
+/// body's text or a value from it (it may hold tokens): only the HTTP status, its length, the JSON parse error, the
+/// endpoint's own `error`, or the top-level key names.
+pub fn parse_token_response(
+  status : Int,
+  body_text : String,
+  now_ms : Int64,
+  fallback_refresh : String,
+) -> Result[OAuthTokens, String] {
+  if status < 200 || status >= 300 {
+    let err_msg = match json::parse(body_text) {
+      Ok(b) => token_error_of(b).unwrap_or("HTTP " + status.to_string())
+      Err(_) => "HTTP " + status.to_string()
+    }
+    return Err(err_msg)
+  }
+  let body = match json::parse(body_text) {
+    Ok(v) => v
+    Err(je) =>
+    return Err(
+      "invalid JSON in token response (HTTP " + status.to_string() + ", " + body_text.to_bytes().length().to_string() +
+      " bytes: " + je.message + ")",
+    )
+  }
+  let access = match json_opt_non_empty(body, "access_token") {
+    Some(s) => s
+    None =>
+    return match token_error_of(body) {
+      Some(e) => Err(e)
+      None => Err("missing access_token in token response (HTTP " + status.to_string() + ", " + token_body_shape(body) + ")")
+    }
+  }
+  let refresh = json_opt_non_empty(body, "refresh_token").unwrap_or(fallback_refresh)
+  let id_token = json_opt_non_empty(body, "id_token")
+  let expires_in_s = body.get_i64("expires_in").unwrap_or(3600L)
+  let expires_at_ms = match jwt_exp_ms(access) {
+    Some(exp) => exp
+    None => now_ms + (if expires_in_s > 0L { expires_in_s * 1000L } else { 3600000L })
+  }
+  let account_id = extract_account_id(access, id_token)
+  let email = extract_email(access, id_token)
+  Ok(OAuthTokens::{
+    access_token: access,
+    refresh_token: refresh,
+    account_id,
+    email,
+    expires_at_ms,
+  })
+}
+
+/// Returns true if the token is expired or will expire within 5 minutes.
+pub fn needs_refresh(tokens : OAuthTokens, now_ms : Int64) -> Bool {
+  if tokens.access_token == "" {
+    return true
+  }
+  if tokens.expires_at_ms <= 0L {
+    return false
+  }
+  now_ms + TOKEN_REFRESH_MARGIN_MS >= tokens.expires_at_ms
+}
+
+/// Returns true when the given path (raw or canonicalized) points to the primary `~/.codex/auth.json`.
+pub fn is_blocked_default_codex_auth_path(path : String) -> Bool {
+  let norm = ascii_lower(path.replace("\\", "/"))
+  norm == ".codex/auth.json" || norm.ends_with("/.codex/auth.json")
+}
+
+/// Parses an isolated `auth.json` file (supports both nested `{"tokens":{...}}` and flat JSON).
+pub fn parse_isolated_auth_json(raw_json : String) -> Result[OAuthTokens, String] {
+  let root = match json::parse(raw_json) {
+    Ok(v) => v
+    Err(_) => return Err("invalid auth.json")
+  }
+  let tokens = match root.get("tokens") {
+    Some(t) => t
+    None => root
+  }
+  let access = match json_opt_non_empty(tokens, "access_token") {
+    Some(s) => s
+    None => return Err("auth file missing access_token")
+  }
+  let refresh = json_opt_non_empty(tokens, "refresh_token").unwrap_or("")
+  let id_token = json_opt_non_empty(tokens, "id_token")
+  let account_id = match json_opt_non_empty(tokens, "account_id") {
+    Some(id) => id
+    None => extract_account_id(access, id_token)
+  }
+  let email = match json_opt_non_empty(tokens, "email") {
+    Some(e) => e
+    None => extract_email(access, id_token)
+  }
+  let expires_at_ms = match tokens.get_i64("expires_at_ms") {
+    Some(ms) if ms > 0L => ms
+    _ => match jwt_exp_ms(access) {
+      Some(ms) => ms
+      None => match id_token {
+        Some(idt) => jwt_exp_ms(idt).unwrap_or(0L)
+        None => 0L
+      }
+    }
+  }
+  Ok(OAuthTokens::{
+    access_token: access,
+    refresh_token: refresh,
+    account_id,
+    email,
+    expires_at_ms,
+  })
+}

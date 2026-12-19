@@ -104,8 +104,9 @@ fn gallery_card(parent : view::View, layer : comma_ui::Layer, m : comma_app_stat
       want_app_image(id, false)
       fn() { () }
     })
-    let _ = plain_button(wrap, fn() { a.name }, fn() { press_app(m, a, settings) }, fn(c : view::View) {
-      let _ = c.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = plain_button(wrap, fn() { a.name }, fn() { press_app(m, a, settings) }, hover_ground=false, fn(c : view::View) {
+      // (`rounded-xl` as its cover, so its focus ring is)
+      let _ = c.radius(view::Live::Is(comma_tokens::radius_xl)).gap(view::Live::Is(comma_tokens::space_md))
       // (`aspect-video`)
       let h = fn() { width() * 9.0 / 16.0 }
       let _ = c.box(fn(cover : view::View) -> Unit {
@@ -1355,10 +1356,12 @@ fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, o
   comma_ui::dialog_node(layer, open, owner=owner, fn() { match read() { AppSettingsRead::SettingsReady(s) => s.name; _ => msg("mini_app_settings") } }, description=fn() { match read() { AppSettingsRead::SettingsReady(s) => s.line; _ => "" } }, width=comma_tokens::dialog_width_preview, body=fn(b : view::View) {
     let _ = b.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-settings"))))
     // (its dropdown's and menus' lists float in a layer of the dialog's own: the modal holds the presses, so one in the
-    // window's layer could not be reached)
+    // window's layer could not be reached; mount the layer after the body's slot so hits land on the popup, not buttons under it)
+    let at = b.box(fn(_a : view::View) -> Unit { () })
+    let _ = at.min_width(view::Live::Is(Some(0.0)))
     let menus = comma_ui::Layer::new()
     comma_ui::layer_node(b, menus)
-    b.switch_by(fn() { (read(), id.get(), public_links()) }, fn(v : view::View, key : (AppSettingsRead, String, Bool)) -> Unit {
+    at.switch_by(fn() { (read(), id.get(), public_links()) }, fn(v : view::View, key : (AppSettingsRead, String, Bool)) -> Unit {
       let (r, app, links) = key
       let _ = v.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-settings:" + app))))
       match r {

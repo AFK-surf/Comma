@@ -201,4 +201,25 @@ describe("useAvatarUrl", () => {
     expect(screen.getByTestId("rail").textContent).toBe("blob:avatar-2");
     expect(revokedUrls).toEqual(["blob:avatar-1"]);
   });
+
+  it("returns an already-loaded shared URL synchronously on mount without a blank first frame", async () => {
+    const core = createScriptedCore({
+      calls: (name) => (name === "files.read" ? Promise.resolve(PNG_BYTES) : null),
+    });
+
+    const view = render(core.wrap(<Face id="holder" source={ORG_ICON} />));
+    await flush();
+    expect(screen.getByTestId("holder").textContent).toBe("blob:avatar-1");
+
+    // Mount a second face for the same loaded avatar and assert BEFORE flushing effects.
+    view.rerender(
+      core.wrap(
+        <>
+          <Face id="holder" source={ORG_ICON} />
+          <Face id="switcher" source={ORG_ICON} />
+        </>
+      )
+    );
+    expect(screen.getByTestId("switcher").textContent).toBe("blob:avatar-1");
+  });
 });

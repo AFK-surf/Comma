@@ -4,7 +4,7 @@ import { basename, isAbsolute, sep } from "node:path";
 
 import type { AnchorType, StrongAnchor } from "./anchor-trigger";
 import { clipBytes, type HotFile } from "./hot-file-pool";
-import { redactSensitiveText } from "./scope-and-veto";
+import { redactSensitiveTextSafe } from "./scope-and-veto";
 
 export type Companion = { anchor_type: AnchorType; anchor_key: string };
 export type LocalDoc = { name: string; excerpt: string };
@@ -100,12 +100,13 @@ function redact(text: string, path: string) {
     if (/(?:key|token|secret|password|credential)["' ]*(?:,|$)/i.test(header))
       return "";
   }
-  return redactSensitiveText(
+  const redacted = redactSensitiveTextSafe(
     clean.replace(
       /^.*(?:key|token|secret|password|credential|authorization)["'\s]*[:=]\s*.*$/gim,
       "[redacted]"
     )
   );
+  return redacted.ok ? redacted.text : "";
 }
 
 // Candidates must already have passed Lane F's path exclusions. A pool entry is never consent.

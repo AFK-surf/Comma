@@ -1,0 +1,203 @@
+// 2× native Metal overview matrix boards (`component-state-matrix-light.png` & `component-state-matrix-dark.png`):
+// Each cell is genuinely driven by `comma_ui::run_matrix_cell` (`ui::Tester`: real hover, held press, keyboard Tab
+// focus, open/selected, disabled), rendered offscreen at 2× Metal, and placed 1:1 (zero resampling) onto the matrix
+// board with crisp row & column headers.
+
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "ui"
+import "view"
+
+fn capture_matrix_cell_png(
+  row : comma_ui::MatrixRow,
+  state : comma_ui::MatrixState,
+  dark : Bool,
+  dir : String,
+  idx : Int,
+) -> Option[Bytes] {
+  let (cw, ch) = comma_ui::matrix_cell_size(row)
+  let (script, at, frame) = comma_ui::matrix_cell_drive(row, state, dark~)
+  comma_ui::set_dark(Some(dark))
+  comma_ui::set_theme(Some(comma_tokens::default_theme))
+  let tmp = "\{dir}/.matrix_cell_\{if dark { "dark" } else { "light" }}_\{idx}.png"
+  let saved = film::picture(
+    fn(root : view::View) { comma_ui::build_matrix_cell(root, row, state) },
+    path=tmp,
+    w=cw,
+    h=ch,
+    scale=2.0,
+    dark=dark,
+    script=script,
+    at=at,
+    frame?=frame,
+    theme=comma_ui::ui_theme,
+  )
+  let res = if saved { film::read_file_bytes(tmp) } else { None }
+  let _ = film::remove_file(tmp)
+  res
+}
+
+fn component_state_matrix_board(root : view::View, dark : Bool, cell_pngs : Array[Array[(String, Bytes)]]) -> Unit {
+  for row_imgs in cell_pngs {
+    for item in row_imgs {
+      let (key, bytes) = item
+      if !ui::has_image(key) {
+        ui::add_image(key, bytes)
+      }
+    }
+  }
+  let rows = comma_ui::matrix_rows()
+  let states = comma_ui::matrix_states()
+  let row_hdr_w = 184.0
+  let cell_gap = 8.0
+  let _ = root.box(fn(page : view::View) -> Unit {
+    let _ = page
+    .fill()
+    .padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    .gap(view::Live::Is(12.0))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+    // Board title header
+    let _ = page.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+      let _ = comma_ui::text_node(
+        hdr,
+        fn() { "Comma UI · Component × State Matrix (\{if dark { "Dark" } else { "Light" }} · 2× Metal)" },
+        role=comma_tokens::type_large,
+        weight=comma_tokens::weight_semibold,
+      )
+      let _ = comma_ui::text_node(
+        hdr,
+        fn() { "12 core components × 6 real ui::Tester states (move_to · press_at · tab · click · disabled)" },
+        role=comma_tokens::type_small,
+        ink=fn() { comma_ui::colors().text_tertiary },
+      )
+    })
+    // Column headers row
+    let _ = page.box(fn(chdr : view::View) -> Unit {
+      let _ = chdr.row(view::Live::Is(true)).gap(view::Live::Is(cell_gap)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = chdr.box(fn(spacer : view::View) -> Unit {
+        let _ = spacer.width(view::Live::Is(Some(row_hdr_w))).height(view::Live::Is(Some(28.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+        let _ = comma_ui::text_node(spacer, fn() { "Component" }, role=comma_tokens::type_mini, weight=comma_tokens::weight_semibold, ink=fn() { comma_ui::colors().text_tertiary })
+      })
+      for st in states {
+        let _ = chdr.box(fn(col : view::View) -> Unit {
+          let _ = col
+          .width(view::Live::Is(Some(comma_ui::matrix_cell_w)))
+          .height(view::Live::Is(Some(28.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .radius(view::Live::Is(comma_tokens::radius_md))
+          .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+          .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) }))
+          let _ = comma_ui::text_node(col, fn() { comma_ui::matrix_state_label(st) }, role=comma_tokens::type_small, weight=comma_tokens::weight_semibold)
+        })
+      }
+    })
+    // 12 component rows
+    let mut ri = 0
+    while ri < rows.length() {
+      let row = rows[ri]
+      let (cw, ch) = comma_ui::matrix_cell_size(row)
+      let row_keys = cell_pngs[ri]
+      let _ = page.box(fn(rbox : view::View) -> Unit {
+        let _ = rbox.row(view::Live::Is(true)).gap(view::Live::Is(cell_gap)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        // Row label cell
+        let _ = rbox.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl
+          .width(view::Live::Is(Some(row_hdr_w)))
+          .height(view::Live::Is(Some(ch)))
+          .padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          .gap(view::Live::Is(4.0))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .radius(view::Live::Is(comma_tokens::radius_lg))
+          .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+          .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) }))
+          let _ = comma_ui::text_node(lbl, fn() { comma_ui::matrix_row_title(row) }, role=comma_tokens::type_small, weight=comma_tokens::weight_semibold)
+          let _ = comma_ui::text_node(lbl, fn() { comma_ui::matrix_row_subtitle(row) }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_tertiary })
+        })
+        // 6 state cells (1:1 2x Metal snapshots)
+        let mut ci = 0
+        while ci < states.length() {
+          let (key, _bytes) = row_keys[ci]
+          let _ = rbox.box(fn(cell : view::View) -> Unit {
+            let _ = cell
+            .width(view::Live::Is(Some(cw)))
+            .height(view::Live::Is(Some(ch)))
+            .radius(view::Live::Is(comma_tokens::radius_lg))
+            .clips(view::Live::Is(true))
+            .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+            .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) }))
+            let _ = cell.box(fn(img : view::View) -> Unit {
+              let _ = img
+              .width(view::Live::Is(Some(cw)))
+              .height(view::Live::Is(Some(ch)))
+              .image(view::Live::Is(Some((key, "", 0))))
+              .image_fades(view::Live::Is(false))
+            })
+          })
+          ci += 1
+        }
+      })
+      ri += 1
+    }
+  })
+}
+
+fn component_state_matrix_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let rows = comma_ui::matrix_rows()
+  let states = comma_ui::matrix_states()
+  let cell_gap = 8.0
+  let row_hdr_w = 184.0
+  let board_w = 24.0 * 2.0 + row_hdr_w + 6.0 * comma_ui::matrix_cell_w + 6.0 * cell_gap
+  let mut rows_h = 0.0
+  for r in rows {
+    rows_h += comma_ui::matrix_cell_size(r).1
+  }
+  // pad(48) + title(32) + gap(12) + col_hdr(28) + gap(12) + 12 rows + 11 gaps(132)
+  let board_h = 48.0 + 32.0 + 12.0 + 28.0 + 12.0 + rows_h + (rows.length() - 1).to_double() * 12.0 + 16.0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    let name = "component-state-matrix-\{mode}"
+    if !wanted(name) {
+      continue
+    }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    let cell_pngs : Array[Array[(String, Bytes)]] = []
+    let mut cell_ok = true
+    let mut idx = 0
+    for row in rows {
+      let row_pngs : Array[(String, Bytes)] = []
+      for state in states {
+        let key = "mem:comma-matrix/\{mode}/\{idx}"
+        match capture_matrix_cell_png(row, state, dark, dir, idx) {
+          Some(bytes) => row_pngs.push((key, bytes))
+          None => {
+            film::say("shots: matrix cell failed \{mode} \{comma_ui::matrix_row_title(row)} [\{comma_ui::matrix_state_label(state)}]")
+            cell_ok = false
+          }
+        }
+        idx += 1
+      }
+      cell_pngs.push(row_pngs)
+    }
+    let path = "\{dir}/\{name}.png"
+    let ok = cell_ok && film::picture(
+      fn(root : view::View) { component_state_matrix_board(root, dark, cell_pngs) },
+      path=path,
+      w=board_w,
+      h=board_h,
+      scale=2.0,
+      dark=dark,
+      at=200.0,
+      theme=comma_ui::ui_theme,
+    )
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  failed
+}

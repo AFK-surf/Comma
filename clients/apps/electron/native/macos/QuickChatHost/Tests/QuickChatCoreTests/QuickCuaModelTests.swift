@@ -13,6 +13,20 @@ struct QuickCuaModelTests {
         model.send(id)
     }
 
+    @Test func stoppingHidesTheStatusLabelAndKeepsTheReply() {
+        var model = QuickCuaModel()
+        model.compose()
+        model.receive(QuickCuaStatus(steps: [], running: 1, speech: "One\nTwo", statusLabel: "Working"))
+        #expect(model.speech == "One\nTwo")
+        #expect(model.statusLabel == "Working")
+        _ = model.stop(stopped: "Stopped")
+        #expect(model.statusLabel == nil)
+        #expect(model.speech == "One\nTwo")
+        model.receive(QuickCuaStatus(steps: [], running: 0, statusLabel: "Done"))
+        #expect(model.statusLabel == "Done")
+        #expect(model.speech == nil)
+    }
+
     @Test func stopDropsWordsStillFinishingAndEndsALocalRunAtOnce() {
         var model = QuickCuaModel()
         model.compose()

@@ -107,6 +107,113 @@ pub fn browser_bundle_ids() -> Array[String] {
 }
 
 ///|
+pub fn allowed_browser_doc_hosts() -> Array[String] {
+  [
+    "notion.so",
+    "docs.google.com",
+    "drive.google.com",
+    "feishu.cn",
+    "larksuite.com",
+  ]
+}
+
+///|
+fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, String)] {
+  let raw = match url_opt {
+    Some(s) if s != "" => comma_protocol::ascii_lower(s.trim().to_string())
+    _ => return None
+  }
+  if !raw.starts_with("https://") {
+    return None
+  }
+  let rest = raw.slice(8, raw.length()).to_string()
+  let mut auth_end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      auth_end = i
+      break
+    }
+  }
+  let authority = rest.slice(0, auth_end).to_string()
+  if authority == "" || authority.contains("@") {
+    return None
+  }
+  let colon = authority.index_of(":")
+  let host = if colon < 0 { authority } else { authority.slice(0, colon).to_string() }
+  if host == "" {
+    return None
+  }
+  let after_auth = rest.slice(auth_end, rest.length()).to_string()
+  let path = if after_auth.starts_with("/") {
+    let mut path_end = after_auth.length()
+    for i in 0..<after_auth.length() {
+      let c = after_auth.code_unit_at(i)
+      if c == 0x3F || c == 0x23 {
+        path_end = i
+        break
+      }
+    }
+    after_auth.slice(0, path_end).to_string()
+  } else {
+    ""
+  }
+  Some((host, path))
+}
+
+fn is_pure_doc_host(host : String) -> Bool {
+  for allowed in ["notion.so", "docs.google.com", "drive.google.com"] {
+    if host == allowed || host.ends_with("." + allowed) {
+      return true
+    }
+  }
+  false
+}
+
+fn is_suite_doc_host(host : String) -> Bool {
+  for allowed in ["feishu.cn", "larksuite.com"] {
+    if host == allowed || host.ends_with("." + allowed) {
+      return true
+    }
+  }
+  false
+}
+
+fn is_allowed_suite_doc_url(anchor_url : Option[String]) -> Bool {
+  let (host, path) = match extract_https_host_and_path(anchor_url) {
+    Some(p) => p
+    None => return false
+  }
+  if !is_suite_doc_host(host) {
+    return false
+  }
+  for prefix in ["/docx/", "/docs/", "/wiki/", "/sheets/", "/base/", "/minutes/", "/mindnotes/"] {
+    if path.starts_with(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn is_allowed_browser_doc_origin(
+  page_origin : Option[String],
+  anchor_url~ : Option[String] = None,
+) -> Bool {
+  let (host, _) = match extract_https_host_and_path(page_origin) {
+    Some(p) => p
+    None => return false
+  }
+  if is_pure_doc_host(host) {
+    return true
+  }
+  if is_suite_doc_host(host) {
+    return is_allowed_suite_doc_url(anchor_url)
+  }
+  false
+}
+
+///|
 /// The chat apps whose composers Comma drafts in (what lane F calls chat, `app_category`).
 pub fn chat_bundle_ids() -> Array[String] {
   [
@@ -405,6 +512,8 @@ pub fn without_content(focus : SensorFocus) -> SensorFocus {
       frame: el.frame,
       marked_text_length: el.marked_text_length,
       text_bounds: el.text_bounds,
+      selected_text: None,
+      selection_bounds: None,
     })
     None => None
   }
@@ -765,6 +874,222 @@ fn match_jwt_at(s : String, start : Int) -> Int {
   i
 }
 
+fn is_whsec_char(c : Int) -> Bool {
+  is_b64_secret_char(c) || c == 0x3D
+}
+
+fn is_pem_label_char(c : Int) -> Bool {
+  is_ascii_alnum(c) || c == 0x20
+}
+
+fn is_url_val_stop(c : Int) -> Bool {
+  c == 0x26 ||
+  c == 0x23 ||
+  is_ascii_ws(c) ||
+  c == 0x22 ||
+  c == 0x27 ||
+  c == 0x3C ||
+  c == 0x3E ||
+  c == 0x29
+}
+
+fn match_pem_marker_at(s : String, start : Int, kind : String) -> Int {
+  // Matches case-insensitive `-----<kind> [A-Za-z0-9 ]*PRIVATE KEY( BLOCK)?-----`
+  let n = s.length()
+  let prefix = "-----" + kind + " "
+  let plen = prefix.length()
+  if start + plen > n || comma_protocol::ascii_lower(s.slice(start, start + plen)) != prefix {
+    return -1
+  }
+  let mut i = start + plen
+  let tail = "private key-----"
+  let tlen = tail.length()
+  let tail_block = "private key block-----"
+  let tblen = tail_block.length()
+  while i + tlen <= n {
+    if i + tblen <= n && comma_protocol::ascii_lower(s.slice(i, i + tblen)) == tail_block {
+      return i + tblen
+    }
+    if comma_protocol::ascii_lower(s.slice(i, i + tlen)) == tail {
+      return i + tlen
+    }
+    if !is_pem_label_char(s.code_unit_at(i)) {
+      return -1
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn match_pem_header_at(s : String, start : Int) -> Int {
+  match_pem_marker_at(s, start, "begin")
+}
+
+fn match_pem_private_key_at(s : String, start : Int) -> Int {
+  let hdr_end = match_pem_header_at(s, start)
+  if hdr_end < 0 {
+    return -1
+  }
+  let n = s.length()
+  let mut i = hdr_end
+  while i < n {
+    if s.code_unit_at(i) == 0x2D {
+      let end_marker = match_pem_marker_at(s, i, "end")
+      if end_marker > i {
+        return end_marker
+      }
+    }
+    i = i + 1
+  }
+  n
+}
+
+fn match_url_sensitive_param_at(s : String, start : Int) -> (Int, Int) {
+  // Returns (value_start, value_end), or (-1, -1) if no match.
+  let n = s.length()
+  if start >= n {
+    return (-1, -1)
+  }
+  let c0 = s.code_unit_at(start)
+  if c0 != 0x3F && c0 != 0x26 && c0 != 0x23 {
+    return (-1, -1)
+  }
+  let params = [
+    "x-amz-signature",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "session_id",
+    "signature",
+    "id_token",
+    "password",
+    "api_key",
+    "session",
+    "apikey",
+    "secret",
+    "passwd",
+    "token",
+    "auth",
+    "code",
+    "sig",
+    "jwt",
+  ]
+  for name in params {
+    let nlen = name.length()
+    if start + 1 + nlen + 1 <= n &&
+      s.code_unit_at(start + 1 + nlen) == 0x3D &&
+      comma_protocol::ascii_lower(s.slice(start + 1, start + 1 + nlen)) == name {
+      let val_start = start + 1 + nlen + 1
+      let mut i = val_start
+      while i < n && !is_url_val_stop(s.code_unit_at(i)) {
+        i = i + 1
+      }
+      if i > val_start {
+        return (val_start, i)
+      }
+      return (-1, -1)
+    }
+  }
+  (-1, -1)
+}
+
+fn redact_url_sensitive_params(s : String) -> (String, Int) {
+  let out = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    let (val_start, val_end) = match_url_sensitive_param_at(s, i)
+    if val_start > i && val_end > val_start {
+      let param_val = s.slice(val_start, val_end)
+      if param_val == "[secret]" {
+        out.write_string(s.slice(i, val_end))
+      } else {
+        out.write_string(s.slice(i, val_start))
+        out.write_string("[secret]")
+        count = count + 1
+      }
+      i = val_end
+    } else {
+      out.write_string(s.slice(i, i + 1))
+      i = i + 1
+    }
+  }
+  (out.to_string(), count)
+}
+
+fn has_residual_url_sensitive_param(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let (val_start, val_end) = match_url_sensitive_param_at(s, i)
+    if val_start > i && val_end > val_start {
+      if s.slice(val_start, val_end) != "[secret]" {
+        return true
+      }
+      i = val_end
+    } else {
+      i = i + 1
+    }
+  }
+  false
+}
+
+fn passes_luhn(digits : Array[Int]) -> Bool {
+  let len = digits.length()
+  if len < 13 || len > 19 {
+    return false
+  }
+  let mut sum = 0
+  let mut double_digit = false
+  let mut idx = len - 1
+  while idx >= 0 {
+    let mut d = digits[idx]
+    if double_digit {
+      d = d * 2
+      if d > 9 {
+        d = d - 9
+      }
+    }
+    sum = sum + d
+    double_digit = !double_digit
+    idx = idx - 1
+  }
+  sum % 10 == 0
+}
+
+fn match_luhn_card_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  if start >= n || !is_ascii_digit(s.code_unit_at(start)) {
+    return -1
+  }
+  if start > 0 && is_ascii_digit(s.code_unit_at(start - 1)) {
+    return -1
+  }
+  let digits : Array[Int] = [s.code_unit_at(start) - 0x30]
+  let mut i = start + 1
+  while i < n && digits.length() < 20 {
+    let c = s.code_unit_at(i)
+    if is_ascii_digit(c) {
+      digits.push(c - 0x30)
+      i = i + 1
+    } else if (c == 0x20 || c == 0x2D) && i + 1 < n && is_ascii_digit(s.code_unit_at(i + 1)) {
+      digits.push(s.code_unit_at(i + 1) - 0x30)
+      i = i + 2
+    } else {
+      break
+    }
+  }
+  if i < n && is_ascii_digit(s.code_unit_at(i)) {
+    return -1
+  }
+  if digits.length() >= 13 && digits.length() <= 19 && passes_luhn(digits) {
+    i
+  } else {
+    -1
+  }
+}
+
 fn match_prefixed_secret_at(s : String, start : Int) -> Int {
   let n = s.length()
   if !at_word_boundary_left(s, start) {
@@ -809,6 +1134,90 @@ fn match_prefixed_secret_at(s : String, start : Int) -> Int {
         i = i + 1
       }
       if i - tail_start >= 12 && at_word_boundary_right(s, i) {
+        return i
+      }
+    }
+  }
+  // Pattern 3: glpat-[A-Za-z0-9_-]{12,}
+  if start + 6 <= n && s.slice(start, start + 6) == "glpat-" {
+    let mut i = start + 6
+    let tail_start = i
+    while i < n && is_secret_char(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i - tail_start >= 12 && at_word_boundary_right(s, i) {
+      return i
+    }
+  }
+  // Pattern 4: npm_[A-Za-z0-9]{16,}
+  if start + 4 <= n && s.slice(start, start + 4) == "npm_" {
+    let mut i = start + 4
+    let tail_start = i
+    while i < n && is_ascii_alnum(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i - tail_start >= 16 && at_word_boundary_right(s, i) {
+      return i
+    }
+  }
+  // Pattern 5: AIza[0-9A-Za-z_-]{20,}
+  if start + 4 <= n && s.slice(start, start + 4) == "AIza" {
+    let mut i = start + 4
+    let tail_start = i
+    while i < n && is_secret_char(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i - tail_start >= 20 && at_word_boundary_right(s, i) {
+      return i
+    }
+  }
+  // Pattern 6: ya29\.[0-9A-Za-z_-]{16,}
+  if start + 5 <= n && s.slice(start, start + 5) == "ya29." {
+    let mut i = start + 5
+    let tail_start = i
+    while i < n && is_secret_char(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i - tail_start >= 16 && at_word_boundary_right(s, i) {
+      return i
+    }
+  }
+  // Pattern 7: hf_[A-Za-z0-9]{16,}
+  if start + 3 <= n && s.slice(start, start + 3) == "hf_" {
+    let mut i = start + 3
+    let tail_start = i
+    while i < n && is_ascii_alnum(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i - tail_start >= 16 && at_word_boundary_right(s, i) {
+      return i
+    }
+  }
+  // Pattern 8: whsec_[A-Za-z0-9+/=_-]{16,}
+  if start + 6 <= n && s.slice(start, start + 6) == "whsec_" {
+    let mut i = start + 6
+    let tail_start = i
+    while i < n && is_whsec_char(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i - tail_start >= 16 {
+      return i
+    }
+  }
+  // Pattern 9: SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}
+  if start + 3 <= n && s.slice(start, start + 3) == "SG." {
+    let mut i = start + 3
+    let p1_start = i
+    while i < n && is_secret_char(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i - p1_start >= 16 && i < n && s.code_unit_at(i) == 0x2E {
+      i = i + 1
+      let p2_start = i
+      while i < n && is_secret_char(s.code_unit_at(i)) {
+        i = i + 1
+      }
+      if i - p2_start >= 16 && at_word_boundary_right(s, i) {
         return i
       }
     }
@@ -877,38 +1286,96 @@ fn match_phone_at(s : String, start : Int) -> Int {
 }
 
 ///|
-/// Redacts emails, Bearer tokens, JWTs, API/provider secrets, long hex/base64 secrets, and phone numbers.
-pub fn redact_sensitive_text(text : String) -> String {
-  let pass1 = redact_pass(text, fn(s, i) { match_email_at(s, i) }, "[email]")
-  let pass2 = redact_pass(pass1, fn(s, i) { match_bearer_at(s, i) }, "[token]")
-  let pass3 = redact_pass(pass2, fn(s, i) { match_jwt_at(s, i) }, "[token]")
-  let pass4 = redact_pass(pass3, fn(s, i) { match_prefixed_secret_at(s, i) }, "[secret]")
-  let pass5 = redact_pass(pass4, fn(s, i) { match_hex32_at(s, i) }, "[secret]")
-  let pass6 = redact_pass(pass5, fn(s, i) { match_b64_40_at(s, i) }, "[secret]")
-  redact_pass(pass6, fn(s, i) { match_phone_at(s, i) }, "[phone]")
+#derive(Eq)
+pub enum RedactionOutcome {
+  Redacted(String, Int)
+  Blocked(String)
 }
 
-fn redact_pass(s : String, matcher : (String, Int) -> Int, replacement : String) -> String {
+///|
+/// Checks whether `text` still contains unredacted PEM headers, Bearer/JWT tokens,
+/// prefixed secrets, Luhn-valid card numbers, or sensitive URL query/fragment params.
+pub fn has_residual_secret(text : String) -> Bool {
+  if has_residual_url_sensitive_param(text) {
+    return true
+  }
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    if match_pem_header_at(text, i) > i ||
+      match_bearer_at(text, i) > i ||
+      match_jwt_at(text, i) > i ||
+      match_prefixed_secret_at(text, i) > i ||
+      match_luhn_card_at(text, i) > i {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn redact_pass_counted(s : String, matcher : (String, Int) -> Int, replacement : String) -> (String, Int) {
   let out = StringBuilder::new()
   let n = s.length()
   let mut i = 0
+  let mut count = 0
   while i < n {
     let end = matcher(s, i)
     if end > i {
       out.write_string(replacement)
+      count = count + 1
       i = end
     } else {
       out.write_string(s.slice(i, i + 1))
       i = i + 1
     }
   }
-  out.to_string()
+  (out.to_string(), count)
+}
+
+fn run_redaction_passes(text : String) -> (String, Int) {
+  let mut total = 0
+  let (p1, c1) = redact_pass_counted(text, fn(s, i) { match_pem_private_key_at(s, i) }, "[secret]")
+  total = total + c1
+  let (p2, c2) = redact_url_sensitive_params(p1)
+  total = total + c2
+  let (p3, c3) = redact_pass_counted(p2, fn(s, i) { match_email_at(s, i) }, "[email]")
+  total = total + c3
+  let (p4, c4) = redact_pass_counted(p3, fn(s, i) { match_bearer_at(s, i) }, "[token]")
+  total = total + c4
+  let (p5, c5) = redact_pass_counted(p4, fn(s, i) { match_jwt_at(s, i) }, "[token]")
+  total = total + c5
+  let (p6, c6) = redact_pass_counted(p5, fn(s, i) { match_prefixed_secret_at(s, i) }, "[secret]")
+  total = total + c6
+  let (p7, c7) = redact_pass_counted(p6, fn(s, i) { match_luhn_card_at(s, i) }, "[card]")
+  total = total + c7
+  let (p8, c8) = redact_pass_counted(p7, fn(s, i) { match_hex32_at(s, i) }, "[secret]")
+  total = total + c8
+  let (p9, c9) = redact_pass_counted(p8, fn(s, i) { match_b64_40_at(s, i) }, "[secret]")
+  total = total + c9
+  let (p10, c10) = redact_pass_counted(p9, fn(s, i) { match_phone_at(s, i) }, "[phone]")
+  total = total + c10
+  (p10, total)
 }
 
 ///|
-/// Redacts sensitive text and bounds to `MAX_TEXT_CHARS` Unicode scalar values (`redactOutboundText`).
-pub fn redact_outbound_text(text : String) -> String {
-  let redacted = redact_sensitive_text(text)
+/// Redacts sensitive text with fail-closed residual secret verification.
+pub fn redact_sensitive_text_safe(
+  text : String,
+  transform~ : Option[(String) -> (String, Int)] = None,
+) -> RedactionOutcome {
+  let (out, count) = match transform {
+    Some(f) => f(text)
+    None => run_redaction_passes(text)
+  }
+  if has_residual_secret(out) {
+    RedactionOutcome::Blocked("residual_secret")
+  } else {
+    RedactionOutcome::Redacted(out, count)
+  }
+}
+
+fn clip_outbound_chars(redacted : String) -> String {
   let bytes = redacted.to_bytes()
   let n = bytes.length()
   let mut count = 0
@@ -933,6 +1400,65 @@ pub fn redact_outbound_text(text : String) -> String {
     res[k] = bytes[k]
   }
   res.to_string()
+}
+
+fn trim_truncated_trailing_url_param(clipped : String) -> String {
+  let n = clipped.length()
+  let mut i = 0
+  while i < n {
+    let (val_start, val_end) = match_url_sensitive_param_at(clipped, i)
+    if val_start > i && val_end > val_start {
+      if val_end == n && clipped.slice(val_start, val_end) != "[secret]" {
+        return clipped.slice(0, i)
+      }
+      i = val_end
+    } else {
+      i = i + 1
+    }
+  }
+  clipped
+}
+
+///|
+/// Redacts sensitive text, bounds to `MAX_TEXT_CHARS` scalar values, and verifies no residual secrets remain.
+pub fn redact_outbound_text_safe(
+  text : String,
+  transform~ : Option[(String) -> (String, Int)] = None,
+) -> RedactionOutcome {
+  match redact_sensitive_text_safe(text, transform=transform) {
+    RedactionOutcome::Blocked(reason) => RedactionOutcome::Blocked(reason)
+    RedactionOutcome::Redacted(out, count) => {
+      let raw_clipped = clip_outbound_chars(out)
+      let clipped = if raw_clipped.length() < out.length() {
+        trim_truncated_trailing_url_param(raw_clipped)
+      } else {
+        raw_clipped
+      }
+      if has_residual_secret(clipped) {
+        RedactionOutcome::Blocked("residual_secret")
+      } else {
+        RedactionOutcome::Redacted(clipped, count)
+      }
+    }
+  }
+}
+
+///|
+/// Redacts PEM keys, URL secrets, emails, Bearer tokens, JWTs, API/provider secrets, Luhn cards, long hex/base64, and phone numbers.
+pub fn redact_sensitive_text(text : String) -> String {
+  match redact_sensitive_text_safe(text) {
+    RedactionOutcome::Redacted(out, _) => out
+    RedactionOutcome::Blocked(_) => ""
+  }
+}
+
+///|
+/// Redacts sensitive text and bounds to `MAX_TEXT_CHARS` Unicode scalar values (`redactOutboundText`).
+pub fn redact_outbound_text(text : String) -> String {
+  match redact_outbound_text_safe(text) {
+    RedactionOutcome::Redacted(out, _) => out
+    RedactionOutcome::Blocked(_) => ""
+  }
 }
 
 // --- 11 Strong Anchors (`anchor-trigger.ts`) --------------------------------------------------------------------
@@ -995,6 +1521,7 @@ pub enum BreakpointKind {
   TabSwitch
   CopyThenSwitch
   IdlePause
+  SelectionPause
 }
 
 ///|
@@ -1004,6 +1531,7 @@ pub fn BreakpointKind::to_wire(self : BreakpointKind) -> String {
     BreakpointKind::TabSwitch => "tab_switch"
     BreakpointKind::CopyThenSwitch => "copy_then_switch"
     BreakpointKind::IdlePause => "idle_pause"
+    BreakpointKind::SelectionPause => "selection_pause"
   }
 }
 
@@ -1848,7 +2376,10 @@ pub fn slack_archive(raw : String, verified : SlackChannelInfo) -> Option[String
 // --- Anchor Presence & Breakpoints (`AnchorPresence`) -----------------------------------------------------------
 
 ///|
-pub let IDLE_PAUSE_MS : Int64 = 45_000L
+pub let IDLE_PAUSE_MS : Int64 = 15_000L
+
+///|
+pub let SELECTION_PAUSE_MS : Int64 = 1_500L
 
 ///|
 pub let PRESENCE_KEPT_MS : Int64 = 10L * 60L * 1000L

@@ -445,6 +445,7 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
           holds(x)
           let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
           let _ = x
+          .cursor(view::Live::By(fn() { interactive_cursor() }))
           .width(view::Live::Is(Some(comma_tokens::space_3xl)))
           .height(view::Live::Is(Some(comma_tokens::space_3xl)))
           .shrink(view::Live::Is(0.0))

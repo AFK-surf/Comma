@@ -1,0 +1,85 @@
+// Automated Component × State invariant tests for `comma_ui`:
+// Runs all 12 core interactive component families × 6 real `ui::Tester`-driven states × light & dark
+// (144 cell states) without GPU, verifying hover/pressed/focus/open/disabled geometry and color invariants,
+// zero unwanted `plain_button_node` gray hover backdrop, circular focus ring radius > 0, and zero text overflow.
+
+import "comma_tokens"
+import "ui"
+import "view"
+
+test "component × state matrix: all 12 core components × 6 states hold invariants in light and dark" {
+  let rows = matrix_rows()
+  let states = matrix_states()
+  debug_assert(rows.length() == 12, "expected 12 core component rows, got \{rows.length()}")
+  debug_assert(states.length() == 6, "expected 6 interaction state columns, got \{states.length()}")
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for row in rows {
+      for state in states {
+        let t = run_matrix_cell(row, state, dark~)
+        let faults = check_matrix_cell(row, state, t, dark)
+        let shadow_faults = clipped_outer_shadows(t)
+        t.dispose()
+        let first = if faults.length() > 0 { faults[0] } else { "" }
+        debug_assert(
+          faults.length() == 0,
+          "matrix \{mode} \{matrix_row_title(row)} [\{matrix_state_label(state)}]: \{faults.length()} fault(s), first: \{first}",
+        )
+        debug_assert(
+          shadow_faults.length() == 0,
+          "matrix \{mode} \{matrix_row_title(row)} [\{matrix_state_label(state)}]: clipped outer shadow: \{shadow_faults.join("; ")}",
+        )
+      }
+    }
+  }
+  set_dark(None)
+}
+
+test "component × state matrix: PlainButton compositions never leak gray hover backdrop and keep circular focus radius" {
+  for dark in [false, true] {
+    let t = run_matrix_cell(MatrixRow::PlainButton, MatrixState::Rest, dark~)
+    let c = colors()
+    // Hover each of the three PlainButton compositions in turn: none may paint `bg_secondary_hover`.
+    for lbl in ["Accent swatch", "Card item", "Text link"] {
+      let r = t.get(view::Role::Button, label=lbl).rect
+      t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+      t.run_shown(300.0)
+      for d in t.drawn() {
+        if (d.x - r.0).abs() <= 1.5 && (d.y - r.1).abs() <= 1.5 && (d.w - r.2).abs() <= 1.5 && (d.h - r.3).abs() <= 1.5 {
+          debug_assert(d.ground != c.bg_secondary_hover, "dark=\{dark} PlainButton '\{lbl}' leaked bg_secondary_hover")
+        }
+      }
+    }
+    t.dispose()
+    // Focus the circular swatch via real Tab and verify its focus ring carries circular radius >= 14.0.
+    let tf = run_matrix_cell(MatrixRow::PlainButton, MatrixState::Focus, dark~)
+    let sr = tf.get(view::Role::Button, label="Accent swatch").rect
+    let mut ring_r = -1.0
+    for d in tf.drawn() {
+      if (d.x - sr.0).abs() <= 1.5 && (d.y - sr.1).abs() <= 1.5 && d.ring.0 > 0.0 && d.ring.2 != 0L {
+        ring_r = d.radius
+      }
+    }
+    tf.dispose()
+    debug_assert(ring_r >= 14.0, "dark=\{dark} circular swatch focus ring radius must be >= 14.0, got \{ring_r}")
+  }
+  set_dark(None)
+}
+
+test "component × state matrix: Dialog 3-button footer buttons do not overlap and stay inside dialog" {
+  for dark in [false, true] {
+    let t = run_matrix_cell(MatrixRow::Dialog, MatrixState::OpenSelected, dark~)
+    let r_reset = t.get(view::Role::Button, label="Reset").rect
+    let r_cancel = t.get(view::Role::Button, label="Cancel").rect
+    let r_confirm = t.get(view::Role::Button, label="Confirm").rect
+    // No horizontal overlap when on the same row, or cleanly stacked without intersection.
+    let overlaps = fn(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+      a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5 && a.1 < b.1 + b.3 - 0.5 && b.1 < a.1 + a.3 - 0.5
+    }
+    debug_assert(!overlaps(r_reset, r_cancel), "dark=\{dark} Reset and Cancel overlap")
+    debug_assert(!overlaps(r_cancel, r_confirm), "dark=\{dark} Cancel and Confirm overlap")
+    debug_assert(!overlaps(r_reset, r_confirm), "dark=\{dark} Reset and Confirm overlap")
+    t.dispose()
+  }
+  set_dark(None)
+}

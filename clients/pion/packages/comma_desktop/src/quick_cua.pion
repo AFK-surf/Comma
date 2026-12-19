@@ -1,5 +1,5 @@
 // Quick Control Computer on this Mac (comma_bridge's `QuickCua`, `main.swift`'s wiring): its overlay in a window of
-// its own (a non-activating panel above the Dock that screen captures leave out, which never takes the keyboard and
+// its own (a non-activating panel above the Dock excluded from our own capture, which never takes the keyboard and
 // goes once the capsule drew in), its shortcut ⌥Space while it is free, Esc while its window is up, and Quick Chat's live
 // dictation, which it listens with: its words as pieces, and its speech's pauses (`qc_hear_pauses`), each of the
 // dictation it started last alone. It runs while Quick Chat does, on macOS, and only once turned
@@ -41,9 +41,6 @@ let quick_cua_esc : String = "quick-cua-esc"
 
 // (the capsule drawing in, before the window goes: `QuickCuaController.closing`)
 let quick_cua_closing_ms : Int64 = 400L
-
-// (`index.ts` `followQuickCuaShortcut`)
-let quick_cua_chord : String = "Alt+Space"
 
 // Its dictation sessions, apart from Quick Chat's.
 let quick_cua_sid_base : Int = 1000000
@@ -169,12 +166,17 @@ pub fn quick_cua_apps_step(w : World, home : String, stop : AtomicInt, cmd : Cua
 pub struct QuickCuaHost {
   mut cancel_point : () -> Unit
   pub cua : comma_bridge::QuickCua
+  pub mut skydive : Option[SkydiveHost]
   bridge : comma_bridge::Bridge
   ports : QuickChatOverlayPorts
   mut wid : Int
-  // ⌥Space asked for (`wanted`) and held for it (`chord`, "" none: the menu-bar row alone starts it).
+  // The configured shortcut asked for (`wanted`) and held for it (`chord`, "" none: the menu-bar row alone starts it).
   mut wanted : String
+  mut stop_chord : String
   pub mut chord : String
+  mut shortcut_status : String
+  // Whether it runs this frame (`follow`), by either engine: its menu-bar and tray rows show while it does.
+  pub mut enabled : Bool
   mut sid : Int
   // The number Quick CUA gave the dictation of `sid`.
   mut heard_n : Int
@@ -279,18 +281,46 @@ pub fn install_quick_cua(
   }
   comma_cua_cursor_start()
   let h = QuickCuaHost::{
-    cancel_point: fn() { () }, cua, bridge, ports, wid: 0, wanted: "", chord: "",
+    cancel_point: fn() { () }, cua, skydive: None, bridge, ports, wid: 0, wanted: "", chord: "", stop_chord: "", shortcut_status: "unset", enabled: false,
     sid: quick_cua_sid_base, heard_n: 0,
     close_at: -1L, dictation: None, wake, wake_asked: -1L, apps_said,
   }
   cell.v = Some(h)
   comma_host::window_kind("quick-cua", fn(root : view::View, _wid : Int, _what : String) {
     let _ = root.over(view::Live::Is(true))
-    comma_app::quick_cua_node(root, fn() { cua.overlay.get() }, cua.ui())
+    let ov = fn() {
+      match h.skydive {
+        Some(sh) if sh.active => sh.overlay.get()
+        _ => cua.overlay.get()
+      }
+    }
+    let ui_ = comma_app_state::QuickCuaUi::{
+      stop: fn() { h.stop_active() },
+      copy_text: fn(text : String) { hostapi::clipboard_set(text) },
+      escape: fn() { h.stop_active() },
+      open_task: fn(task : String, ws : String) { (cua.ui().open_task)(task, ws) },
+      confirm_reply: fn(id : String, proceed : Bool) {
+        match h.skydive {
+          Some(sh) if sh.active => sh.confirm_reply(id, proceed)
+          _ => ()
+        }
+      },
+    }
+    comma_app::quick_cua_node(root, ov, ui_)
   })
-  ui::when_window_closed(fn(wid : Int) { if wid != 0 && wid == h.wid { h.wid = 0; h.close_at = -1L; h.cua.close() } })
-  // (Quick Chat opens: the overlay goes, its run going on)
-  quick.before_open = fn() { h.cua.close() }
+  ui::when_window_closed(fn(wid : Int) {
+    if wid != 0 && wid == h.wid {
+      h.wid = 0
+      h.close_at = -1L
+      match h.skydive {
+        Some(sh) if sh.active => sh.stop()
+        _ => ()
+      }
+      h.cua.close()
+    }
+  })
+  // (Quick Chat opens: stop any active Skydive session or dismiss the CUA overlay and close its window)
+  quick.before_open = fn() { h.dismiss_active() }
   h
 }
 
@@ -350,22 +380,31 @@ fn cua_window_up(up : () -> Bool, hold : () -> Unit) -> Bool {
 
 fn QuickCuaHost::open(self : QuickCuaHost) -> Bool {
   (self.cancel_point)()
-  if self.close_at < 0L && self.wid != 0 && (self.ports.is_open)(self.wid) { return true }
   self.close_at = -1L
-  // (Esc is the overlay's while it shows; held elsewhere, the button alone stops it)
-  cua_window_up(fn() { self.open_window() }, fn() { let _ = hostapi::hotkey_set(quick_cua_esc, "Escape") })
+  cua_window_up(fn() { self.open_window() }, fn() {
+    self.stop_chord = follow_cua_stop_chord(self.use_skydive(), self.stop_chord,
+      fn() { hostapi::hotkey_clear(quick_cua_esc) }, fn(chord) { hostapi::hotkey_set(quick_cua_esc, chord) })
+  })
+}
+
+fn follow_cua_stop_chord(skydive : Bool, held : String, clear : () -> Unit, register : (String) -> Bool) -> String {
+  let want = if skydive { "Ctrl+Alt+End" } else { "Escape" }
+  let (next, _, _) = follow_cua_binding(want, held, held, if held == "" { "unset" } else { "registered" }, clear, register)
+  next
+}
+
+fn quick_cua_window_spec(work : (Double, Double, Double, Double)) -> String {
+  let (wx, wy, ww, wh) = work
+  let (w, h) = comma_app::quick_cua_size()
+  // (above the Dock, centred on the display under the pointer: QuickCuaController.swift `present`)
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + quick_cua_what + "\",\"role\":\"quick-cua\",\"title\":\"Quick Control Computer\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromOwnCapture\":true,\"x\":" +
+    n(wx + (ww - w) * 0.5) + ",\"y\":" + n(wy + wh - h - 4.0) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 
 fn QuickCuaHost::open_window(self : QuickCuaHost) -> Bool {
-  if self.wid != 0 && (self.ports.is_open)(self.wid) {
-    return true
-  }
-  let (w, h) = comma_app::quick_cua_size()
-  let (wx, wy, ww, wh) = (self.ports.work_at_cursor)()
-  // (above the Dock, centred on the display under the pointer: QuickCuaController.swift `present`)
-  let n = fn(d : Double) { d.to_string() }
-  let spec = "{\"what\":\"" + quick_cua_what + "\",\"role\":\"quick-cua\",\"title\":\"Quick Control Computer\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromCapture\":true,\"x\":" +
-    n(wx + (ww - w) * 0.5) + ",\"y\":" + n(wy + wh - h - 4.0) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  if self.wid != 0 && (self.ports.is_open)(self.wid) { return true }
+  let spec = quick_cua_window_spec((self.ports.work_at_cursor)())
   let wid = (self.ports.open)(spec)
   self.wid = if wid > 0 { wid } else { 0 }
   self.wid > 0
@@ -374,6 +413,7 @@ fn QuickCuaHost::open_window(self : QuickCuaHost) -> Bool {
 // The window goes once the capsule drew in; a summon meanwhile keeps it.
 fn QuickCuaHost::close_window(self : QuickCuaHost) -> Unit {
   hostapi::hotkey_clear(quick_cua_esc)
+  self.stop_chord = ""
   if self.wid != 0 && self.close_at < 0L {
     self.close_at = qc_mono_ms() + quick_cua_closing_ms
   }
@@ -399,27 +439,135 @@ fn QuickCuaHost::stop_listening(self : QuickCuaHost) -> Unit {
   }
 }
 
+fn QuickCuaHost::use_skydive(self : QuickCuaHost) -> Bool {
+  let m = self.bridge.model
+  let fallback = if desktop_os() == DesktopOs::Windows { "skydive" } else { "live_control" }
+  signals::untracked(fn() { m.pref(comma_app_state::quick_cua_engine_pref, fallback) == "skydive" })
+}
+
+pub fn QuickCuaHost::stop_active(self : QuickCuaHost) -> Unit {
+  match self.skydive {
+    Some(sh) if sh.active => {
+      sh.stop()
+      self.close_window()
+      return
+    }
+    _ => ()
+  }
+  (self.cua.ui().escape)()
+  if self.wid != 0 {
+    self.close_window()
+  }
+}
+
+pub fn QuickCuaHost::dismiss_active(self : QuickCuaHost) -> Unit {
+  match self.skydive {
+    Some(sh) if sh.active => {
+      sh.stop()
+      self.close_window()
+      return
+    }
+    _ => ()
+  }
+  self.cua.close()
+  if self.wid != 0 {
+    self.close_window()
+  }
+}
+
+pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
+  if self.use_skydive() {
+    match self.skydive {
+      Some(sh) => {
+        let m = self.bridge.model
+        let enabled = signals::untracked(fn() {
+          m.route.get() != comma_app_state::Route::Login && m.pref_on(comma_app_state::quick_cua_pref, false)
+        })
+        if !enabled {
+          return false
+        }
+        let dry_run = signals::untracked(fn() { m.pref_on(comma_app_state::quick_cua_dry_run_pref, false) })
+        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+        if !self.open() {
+          return false
+        }
+        sh.start(dry_run)
+        return true
+      }
+      None => ()
+    }
+  }
+  if desktop_os() != DesktopOs::MacOS {
+    return false
+  }
+  self.cua.summon()
+}
+
 ///|
-/// Each frame: whether it runs (Quick Chat running, macOS, signed in, turned on), its shortcut while it runs, and its
+/// Whether Quick CUA runs: on macOS with Quick Chat and its setting on (either engine), or on Windows with its setting on
+/// and Skydive its engine and there.
+pub fn quick_cua_runs(os : DesktopOs, quick_on : Bool, pref_on : Bool, skydive_engine : Bool, skydive_ready : Bool) -> Bool {
+  let mac_on = quick_on && os == DesktopOs::MacOS && pref_on
+  let win_skydive_on = os == DesktopOs::Windows && pref_on && skydive_engine && skydive_ready
+  mac_on || win_skydive_on
+}
+
+///|
+fn should_stop_skydive(on : Bool, skydive_engine : Bool) -> Bool {
+  !on || !skydive_engine
+}
+
+///|
+/// Each frame: whether it runs (macOS, or Windows with Skydive, signed in, turned on), its shortcut while it runs, and its
 /// deadlines; then what the apps' thread said, so an answer never reads a state this frame has not brought up to date.
 pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
   let m = self.bridge.model
-  let on = quick_on && desktop_os() == DesktopOs::MacOS &&
-    signals::untracked(fn() { m.route.get() != comma_app_state::Route::Login && m.pref_on(comma_app_state::quick_cua_pref, false) })
-  self.cua.set_enabled(on)
-  let want = if on { quick_cua_chord } else { "" }
-  if want != self.wanted {
-    self.wanted = want
-    hostapi::hotkey_clear(quick_cua_hotkey)
-    // (held already, by another app or by Quick Chat's own chord: Quick CUA keeps only its menu-bar row)
-    self.chord = if want != "" && hostapi::hotkey_set(quick_cua_hotkey, want) { want } else { "" }
-    if want != "" && self.chord == "" {
-      hostapi::log("quick cua: " + want + " is held elsewhere; its menu-bar row starts it")
+  let skydive_engine = self.use_skydive()
+  let dry_run = signals::untracked(fn() { m.pref_on(comma_app_state::quick_cua_dry_run_pref, false) })
+  match self.skydive {
+    Some(sh) => {
+      sh.set_dry_run(dry_run)
+      sh.drain()
     }
+    None => ()
+  }
+  let qcc_pref_on = signals::untracked(fn() {
+    m.route.get() != comma_app_state::Route::Login && m.pref_on(comma_app_state::quick_cua_pref, false)
+  })
+  let mac_on = quick_on && desktop_os() == DesktopOs::MacOS && qcc_pref_on
+  let skydive_ready = match self.skydive { Some(sh) => sh.available; None => false }
+  let on = quick_cua_runs(desktop_os(), quick_on, qcc_pref_on, skydive_engine, skydive_ready)
+  self.enabled = on
+  self.cua.set_enabled(mac_on && !skydive_engine)
+  if should_stop_skydive(on, skydive_engine) {
+    match self.skydive {
+      Some(sh) if sh.active => {
+        sh.stop()
+        self.close_window()
+      }
+      _ => ()
+    }
+  }
+  let want = if on { signals::untracked(fn() { m.pref(comma_app_state::quick_cua_shortcut_pref, comma_app_state::quick_cua_shortcut_default) }) } else { "" }
+  let (held, status, rolled_back) = follow_cua_binding(want, self.wanted, self.chord, self.shortcut_status, fn() { hostapi::hotkey_clear(quick_cua_hotkey) }, fn(chord) { hostapi::hotkey_set(quick_cua_hotkey, chord) })
+  self.wanted = if rolled_back { held } else { want }
+  self.chord = held
+  self.shortcut_status = status
+  if rolled_back {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_shortcut_pref, held))))
+  }
+  if signals::untracked(fn() { m.pref("quickControlComputerShortcutStatus", "") }) != status {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickControlComputerShortcutStatus", status))))
   }
   self.cua.tick()
   (self.apps_said)()
-  if self.close_at >= 0L && qc_mono_ms() >= self.close_at {
+  let now_ms = qc_mono_ms()
+  let skydive_on = match self.skydive { Some(sh) => sh.active; None => false }
+  let cua_on = signals::untracked(fn() { self.cua.overlay.get().phase != comma_app_state::QuickCuaPhase::CuaIdle })
+  if self.wid != 0 && self.close_at < 0L && !skydive_on && !cua_on {
+    self.close_window()
+  }
+  if self.close_at >= 0L && now_ms >= self.close_at {
     self.close_at = -1L
     let wid = self.wid
     self.wid = 0
@@ -427,7 +575,8 @@ pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
       (self.ports.close)(wid)
     }
   }
-  let due = if self.close_at >= 0L && (self.cua.next_due() < 0L || self.close_at < self.cua.next_due()) { self.close_at } else { self.cua.next_due() }
+  let mut due = self.cua.next_due()
+  if self.close_at >= 0L && (due < 0L || self.close_at < due) { due = self.close_at }
   if due >= 0L && due != self.wake_asked {
     self.wake_asked = due
     self.wake.wake_at(due)
@@ -435,32 +584,62 @@ pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
 }
 
 ///|
+fn follow_cua_binding(
+  want : String,
+  previous : String,
+  held : String,
+  prev_status : String,
+  clear : () -> Unit,
+  register : (String) -> Bool,
+) -> (String, String, Bool) {
+  if want == previous {
+    return (held, prev_status, false)
+  }
+  clear()
+  if want == "" {
+    return ("", "unset", false)
+  }
+  if register(want) {
+    return (want, "registered", false)
+  }
+  if held != "" && register(held) {
+    return (held, "unavailable", true)
+  }
+  ("", "unavailable", false)
+}
+
+///|
 /// A global shortcut: true when it was Quick CUA's.
 pub fn QuickCuaHost::hotkey_said(self : QuickCuaHost, json : String) -> Bool {
   if json.contains("\"" + quick_cua_esc + "\"") {
-    (self.cua.ui().escape)()
+    self.stop_active()
     return true
   }
   if !json.contains("\"" + quick_cua_hotkey + "\"") {
     return false
   }
-  let _ = self.cua.summon()
+  let _ = self.summon()
   true
 }
 
 pub fn QuickCuaHost::shutdown(self : QuickCuaHost) -> Unit {
+  match self.skydive {
+    Some(sh) => sh.shutdown()
+    None => ()
+  }
   self.cua.set_enabled(false)
   comma_cua_cursor_shutdown()
   hostapi::hotkey_clear(quick_cua_hotkey)
   hostapi::hotkey_clear(quick_cua_esc)
+  self.stop_chord = ""
   self.wanted = ""
   self.chord = ""
+  self.shortcut_status = "unset"
   self.wake.stop()
 }
 
 // Manual selections share input with Quick CUA. Bridge selections never take the microphone.
 fn QuickCuaHost::pair_with(self : QuickCuaHost, point : PointAskHost) -> Unit {
-  let cua = self.cua
-  point.close_cua = fn() { cua.close() }
+  point.close_cua = fn() { self.dismiss_active() }
   self.cancel_point = fn() { if point.account != "" && point.open_source == "user" { point.cancel() } }
 }

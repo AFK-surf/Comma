@@ -13,9 +13,10 @@ private final class PointerLog: @unchecked Sendable {
 /// Never ordered onto a screen, and watches no keys.
 private final class OffscreenPanel: QuickCuaPanel {
     var orderedOut = 0
+    var watchedModes: [Bool] = []
     override func orderFrontRegardless() {}
     override func orderOut(_ sender: Any?) { orderedOut += 1 }
-    override func watch() {}
+    override func watch(skydive: Bool = false) { watchedModes.append(skydive) }
     override func unwatchEscape() {}
     var pointers = 0
     var log: PointerLog?
@@ -1461,6 +1462,72 @@ struct QuickCuaControllerTests {
         #expect(overlay.sources.count == 2)
         #expect(overlay.pill.text == QuickCuaStrings.english.listening)
     }
+
+    @Test func skydiveOwnsThePointerEvenWhenADaemonExits() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, skydive: true)
+        overlay.controller.agentPointer(pid: 41, shows: true)
+        overlay.dead.insert(41)
+        overlay.exits[41]?()
+        #expect(overlay.panel.pointers == 0)
+        overlay.controller.summon(epoch: 2)
+        #expect(overlay.panel.pointers == 1)
+        _ = overlay.pointerEvents()
+        overlay.controller.summon(epoch: 3, skydive: true)
+        #expect(overlay.pointerEvents() == ["away"])
+    }
+
+    @Test func skydiveStacksTheReplyAndWrappedStepsAboveConfirmation() throws {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, skydive: true)
+        let confirm = QuickCuaConfirm(id: "cmd", action: "Send", remainingMs: 500, totalMs: 1000)
+        let reply = "First paragraph\nSecond paragraph"
+        let step = QuickCuaStep(text: String(repeating: "Checking the calendar. ", count: 6), state: .past)
+        let latest = QuickCuaStep(text: "Ready", state: .done)
+        overlay.controller.receive(QuickCuaStatus(
+            steps: [step, latest], running: 0, confirm: confirm, speech: reply, statusLabel: "Done"
+        ), epoch: 1)
+        #expect(overlay.pill.text == "Done")
+        let stack = try #require(overlay.panel.contentView?.layer?.sublayers?.first)
+        let cards = (stack.sublayers ?? []).sorted { $0.frame.minY < $1.frame.minY }
+        try #require(cards.count == 4)
+        #expect(cards[0].bounds.height == QuickCuaConfirmView.height)
+        let label = try #require(cards[1].sublayers?.first as? CATextLayer)
+        #expect((label.string as? NSAttributedString)?.string == reply)
+        #expect(cards[3].bounds.height > cards[2].bounds.height)
+        let icon = try #require(cards[3].sublayers?.first as? SymbolLayer)
+        #expect(!cards[3].isGeometryFlipped)
+        #expect(icon.frame.midY > cards[3].bounds.midY)
+        for (lower, upper) in zip(cards, cards.dropFirst()) {
+            #expect(lower.frame.maxY < upper.frame.minY)
+        }
+        #expect(cards[3].frame.maxY <= stack.bounds.maxY)
+        #expect(stack.frame.maxY <= overlay.panel.frame.height)
+        overlay.controller.receive(QuickCuaStatus(
+            steps: [latest], running: 1, taskTitle: "Calendar", statusLabel: "Working"
+        ), epoch: 1)
+        #expect(overlay.pill.text == "Calendar")
+        #expect(cards[1].superlayer == nil)
+        #expect(overlay.panel.frame.height < stack.frame.minY + cards[3].frame.maxY)
+    }
+
+    @Test func skydiveModeSkipsLocalMicAndShowsConfirmCard() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, liveAudio: false, skydive: true)
+        #expect(overlay.sources.isEmpty)
+        #expect(overlay.panel.watchedModes == [true])
+        let confirm = QuickCuaConfirm(id: "cmd_9", action: "Send email", remainingMs: 3500, totalMs: 5000)
+        overlay.controller.receive(QuickCuaStatus(
+            steps: [QuickCuaStep(text: "Composing", state: .working)],
+            running: 1,
+            level: 0.6,
+            confirm: confirm
+        ), epoch: 1)
+        #expect(overlay.controller.model.confirm == confirm)
+        // Switching skydive mode while the overlay is open re-registers the hotkey mode.
+        overlay.controller.summon(epoch: 2, liveAudio: false, skydive: false)
+        #expect(overlay.panel.watchedModes == [true, false])
+    }
 }
 
 @MainActor
@@ -1472,11 +1539,42 @@ struct EscapeKeyTests {
             out = OpaquePointer(bitPattern: 1)
             return noErr
         }
-        system.register = { _, _ in OSStatus(eventHotKeyExistsErr) }
+        system.register = { _, _, _, _ in OSStatus(eventHotKeyExistsErr) }
         system.remove = { _ in removed += 1 }
         let key = EscapeKey(system: system) {}
         #expect(!key.register())
         #expect(removed == 1)
+    }
+
+    @Test func skydiveModeRegistersCtrlOptionEndInsteadOfBareEscape() {
+        var registered: [(keyCode: UInt32, modifiers: UInt32)] = []
+        var unregistered = 0
+        var system = EscapeKey.System.carbon
+        system.install = { _, _, out in
+            out = OpaquePointer(bitPattern: 1)
+            return noErr
+        }
+        system.register = { keyCode, modifiers, _, out in
+            registered.append((keyCode, modifiers))
+            out = OpaquePointer(bitPattern: 2)
+            return noErr
+        }
+        system.unregister = { _ in unregistered += 1 }
+        system.remove = { _ in }
+
+        let key = EscapeKey(system: system) {}
+        #expect(key.register(skydive: true))
+        #expect(registered.count == 1)
+        #expect(registered[0].keyCode == UInt32(kVK_End))
+        #expect(registered[0].modifiers == UInt32(controlKey | optionKey))
+
+        // Switching to non-Skydive mode unregisters Ctrl+Option+End and registers bare Escape.
+        #expect(key.register(skydive: false))
+        #expect(unregistered == 1)
+        #expect(registered.count == 2)
+        #expect(registered[1].keyCode == UInt32(kVK_Escape))
+        #expect(registered[1].modifiers == 0)
+        key.unregister()
     }
 
     @Test func onlyItsOwnHotKeyIsEsc() {

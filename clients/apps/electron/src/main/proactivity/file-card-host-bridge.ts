@@ -66,6 +66,7 @@ export interface ProactiveProposalFloatItem {
   dismissLabel: string;
   draftId?: string;
   draftRev?: number;
+  artifactKind?: "prd" | "image" | "demo";
   intentEpoch: string;
   sourceKind: AnchorType;
   state?: "applying" | "failed" | "created";
@@ -87,6 +88,7 @@ export interface ProactiveProposalsShow {
   items: ProactiveProposalFloatItem[];
   undoBanner?: ProactiveProposalUndoBanner;
   anchorRect: FileCardRect;
+  selectionBounds?: FileCardRect;
   targetWindowNumber: number;
   appearance: "system" | "light" | "dark";
 }

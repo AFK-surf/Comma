@@ -54,9 +54,10 @@ defmodule SalixWeb.LiveControl.Socket do
     {:ok, s}
   end
 
-  defp input("user.cancel", _, s) when is_pid(s.pid) do
-    Session.cancel_command(s.pid)
-    {:ok, cancel_audio(s, nil)}
+  defp input("user.cancel", m, s) when is_pid(s.pid) do
+    cid = m["command_id"]
+    Session.cancel_command(s.pid, cid)
+    {:ok, cancel_audio(s, cid)}
   end
 
   defp input("user.command", m, s) when is_pid(s.pid) do

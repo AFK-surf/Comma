@@ -645,6 +645,7 @@ describe("native bridge contracts", () => {
       "connectorRuntime.state.changed",
       "macApps.state.changed",
       "blender.state.changed",
+      "skydive.authState.changed",
       "browserSidebar.changed",
       "browserSidebar.openTabRequested",
       "browserSidebar.closeTabRequested",
@@ -709,6 +710,12 @@ describe("native bridge contracts", () => {
         channel: "comma:blender:state-changed",
         id: "blender.state.changed",
         permission: "blender.read",
+        target: { type: "all" },
+      },
+      {
+        channel: "comma:skydive:auth-state-changed",
+        id: "skydive.authState.changed",
+        permission: "skydive.read",
         target: { type: "all" },
       },
       {
@@ -881,6 +888,7 @@ describe("native bridge contracts", () => {
       "connectorRuntime.state",
       "macApps.state",
       "blender.state",
+      "skydive.authState",
       "surfaces.state",
       "surfaces.windowFullScreen",
       "surfaces.windowMaximized",
@@ -983,6 +991,24 @@ describe("native bridge contracts", () => {
           channel: "comma:blender:state-changed",
           id: "blender.state.changed",
           permission: "blender.read",
+          target: { type: "all" },
+        },
+      },
+      {
+        bridge: { method: "authState", namespace: "skydive" },
+        get: {
+          channel: "comma:skydive:auth-state",
+          id: "skydive.authState",
+          permission: "skydive.read",
+          sessionAdmission: "local_only",
+          sessionAdmissionRationale:
+            "Reads whether this computer's Skydive helper is signed in to ChatGPT and as which email; no tokens.",
+        },
+        id: "skydive.authState",
+        subscribe: {
+          channel: "comma:skydive:auth-state-changed",
+          id: "skydive.authState.changed",
+          permission: "skydive.read",
           target: { type: "all" },
         },
       },

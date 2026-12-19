@@ -4,6 +4,7 @@ defmodule BridgeForTeamsWeb.Dashboard.SalixConversationController do
   """
   use BridgeForTeamsWeb.Dashboard, :controller
 
+  alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.{Conversations, Memberships, Orgs, Projects}
 
   def show(conn, %{
@@ -14,6 +15,7 @@ defmodule BridgeForTeamsWeb.Dashboard.SalixConversationController do
     user = conn.assigns.current_user
 
     with {:ok, org} <- Orgs.get_org_by_salix_tenant_id(tenant_id),
+         true <- Sessions.allows_org?(conn.assigns[:current_auth_session], org.id),
          {:ok, project} <- Projects.get_project_by_salix_group(group_id),
          true <- project.org_id == org.id,
          :ok <- Memberships.authorize(user.id, :read, %{project_id: project.id}),

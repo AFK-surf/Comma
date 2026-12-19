@@ -305,8 +305,31 @@ defmodule CommaWeb.IMessagePhotonRuntime do
     end
   end
 
-  # Only Messages that go to the Agent wait: a bound person's private chat.
+  # Only Messages that go to the Agent wait: a bound person's private chat,
+  # or a bound person's group chat media/mention burst (same sender, same group).
   # Connection codes and other commands are handled one by one at once.
+  defp burst_key(%{
+         "message" =>
+           %{"is_group" => true, "sender_handle" => sender, "chat_guid" => chat} = message
+       })
+       when is_binary(sender) and sender != "" and is_binary(chat) and chat != "" do
+    if PhotonIMessage.group_replies_enabled?() do
+      addressed_or_media? =
+        message["bot_mentioned"] == true or List.wrap(message["attachments"]) != []
+
+      with true <- addressed_or_media?,
+           %{transport: "photon"} <- IMessageLinks.get_link_by_sender(sender) do
+        {sender, chat}
+      else
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp burst_key(%{"message" => %{"is_group" => true}}), do: nil
+
   defp burst_key(%{"message" => %{"sender_handle" => sender, "chat_guid" => chat} = message}) do
     text = String.trim(message["text"] || "")
 
@@ -345,6 +368,18 @@ defmodule CommaWeb.IMessagePhotonRuntime do
       messages |> Enum.map(&(&1["text"] || "")) |> Enum.reject(&(String.trim(&1) == ""))
 
     reply_source = Enum.find(messages, & &1["reply_to_message_id"])
+    mention_source = Enum.find(messages, &(&1["bot_mentioned"] == true))
+    mentions = Enum.flat_map(messages, &List.wrap(&1["mentions"]))
+    bot_mentioned = not is_nil(mention_source)
+
+    message_id =
+      if first["message"]["is_group"] == true do
+        (mention_source && mention_source["message_id"]) ||
+          (reply_source && reply_source["message_id"]) ||
+          first["message"]["message_id"]
+      else
+        (reply_source && reply_source["message_id"]) || first["message"]["message_id"]
+      end
 
     transport_source =
       messages |> Enum.reverse() |> Enum.find(& &1["message_transport"])
@@ -352,11 +387,12 @@ defmodule CommaWeb.IMessagePhotonRuntime do
     message =
       first["message"]
       |> Map.merge(%{
-        "message_id" =>
-          (reply_source && reply_source["message_id"]) || first["message"]["message_id"],
+        "message_id" => message_id,
         "receipt_id" => "burst:" <> binary_part(digest, 0, 22),
         "text" => if(texts == [], do: nil, else: Enum.join(texts, "\n")),
         "attachments" => Enum.flat_map(messages, &List.wrap(&1["attachments"])),
+        "mentions" => mentions,
+        "bot_mentioned" => bot_mentioned,
         "reply_to_message_id" => reply_source && reply_source["reply_to_message_id"],
         "source_message_ids" => ids
       })

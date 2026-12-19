@@ -140,6 +140,11 @@ defmodule Comma.Salix.Client do
               conversation_id :: String.t(),
               root_message_ids :: [String.t()]
             ) :: {:ok, map()} | {:error, term()}
+  @callback get_group_conversation_origin_thread_previews(
+              workspace :: map(),
+              conversation_id :: String.t(),
+              parent_message_ids :: [String.t()]
+            ) :: {:ok, map()} | {:error, term()}
   @callback count_group_conversation_unread_threads(
               workspace :: map(),
               conversation_id :: String.t(),
@@ -631,6 +636,7 @@ defmodule Comma.Salix.Client do
                       list_group_conversation_threads: 3,
                       get_group_conversation_thread_messages: 4,
                       get_group_conversation_thread_summaries: 3,
+                      get_group_conversation_origin_thread_previews: 3,
                       count_group_conversation_unread_threads: 6,
                       get_group_conversation_message_with_previews: 3,
                       subscribe_group_conversation: 3,
@@ -854,6 +860,18 @@ defmodule Comma.Salix.Client do
 
   def resolve_group_task_label_proposal(workspace, proposal_id, decision) do
     call_optional(:resolve_group_task_label_proposal, [workspace, proposal_id, decision])
+  end
+
+  def get_group_conversation_origin_thread_previews(
+        workspace,
+        conversation_id,
+        parent_message_ids
+      ) do
+    call_optional(:get_group_conversation_origin_thread_previews, [
+      workspace,
+      conversation_id,
+      parent_message_ids
+    ])
   end
 
   defp call_optional(function, arguments) do

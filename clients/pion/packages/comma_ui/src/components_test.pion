@@ -571,3 +571,55 @@ test "model picker: more than eight models are searched and scrolled; a search w
   debug_assert(picker_listed(models, "beta").length() == 0 && picker_listed(models, "m1").length() == 3, "by name or id")
   t.dispose()
 }
+
+// (ModelPicker.tsx: the trigger `bg-primary ring-1 ring-primary` and the panels `ring-1 ring-primary`; opening the panel
+// keeps the trigger's ring at 1, only `focus-visible:ring-2` widens it)
+fn mp_edge_at(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Option[(Double, Int64, Int64)] {
+  for d in t.drawn() {
+    if d.edge.0 > 0.0 && (d.x - rect.0).abs() < 1.0 && (d.y - rect.1).abs() < 1.0 && (d.w - rect.2).abs() < 1.0 && (d.h - rect.3).abs() < 1.0 {
+      return Some((d.edge.0, d.edge.1, d.ground))
+    }
+  }
+  None
+}
+
+test "model picker: its trigger's ring stays 1 while open, hovered on bg-secondary; its panel and accounts panel ringed 1" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let value = signals::signal(model_choice(Some("opus"), effort=Some("high"), profile=Some("p1")))
+  let models = [picker_model("opus", "Opus 5", family="Opus", efforts=["low", "high"]), picker_model("haiku", "Haiku 5", family="Haiku")]
+  let accounts = fn(_m : String) { [picker_account("p1", "Work"), picker_account("p2", "Personal")] }
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let pk = ModelPicker::new(models, accounts_for=accounts, on_change=fn(c : ModelChoice) { value.set(c) })
+    let _ = model_picker_node(p, layer, pk, fn() { value.get() }, label="Agent model")
+  })
+  let c = colors()
+  let trig = rect_of(t, view::Role::Button, "Agent model")
+  match mp_edge_at(t, trig) {
+    Some((w, ink, g)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary && g == c.bg_primary, "trigger at rest: 1px border-primary on bg-primary: \{w}")
+    None => debug_assert(false, "the trigger's ring")
+  }
+  t.move_to(trig.0 + trig.2 * 0.5, trig.1 + trig.3 * 0.5)
+  t.run_shown(400.0)
+  match mp_edge_at(t, trig) {
+    Some((_, _, g)) => debug_assert(g == c.bg_secondary, "hovered, bg-secondary, never the deeper bg-secondary-hover: \{g}")
+    None => debug_assert(false, "the hovered trigger's ring")
+  }
+  t.click(view::Role::Button, label="Agent model")
+  t.run_shown(400.0)
+  match mp_edge_at(t, trig) {
+    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary, "open, the trigger's ring stays 1: \{w}")
+    None => debug_assert(false, "the open trigger's ring")
+  }
+  match mp_edge_at(t, rect_of(t, view::Role::Dialog, "Agent model")) {
+    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary, "the panel ringed 1: \{w}")
+    None => debug_assert(false, "the panel's ring")
+  }
+  t.click(view::Role::Button, label="Account")
+  t.run_shown(400.0)
+  match mp_edge_at(t, rect_of(t, view::Role::Dialog, "Account")) {
+    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary, "the accounts panel ringed 1: \{w}")
+    None => debug_assert(false, "the accounts panel's ring")
+  }
+  t.dispose()
+  ui::set_pointing(None)
+}

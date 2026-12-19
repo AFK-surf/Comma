@@ -44,11 +44,24 @@ pub fn sample_stop_file(file : String) -> String {
 }
 
 ///|
+/// Parameterized player command for `sample_play_command` (defaulting to `/usr/bin/afplay`), allowing deterministic
+/// cross-platform process teardown tests with a stand-in executable.
+fn sample_play_command_with(player_bin : String, file : String, pid_file : String, stop_file : String) -> Array[String] {
+  ["/bin/sh", "-c", "\"$4\" \"$1\" >/dev/null 2>&1 & p=$!; echo $p > \"$2\"; [ -f \"$3\" ] && kill \"$p\" 2>/dev/null; wait $p; s=$?; rm -f \"$2\" \"$3\"; exit $s", "comma-voice-sample", file, pid_file, stop_file, player_bin]
+}
+
+///|
 /// The commands the system's player plays `file` with, its process's number kept in `pid_file` while it plays, and
 /// ended at once where a stop came first (`stop_file`, written before the player had a number to end); both files
 /// removed once it has ended, the player's own end status kept: afplay on macOS.
 pub fn sample_play_command(file : String, pid_file : String, stop_file : String) -> Array[String] {
-  ["/bin/sh", "-c", "/usr/bin/afplay \"$1\" >/dev/null 2>&1 & p=$!; echo $p > \"$2\"; [ -f \"$3\" ] && kill \"$p\" 2>/dev/null; wait $p; s=$?; rm -f \"$2\" \"$3\"; exit $s", "comma-voice-sample", file, pid_file, stop_file]
+  sample_play_command_with("/usr/bin/afplay", file, pid_file, stop_file)
+}
+
+///|
+/// Parameterized stopper command for `sample_stop_command` (matching `proc_match` in `ps -p $p -o comm=`).
+fn sample_stop_command_with(proc_match : String, pid_file : String, stop_file : String) -> Array[String] {
+  ["/bin/sh", "-c", ": > \"$2\"; [ -f \"$1\" ] || exit 0; p=$(cat \"$1\"); case \"$p\" in ''|*[!0-9]*) exit 0;; esac; [ \"$p\" -gt 1 ] && ps -p \"$p\" -o comm= 2>/dev/null | grep -Fq \"$3\" && kill \"$p\" 2>/dev/null; exit 0", "comma-voice-sample-stop", pid_file, stop_file, proc_match]
 }
 
 ///|
@@ -56,7 +69,7 @@ pub fn sample_play_command(file : String, pid_file : String, stop_file : String)
 /// no number yet, ends itself as it reads it), then the process `pid_file` holds ended where it is still afplay (a
 /// number used again by another program is never ended).
 pub fn sample_stop_command(pid_file : String, stop_file : String) -> Array[String] {
-  ["/bin/sh", "-c", ": > \"$2\"; [ -f \"$1\" ] || exit 0; p=$(cat \"$1\"); case \"$p\" in ''|*[!0-9]*) exit 0;; esac; [ \"$p\" -gt 1 ] && ps -p \"$p\" -o comm= 2>/dev/null | grep -q afplay && kill \"$p\" 2>/dev/null; exit 0", "comma-voice-sample-stop", pid_file, stop_file]
+  sample_stop_command_with("afplay", pid_file, stop_file)
 }
 
 ///|
@@ -79,6 +92,17 @@ pub fn sample_ext(content_type : String) -> String {
 ///|
 /// The player's step (its own thread): the sample written and played through; nothing else runs on this thread.
 pub fn sample_step(w : World, cmd : SampleCmd, emit : (SampleEv) -> Unit) -> Unit {
+  sample_step_with(w, cmd, emit, play_cmd=sample_play_command)
+}
+
+///|
+/// Testable variant of `sample_step` accepting a custom `play_cmd` builder.
+pub fn sample_step_with(
+  w : World,
+  cmd : SampleCmd,
+  emit : (SampleEv) -> Unit,
+  play_cmd~ : (String, String, String) -> Array[String] = sample_play_command,
+) -> Unit {
   match cmd {
     SampleCmd::Play(n, file, audio) => {
       let bytes = match base64::decode(audio) {
@@ -107,7 +131,7 @@ pub fn sample_step(w : World, cmd : SampleCmd, emit : (SampleEv) -> Unit) -> Uni
         return
       }
       emit(SampleEv::Playing(n))
-      let ok = match proc_exec_capture(w, sample_play_command(file, sample_pid_file(file), sample_stop_file(file))) {
+      let ok = match proc_exec_capture(w, play_cmd(file, sample_pid_file(file), sample_stop_file(file))) {
         Ok(_) => true
         Err(_) => false
       }
@@ -120,7 +144,18 @@ pub fn sample_step(w : World, cmd : SampleCmd, emit : (SampleEv) -> Unit) -> Uni
 
 ///|
 /// The stopper's step (its own thread): the player playing ended.
-pub fn sample_stop_step(w : World, cmd : SampleStopCmd, _emit : (SampleEv) -> Unit) -> Unit {
+pub fn sample_stop_step(w : World, cmd : SampleStopCmd, emit : (SampleEv) -> Unit) -> Unit {
+  sample_stop_step_with(w, cmd, emit, stop_cmd=sample_stop_command)
+}
+
+///|
+/// Testable variant of `sample_stop_step` accepting a custom `stop_cmd` builder.
+pub fn sample_stop_step_with(
+  w : World,
+  cmd : SampleStopCmd,
+  _emit : (SampleEv) -> Unit,
+  stop_cmd~ : (String, String) -> Array[String] = sample_stop_command,
+) -> Unit {
   match cmd {
     SampleStopCmd::Stop(file) => {
       // (its folder made first: a stop before the first sample was ever written still marks it)
@@ -128,7 +163,7 @@ pub fn sample_stop_step(w : World, cmd : SampleStopCmd, _emit : (SampleEv) -> Un
       if dir != "" {
         let _ = fs_mkdir_p(w, dir)
       }
-      let _ = proc_exec_capture(w, sample_stop_command(sample_pid_file(file), sample_stop_file(file)))
+      let _ = proc_exec_capture(w, stop_cmd(sample_pid_file(file), sample_stop_file(file)))
     }
   }
 }

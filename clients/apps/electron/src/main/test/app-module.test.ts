@@ -48,6 +48,7 @@ import {
 } from "../modules/electron-main.module";
 import type { BrowserSidebarViewLike } from "../modules/browser-sidebar";
 import { LocalFileSnapshotStore } from "../modules/local-files";
+import * as quickChat from "../quick-chat";
 import { SecureSessionStore } from "../secure-store";
 import { fakeAirDropHelper } from "../../test-support/fake-airdrop-helper";
 import { startInProcessCore } from "../../test-support/in-process-core";
@@ -299,6 +300,68 @@ describe("Electron main composition root", () => {
     } finally {
       await app.close();
       await rm(connectorRuntimeRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("keeps revision zero when Quick Control Computer starts inactive", async () => {
+    const followQuickCuaShortcut = vi.fn(() => ({
+      status: "unset" as const,
+      accelerator: undefined,
+    }));
+    const app = await createTestElectronMainContext({ followQuickCuaShortcut });
+    try {
+      expect(followQuickCuaShortcut).toHaveBeenCalledWith(false, expect.anything());
+      await app.appPreferences.refreshLaunchAtLogin();
+      const state = await app.appPreferences.state();
+      expect(state.revision).toBe(0);
+      expect(state.quickControlComputerShortcutStatus).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("clears an unavailable shortcut when Quick Control Computer stops", async () => {
+    class ReadyQuickChat extends quickChat.QuickChatService {
+      override get cuaAvailable() {
+        return true;
+      }
+    }
+    const service = vi
+      .spyOn(quickChat, "QuickChatService")
+      .mockImplementation(function (options) {
+        return new ReadyQuickChat(options);
+      });
+    try {
+      const { app } = await startWithEmptyWorkspaces({
+        quickChat: {
+          hostPath: "",
+          notch: {
+            close: vi.fn(),
+            onEvent: () => () => {},
+            setMainTasks: vi.fn(),
+            showsMainTask: () => false,
+          },
+          openRoute: vi.fn(),
+        },
+        followQuickCuaShortcut: (available) => ({
+          status: available ? "unavailable" : "unset",
+          accelerator: undefined,
+        }),
+      });
+      try {
+        const setAvailable = service.mock.calls[0]?.[0].onAvailableChanged;
+        // The refresh reads the queue after the shortcut status update.
+        setAvailable?.(true);
+        const active = await app.appPreferences.refreshLaunchAtLogin();
+        expect(active.quickControlComputerShortcutStatus).toBe("unavailable");
+        setAvailable?.(false);
+        const inactive = await app.appPreferences.refreshLaunchAtLogin();
+        expect(inactive.quickControlComputerShortcutStatus).toBeUndefined();
+      } finally {
+        await app.close();
+      }
+    } finally {
+      service.mockRestore();
     }
   });
 

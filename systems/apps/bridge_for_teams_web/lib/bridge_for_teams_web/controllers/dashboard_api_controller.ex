@@ -12,6 +12,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   import BridgeForTeamsWeb.ProjectAPIResponse, only: [send_ok: 2, send_ok: 3, send_error: 5]
 
+  alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.CLI.Login, as: CLILogin
 
   alias BridgeForTeams.{
@@ -1422,12 +1423,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   # ---- AI colleagues (Operators) ----
 
-  def project_operator(conn, %{"org" => slug, "id" => id}),
-    do:
-      swarm_action(conn, slug, id, fn org, user, project, _role ->
-        DashboardOperators.show(org, user, project)
-      end)
-
   def pause_project_operator(conn, %{"org" => slug, "id" => id} = params),
     do:
       swarm_action(conn, slug, id, fn org, user, project, _role ->
@@ -2090,9 +2085,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     do: settings_read(conn, slug, fn org, _user -> DashboardSettings.sso(org) end)
 
   def update_settings_sso(conn, %{"org" => slug} = params) do
-    settings_write(conn, slug, "sso_connection.updated", fn org, user ->
-      DashboardSettings.update_sso(org, user, params)
-    end)
+    owner_settings_write(
+      conn,
+      slug,
+      "sso_connection.updated",
+      DashboardSettings.sso_owner_forbidden(),
+      fn org, user ->
+        DashboardSettings.update_sso(org, user, params)
+      end
+    )
   end
 
   def run_settings_sso_checks(conn, %{"org" => slug}),
@@ -2135,20 +2136,20 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   end
 
   def create_settings_feishu_app(conn, %{"org" => slug} = params) do
-    settings_write(conn, slug, "feishu_app_binding.created", fn org, user ->
-      DashboardSettings.save_feishu_app(org, user, nil, params)
+    settings_write_with_role(conn, slug, "feishu_app_binding.created", fn org, user, role ->
+      DashboardSettings.save_feishu_app(org, user, role, nil, params)
     end)
   end
 
   def update_settings_feishu_app(conn, %{"org" => slug, "id" => id} = params) do
-    settings_write(conn, slug, "feishu_app_binding.updated", fn org, user ->
-      DashboardSettings.save_feishu_app(org, user, id, params)
+    settings_write_with_role(conn, slug, "feishu_app_binding.updated", fn org, user, role ->
+      DashboardSettings.save_feishu_app(org, user, role, id, params)
     end)
   end
 
   def delete_settings_feishu_app(conn, %{"org" => slug, "id" => id}) do
-    settings_write(conn, slug, "feishu_app_binding.deleted", fn org, user ->
-      DashboardSettings.delete_feishu_app(org, user, id)
+    settings_write_with_role(conn, slug, "feishu_app_binding.deleted", fn org, user, role ->
+      DashboardSettings.delete_feishu_app(org, user, role, id)
     end)
   end
 
@@ -2178,19 +2179,51 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   end
 
   defp settings_write(conn, slug, action, write) do
+    settings_write_with_role(conn, slug, action, fn org, user, _role -> write.(org, user) end)
+  end
+
+  defp settings_write_with_role(conn, slug, action, write) do
     user = conn.assigns.current_user
 
     result =
       case member_org(slug, user) do
-        {:ok, org, role} when role in @admin_roles -> write.(org, user)
+        {:ok, org, role} when role in @admin_roles -> write.(org, user, role)
         {:ok, org, _role} -> DashboardSettings.deny(org, user, action)
-        :not_found -> :not_found
+        :not_found -> :org_not_found
       end
 
+    send_settings_write_result(conn, result)
+  end
+
+  defp owner_settings_write(conn, slug, action, forbidden_error, write) do
+    user = conn.assigns.current_user
+
+    result =
+      case member_org(slug, user) do
+        {:ok, org, "owner"} ->
+          write.(org, user)
+
+        {:ok, org, _role} ->
+          _ = DashboardSettings.deny(org, user, action)
+          forbidden_error
+
+        :not_found ->
+          :org_not_found
+      end
+
+    send_settings_write_result(conn, result)
+  end
+
+  defp send_settings_write_result(conn, result) do
     case result do
-      {:ok, data} -> send_ok(conn, data)
-      :not_found -> org_not_found(conn)
-      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
+      :org_not_found ->
+        org_not_found(conn)
+
+      {:ok, data} ->
+        send_ok(conn, data)
+
+      {:error, status, code, message, details} ->
+        send_error(conn, status, code, message, details)
     end
   end
 
@@ -2249,7 +2282,11 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     do:
       cli_login_reply(
         conn,
-        DashboardPersonalLinks.describe(conn.assigns.current_user, params)
+        DashboardPersonalLinks.describe(
+          conn.assigns.current_user,
+          params,
+          conn.assigns[:current_auth_session]
+        )
       )
 
   def approve_personal_link(conn, %{"org" => slug} = params),
@@ -2261,38 +2298,83 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   # ---- BFT CLI device login (outside any organization) ----
 
   def cli_login(conn, %{"user_code" => code}),
-    do: cli_login_reply(conn, DashboardCLILogin.show(conn.assigns.current_user, code))
+    do:
+      cli_login_reply(
+        conn,
+        DashboardCLILogin.show(
+          conn.assigns.current_user,
+          code,
+          conn.assigns[:current_auth_session]
+        )
+      )
 
   def approve_cli_login(conn, %{"user_code" => code} = params),
-    do: cli_login_reply(conn, DashboardCLILogin.approve(conn.assigns.current_user, code, params))
+    do:
+      cli_login_reply(
+        conn,
+        DashboardCLILogin.approve(
+          conn.assigns.current_user,
+          code,
+          params,
+          conn.assigns[:current_auth_session]
+        )
+      )
 
   def deny_cli_login(conn, %{"user_code" => code}),
-    do: cli_login_reply(conn, DashboardCLILogin.deny(conn.assigns.current_user, code))
+    do:
+      cli_login_reply(
+        conn,
+        DashboardCLILogin.deny(
+          conn.assigns.current_user,
+          code,
+          conn.assigns[:current_auth_session]
+        )
+      )
 
   # ---- First-run onboarding wizard (outside any organization) ----
 
   def onboarding_wizard(conn, params),
-    do: wizard_reply(conn, DashboardOnboardingWizard.show(conn.assigns.current_user, params))
+    do:
+      wizard_reply(
+        conn,
+        DashboardOnboardingWizard.show(
+          conn.assigns.current_user,
+          params,
+          conn.assigns[:current_auth_session]
+        )
+      )
 
   def onboarding_wizard_integrations(conn, params),
     do:
       wizard_reply(
         conn,
-        DashboardOnboardingWizard.integrations(conn.assigns.current_user, params)
+        DashboardOnboardingWizard.integrations(
+          conn.assigns.current_user,
+          params,
+          conn.assigns[:current_auth_session]
+        )
       )
 
   def save_onboarding_capabilities(conn, params),
     do:
       wizard_reply(
         conn,
-        DashboardOnboardingWizard.save_capabilities(conn.assigns.current_user, params)
+        DashboardOnboardingWizard.save_capabilities(
+          conn.assigns.current_user,
+          params,
+          conn.assigns[:current_auth_session]
+        )
       )
 
   def save_onboarding_profile(conn, params),
     do:
       wizard_reply(
         conn,
-        DashboardOnboardingWizard.save_profile(conn.assigns.current_user, params)
+        DashboardOnboardingWizard.save_profile(
+          conn.assigns.current_user,
+          params,
+          conn.assigns[:current_auth_session]
+        )
       )
 
   def connect_onboarding_toolkit(conn, params),
@@ -2302,15 +2384,32 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         DashboardOnboardingWizard.connect(
           conn.assigns.current_user,
           params,
-          dashboard_base_url(conn)
+          dashboard_base_url(conn),
+          conn.assigns[:current_auth_session]
         )
       )
 
   def complete_onboarding(conn, params),
-    do: wizard_reply(conn, DashboardOnboardingWizard.complete(conn.assigns.current_user, params))
+    do:
+      wizard_reply(
+        conn,
+        DashboardOnboardingWizard.complete(
+          conn.assigns.current_user,
+          params,
+          conn.assigns[:current_auth_session]
+        )
+      )
 
   def skip_onboarding(conn, params),
-    do: wizard_reply(conn, DashboardOnboardingWizard.skip(conn.assigns.current_user, params))
+    do:
+      wizard_reply(
+        conn,
+        DashboardOnboardingWizard.skip(
+          conn.assigns.current_user,
+          params,
+          conn.assigns[:current_auth_session]
+        )
+      )
 
   defp wizard_reply(conn, {:ok, data}), do: send_ok(conn, data)
 
@@ -2528,10 +2627,13 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   defp public_user(user), do: %{"id" => user.id, "name" => user.name, "email" => user.email}
 
   # A BFT CLI session sees only the orgs granted to it where the user is
-  # still a member.
+  # still a member. An SSO session sees only the org that issued it.
   defp public_orgs(conn) do
+    auth_session = conn.assigns[:current_auth_session]
+
     conn.assigns.current_user.id
     |> Orgs.list_orgs_for_user()
+    |> Enum.filter(&Sessions.allows_org?(auth_session, &1.id))
     |> granted_orgs(conn.assigns[:current_cli_session])
     |> Enum.map(&%{"slug" => &1.slug, "name" => &1.name})
   end

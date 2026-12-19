@@ -291,3 +291,31 @@ test "requests pages: Settings › Requests counts one view while shown; its Ret
   (r.settle)()
   debug_assert(r.host.core.requests_views("") == 1, "Settings left: the sidebar's view only")
 }
+
+test "P-214: bridge projects chat account linkPreview and acceptLink through SettingsFeed" {
+  let r = pg_people()
+  let m = r.b.model
+  page_rest_of(r.host)
+  (r.settle)()
+  let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+  let link_path = "/v1/comma/provider-link-requests/" + tok
+  pg_do(r, comma_app_state::SettingsCmd::EnterInvite("https://comma.example/i?link=" + tok))
+  debug_assert(r.host.respond("GET", link_path, 200, "{\"provider\":\"slack\",\"name\":\"Alex Chen\"}"), "preview ok")
+  (r.settle)()
+  match signals::untracked(fn() { m.settings_feed.get().entered }) {
+    Some(e) => debug_assert(e.kind == "link" && e.ready && e.provider == "slack" && e.account == "Alex Chen" && !e.accepted, "entered link projected")
+    None => debug_assert(false, "expected entered link")
+  }
+  pg_do(r, comma_app_state::SettingsCmd::RequestFrom("settings", comma_app_state::SettingsCmd::AcceptEntered))
+  debug_assert(r.host.respond("POST", link_path + "/accept", 200, "{\"id\":\"lnk_1\",\"provider\":\"slack\",\"name\":\"Alex Chen\"}"), "accept ok")
+  page_rest_of(r.host)
+  (r.settle)()
+  let rs = signals::untracked(fn() { m.settings_feed.get().request_results })
+  let mut matched = false
+  for row in rs {
+    if row.key == "invite:accept" && row.failed == "" && row.origins.contains("settings") {
+      matched = true
+    }
+  }
+  debug_assert(matched, "acceptLink result bridged to SettingsFeed")
+}

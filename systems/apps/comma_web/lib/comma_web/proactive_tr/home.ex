@@ -5,10 +5,41 @@ defmodule CommaWeb.ProactiveTr.Home do
   """
   alias Comma.ProactiveDrafts
   alias Comma.Proactivity.Availability
-  alias CommaWeb.{ProactiveAnchorRead, ProactiveDraftReaper}
+  alias CommaWeb.{ProactiveAnchorRead, ProactiveDraftReaper, ProactiveLocalDocs}
   alias CommaWeb.ProactiveTr.Drafts
-  alias SalixIM.{ConversationServer, Conversations, MailInteraction}
+  alias SalixIM.{ConversationServer, Conversations, MailInteraction, ProactiveScope}
   alias CommaProduct.Telemetry
+
+  def scope_suppressed?(scope, anchor) do
+    with [_ | _] = keys <- ProactiveScope.keys_from_anchor(anchor),
+         {:ok, conv} <- Conversations.get_group_conversation_record(scope.group, scope.home) do
+      Enum.any?(keys, &MailInteraction.scope_muted_or_brief_only?(conv, scope.owner_id, &1))
+    else
+      _ -> false
+    end
+  end
+
+  def mute_scope(user, session, req) do
+    scope_key = req["scope_key"]
+    mode = req["mode"]
+
+    with {:ok, c, _ports} <- Drafts.context(user, session, req["workspace_id"]),
+         true <- ProactiveScope.valid_key?(scope_key) || {:error, :invalid},
+         true <- mode in ~w(muted brief_only clear) || {:error, :invalid},
+         {:ok, _} <-
+           ConversationServer.configure_proactive_scope_rule(
+             c.group,
+             c.home,
+             c.owner_id,
+             scope_key,
+             mode,
+             req["label"],
+             "proactive_mute_" <> SalixStore.Ids.new_message_id(),
+             ack: false
+           ) do
+      {:ok, %{ok: true, scope_key: scope_key, mode: mode}}
+    end
+  end
 
   defp entries(c) do
     case Conversations.get_group_conversation_record(c.group, c.home) do
@@ -254,7 +285,7 @@ defmodule CommaWeb.ProactiveTr.Home do
     end
   end
 
-  defp t_recheck(_scope, %{anchor_type: "desktop_note"}, _ports),
+  defp t_recheck(_scope, %{anchor_type: t}, _ports) when t in ["desktop_note", "notion", "drive"],
     do: {:error, :permission_unverifiable}
 
   defp t_recheck(scope, root, ports) do
@@ -466,8 +497,11 @@ defmodule CommaWeb.ProactiveTr.Home do
 
     with {:ok, c, ports} <- Drafts.context(user, session, req["workspace_id"]),
          entry when is_map(entry) <- entry(c, key),
-         true <- not is_binary(id) or get_in(entry, ["tr", "draft", "draft_id"]) == id,
+         true <-
+           not is_binary(id) or get_in(entry, ["tr", "draft", "draft_id"]) == id or
+             get_in(entry, ["tr", "intent", "draft_id"]) == id,
          {:ok, value} <- mail_tr(c, cmd) do
+      if is_binary(id), do: cleanup_staged_intent(c, id, ports)
       kind = burn_shown(c, entry, id, ports)
 
       if value["transitioned"] == true,
@@ -481,6 +515,28 @@ defmodule CommaWeb.ProactiveTr.Home do
       {:error, :mail_source_not_found} -> {:error, :proposal_unavailable}
       error -> error
     end
+  end
+
+  defp cleanup_staged_intent(c, id, ports) do
+    case ProactiveLocalDocs.get_intent(
+           c.owner_id,
+           c.workspace_id,
+           id,
+           CommaWeb.ProactiveTr.now_ms(ports)
+         ) do
+      {:ok, %{"root_key" => rk, "evidence_rev" => rev, "context_token" => tok}} ->
+        _ =
+          ProactiveLocalDocs.pop_writing(%{
+            "root_key" => rk,
+            "evidence_rev" => rev,
+            "context_token" => tok
+          })
+
+      _ ->
+        :ok
+    end
+
+    ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
   end
 
   defp burn_shown(c, entry, id, ports) do

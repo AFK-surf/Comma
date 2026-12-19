@@ -11,16 +11,19 @@ import {
   AnchorPresence,
   AuthEpochFence,
   parseStrongAnchor,
+  SELECTION_PAUSE_MS,
   type AnchorObservation,
   type Breakpoint,
+  type LocalWritingIntent,
   type LocalWritingPayload,
   type StrongAnchor,
 } from "./anchor-trigger";
 import { CHAT_APPS, localDate } from "./lane-f-engine";
 import {
   BROWSER_BUNDLE_IDS,
+  isAllowedBrowserDocOrigin,
   MAIL_BUNDLE_IDS,
-  redactSensitiveText,
+  redactSensitiveTextSafe,
 } from "./scope-and-veto";
 import { CompanionHistory, type DocSource, type LocalDoc } from "./companion-context";
 import { withDeadline } from "./file-probes";
@@ -38,7 +41,12 @@ import {
   type LocalRunAnswer,
   type LocalRunLaunch,
 } from "./local-run";
-import type { DraftHandle, ProactiveApi, ProposalWire } from "./proactive-api";
+import type {
+  DraftHandle,
+  DraftReadyEvent,
+  ProactiveApi,
+  ProposalWire,
+} from "./proactive-api";
 import { gatedProvider, type AnchorObserver } from "./proactivity-service";
 import { proposalLabels, type ProposalLabels } from "./labels";
 
@@ -46,9 +54,10 @@ export const T_ARRIVAL_MAX_AWAY_MS = 180_000;
 const TERMINAL_APPLY_FAILURES = new Set(["source_closed", "source_revoked"]);
 export const TRIGGER_COOLDOWN_MS = 5 * 60 * 1000;
 export const CLAIM_COOLDOWN_MS = 60_000;
-export const SAME_VISIT_CLAIM_BACKOFF_MS = [
-  4_000, 8_000, 15_000, 25_000, 35_000,
-] as const;
+export const SAME_VISIT_FALLBACK_CLAIM_MS = 12_000;
+export const LOCAL_WRITING_PAUSE_MS = 2_000;
+const SSE_HEALTHY_DURATION_MS = 10_000;
+const SSE_RECONNECT_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
 export const REQUEST_TIMEOUT_MS = 10_000;
 export const PROPOSAL_GLANCE_WINDOW_MS = 30_000;
 export const PROPOSAL_FAILED_MS = 6_000;
@@ -72,8 +81,23 @@ const WRITING_WEAK =
   /(?:想做一个|想开发|开发一个|写一个|打算做|方案|规划|\bplan to\b|\bbuild a\b|\bproposal\b|\broadmap\b)/i;
 const WRITING_DOMAIN =
   /(?:产品|功能|应用|系统|模块|接口|页面|组件|服务|工具|插件|工作流|原型|架构|需求|\b(?:agent|app|ui|api|cli|sdk|feature|tool|service|workflow|system|prototype|spec|prd)\b)/i;
+const WRITING_COMPARISON =
+  /(?:对比|比较|优缺点|选型|利弊|异同|方案\s*[A-Za-z0-9一二两]\s*(?:vs\.?|和|与|对比)\s*方案|\b(?:compare|comparison|pros\s+and\s+cons|trade-?offs?|versus)\b|\bvs\.?\b)/i;
+const WRITING_SUMMARY =
+  /(?:总结|摘要|纪要|复盘|要点|行动项|核心结论|会议记录|\b(?:action\s+items?|tl;?dr|summar(?:y|ize|ise)|takeaways?|meeting\s+notes?|recap)\b)/i;
+const WRITING_REPLY =
+  /(?:帮我回复|回邮件|怎么回|拟一封|草拟回复|回复一下|起草邮件|代写回复|\b(?:reply\s+to|draft\s+(?:an?\s+)?(?:email|reply|response)|respond\s+to|write\s+back)\b)/i;
+const WRITING_PROTOTYPE =
+  /(?:原型|交互稿|页面草图|低保真|高保真|界面草图|\b(?:wireframes?|prototypes?|mockups?|interactive\s+demo)\b)/i;
 const WRITING_REFUSAL =
   /(?:别自动起草|不要自动起草|别帮我写|不用帮我写|不要发|别发|先别发|别管这个|don['\u2019]t draft|do not draft|don['\u2019]t send|do not send|keep private)/i;
+const SELECTION_CODE_HINT =
+  /(?:^\s*(?:import|export|const|let|var|function|class|def|fn|pub|struct|enum|return|if\s*\(|for\s*\(|while\s*\()|\{\s*\n|\}\s*;|=>\s*\{)/m;
+const SELECTION_REPLY_HINT =
+  /(?:[?？]|\b(?:hi|hello|dear|re:|subject:)\b|你好|您好|请问|麻烦|回复)/i;
+const SELECTION_TABLE_OR_VS = /(?:\|[^|\n]+\||\bvs\.?\b|对比)/i;
+const SELECTION_PROSE_STRUCTURE = /[，。！？；,.!?;:：\-\n•·]/;
+
 const cleanUtf8 = (raw: string, max: number) => {
   const s = raw
     .replace(/[\r\n\t]+/g, " ")
@@ -85,6 +109,41 @@ const cleanUtf8 = (raw: string, max: number) => {
     .replace(/\uFFFD+$/u, "")
     .trim();
 };
+
+/**
+ * Deterministic <50ms multi-intent classifier for local writing and text selections.
+ * Returns null on refusal, short text (<12 UTF-8 bytes), or non-substantive input.
+ */
+export function classifyLocalWritingIntent(
+  rawText: string,
+  options?: { selectionMode?: boolean }
+): LocalWritingIntent | null {
+  const text = cleanUtf8(rawText, 2_000);
+  if (WRITING_REFUSAL.test(text)) return null;
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes < 12) return null;
+  if (WRITING_COMPARISON.test(text)) return "comparison";
+  if (WRITING_SUMMARY.test(text)) return "summary";
+  if (WRITING_REPLY.test(text)) return "reply_draft";
+  if (WRITING_PROTOTYPE.test(text)) return "prototype";
+  if (
+    WRITING_STRONG.test(text) ||
+    (WRITING_WEAK.test(text) && WRITING_DOMAIN.test(text))
+  )
+    return "prd";
+  if (options?.selectionMode && bytes >= 40) {
+    if (SELECTION_CODE_HINT.test(rawText)) return null;
+    const words = text.split(/\s+/).filter(Boolean).length;
+    const cjkChars = (text.match(/[\u4E00-\u9FFF]/g) ?? []).length;
+    const hasStructure =
+      SELECTION_PROSE_STRUCTURE.test(text) || words >= 6 || cjkChars >= 15;
+    if (!hasStructure) return null;
+    if (SELECTION_TABLE_OR_VS.test(text)) return "comparison";
+    if (SELECTION_REPLY_HINT.test(text)) return "reply_draft";
+    return "summary";
+  }
+  return null;
+}
 const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
 
 type PreviewCommands = Pick<
@@ -296,8 +355,28 @@ export class ProactiveProposalsService
   #cancelIdle: (() => void) | undefined;
   #visitEpoch = 0;
   #followUp:
-    | { anchorKey: string; abort: AbortController; cancel?: (() => void) | undefined }
+    | {
+        anchor: StrongAnchor;
+        anchorKey: string;
+        rootKey: string | null;
+        abort: AbortController;
+        cancel?: (() => void) | undefined;
+        armFallback: () => void;
+        claimNow: () => void;
+      }
     | undefined;
+  readonly #rootKeyToAnchor = new Map<string, StrongAnchor>();
+  readonly #sseClaimInFlight = new Set<string>();
+  readonly #sseClaimedDrafts = new Set<string>();
+  #sseConnected = false;
+  #sseRefused = false;
+  #sseConnectedAtMs: number | null = null;
+  #sseHadEvent = false;
+  #sseLastStopAtMs = Number.NEGATIVE_INFINITY;
+  #sseAbort: AbortController | undefined;
+  #sseReconnectCancel: (() => void) | undefined;
+  #sseBackoffAttempt = 0;
+  #selectionBounds: FileCardRect | null = null;
   #localWritingAnchorKey: string | null = null;
   #localWritingWindowId: number | null = null;
   #localWritingPending: { key: string; cancel: () => void } | undefined;
@@ -418,11 +497,17 @@ export class ProactiveProposalsService
   #revoke() {
     this.#fence.bump();
     this.#serverIneligible = false;
+    this.#sseRefused = false;
+    this.#stopSse(true);
+    this.#selectionBounds = null;
     this.#endVisit();
     this.#presence.reset();
     this.#history.clear();
     this.#triggered.clear();
     this.#claimed.clear();
+    this.#rootKeyToAnchor.clear();
+    this.#sseClaimInFlight.clear();
+    this.#sseClaimedDrafts.clear();
     this.#shownHistory.clear();
     this.#inFlight.clear();
     this.#cancelLocalWriting(true);
@@ -446,6 +531,7 @@ export class ProactiveProposalsService
     this.#identityGeneration++;
     this.#revoke();
     this.#localRun.scopeChanged();
+    this.#syncSse();
   }
 
   #localRunScope() {
@@ -472,19 +558,27 @@ export class ProactiveProposalsService
   setEligibility(next: { soleMemberPersonal: boolean; automaticMessages: boolean }) {
     const before = this.#enabled();
     this.#eligibility = { identityGeneration: this.#identityGeneration, ...next };
+    this.#sseRefused = false;
     if (before && !this.#enabled()) this.#revoke();
+    else this.#syncSse();
   }
 
   sensorRunning(running: boolean) {
     const before = this.#enabled();
     this.#sensorRunning = running;
+    if (!before && this.#enabled()) this.#sseRefused = false;
     if (before && !this.#enabled()) this.#revoke();
+    else this.#syncSse();
   }
 
   setFeatureEnabled(enabled: boolean) {
     if (enabled === this.#featureEnabled) return;
     this.#featureEnabled = enabled;
     if (!enabled) this.#revoke();
+    else {
+      this.#sseRefused = false;
+      this.#syncSse();
+    }
     this.#localRun.scopeChanged();
   }
 
@@ -495,9 +589,11 @@ export class ProactiveProposalsService
   focus(observation: AnchorObservation) {
     // A focus without a privacy veto ends the one in force (ProactivityService sends a vetoed focus as `privacyVeto`).
     this.#privacy = false;
+    this.#selectionBounds = observation.selectionBounds ?? null;
     const now = this.#clock.now();
     this.#flushSoon(now);
     if (!this.#enabled()) return;
+    this.#syncSse();
     const prevWindowId = this.#presence.currentWindowId;
     const breakpoint = this.#presence.observe(observation, now);
     this.#observeLocalWriting(observation);
@@ -562,6 +658,11 @@ export class ProactiveProposalsService
 
   privacyVeto() {
     this.#privacy = true;
+    this.#selectionBounds = null;
+    this.#stopSse(false);
+    this.#rootKeyToAnchor.clear();
+    this.#sseClaimInFlight.clear();
+    this.#sseClaimedDrafts.clear();
     this.#history.clear();
     this.#breakpointAbort.abort(new DOMException("A privacy veto came.", "AbortError"));
     this.#breakpointAbort = new AbortController();
@@ -587,7 +688,13 @@ export class ProactiveProposalsService
   }
 
   #observeLocalWriting(obs: AnchorObservation) {
-    if (obs.url && parseStrongAnchor(obs.url).ok) return this.#cancelLocalWriting(true);
+    const parsedUrl = obs.url ? parseStrongAnchor(obs.url) : null;
+    const docAnchor =
+      parsedUrl?.ok &&
+      (parsedUrl.anchor.type === "notion" || parsedUrl.anchor.type === "drive")
+        ? parsedUrl.anchor
+        : null;
+    if (parsedUrl?.ok && !docAnchor) return this.#cancelLocalWriting(true);
     const lw = obs.localWriting;
     if (!lw) {
       const sameWin =
@@ -595,34 +702,43 @@ export class ProactiveProposalsService
       return this.#cancelLocalWriting(!sameWin);
     }
     const id = lw.bundleId;
-    if (EXCLUDED_WRITING.has(id) || id.startsWith("com.jetbrains."))
+    const isAllowedBrowserDoc =
+      BROWSER_BUNDLE_IDS.includes(id) &&
+      (isAllowedBrowserDocOrigin(obs.pageOrigin, obs.url) || docAnchor !== null);
+    if (
+      (!isAllowedBrowserDoc && EXCLUDED_WRITING.has(id)) ||
+      id.startsWith("com.jetbrains.")
+    )
       return this.#cancelLocalWriting(true);
     const app_name = cleanUtf8(lw.appName, 80);
     const title = lw.title ? cleanUtf8(lw.title, 160) : "";
-    const anchorKey = `desktop_note:${sha256(`${id}\0${title || String(obs.windowId ?? "")}`).slice(0, 32)}`;
+    const targetAnchor: StrongAnchor = docAnchor ?? {
+      type: "desktop_note",
+      key: `desktop_note:${sha256(`${id}\0${title || String(obs.windowId ?? "")}`).slice(0, 32)}`,
+      documentEdge: false,
+    };
+    const anchorKey = targetAnchor.key;
     if (this.#localWritingAnchorKey !== anchorKey) this.#cancelLocalWriting(false);
     this.#localWritingAnchorKey = anchorKey;
     this.#localWritingWindowId = obs.windowId;
-    const text = cleanUtf8(redactSensitiveText(lw.text), 2_000);
-    const intent =
-      WRITING_STRONG.test(text) ||
-      (WRITING_WEAK.test(text) && WRITING_DOMAIN.test(text));
-    if (
-      !app_name ||
-      [...text].length < 12 ||
-      Buffer.byteLength(text, "utf8") < 12 ||
-      WRITING_REFUSAL.test(text) ||
-      !intent
-    )
-      return this.#cancelLocalWriting(false);
-    const hash = sha256(`${app_name}\0${title}\0${text}`);
+    const redacted = redactSensitiveTextSafe(lw.text);
+    if (!redacted.ok) return this.#cancelLocalWriting(false);
+    const text = cleanUtf8(redacted.text, 2_000);
+    const selectionMode = lw.selectionMode === true;
+    const intent = classifyLocalWritingIntent(text, { selectionMode });
+    if (!app_name || !intent) return this.#cancelLocalWriting(false);
+    const hash = sha256(
+      `${app_name}\0${title}\0${selectionMode ? "1" : "0"}\0${intent}\0${text}`
+    );
     if (this.#localWritingTriggeredHash.get(anchorKey) === hash)
       return this.#cancelLocalWriting(false);
     const key = `${obs.windowId ?? ""}:${lw.elementHash ?? ""}:${anchorKey}:${hash}`;
     if (this.#localWritingPending?.key === key) return;
     this.#cancelLocalWriting(false);
     const epoch = this.#fence.epoch;
-    const cancel = this.#clock.setTimer(2_000, () => {
+    const delayMs = selectionMode ? SELECTION_PAUSE_MS : LOCAL_WRITING_PAUSE_MS;
+    const breakpointKind = selectionMode ? "selection_pause" : "idle_pause";
+    const cancel = this.#clock.setTimer(delayMs, () => {
       this.#localWritingPending = undefined;
       if (!this.#fence.isCurrent(epoch) || !this.#enabled() || this.#privacy) return;
       if (this.#localWritingAnchorKey !== anchorKey) return;
@@ -654,11 +770,17 @@ export class ProactiveProposalsService
         );
       void this.#onBreakpoint(
         {
-          anchor: { type: "desktop_note", key: anchorKey, documentEdge: false },
-          kind: "idle_pause",
+          anchor: targetAnchor,
+          kind: breakpointKind,
           frame: obs.frame,
         },
-        { app_name, ...(title ? { title } : {}), text }
+        {
+          app_name,
+          ...(title ? { title } : {}),
+          text,
+          ...(selectionMode ? { selection_mode: true } : {}),
+          intent_hint: intent,
+        }
       );
     });
     this.#localWritingPending = { key, cancel };
@@ -797,18 +919,22 @@ export class ProactiveProposalsService
       this.#serverIneligible = true;
       return drop("ineligible");
     }
+    if (answer.value.rootKey) {
+      this.#rememberRootKey(answer.value.rootKey, anchor);
+    }
     if (
-      breakpoint.kind === "idle_pause" &&
+      (breakpoint.kind === "idle_pause" || breakpoint.kind === "selection_pause") &&
       answer.value.ok &&
       answer.value.skippedReason === null &&
       !answer.value.proposal &&
       answer.value.lane === "R" &&
-      !anchor.documentEdge &&
+      (!anchor.documentEdge || !!localWriting) &&
       this.#visitEpoch === visitEpoch &&
       this.#inFront(anchor.key)
     ) {
       this.#scheduleSameVisitClaim(
         anchor,
+        answer.value.rootKey ?? null,
         workspaceId,
         deviceId,
         epoch,
@@ -835,9 +961,18 @@ export class ProactiveProposalsService
     return false;
   }
 
+  #rememberRootKey(rootKey: string, anchor: StrongAnchor) {
+    this.#rootKeyToAnchor.delete(rootKey);
+    this.#rootKeyToAnchor.set(rootKey, anchor);
+    while (this.#rootKeyToAnchor.size > 64) {
+      this.#rootKeyToAnchor.delete(this.#rootKeyToAnchor.keys().next().value!);
+    }
+  }
+
   // Stop on a visit change, even if the next visit has the same anchor key.
   #scheduleSameVisitClaim(
     anchor: StrongAnchor,
+    rootKey: string | null,
     workspaceId: string,
     deviceId: string,
     epoch: number,
@@ -845,37 +980,248 @@ export class ProactiveProposalsService
     breakpointAbort: AbortController
   ) {
     this.#cancelFollowUp();
-    const seq = {
-      anchorKey: anchor.key,
-      abort: new AbortController(),
-      cancel: undefined as (() => void) | undefined,
-    };
-    this.#followUp = seq;
-    const stop = () => {
-      if (this.#followUp === seq) this.#cancelFollowUp();
-    };
+    const abort = new AbortController();
     const stillValid = () =>
-      this.#followUp === seq &&
+      this.#followUp?.abort === abort &&
       this.#visitEpoch === visitEpoch &&
       this.#fence.isCurrent(epoch) &&
       this.#enabled() &&
       !this.#privacy &&
       !breakpointAbort.signal.aborted &&
-      !seq.abort.signal.aborted &&
+      !abort.signal.aborted &&
       this.#inFront(anchor.key) &&
       !this.#hasShownAnchor(anchor.key);
-    const step = (attempt: number) => {
-      if (!stillValid() || attempt >= SAME_VISIT_CLAIM_BACKOFF_MS.length) return stop();
-      seq.cancel = this.#clock.setTimer(SAME_VISIT_CLAIM_BACKOFF_MS[attempt]!, () => {
-        seq.cancel = undefined;
-        void run(attempt);
-      });
+    const stop = () => {
+      if (this.#followUp?.abort === abort) this.#cancelFollowUp();
     };
-    const run = async (attempt: number) => {
+    let inFlight = false;
+    let done = false;
+    const runClaim = async () => {
+      if (inFlight || done) return;
       if (!stillValid()) return stop();
-      if (this.#deps.arbiter.requestProposalFloat() === "suppressed")
-        return step(attempt + 1);
-      const claimed = await this.#deps.api.claim(
+      if (this.#deps.arbiter.requestProposalFloat() === "suppressed") return stop();
+      inFlight = true;
+      try {
+        const claimed = await this.#deps.api.claim(
+          {
+            workspace_id: workspaceId,
+            anchor_type: anchor.type,
+            anchor_key: anchor.key,
+            device_id: deviceId,
+            auth_epoch: epoch,
+            client_ts: this.#clock.now(),
+          },
+          this.#signal(AbortSignal.any([breakpointAbort.signal, abort.signal]))
+        );
+        if (!stillValid()) return stop();
+        if (!claimed.ok) return stop();
+        if (claimed.value.ok && claimed.value.proposal) {
+          stop();
+          this.#receive(claimed.value.proposal, anchor, epoch);
+          return;
+        }
+        if (claimed.value.skippedReason === "not_eligible")
+          this.#serverIneligible = true;
+        stop();
+      } finally {
+        inFlight = false;
+        done = true;
+      }
+    };
+    const seq = {
+      anchor,
+      anchorKey: anchor.key,
+      rootKey,
+      abort,
+      cancel: undefined as (() => void) | undefined,
+      armFallback: () => {
+        if (inFlight || done || !stillValid() || seq.cancel) return;
+        seq.cancel = this.#clock.setTimer(SAME_VISIT_FALLBACK_CLAIM_MS, () => {
+          seq.cancel = undefined;
+          void runClaim();
+        });
+      },
+      claimNow: () => {
+        seq.cancel?.();
+        seq.cancel = undefined;
+        void runClaim();
+      },
+    };
+    this.#followUp = seq;
+    // When SSE is healthy, rely on push `draft_ready` with zero polling timers.
+    // Only arm a single bounded fallback claim when SSE is disconnected.
+    if (!this.#sseConnected) seq.armFallback();
+  }
+
+  #stopSse(resetBackoff: boolean) {
+    this.#sseReconnectCancel?.();
+    this.#sseReconnectCancel = undefined;
+    const hadActive = this.#sseAbort !== undefined;
+    const now = this.#clock.now();
+    if (this.#sseAbort) {
+      this.#sseAbort.abort();
+      this.#sseAbort = undefined;
+    }
+    if (resetBackoff) {
+      this.#sseBackoffAttempt = 0;
+      this.#sseLastStopAtMs = Number.NEGATIVE_INFINITY;
+    } else if (hadActive) {
+      const healthy =
+        this.#sseConnected &&
+        (this.#sseHadEvent ||
+          (this.#sseConnectedAtMs !== null &&
+            now - this.#sseConnectedAtMs >= SSE_HEALTHY_DURATION_MS));
+      if (!healthy) {
+        this.#sseBackoffAttempt = Math.min(
+          this.#sseBackoffAttempt + 1,
+          SSE_RECONNECT_BACKOFF_MS.length
+        );
+        this.#sseLastStopAtMs = now;
+      } else {
+        this.#sseBackoffAttempt = 0;
+      }
+    }
+    this.#sseConnected = false;
+    this.#sseConnectedAtMs = null;
+    this.#sseHadEvent = false;
+  }
+
+  #syncSse() {
+    if (!this.#enabled() || this.#privacy || !this.#deps.api.subscribeEvents) {
+      this.#stopSse(!this.#enabled());
+      return;
+    }
+    if (this.#sseRefused) return;
+    if (this.#sseAbort || this.#sseReconnectCancel) return;
+    if (this.#sseBackoffAttempt > 0) {
+      const backoff =
+        SSE_RECONNECT_BACKOFF_MS[
+          Math.min(this.#sseBackoffAttempt - 1, SSE_RECONNECT_BACKOFF_MS.length - 1)
+        ]!;
+      const remaining = this.#sseLastStopAtMs + backoff - this.#clock.now();
+      if (remaining > 0) {
+        this.#sseReconnectCancel = this.#clock.setTimer(remaining, () => {
+          this.#sseReconnectCancel = undefined;
+          this.#syncSse();
+        });
+        return;
+      }
+    }
+    this.#connectSse();
+  }
+
+  #connectSse() {
+    const subscribe = this.#deps.api.subscribeEvents;
+    const workspaceId = this.#identity.workspaceId;
+    if (
+      !subscribe ||
+      !workspaceId ||
+      !this.#enabled() ||
+      this.#privacy ||
+      this.#sseRefused
+    )
+      return;
+    const epoch = this.#fence.epoch;
+    const abort = new AbortController();
+    this.#sseAbort = abort;
+    void subscribe(
+      workspaceId,
+      {
+        onConnected: () => {
+          if (this.#sseAbort !== abort || !this.#fence.isCurrent(epoch)) return;
+          this.#sseConnected = true;
+          this.#sseConnectedAtMs = this.#clock.now();
+          this.#sseHadEvent = false;
+        },
+        onDraftReady: (event) => {
+          if (
+            this.#sseAbort !== abort ||
+            !this.#fence.isCurrent(epoch) ||
+            !this.#enabled() ||
+            this.#privacy ||
+            event.workspaceId !== workspaceId
+          )
+            return;
+          this.#sseHadEvent = true;
+          this.#sseBackoffAttempt = 0;
+          this.#onSseDraftReady(event);
+        },
+      },
+      AbortSignal.any([this.#fence.signal, abort.signal])
+    ).then((result) => {
+      if (this.#sseAbort !== abort) return;
+      this.#sseAbort = undefined;
+      const wasConnected = this.#sseConnected;
+      const connectedAt = this.#sseConnectedAtMs;
+      const hadEvent = this.#sseHadEvent;
+      this.#sseConnected = false;
+      this.#sseConnectedAtMs = null;
+      this.#sseHadEvent = false;
+      if (!this.#fence.isCurrent(epoch) || !this.#enabled() || this.#privacy) return;
+      if (
+        !result.ok &&
+        (result.status === 403 ||
+          result.errorCode === "not_eligible" ||
+          result.errorCode === "proactivity_unavailable")
+      ) {
+        this.#sseRefused = true;
+        if (result.errorCode === "not_eligible") this.#serverIneligible = true;
+        return;
+      }
+      // SSE dropped while waiting for a same-visit draft: arm single bounded fallback claim.
+      this.#followUp?.armFallback();
+      const now = this.#clock.now();
+      const healthy =
+        wasConnected &&
+        (hadEvent ||
+          (connectedAt !== null && now - connectedAt >= SSE_HEALTHY_DURATION_MS));
+      let delayMs: number;
+      if (result.ok && healthy) {
+        this.#sseBackoffAttempt = 0;
+        delayMs = SSE_RECONNECT_BACKOFF_MS[0];
+      } else {
+        delayMs =
+          SSE_RECONNECT_BACKOFF_MS[
+            Math.min(this.#sseBackoffAttempt++, SSE_RECONNECT_BACKOFF_MS.length - 1)
+          ]!;
+      }
+      this.#sseLastStopAtMs = now;
+      this.#sseReconnectCancel = this.#clock.setTimer(delayMs, () => {
+        this.#sseReconnectCancel = undefined;
+        this.#syncSse();
+      });
+    });
+  }
+
+  #onSseDraftReady(event: DraftReadyEvent) {
+    if (
+      this.#followUp &&
+      (this.#followUp.rootKey === event.rootKey ||
+        this.#followUp.anchorKey === event.rootKey)
+    ) {
+      this.#followUp.claimNow();
+      return;
+    }
+    const anchor = this.#rootKeyToAnchor.get(event.rootKey);
+    if (!anchor || !this.#inFront(anchor.key) || this.#hasShownAnchor(anchor.key))
+      return;
+    if (this.#sseClaimInFlight.has(anchor.key)) return;
+    const draftRevKey = `${event.draftId}:${event.draftRev}`;
+    if (this.#sseClaimedDrafts.has(draftRevKey)) return;
+    const workspaceId = this.#identity.workspaceId;
+    if (!workspaceId) return;
+    const deviceId = this.#deps.deviceId(workspaceId);
+    if (!deviceId) return;
+    const epoch = this.#fence.epoch;
+    const breakpointAbort = this.#breakpointAbort;
+    this.#sseClaimedDrafts.add(draftRevKey);
+    if (this.#sseClaimedDrafts.size > 64) {
+      const oldest = this.#sseClaimedDrafts.values().next().value;
+      if (oldest !== undefined) this.#sseClaimedDrafts.delete(oldest);
+    }
+    this.#sseClaimInFlight.add(anchor.key);
+    void this.#deps.api
+      .claim(
         {
           workspace_id: workspaceId,
           anchor_type: anchor.type,
@@ -884,24 +1230,23 @@ export class ProactiveProposalsService
           auth_epoch: epoch,
           client_ts: this.#clock.now(),
         },
-        this.#signal(AbortSignal.any([breakpointAbort.signal, seq.abort.signal]))
-      );
-      if (!stillValid()) return stop();
-      if (!claimed.ok) return claimed.retryable ? step(attempt + 1) : stop();
-      if (claimed.value.ok && claimed.value.proposal) {
-        stop();
-        this.#receive(claimed.value.proposal, anchor, epoch);
-        return;
-      }
-      if (claimed.value.skippedReason === "not_eligible") this.#serverIneligible = true;
-      if (
-        claimed.value.skippedReason === "abstain" ||
-        (claimed.value.ok && claimed.value.skippedReason === null)
+        this.#signal(breakpointAbort.signal)
       )
-        step(attempt + 1);
-      else stop();
-    };
-    step(0);
+      .then((claimed) => {
+        if (
+          !this.#fence.isCurrent(epoch) ||
+          !this.#enabled() ||
+          this.#privacy ||
+          breakpointAbort.signal.aborted
+        )
+          return;
+        if (claimed.ok && claimed.value.ok && claimed.value.proposal) {
+          this.#receive(claimed.value.proposal, anchor, epoch);
+        }
+      })
+      .finally(() => {
+        this.#sseClaimInFlight.delete(anchor.key);
+      });
   }
 
   #receive(proposal: ProposalWire, anchor: StrongAnchor, epoch: number) {
@@ -949,6 +1294,7 @@ export class ProactiveProposalsService
       dismissLabel: "",
       ...(proposal.draftId ? { draftId: proposal.draftId } : {}),
       ...(proposal.draftRev ? { draftRev: proposal.draftRev } : {}),
+      ...(proposal.artifactKind ? { artifactKind: proposal.artifactKind } : {}),
       intentEpoch: proposal.intentEpoch,
       sourceKind: proposal.sourceKind ?? anchor.type,
     });
@@ -985,7 +1331,12 @@ export class ProactiveProposalsService
     const labels = (this.#deps.labels ?? (() => proposalLabels("en")))();
     return {
       ...item,
-      subtitle: labels.subtitle(item.sourceKind, item.lane, item.state),
+      subtitle: labels.subtitle(
+        item.sourceKind,
+        item.lane,
+        item.state,
+        item.artifactKind
+      ),
       primaryActionLabel:
         item.state === "failed" && terminalFailure
           ? ""
@@ -1129,6 +1480,7 @@ export class ProactiveProposalsService
             },
           }
         : {}),
+      ...(this.#selectionBounds ? { selectionBounds: this.#selectionBounds } : {}),
       ...(this.#placement ??= this.#focused()),
     };
     // The same rows in the same place are not written again (the undo's remaining time alone changes nothing).

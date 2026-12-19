@@ -632,7 +632,7 @@ function waitForRendererPreferences(
 ) {
   return page.evaluate(
     (target) =>
-      new Promise<AppPreferences>((done) => {
+      new Promise<AppPreferences>((done, reject) => {
         const bridge = (
           window as unknown as {
             commaNative: {
@@ -647,8 +647,18 @@ function waitForRendererPreferences(
         let settled = false;
         const stop = bridge.subscribe((snapshot) => {
           if (settled) return;
-          if (target.revision !== undefined && snapshot.revision !== target.revision) {
-            return;
+          if (target.revision !== undefined) {
+            if (snapshot.revision < target.revision) return;
+            if (snapshot.revision > target.revision) {
+              settled = true;
+              queueMicrotask(() => stop());
+              reject(
+                new Error(
+                  `Expected appPreferences revision ${target.revision}, already at ${snapshot.revision}`
+                )
+              );
+              return;
+            }
           }
           if (
             target.showInDock !== undefined &&

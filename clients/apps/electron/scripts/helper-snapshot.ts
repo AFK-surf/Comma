@@ -34,6 +34,8 @@ import {
   notchHostDistPath,
   proactiveFileCardHostDistPath,
   quickChatHostDistPath,
+  skydiveHostDistPath,
+  skydiveRtcDistPath,
   sleepGuardDistPath,
 } from "./native-paths";
 
@@ -65,6 +67,11 @@ export const helperInputs = [
     "ProactiveFileCardHost",
     "SleepGuard",
   ].map((p) => join(electron, "native/macos", p)),
+  join(electron, "native/skydive-rtc"),
+  "clients/pion/pion.toml",
+  "clients/pion/pion.lock",
+  "clients/pion/packages/comma_skydive",
+  "clients/pion/packages/comma_skydive_host",
   ...[
     "vendor/serve-sim",
     "computer-use/native/macos",
@@ -97,6 +104,9 @@ export function helperKey(repo: string, tools = toolchain()) {
   const environment = [
     "NODE_ENV",
     "COMMA_BUILD_FLAVOR",
+    "COMMA_REQUIRE_SKYDIVE_HOST",
+    // SkydiveHost is built with this Pion toolchain.
+    "PION_SHA",
     "COMMA_TARGET_ARCH",
     "COMMA_TARGET_PLATFORM",
     "COMMA_MACOS_DEV_SIGN_IDENTITY",
@@ -151,7 +161,7 @@ export function helperKey(repo: string, tools = toolchain()) {
       for (const name of readdirSync(file).toSorted()) {
         if (name === "node_modules" || name === "xcuserdata") continue;
         if (
-          [".build", ".derived", "build"].includes(name) &&
+          [".build", ".derived", "build", "target"].includes(name) &&
           (helperInputs.includes(path) ||
             path === "systems/station/computer-use/native/macos/ComputerUseHost")
         )
@@ -210,6 +220,8 @@ function distPath(path: string) {
 }
 const menu = distPath(menuBarHostDistAppPath(electron));
 const computer = distPath(computerUseDistAppPath(electron, "darwin", "arm64"));
+const skydiveHost = distPath(skydiveHostDistPath(electron, "darwin", "arm64"));
+const skydiveRtc = distPath(skydiveRtcDistPath(electron, "darwin", "arm64"));
 const programs = [
   notchHostDistPath,
   macAppsHostDistPath,
@@ -219,10 +231,10 @@ const programs = [
   sleepGuardDistPath,
 ].map((path) => distPath(path(electron)));
 const macHelpers = [...programs, menu].map((path) => basename(path));
-const paths = [...programs, menu, computer];
+const paths = [...programs, menu, computer, skydiveHost, skydiveRtc];
 
 function verifyHelpers(native: string) {
-  // Only these eight roots may enter the package. Check intermediate
+  // Only these roots may enter the package. Check intermediate
   // directories too so the archive cannot add a station or an addon.
   function checkDirectory(path: string, names: string[]) {
     const dir = join(native, path);
@@ -232,10 +244,15 @@ function verifyHelpers(native: string) {
   checkDirectory("", ["darwin", "macos"]);
   checkDirectory("macos", macHelpers);
   checkDirectory("darwin", ["arm64"]);
-  checkDirectory("darwin/arm64", ["native"]);
+  checkDirectory("darwin/arm64", [
+    "native",
+    basename(skydiveHost),
+    basename(skydiveRtc),
+  ]);
   checkDirectory("darwin/arm64/native", ["macos"]);
   checkDirectory("darwin/arm64/native/macos", [basename(computer)]);
-  for (const file of programs) executable(join(native, file));
+  for (const file of [...programs, skydiveHost]) executable(join(native, file));
+  assert(lstatSync(join(native, skydiveRtc)).isFile(), skydiveRtc);
   verifyApp(join(native, menu), menuBarAppName, "surf.comma.desktop.staging.side-chat");
   verifyApp(
     join(native, computer),
@@ -330,11 +347,17 @@ export function installHelpers(root: string, dist: string, key: string) {
   renameSync(native, dist);
 }
 
+// The staging release (NODE_ENV=production) builds release helpers; they are kept apart from the debug build's.
+export function snapshotFamily(env: NodeJS.ProcessEnv) {
+  return env.NODE_ENV === "production"
+    ? "electron-release-macos-helpers"
+    : "electron-build-macos-helpers";
+}
+
 export function snapshotPolicy(env: NodeJS.ProcessEnv) {
   if (
     env.COMMA_HELPER_SNAPSHOT !== "true" ||
     env.COMMA_BUILD_FLAVOR !== "staging" ||
-    env.NODE_ENV === "production" ||
     (env.COMMA_MACOS_DEV_SIGN_IDENTITY ?? "-") !== "-" ||
     (env.COMMA_TARGET_PLATFORM ?? "darwin") !== "darwin" ||
     (env.COMMA_TARGET_ARCH ?? "arm64") !== "arm64" ||
@@ -367,7 +390,7 @@ export function restoreHelpers(repo: string, dist: string) {
         env: {
           ...process.env,
           MODE: "restore",
-          FAMILY: "electron-build-macos-helpers",
+          FAMILY: snapshotFamily(process.env),
           KEY: key,
           RESTORE_KEYS: "",
           PATHS: "native\ndigest",
@@ -379,7 +402,7 @@ export function restoreHelpers(repo: string, dist: string) {
     if (readFileSync(output, "utf8").includes("cache-hit=true")) {
       try {
         installHelpers(root, dist, key);
-        console.log("Restored eight macOS helpers.");
+        console.log("Restored the macOS helpers.");
         return { hit: true };
       } catch (error) {
         console.warn("Rebuilding invalid macOS helpers", error);

@@ -45,10 +45,13 @@ param(
   [string]$MeshLib = "",
   [string]$StationBundle = "",
   [string]$CuaDriverDir = "",
+  [string]$SkydiveHost = "",
+  [string]$SkydiveRtc = "",
   [string]$VelopackLibc = "",
   [switch]$DrillOnly,
   [switch]$StagingFull,
   [switch]$RawSetup,
+  [ValidateSet("lzma", "zlib")][string]$Compressor = "lzma",
   [string]$AudioDir = ""
 )
 $ErrorActionPreference = "Stop"
@@ -297,6 +300,7 @@ $IsStagingFull = $StagingFull.IsPresent -or ($env:COMMA_STAGING_FULL -eq "1")
 $StationReq = $IsStagingFull -or ($env:COMMA_STATION_REQUIRED -eq "1")
 $SynchReq = $IsStagingFull -or ($env:COMMA_SYNCH_REQUIRED -eq "1")
 $CuaReq = $IsStagingFull -or ($env:COMMA_CUA_DRIVER_REQUIRED -eq "1")
+$SkydiveReq = $IsStagingFull -or ($env:COMMA_SKYDIVE_REQUIRED -eq "1")
 # (a Staging build people are moved to reaches their stations: its mesh library is required, never a note)
 $MeshReq = $IsStagingFull -or ($env:COMMA_MESH_REQUIRED -eq "1")
 
@@ -373,6 +377,82 @@ if ($MeshLib) {
   throw "package-win: COMMA_MESH_REQUIRED / -StagingFull set but no mesh library (-MeshLib / COMMA_MESH_LIB, or R2's prebuilt client-mesh through node): this build would reach no station"
 } else {
   Write-Host "package-win: note: no mesh library (-MeshLib / COMMA_MESH_LIB): this build reaches no station"
+}
+
+if (-not $SkydiveHost -and $env:COMMA_SKYDIVE_HOST) { $SkydiveHost = $env:COMMA_SKYDIVE_HOST }
+if (-not $SkydiveRtc -and $env:COMMA_SKYDIVE_RTC) { $SkydiveRtc = $env:COMMA_SKYDIVE_RTC }
+$prebuiltSkydiveHost = Join-Path $Clients "apps/electron/dist/native/win32/x64/SkydiveHost.exe"
+$prebuiltSkydiveRtc = Join-Path $Clients "apps/electron/dist/native/win32/x64/skydive_rtc.dll"
+if (-not $SkydiveHost -and (Test-Path -LiteralPath $prebuiltSkydiveHost)) { $SkydiveHost = $prebuiltSkydiveHost }
+if (-not $SkydiveRtc -and (Test-Path -LiteralPath $prebuiltSkydiveRtc)) { $SkydiveRtc = $prebuiltSkydiveRtc }
+if ((-not $SkydiveHost -or -not $SkydiveRtc) -and (Get-Command cargo -ErrorAction SilentlyContinue) -and $env:PIONC -and (Test-Path -LiteralPath $env:PIONC)) {
+  $skydiveRtcDir = Join-Path $Clients "apps/electron/native/skydive-rtc"
+  if (-not $SkydiveRtc -and (Test-Path -LiteralPath (Join-Path $skydiveRtcDir "Cargo.toml"))) {
+    # cargo targets x86_64-pc-windows-msvc: keep pionc's clang CC/CXX out of cc-rs, and put MSVC link.exe ahead of
+    # Git Bash's /usr/bin/link. Restored before pionc runs.
+    $savedCc = $env:CC
+    $savedCxx = $env:CXX
+    $savedPath = $env:PATH
+    $savedLinker = $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER
+    Push-Location $skydiveRtcDir
+    try {
+      Remove-Item Env:CC -ErrorAction SilentlyContinue
+      Remove-Item Env:CXX -ErrorAction SilentlyContinue
+      $msvcLink = $null
+      if ($env:VCToolsInstallDir) {
+        $candidate = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
+        if (Test-Path -LiteralPath $candidate) { $msvcLink = $candidate }
+      }
+      if (-not $msvcLink) {
+        foreach ($dir in ($env:PATH -split ';')) {
+          if (-not $dir -or $dir -match '(?i)[\\/]usr[\\/]bin$' -or $dir -match '(?i)[\\/]Git[\\/]') { continue }
+          $candidate = Join-Path $dir "link.exe"
+          if (Test-Path -LiteralPath $candidate) { $msvcLink = $candidate; break }
+        }
+      }
+      if ($msvcLink) {
+        $env:PATH = "$(Split-Path -Parent $msvcLink);$env:PATH"
+        if (-not $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) {
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $msvcLink
+        }
+      }
+      Invoke-Checked "cargo" @("build", "--release", "--locked")
+    } finally {
+      Pop-Location
+      if ($null -eq $savedCc) { Remove-Item Env:CC -ErrorAction SilentlyContinue } else { $env:CC = $savedCc }
+      if ($null -eq $savedCxx) { Remove-Item Env:CXX -ErrorAction SilentlyContinue } else { $env:CXX = $savedCxx }
+      $env:PATH = $savedPath
+      if ($null -eq $savedLinker) {
+        Remove-Item Env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER -ErrorAction SilentlyContinue
+      } else {
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $savedLinker
+      }
+    }
+    $builtRtc = Join-Path $skydiveRtcDir "target/release/skydive_rtc.dll"
+    if (Test-Path -LiteralPath $builtRtc) { $SkydiveRtc = $builtRtc }
+  }
+  if (-not $SkydiveHost -and $SkydiveRtc) {
+    $builtHost = Join-Path $OutDir "SkydiveHost.built.exe"
+    Push-Location (Join-Path $Clients "pion")
+    try {
+      Invoke-Checked $env:PIONC @("build", "--release", "packages/comma_skydive_host", "-o", ($builtHost -replace '\\', '/'))
+    } finally {
+      Pop-Location
+    }
+    if (Test-Path -LiteralPath $builtHost) { $SkydiveHost = $builtHost }
+  }
+}
+if ($SkydiveHost -and $SkydiveRtc) {
+  if (-not (Test-Path -LiteralPath $SkydiveHost)) { throw "package-win: SkydiveHost.exe not found at $SkydiveHost" }
+  if (-not (Test-Path -LiteralPath $SkydiveRtc)) { throw "package-win: skydive_rtc.dll not found at $SkydiveRtc" }
+  $nativeWin = Join-Path $Pkg "resources/native/win32/x64"
+  New-Item -ItemType Directory -Force -Path $nativeWin | Out-Null
+  Copy-Item -LiteralPath $SkydiveHost -Destination (Join-Path $nativeWin "SkydiveHost.exe") -Force
+  Copy-Item -LiteralPath $SkydiveRtc -Destination (Join-Path $nativeWin "skydive_rtc.dll") -Force
+} elseif ($SkydiveReq) {
+  throw "package-win: COMMA_SKYDIVE_REQUIRED / -StagingFull set but SkydiveHost.exe + skydive_rtc.dll missing (pass -SkydiveHost/-SkydiveRtc or provide cargo + PIONC)"
+} else {
+  Write-Host "package-win: note: SkydiveHost not bundled (pass -SkydiveHost/-SkydiveRtc or provide cargo + PIONC)"
 }
 
 if ($env:GITHUB_ACTIONS) { Write-Host "package mesh $($phase.ElapsedMilliseconds)ms" }
@@ -478,13 +558,14 @@ $Probes = (Get-ChildItem -LiteralPath $Pkg -Recurse -File | Where-Object { $_.Ex
 $Ends = (Get-ChildItem -LiteralPath $Pkg -Recurse -File -Filter *.exe | Where-Object { $_.FullName -ne (Join-Path $Pkg "Comma.exe") } | Sort-Object FullName | ForEach-Object {
   "          StrCpy `$0 `"`$INSTDIR\$($_.FullName.Substring($Pkg.Length + 1))`"`n          StrCpy `$Leaf `"$($_.Name)`"`n          Call EndHeld"
 }) -join "`n"
+$NsisCompressor = if ($Compressor -ceq "zlib") { "SetCompressor zlib" } else { "SetCompressor /SOLID lzma" }
 @"
 Unicode true
 !ifdef RAW_SETUP
 SetCompress off
 OutFile "$RawSetupPath"
 !else
-SetCompressor /SOLID lzma
+$NsisCompressor
 OutFile "$Setup"
 !endif
 !include "FileFunc.nsh"

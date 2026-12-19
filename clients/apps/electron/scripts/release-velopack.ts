@@ -15,6 +15,7 @@ import { arch as hostArch, platform as hostPlatform } from "node:process";
 import { tmpdir } from "node:os";
 import { notarize } from "@electron/notarize";
 import { getPackableReleaseConfig } from "../src/release-config";
+import { macReleaseSigning } from "./macos-release-signing";
 import {
   getDmgArtifactName,
   getDmgFormat,
@@ -151,6 +152,28 @@ function writeDmgPointer(dmgPath: string) {
   console.log(`DMG created: ${dmgPath}`);
 }
 
+function tryRun(command: string, args: string[]) {
+  return spawnSync(command, args, { stdio: "inherit" }).status === 0;
+}
+
+/**
+ * The DMG's notarization also gives the ticket of the app inside it. Staple it to the extracted app to confirm that
+ * Apple serves it before the release is published. If Apple does not serve it yet, notarize the app itself
+ * (notarize zips and staples it).
+ */
+async function confirmAppNotarized(
+  app: string,
+  notary: { keychain: string; keychainProfile: string }
+) {
+  if (!tryRun("xcrun", ["stapler", "staple", app])) {
+    console.warn(
+      `No ticket for ${app} from the DMG's notarization; notarizing the app.`
+    );
+    await notarize({ appPath: app, ...notary });
+  }
+  run("xcrun", ["stapler", "validate", app]);
+}
+
 async function createDmg() {
   if (forgePlatform !== "darwin") {
     return;
@@ -177,15 +200,9 @@ async function createDmg() {
     return;
   }
 
-  const identity = process.env.COMMA_MACOS_SIGN_IDENTITY;
-  const keychain = process.env.COMMA_MACOS_KEYCHAIN;
-  const keychainProfile = process.env.COMMA_MACOS_NOTARY_PROFILE;
-
-  if (!identity || !keychain || !keychainProfile) {
-    throw new Error(
-      "DMG creation requires COMMA_MACOS_SIGN_IDENTITY, COMMA_MACOS_KEYCHAIN, and COMMA_MACOS_NOTARY_PROFILE."
-    );
-  }
+  const signing = macReleaseSigning(process.env, "dmg");
+  const { identity, keychain, singleNotarize } = signing;
+  const keychainProfile = signing.notaryProfile!;
 
   const tempDir = mkdtempSync(join(tmpdir(), "comma-dmg-"));
   const stagingDir = resolve(tempDir, "staging");
@@ -199,7 +216,8 @@ async function createDmg() {
     run("unzip", ["-q", portableZip, "-d", portableDir]);
 
     const portableApp = findExtractedApp(portableDir);
-    run("xcrun", ["stapler", "validate", portableApp]);
+    // vpk stapled the app unless the DMG's notarization is the only one.
+    if (!singleNotarize) run("xcrun", ["stapler", "validate", portableApp]);
     run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", portableApp]);
 
     const appCopyPath = resolve(stagingDir, basename(portableApp));
@@ -232,6 +250,9 @@ async function createDmg() {
     console.log(`Stapling DMG ${tempDmgPath}`);
     run("xcrun", ["stapler", "staple", tempDmgPath]);
     run("xcrun", ["stapler", "validate", tempDmgPath]);
+    if (singleNotarize) {
+      await confirmAppNotarized(portableApp, { keychain, keychainProfile });
+    }
     const dmgPath = releaseDmgPath();
     renameSync(tempDmgPath, dmgPath);
     writeDmgPointer(dmgPath);

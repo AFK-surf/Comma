@@ -20,14 +20,14 @@ fn pro_runtime(status~ : String = "running") -> comma_app_state::ProactivityRunt
     paste_apps: ["Slack", "WeChat"].to_imm(),
     app_names: [("com.tinyspeck.slackmacgap", "Slack")].to_imm(),
     local_cli: Some(comma_app_state::ProactivityLocalCli::{
+      ..comma_app_state::proactivity_local_cli_empty,
       loaded: true,
-      failed: false,
       tools: [
-        comma_app_state::ProactivityLocalTool::{ runtime: "claude", enabled: true, available: true },
-        comma_app_state::ProactivityLocalTool::{ runtime: "codex", enabled: true, available: true },
+        comma_app_state::ProactivityLocalTool::{ runtime: "claude", enabled: true, available: true, account_source: "local_cli" },
+        comma_app_state::ProactivityLocalTool::{ runtime: "codex", enabled: true, available: true, account_source: "workspace" },
       ].to_imm(),
       choice: Some(("claude", "/Users/lin/Projects/comma")),
-      forget_failed: false,
+      device_name: "Lin MacBook Pro",
     }),
     drafts: [comma_app_state::ProactivityReadyDraft::{ draft_id: "d-q4", draft_rev: 2, title: "Q4 review summary for Ada", expires_at_ms: now + 90L * 60000L }].to_imm(),
   }
@@ -105,7 +105,7 @@ test "proactivity settings (Wave 4.3A, #7575): the host's report is shown, and n
 test "proactivity settings (#7575): empty lists and an unset coding tool take one row or none" {
   let empty = comma_app_state::ProactivityRuntime::{
     ..pro_runtime(),
-    local_cli: Some(comma_app_state::ProactivityLocalCli::{ loaded: true, failed: false, tools: [].to_imm(), choice: None, forget_failed: false }),
+    local_cli: Some(comma_app_state::ProactivityLocalCli::{ ..comma_app_state::proactivity_local_cli_empty, loaded: true }),
   }
   let (m, t, _fx) = pro_opened(runtime=Some(empty), windows=[], h=900.0)
   debug_assert(!shows(t, msg("settings_proactivity_excluded_windows")) && !shows(t, msg("settings_proactivity_excluded_windows_none")), "no excluded windows: no section")

@@ -23,6 +23,7 @@ fn df(kind : DraftFrameKind, key : String, text : String, rev : Option[Int64], d
     revision: rev,
     source_message_ids: srcs,
     text,
+    thread_root_message_id: None,
   }
 }
 

@@ -1558,6 +1558,18 @@ export interface ProductInboxItem extends TaskRef {
    * as plain words on one line. Absent before one, and for a station-hosted Task.
    */
   latestAgentText?: string | undefined;
+  /** First sentence of the Router thread this Task was created from, when authorized. */
+  originThreadPreview?: string | undefined;
+  /** Root message id of that originating Router thread, when known. */
+  originThreadRootMessageId?: string | undefined;
+  /** Latest human speaker & message excerpt in a Collaborative Task (`together`). */
+  latestCollabMessage?:
+    | {
+        userId?: string | undefined;
+        userName?: string | undefined;
+        text: string;
+      }
+    | undefined;
   title: string;
   status: string;
   /** True while an optimistic status write (`tasks.setStatus` / `tasks.archive`) is still unsettled on this item. */

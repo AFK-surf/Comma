@@ -3,6 +3,54 @@
 // keyboard's focus, before it tells the app: hidden again here, on the next frame), and once the quit's waiter says
 // the services are done or the time is up, the process ended, once.
 
+import "hostapi"
+import "ui"
+
+/// How long the quit waits for all registered services/workers, from entering it (a meeting's recording finished
+/// within its bound included); the process's end may take QUIT_EXIT_GRACE_MS more if no frame ends it. Velopack's
+/// Update.exe waits 60 s for this process. The station ends at once on Windows; the Drive node's own stop takes 20 s
+/// at most; a station still ending after it is the next start's HELD retry's.
+pub let QUIT_LIMIT_MS : Int64 = 22000L
+/// After the quit's waiter has told the loop: how long the loop has to end the process before the waiter does.
+pub let QUIT_EXIT_GRACE_MS : Int = 3000
+/// How long the quit's waiter lets the loop's hand-over of a "Restart now" update to its installer run (the host reads
+/// the installer whole for its SHA-256, then starts it) before its last resort ends the process.
+pub let UPDATE_HAND_OVER_LIMIT_MS : Int64 = 60000L
+
+extern "C" fn _exit(code : Int) -> Unit
+
+/// The process ended here, without the loop: the quit's last resort when no frame ended it in time.
+fn quit_force_exit() -> Unit {
+  _exit(0)
+}
+
+/// Waits for every `(done, name)` in `waiters` to become non-zero, up to `deadline` on `now_ms` (defaulting to the
+/// monotonic clock). Any waiter still at 0 when `deadline` is reached is reported via `say`, and the quit goes on.
+fn quit_wait_all(
+  waiters : Array[(AtomicInt, String)],
+  deadline : Int64,
+  say~ : (String) -> Unit = fn(_ : String) { () },
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+) -> Unit {
+  let any_left = fn() -> Bool {
+    for w in waiters {
+      if w.0.load() == 0 { return true }
+    }
+    false
+  }
+  while any_left() {
+    if now_ms() >= deadline {
+      let left : Array[String] = []
+      for w in waiters {
+        if w.0.load() == 0 { left.push(w.1) }
+      }
+      say("quit: " + left.join(" and ") + " not stopped within " + QUIT_LIMIT_MS.to_string() + " ms; the app ends anyway")
+      return
+    }
+    ls_sleep_ms(20)
+  }
+}
+
 pub struct QuitFlow {
   mut quitting : Bool
   mut done : Bool
@@ -103,4 +151,211 @@ pub fn UpdateAtQuit::force_end_now(self : UpdateAtQuit) -> Bool {
 /// The loop's side has handed the update to the host (its call returned).
 pub fn UpdateAtQuit::handed(self : UpdateAtQuit) -> Bool {
   self.handed.load() == 1
+}
+
+///|
+/// Unified quit teardown registry (main.pion): every subsystem registers its synchronous stop hook and optional
+/// completion flag (`AtomicInt` set to 1 once its worker/child process has exited). `stop_all` runs every registered
+/// hook once in registration order; `waiters` yields all completion flags for the quit waiter to wait on before exit.
+pub struct QuitRegistry {
+  hooks : Array[(String, () -> Unit)]
+  wait_list : Array[(AtomicInt, String)]
+  mut stopped : Bool
+}
+
+pub fn QuitRegistry::new() -> QuitRegistry {
+  QuitRegistry::{ hooks: [], wait_list: [], stopped: false }
+}
+
+/// Registers a synchronous teardown hook to run once when quit begins, in registration order.
+pub fn QuitRegistry::on_quit(self : QuitRegistry, name : String, stop : () -> Unit) -> Unit {
+  self.hooks.push((name, stop))
+}
+
+/// Registers a completion flag (`AtomicInt`, set to 1 on exit) that the quit waiter must wait for.
+pub fn QuitRegistry::wait_for(self : QuitRegistry, name : String, done : AtomicInt) -> Unit {
+  self.wait_list.push((done, name))
+}
+
+/// Registers both a synchronous teardown hook and its completion flag.
+pub fn QuitRegistry::register(self : QuitRegistry, name : String, stop : () -> Unit, done : AtomicInt) -> Unit {
+  self.on_quit(name, stop)
+  self.wait_for(name, done)
+}
+
+/// Runs all registered teardown hooks in registration order. Idempotent: subsequent calls do nothing.
+pub fn QuitRegistry::stop_all(self : QuitRegistry) -> Unit {
+  if self.stopped {
+    return
+  }
+  self.stopped = true
+  for h in self.hooks {
+    (h.1)()
+  }
+}
+
+/// Returns all registered `(done, name)` completion flags for `quit_wait_all`.
+pub fn QuitRegistry::waiters(self : QuitRegistry) -> Array[(AtomicInt, String)] {
+  let out : Array[(AtomicInt, String)] = []
+  for w in self.wait_list {
+    out.push(w)
+  }
+  out
+}
+
+///|
+/// A `Send` completion slot minted by `QuitRegistry::register_slot`. Running a spawned worker body through
+/// `slot.run(fn() { ... })` guarantees the registered completion flag is set to 1 once the worker exits
+/// (or once all `count` threads sharing the slot have exited, e.g. `voice_sample`'s player and stopper).
+pub struct QuitSlot {
+  remaining : AtomicInt
+  done : AtomicInt
+}
+
+/// Runs `body` and decrements the slot's remaining-thread counter; marks completion when the last thread exits.
+pub fn QuitSlot::run(self : QuitSlot, body : () -> Unit) -> Unit {
+  body()
+  if self.remaining.fetch_add(-1) == 1 {
+    self.done.store(1)
+  }
+}
+
+/// Atomically registers `name`'s synchronous `stop` hook and completion waiter with `QuitRegistry`, returning
+/// a `Send` `QuitSlot` for the spawned worker thread(s) to run through. Eliminates manual `AtomicInt` flags
+/// and inactive-platform pre-initialization: a worker is waited on if and only if its slot was registered.
+pub fn QuitRegistry::register_slot(
+  self : QuitRegistry,
+  name : String,
+  stop : () -> Unit,
+  count~ : Int = 1,
+) -> QuitSlot {
+  let done = AtomicInt::new(if count <= 0 { 1 } else { 0 })
+  let remaining = AtomicInt::new(if count <= 0 { 0 } else { count })
+  self.register(name, stop, done)
+  QuitSlot::{ remaining, done }
+}
+
+///|
+/// Immutable, `Send` snapshot of the channels, flags, and registered waiters needed by the background quit
+/// waiter thread. Created via `QuitController::waiter_handle()` after all `QuitRegistry` registrations finish.
+pub struct QuitWaiterHandle {
+  go : Channel[Int64]
+  ready : AtomicInt
+  waiters : ImmArray[(AtomicInt, String)]
+  update_at_quit : UpdateAtQuit
+}
+
+/// Runs the quit waiter loop on its dedicated thread: waits for `QuitController::begin()` to send the deadline,
+/// waits for all registered `waiters` via `quit_wait_all`, sets `ready = 1`, wakes the render loop, waits the
+/// exit grace period (respecting any Windows "Restart now" updater hand-over), and triggers `force_exit()`.
+pub fn QuitWaiterHandle::run(
+  self : QuitWaiterHandle,
+  w : World,
+  say~ : (String) -> Unit = fn(line : String) { io_eprintln(line) },
+  wake~ : () -> Unit = fn() { ui::wake_now() },
+  sleep_fn~ : (Int) -> Unit = fn(ms : Int) { sleep_ms(w, ms) },
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  grace_ms~ : Int = QUIT_EXIT_GRACE_MS,
+  hand_over_limit_ms~ : Int64 = UPDATE_HAND_OVER_LIMIT_MS,
+  force_exit~ : () -> Unit = quit_force_exit,
+) -> Unit {
+  match self.go.recv() {
+    Some(deadline) => {
+      quit_wait_all(self.waiters.to_array(), deadline, say~, now_ms~)
+      self.ready.store(1)
+      wake()
+      if grace_ms > 0 {
+        sleep_fn(grace_ms)
+      }
+      if !self.update_at_quit.force_end_now() {
+        let until = now_ms() + hand_over_limit_ms
+        while !self.update_at_quit.handed() && now_ms() < until {
+          sleep_fn(20)
+        }
+        if grace_ms > 0 {
+          sleep_fn(grace_ms)
+        }
+      }
+      force_exit()
+    }
+    None => ()
+  }
+}
+
+///|
+/// Production quit controller wiring `QuitFlow`, `QuitRegistry`, `UpdateAtQuit`, the `go` deadline channel,
+/// and the `ready` flag. Used directly by `main.pion` and exercised end-to-end by `quit_flow_test.pion`.
+pub struct QuitController {
+  flow : QuitFlow
+  reg : QuitRegistry
+  go : Channel[Int64]
+  ready : AtomicInt
+  update_at_quit : UpdateAtQuit
+  limit_ms : Int64
+}
+
+pub fn QuitController::new(limit_ms~ : Int64 = QUIT_LIMIT_MS) -> QuitController {
+  QuitController::{
+    flow: QuitFlow::new(),
+    reg: QuitRegistry::new(),
+    go: Channel::new(1),
+    ready: AtomicInt::new(0),
+    update_at_quit: UpdateAtQuit::new(),
+    limit_ms,
+  }
+}
+
+pub fn QuitController::quitting(self : QuitController) -> Bool {
+  self.flow.quitting()
+}
+
+pub fn QuitController::ready(self : QuitController) -> Bool {
+  self.ready.load() == 1
+}
+
+/// Enters quit once: sends the hard deadline to the background waiter BEFORE running synchronous stop hooks
+/// so the deadline fallback still fires even if a synchronous stop hook blocks or deadlocks.
+pub fn QuitController::begin(
+  self : QuitController,
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+) -> Bool {
+  self.flow.begin(fn() {
+    let deadline = now_ms() + self.limit_ms
+    let _ = self.go.send(deadline)
+    self.reg.stop_all()
+  })
+}
+
+/// Render-loop frame hook while quitting: hides the window every frame and runs `finish_exit` once `ready`.
+pub fn QuitController::on_frame(self : QuitController, hide : () -> Unit, finish_exit : () -> Unit) -> Unit {
+  self.flow.frame(self.ready.load() == 1, hide, finish_exit)
+}
+
+/// Registers the host before-quit callback (`hostapi::set_before_quit` by default) so system/host-initiated
+/// quits (macOS Cmd+Q / menu bar Quit / Dock Quit, Linux/Windows tray or last-window quit) enter
+/// `self.begin()` and defer immediate host exit until unified teardown completes.
+pub fn QuitController::install_before_quit(
+  self : QuitController,
+  register~ : (() -> Bool) -> Unit = hostapi::set_before_quit,
+) -> Unit {
+  register(fn() -> Bool {
+    let _ = self.begin()
+    false
+  })
+}
+
+/// Snapshots all registered waiters into a `Send` `QuitWaiterHandle` for the background waiter thread.
+/// Call once after all `QuitRegistry` registrations (including `register_slot`) are complete.
+pub fn QuitController::waiter_handle(self : QuitController) -> QuitWaiterHandle {
+  QuitWaiterHandle::{
+    go: self.go,
+    ready: self.ready,
+    waiters: self.reg.waiters().to_imm(),
+    update_at_quit: self.update_at_quit,
+  }
+}
+
+/// Closes the waiter trigger channel so a waiter thread that never received a deadline exits cleanly.
+pub fn QuitController::close(self : QuitController) -> Unit {
+  self.go.close()
 }

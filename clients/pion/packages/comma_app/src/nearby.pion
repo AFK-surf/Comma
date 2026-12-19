@@ -400,7 +400,12 @@ fn nearby_card(s : view::View, open : () -> Bool, said : () -> CardShown, busy :
     .ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
     .alpha(view::Live::By(fn() { veil.shown(c) }))
   })
-  let _ = s.box(fn(card : view::View) -> Unit {
+  let card = s.box(fn(_ : view::View) -> Unit { () })
+  let modal_overlay = s.box(fn(ov : view::View) -> Unit {
+    let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+  })
+  comma_ui::provide_modal_layer(s, modal_overlay)
+  {
     let _ = card
     .width(view::Live::Is(Some(440.0)))
     .max_width(view::Live::Is(Some(440.0)), within=true)
@@ -514,7 +519,7 @@ fn nearby_card(s : view::View, open : () -> Bool, said : () -> CardShown, busy :
         let _ = b.height(view::Live::Is(Some(50.0))).radius(view::Live::Is(comma_tokens::radius_full))
       })
     })
-  })
+  }
 }
 
 fn card_title(x : CardShown) -> String {

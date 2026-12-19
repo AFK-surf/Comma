@@ -342,7 +342,12 @@ struct ProposalMark: View {
                     .foregroundStyle(ProposalPalette.failed(dark: colorScheme == .dark))
                     .transition(.blurSwap)
             } else if item.lane == .result {
-                PaperIcon(glyph: .document, label: "", readyDot: true, draft: true)
+                let glyph: FileGlyph = switch item.artifactKind {
+                case "image": .image
+                case "demo": .design
+                default: .document
+                }
+                PaperIcon(glyph: glyph, label: "", readyDot: true, draft: true)
                     .frame(width: CardMetrics.paperSize.width, height: CardMetrics.paperSize.height)
                     .transition(.blurSwap)
             } else {

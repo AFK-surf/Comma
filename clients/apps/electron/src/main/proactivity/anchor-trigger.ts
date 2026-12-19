@@ -22,8 +22,18 @@ export const BREAKPOINT_KINDS = [
   "tab_switch",
   "copy_then_switch",
   "idle_pause",
+  "selection_pause",
 ] as const;
 export type BreakpointKind = (typeof BREAKPOINT_KINDS)[number];
+
+export const LOCAL_WRITING_INTENTS = [
+  "prd",
+  "comparison",
+  "summary",
+  "reply_draft",
+  "prototype",
+] as const;
+export type LocalWritingIntent = (typeof LOCAL_WRITING_INTENTS)[number];
 
 export interface StrongAnchor {
   type: AnchorType;
@@ -270,7 +280,13 @@ export function parseStrongAnchor(raw: string): AnchorParse {
   return reject("unknown_host");
 }
 
-export type LocalWritingPayload = { app_name: string; title?: string; text: string };
+export type LocalWritingPayload = {
+  app_name: string;
+  title?: string;
+  text: string;
+  selection_mode?: boolean;
+  intent_hint?: LocalWritingIntent;
+};
 
 export interface AnchorTriggerBody extends ClaimBody {
   breakpoint_kind: BreakpointKind;
@@ -318,13 +334,16 @@ export function claimBody(fields: ClaimBody): ClaimBody {
 export interface AnchorObservation {
   windowId: number | null;
   url: string | null;
+  pageOrigin?: string | null;
   frame: { x: number; y: number; width: number; height: number } | null;
+  selectionBounds?: { x: number; y: number; width: number; height: number } | null;
   localWriting?: {
     bundleId: string;
     appName: string;
     title: string | null;
     text: string;
     elementHash: number | null;
+    selectionMode?: boolean;
   } | null;
 }
 
@@ -334,7 +353,8 @@ export interface Breakpoint {
   frame: AnchorObservation["frame"];
 }
 
-export const IDLE_PAUSE_MS = 45_000;
+export const IDLE_PAUSE_MS = 15_000;
+export const SELECTION_PAUSE_MS = 1_500;
 const PRESENCE_KEPT_MS = 10 * 60 * 1000;
 const PRESENCE_MAX = 64;
 

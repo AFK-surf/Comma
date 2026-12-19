@@ -1,9 +1,9 @@
 defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   @moduledoc """
   Existing AI colleagues through the dashboard API, against the in-process
-  Salix: no new one is made and its profile and documents are no longer
-  written; the badge reads it; only a Swarm admin pauses it; the real
-  reconciler retires its fixed schedules, and archiving leaves none.
+  Salix: no new one is made, the badge read and profile/document writes are
+  closed (404), only a Swarm admin pauses it, the real reconciler retires its
+  fixed schedules, and archiving leaves none.
   """
   use BridgeForTeamsWeb.DashboardCase, async: false
 
@@ -79,7 +79,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
       })
   end
 
-  test "hire, profile and document writes are closed", ctx do
+  test "hire, badge read, and profile/document writes are closed", ctx do
     %{conn: conn, org: org, owner: owner} = ctx
 
     assert conn |> get(api(org, "/operators/hire-options")) |> response(404)
@@ -95,6 +95,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     %{id: id} = hire!(org, owner, %{"charter" => "Watch the queue."})
     drain_all()
 
+    assert conn |> get(api(org, "/projects/#{id}/operator")) |> response(404)
+
     assert conn
            |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Changed."})
            |> response(404)
@@ -109,7 +111,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     assert Repo.get!(Project, id).operator_charter == "Watch the queue."
   end
 
-  test "the retirement row removes an existing colleague's schedules; the badge still reads it",
+  test "the retirement row removes an existing colleague's schedules; GET /operator is 404",
        ctx do
     %{org: org, owner: owner, lead: lead, lead_conn: lead_conn} = ctx
 
@@ -121,22 +123,16 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     for kind <- ~w(beat digest), do: legacy_schedule!(project, kind)
     assert MapSet.size(schedule_ids(project)) == 2
 
-    :ok = Operators.enqueue_sync(project)
+    {:ok, _} =
+      BridgeForTeams.Outbox.enqueue("project", project.id, Operators.op(), %{
+        "project_id" => project.id,
+        "mode" => "sync"
+      })
+
     drain_all()
     assert schedule_ids(project) == MapSet.new()
 
-    assert %{
-             "operator" => %{
-               "operator" => %{"status" => "active", "day1_started" => false},
-               "lead" => %{"email" => lead_email}
-             }
-           } =
-             lead_conn
-             |> get(api(org, "/projects/#{project.id}/operator"))
-             |> json_response(200)
-             |> data()
-
-    assert lead_email == lead.email
+    assert lead_conn |> get(api(org, "/projects/#{project.id}/operator")) |> response(404)
   end
 
   test "archiving is blocked only by schedules people made, and retires the colleague's own",
@@ -193,7 +189,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     assert schedule_ids(operator) == MapSet.new()
   end
 
-  test "a CLI session reads the badge and pauses an existing colleague", ctx do
+  test "a CLI session pauses an existing colleague and gets 404 on GET /operator", ctx do
     %{owner: owner, org: org} = ctx
     %{id: id} = hire!(org, owner, %{"name" => "Bot", "role_template" => "custom"})
     drain_all()
@@ -208,8 +204,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
       |> put_req_header("accept", "application/json")
       |> put_req_header("authorization", "Bearer #{token}")
 
-    assert %{"operator" => %{"operator" => %{"status" => "active"}}} =
-             cli |> get(api(org, "/projects/#{id}/operator")) |> json_response(200) |> data()
+    assert cli |> get(api(org, "/projects/#{id}/operator")) |> response(404)
 
     assert %{"paused" => true} =
              cli

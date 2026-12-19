@@ -5,7 +5,7 @@ import { installApplicationMenu } from "./application-menu";
 import { installMiniAppDeviceChoosers } from "./mini-app-devices";
 import { applicationMenuProvider } from "./application-menu-provider";
 import { applicationMenuCommandEvent } from "@comma/native-bridge";
-import { OpenCommaShortcut } from "./open-comma-shortcut";
+import { shortcutAccelerator, OpenCommaShortcut } from "./open-comma-shortcut";
 import { loadScreenPointerAddon } from "../../native/macos/ScreenPointer";
 import {
   computeAnchoredBounds,
@@ -45,6 +45,7 @@ import {
   globalShortcut,
   nativeImage,
   nativeTheme,
+  safeStorage,
   screen,
   session,
   shell,
@@ -52,7 +53,11 @@ import {
   type Rectangle,
 } from "electron";
 import log from "electron-log/main";
-import type { ConnectorConfig, SystemNotificationsStatus } from "@comma/native-bridge";
+import type {
+  GlobalShortcutBinding,
+  ConnectorConfig,
+  SystemNotificationsStatus,
+} from "@comma/native-bridge";
 import { baseLocale, messages, type CommaLocale } from "@comma/i18n";
 import {
   notchHostEvent,
@@ -68,6 +73,8 @@ import {
   resolveStationDir,
 } from "./connector";
 import { LocalStation } from "./station";
+import { skydiveHostPath } from "./skydive-host";
+import { SkydiveOverlayWindow } from "./skydive-overlay-win";
 import { prepareComputerUseHelperApp, proactivitySampleThumbnail } from "./proactivity";
 import { resolveSynchBinaryPath } from "./synchronicity-paths";
 import { resolveAirDropBinaryPath } from "./airdrop-paths";
@@ -1404,20 +1411,24 @@ const quickChatShortcut = new OpenCommaShortcut(globalShortcut, () => {
 const quickCuaShortcut = new OpenCommaShortcut(globalShortcut, () => {
   appContext?.startQuickCua();
 });
-function followQuickCuaShortcut(available: boolean): string | undefined {
+let quickCuaAvailable = false;
+function followQuickCuaShortcut(
+  available: boolean,
+  shortcut: GlobalShortcutBinding,
+  allowUnavailable = true
+) {
+  quickCuaAvailable = available;
+  const wanted = available ? shortcut : null;
   try {
-    quickCuaShortcut.set(
-      available
-        ? {
-            key: "space",
-            modifiers: { alt: true, control: false, meta: false, shift: false },
-          }
-        : null
-    );
-    return available ? "Alt+Space" : undefined;
-  } catch {
-    log.info("Quick CUA's shortcut is held elsewhere; its menu-bar row starts it.");
-    return undefined;
+    quickCuaShortcut.set(wanted);
+    return {
+      status: wanted ? ("registered" as const) : ("unset" as const),
+      accelerator: shortcutAccelerator(wanted),
+    };
+  } catch (error) {
+    if (!allowUnavailable) throw error;
+    quickCuaShortcut.set(null);
+    return { status: "unavailable" as const, accelerator: undefined };
   }
 }
 function startPointToAsk() {
@@ -1615,7 +1626,19 @@ async function createElectronMainContext() {
           )
         : releaseConfig.appBundleId,
     // Main applies native effects and publishes from one preferences queue.
+    followQuickCuaShortcut,
     appPreferencesPlatform: {
+      setQuickControlComputerShortcut: (shortcut, options) =>
+        followQuickCuaShortcut(
+          quickCuaAvailable,
+          shortcut,
+          options?.allowUnavailable ?? false
+        ).status,
+      restoreQuickControlComputerShortcut: (shortcut, status) =>
+        followQuickCuaShortcut(
+          quickCuaAvailable,
+          status === "registered" ? shortcut : null
+        ),
       setOpenCommaShortcut: (shortcut) => openCommaShortcut.set(shortcut),
       setQuickChatShortcut: (shortcut) => quickChatShortcut.set(shortcut),
       authorizeSystemNotifications,
@@ -1970,12 +1993,10 @@ async function createElectronMainContext() {
       statusTray?.update(statusTrayContent);
     },
     onStatusTrayChanged: (content) => {
-      const quickCuaAccelerator = followQuickCuaShortcut(content.quickCua === true);
       statusTrayContent = {
         ...content,
         locale: statusTrayContent.locale,
         settingsAccelerator: statusTrayContent.settingsAccelerator,
-        ...(quickCuaAccelerator ? { quickCuaAccelerator } : {}),
       };
       statusTray?.update(statusTrayContent);
     },
@@ -2261,6 +2282,28 @@ async function createElectronMainContext() {
                 }),
             notch,
             openRoute: requestOpenMainAppRoute,
+          },
+          skydive: {
+            hostPath: () =>
+              skydiveHostPath({
+                packaged: app.isPackaged,
+                resourcesPath: process.resourcesPath,
+                appPath: app.getAppPath(),
+              }),
+            safeStorage,
+            pickAuthFile: async () => {
+              const picked = await dialog.showOpenDialog({
+                title: "Import auth.json",
+                properties: ["openFile"],
+                filters: [{ name: "JSON", extensions: ["json"] }],
+              });
+              return picked.canceled ? undefined : picked.filePaths[0];
+            },
+            ...(process.platform === "win32"
+              ? {
+                  createOverlay: (options) => new SkydiveOverlayWindow(options),
+                }
+              : {}),
           },
         }),
     encodeBlenderJpeg: async (path, maxSize) => {

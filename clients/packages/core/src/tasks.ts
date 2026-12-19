@@ -101,6 +101,11 @@ export function taskItem(
   workspace: TaskWorkspace
 ): ProductInboxItem {
   const loop = taskLoop(conversation.loop);
+  const originThreadPreview = conversation.origin_thread_preview?.trim();
+  const originThreadRootMessageId = conversation.origin_thread_root_message_id?.trim();
+  const latestCollabText = conversation.latest_collab_message?.text.trim();
+  const latestCollabUserId = conversation.latest_collab_message?.user_id?.trim();
+  const latestCollabUserName = conversation.latest_collab_message?.user_name?.trim();
   return {
     ...(conversation.meeting ? { meetingPhase: conversation.meeting.phase } : {}),
     ...(conversation.archive_availability
@@ -165,6 +170,17 @@ export function taskItem(
       : { createdAt: epochMs(conversation.created_at) }),
     ...(conversation.latest_agent_text
       ? { latestAgentText: conversation.latest_agent_text }
+      : {}),
+    ...(originThreadPreview ? { originThreadPreview } : {}),
+    ...(originThreadRootMessageId ? { originThreadRootMessageId } : {}),
+    ...(latestCollabText
+      ? {
+          latestCollabMessage: {
+            ...(latestCollabUserId ? { userId: latestCollabUserId } : {}),
+            ...(latestCollabUserName ? { userName: latestCollabUserName } : {}),
+            text: latestCollabText,
+          },
+        }
       : {}),
     source: "salix.conversation",
     status: conversation.status,

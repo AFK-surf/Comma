@@ -123,3 +123,24 @@ test "toast: a second one coming in at 120 Hz moves the first up smoothly, never
   debug_assert(y0 - y_early < (y0 - y1) * 0.75, "two frames in the first has not jumped its whole way: \{y0} -> \{y_early} -> \{y1}")
   t.dispose()
 }
+
+test "window buttons: maximize button lights on sidebar-bg-item from host window_snap_state (HTMAXBUTTON)" {
+  let loc = fn() { comma_i18n::Locale::En }
+  let t = case(fn(p : view::View) {
+    let _ = window_buttons_node(p, loc)
+  })
+  let lit_on = colors().sidebar_bg_item
+  let max_name = comma_i18n::format(comma_i18n::Locale::En, comma_i18n::require_key("shell_window_maximize"), [])
+  let r = rect_of(t, view::Role::Button, max_name)
+  debug_assert(chrome_ground(t, r) != lit_on, "maximize rests unlit before HTMAXBUTTON hover")
+  t.set_window_snap(1)
+  t.run_shown(300.0)
+  debug_assert(chrome_ground(t, r) == lit_on, "maximize lights sidebar-bg-item on window_snap_state == 1")
+  t.set_window_snap(2)
+  t.run_shown(300.0)
+  debug_assert(chrome_ground(t, r) == lit_on, "maximize stays lit on window_snap_state == 2")
+  t.set_window_snap(0)
+  t.run_shown(300.0)
+  debug_assert(chrome_ground(t, r) != lit_on, "maximize unlights on window_snap_state == 0")
+  t.dispose()
+}

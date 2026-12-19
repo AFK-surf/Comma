@@ -211,7 +211,6 @@ config :salix_im, :group_triage_fork, nil
 config :salix_meet, meeting_group_projection_auditor: false
 
 config :comma_web,
-  proactive_local_docs: false,
   port: 0,
   api_token: "test-token",
   session_cookie: [secure: false],

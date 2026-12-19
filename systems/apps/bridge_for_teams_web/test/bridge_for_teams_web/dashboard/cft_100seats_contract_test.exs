@@ -1290,6 +1290,7 @@ defmodule BridgeForTeamsWeb.Dashboard.Cft100SeatsContractTest do
 
       assert {:ok, jit_user} =
                BridgeForTeams.Auth.provision_from_claims(sso_conn, %{
+                 "sub" => "jit101-sub",
                  "email" => "jit101@example.com",
                  "email_verified" => true,
                  "name" => "JIT Member 101"

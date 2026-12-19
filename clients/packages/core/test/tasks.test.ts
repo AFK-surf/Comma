@@ -192,6 +192,153 @@ describe("a workspace's task list", () => {
     expect(byId.size).toBe(5);
   });
 
+  it("maps origin thread context and latest collab message, omits empty fields, and refreshes on update", async () => {
+    const t = setup();
+    let version = 1;
+    t.api.on("GET", listA, () =>
+      json(
+        200,
+        version === 1
+          ? {
+              data: [
+                conversation("c-ctx", {
+                  origin_thread_preview: "Can we ship the API contract today?",
+                  origin_thread_root_message_id: "msg_root_42",
+                  latest_collab_message: {
+                    user_id: "usr_lin",
+                    user_name: "Lin",
+                    text: "I updated the schema fields.",
+                    extra_ignored: true,
+                  },
+                }),
+                conversation("c-empty", {
+                  origin_thread_preview: "",
+                  origin_thread_root_message_id: "",
+                  latest_collab_message: {
+                    user_id: "",
+                    user_name: "",
+                    text: "Only text present",
+                  },
+                }),
+                conversation("c-none"),
+              ],
+            }
+          : {
+              data: [
+                conversation("c-ctx", {
+                  origin_thread_preview: "Updated first sentence.",
+                  origin_thread_root_message_id: "msg_root_42",
+                  latest_collab_message: {
+                    user_id: "usr_alex",
+                    user_name: "Alex",
+                    text: "Looks good to merge.",
+                  },
+                }),
+              ],
+            }
+      )
+    );
+    t.core.observeSession(signedIn());
+    const shown = t.watch({ topic: "tasks", workspace: "wsp_a" });
+    await t.time.pass(100);
+
+    const byId = new Map(shown().items.map((item) => [item.conversationId, item]));
+    expect(byId.get("c-ctx")).toMatchObject({
+      originThreadPreview: "Can we ship the API contract today?",
+      originThreadRootMessageId: "msg_root_42",
+      latestCollabMessage: {
+        userId: "usr_lin",
+        userName: "Lin",
+        text: "I updated the schema fields.",
+      },
+    });
+    expect(JSON.stringify(byId.get("c-ctx"))).not.toContain("extra_ignored");
+
+    const emptyItem = byId.get("c-empty")!;
+    expect("originThreadPreview" in emptyItem).toBe(false);
+    expect("originThreadRootMessageId" in emptyItem).toBe(false);
+    expect(emptyItem.latestCollabMessage).toEqual({ text: "Only text present" });
+    expect("userId" in emptyItem.latestCollabMessage!).toBe(false);
+    expect("userName" in emptyItem.latestCollabMessage!).toBe(false);
+
+    const noneItem = byId.get("c-none")!;
+    expect("originThreadPreview" in noneItem).toBe(false);
+    expect("originThreadRootMessageId" in noneItem).toBe(false);
+    expect("latestCollabMessage" in noneItem).toBe(false);
+
+    const beforeRef = byId.get("c-ctx");
+    version = 2;
+    t.api.open(eventsA)!.event(invalidated("2"));
+    await t.time.pass(100);
+    const updated = shown().items.find((item) => item.conversationId === "c-ctx");
+    expect(updated).not.toBe(beforeRef);
+    expect(updated).toMatchObject({
+      originThreadPreview: "Updated first sentence.",
+      originThreadRootMessageId: "msg_root_42",
+      latestCollabMessage: {
+        userId: "usr_alex",
+        userName: "Alex",
+        text: "Looks good to merge.",
+      },
+    });
+  });
+
+  it("drops malformed, null, or whitespace-only inbox context fields without failing the list", async () => {
+    const t = setup();
+    t.api.on("GET", listA, {
+      data: [
+        conversation("c-null-empty", {
+          origin_thread_preview: null,
+          origin_thread_root_message_id: null,
+          latest_collab_message: { text: "" },
+        }),
+        conversation("c-malformed", {
+          origin_thread_preview: 123,
+          origin_thread_root_message_id: { bad: true },
+          latest_collab_message: "bad",
+        }),
+        conversation("c-whitespace", {
+          origin_thread_preview: "   \t  ",
+          origin_thread_root_message_id: "  ",
+          latest_collab_message: {
+            user_id: "   ",
+            user_name: "  Lin  ",
+            text: "  Ship it  ",
+          },
+        }),
+        conversation("c-blank-collab-text", {
+          latest_collab_message: {
+            user_id: "usr_1",
+            user_name: "Lin",
+            text: "   ",
+          },
+        }),
+      ],
+    });
+    t.core.observeSession(signedIn());
+    const shown = t.watch({ topic: "tasks", workspace: "wsp_a" });
+    await t.time.pass(100);
+
+    const byId = new Map(shown().items.map((item) => [item.conversationId, item]));
+    expect(byId.size).toBe(4);
+
+    for (const id of ["c-null-empty", "c-malformed", "c-blank-collab-text"]) {
+      const item = byId.get(id)!;
+      expect("originThreadPreview" in item).toBe(false);
+      expect("originThreadRootMessageId" in item).toBe(false);
+      expect("latestCollabMessage" in item).toBe(false);
+    }
+
+    const wsItem = byId.get("c-whitespace")!;
+    expect("originThreadPreview" in wsItem).toBe(false);
+    expect("originThreadRootMessageId" in wsItem).toBe(false);
+    expect(wsItem.latestCollabMessage).toEqual({
+      userName: "Lin",
+      text: "Ship it",
+    });
+    expect("userId" in wsItem.latestCollabMessage!).toBe(false);
+  });
+
   it("says which tasks are Loops, and that only a Loop not ended is scheduled", async () => {
     const t = setup();
     t.api.on("GET", listA, {

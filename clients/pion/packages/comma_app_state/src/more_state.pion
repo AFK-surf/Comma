@@ -212,6 +212,21 @@ pub enum VoiceSample {
   SampleFailed
 }
 
+///|
+/// Skydive's ChatGPT sign-in on this desktop (`unavailable`, `signed_out`, `pending`, `signed_in`, `error`).
+#derive(Eq)
+pub struct SkydiveAuthState {
+  pub status : String
+  pub email : String
+  pub error : String
+}
+
+pub let skydive_auth_unavailable : SkydiveAuthState = SkydiveAuthState::{
+  status: "unavailable",
+  email: "",
+  error: "",
+}
+
 pub let shared_docs_none : SharedDocs = SharedDocs::{ rows: None, more: false, failed: false, stopping: "", stop_failed: false }
 
 ///|
@@ -1305,6 +1320,8 @@ pub enum MoreFeed {
   SharedDocs(SharedDocs)
   // Settings › Voice's sample as this computer's player has it.
   VoiceSample(VoiceSample)
+  // Settings › Debug › Quick Control Computer: Skydive's ChatGPT sign-in on this desktop.
+  SkydiveAuth(SkydiveAuthState)
   KeepaliveRead(Option[Keepalive])
   // The open Task's own keepalive (`GET /coding/tasks/:task/keepalive`), never the workspace's lease of another Task.
   TaskKeepaliveRead(Option[Keepalive])
@@ -2208,6 +2225,8 @@ pub struct MoreState {
   shared_docs : signals::Signal[SharedDocs]
   // Settings › Voice's sample as the player has it (VoiceSample).
   voice_sample : signals::Signal[VoiceSample]
+  // Settings › Debug › Quick Control Computer: Skydive's ChatGPT sign-in state.
+  skydive_auth : signals::Signal[SkydiveAuthState]
   keepalive : signals::Signal[Option[Keepalive]]
   // The open Task's own keepalive (its `task` the Task's id), apart from the workspace's lease (`keepalive`).
   task_keepalive : signals::Signal[Option[Keepalive]]
@@ -2935,6 +2954,7 @@ pub fn MoreState::new() -> MoreState {
     shares: signals::signal([]),
     shared_docs: signals::signal(shared_docs_none),
     voice_sample: signals::signal(VoiceSample::SampleIdle),
+    skydive_auth: signals::signal(skydive_auth_unavailable),
     keepalive: signals::signal(None),
     task_keepalive: signals::signal(None),
     keepalive_task_seq: signals::signal([]),
@@ -3446,6 +3466,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     }
     MoreFeed::SharedDocs(d) => if signals::untracked(fn() { s.shared_docs.get() }) != d { s.shared_docs.set(d) }
     MoreFeed::VoiceSample(v) => if signals::untracked(fn() { s.voice_sample.get() }) != v { s.voice_sample.set(v) }
+    MoreFeed::SkydiveAuth(v) => if signals::untracked(fn() { s.skydive_auth.get() }) != v { s.skydive_auth.set(v) }
     MoreFeed::Share(r) => {
       let out : Array[ShareRow] = []
       for x in signals::untracked(fn() { s.shares.get() }) {

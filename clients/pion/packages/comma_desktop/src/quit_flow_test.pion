@@ -86,3 +86,499 @@ test "the waiter first (the loop stuck): the process ended without the update, t
   let plain = UpdateAtQuit::new()
   debug_assert(plain.force_end_now() && plain.force_end_now(), "no update: the last resort stands")
 }
+
+/// Bounded 5s step-clock wait helper for quit tests: fails fast (via non-empty `said`) if teardown hangs,
+/// without depending on real wall/monotonic clock calls in test code.
+fn test_quit_wait_bounded(waiters : Array[(AtomicInt, String)]) -> Array[String] {
+  let ticks = AtomicInt::new(0)
+  let said : Array[String] = []
+  quit_wait_all(waiters, 5000L, say=fn(l : String) { said.push(l) }, now_ms=fn() { ticks.fetch_add(20).to_int64() })
+  said
+}
+
+test "QuitRegistry: stop_all runs hooks in order once (idempotent) and exposes waiters" {
+  let reg = QuitRegistry::new()
+  let ran : Array[String] = []
+  let w1 = AtomicInt::new(0)
+  let w2 = AtomicInt::new(0)
+  reg.on_quit("first", fn() { ran.push("first") })
+  reg.register("second", fn() { ran.push("second") }, w1)
+  reg.wait_for("third", w2)
+  reg.on_quit("fourth", fn() { ran.push("fourth") })
+  let ws = reg.waiters()
+  debug_assert(ws.length() == 2 && ws[0].1 == "second" && ws[1].1 == "third", "waiters mismatch")
+  reg.stop_all()
+  reg.stop_all()
+  debug_assert(ran == ["first", "second", "fourth"], "stop_all must run once in order: " + ran.join(", "))
+}
+
+test "quit_wait_all: waits until every registered waiter is 1 and reports unfinished names on timeout" (w : World) {
+  let reg = QuitRegistry::new()
+  let a = AtomicInt::new(1)
+  let b = AtomicInt::new(0)
+  let released = AtomicInt::new(0)
+  reg.wait_for("alpha", a)
+  reg.wait_for("beta", b)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      ls_sleep_ms(60)
+      released.store(1)
+      b.store(1)
+    })
+    let said = test_quit_wait_bounded(reg.waiters())
+    debug_assert(released.load() == 1 && b.load() == 1, "quit_wait_all returned before beta stopped")
+    debug_assert(said.is_empty(), "unexpected timeout message: " + said.join("; "))
+  })
+  let reg2 = QuitRegistry::new()
+  reg2.wait_for("done_one", AtomicInt::new(1))
+  reg2.wait_for("hung_notch", AtomicInt::new(0))
+  reg2.wait_for("hung_sensor", AtomicInt::new(0))
+  let said2 : Array[String] = []
+  quit_wait_all(reg2.waiters(), 0L, say=fn(l : String) { said2.push(l) }, now_ms=fn() { 0L })
+  debug_assert(said2.length() == 1, "expected 1 timeout line")
+  debug_assert(!said2[0].contains("done_one"), "must not report finished waiter: " + said2[0])
+  debug_assert(said2[0].contains("hung_notch") && said2[0].contains("hung_sensor"), "must report all unfinished waiters: " + said2[0])
+}
+
+test "desk quit teardown: queued SaveWindowSize and quit-flushed size persist in order with no leftover .tmp" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-quit-desk-" + compute_uuid())
+  let _ = fs_mkdir_private(dir)
+  let (desk_worker, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let p1 = "{\"width\":1000,\"height\":700,\"maximized\":false}"
+  let p2 = "{\"width\":1280,\"height\":860,\"maximized\":true}"
+  let bad : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    let reg = QuitRegistry::new()
+    let desk_slot = reg.register_slot("desk", fn() {
+      let _ = desk_worker.send(DeskCmd::SaveWindowSize(dir, p2))
+      desk_worker.close()
+    })
+    spawn(s, fn() -> Unit {
+      desk_slot.run(fn() { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+    })
+    // Queue an earlier window size before quit begins, then flush a newer size on quit through QuitRegistry.
+    let _ = desk_worker.send(DeskCmd::SaveWindowSize(dir, p1))
+    reg.stop_all()
+    let said = test_quit_wait_bounded(reg.waiters())
+    if !said.is_empty() { bad.push("desk quit timed out: " + said.join("; ")) }
+    if desk_slot.done.load() != 1 { bad.push("desk_slot.done stayed 0") }
+  })
+  let main_path = join_path(dir, MAIN_WINDOW_SIZE_FILE)
+  let tmp_path = main_path + ".tmp"
+  match fs_read(w, main_path) {
+    Ok(text) => if text != p2 { bad.push("expected latest flushed size p2, got: " + text) }
+    Err(e) => bad.push("missing window size file after quit: " + e)
+  }
+  if fs_exists(w, tmp_path) { bad.push("leftover .tmp file remained after quit") }
+  let _ = fs_remove(w, main_path)
+  let _ = fs_remove(w, tmp_path)
+  let _ = native_rmdir_ok(dir)
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+fn test_pid_alive(w : World, pid : Int) -> Bool {
+  if pid <= 1 {
+    return false
+  }
+  proc_exec_capture(w, ["/bin/sh", "-c", "kill -0 \"$1\" 2>/dev/null", "pid-check", pid.to_string()]) is Ok(_)
+}
+
+fn test_pid_force_cleanup(w : World, pid : Int) -> Unit {
+  if pid > 1 {
+    let _ = proc_exec_capture(w, ["/bin/sh", "-c", "kill -9 \"$1\" 2>/dev/null || true", "pid-cleanup", pid.to_string()])
+  }
+}
+
+fn test_write_pid_sleep_script(w : World, path : String, pid_file : String) -> Bool {
+  let body = if pid_file != "" {
+    "#!/bin/sh\necho $$ > \"" + pid_file + "\"\nexec sleep 30\n"
+  } else {
+    "#!/bin/sh\nexec sleep 30\n"
+  }
+  match fs_write(w, path, body) {
+    Ok(_) => fs_chmod(w, path, 493) // 0755
+    Err(_) => false
+  }
+}
+
+fn test_wait_pid_file(w : World, pid_file : String) -> Int {
+  let mut pid = 0
+  let mut waited = 0
+  while pid == 0 && waited < 3000 {
+    match fs_read(w, pid_file) {
+      Ok(text) =>
+        match text.trim().to_int() {
+          Some(p) if p > 1 => pid = p
+          _ => ()
+        }
+      Err(_) => ()
+    }
+    if pid == 0 {
+      ls_sleep_ms(20)
+      waited += 20
+    }
+  }
+  pid
+}
+
+test "NotchHost::dispose: quit teardown ends real child process via dispose() with zero residual PID" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = join_path(comma_store::temp_dir(), "comma-quit-notch-" + compute_uuid())
+  let _ = fs_mkdir_private(dir)
+  let script = join_path(dir, "notch-sleep.sh")
+  let pid_file = join_path(dir, "notch.pid")
+  debug_assert(test_write_pid_sleep_script(w, script, pid_file), "write notch test script")
+  let (worker, ctx) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()
+  let nh = NotchHost::new(Some(worker), supported=true, now_ms=fn() { 0L })
+  let mut child_pid = 0
+  let bad : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    let reg = QuitRegistry::new()
+    reg.on_quit("shell_dispose", fn() { nh.dispose() })
+    let notch_slot = reg.register_slot("notch", fn() { worker.close() })
+    spawn(s, fn() -> Unit {
+      notch_slot.run(fn() { notch_worker_run(w, ctx) })
+    })
+    nh.set_binary_path(script)
+    nh.set_presentation(NotchPresentation::{ visible: true, side_width: 300 })
+    nh.start_if_idle()
+    child_pid = test_wait_pid_file(w, pid_file)
+    if child_pid <= 1 {
+      bad.push("notch child did not start via NotchHost")
+    } else if !test_pid_alive(w, child_pid) {
+      bad.push("notch child was not alive before dispose")
+    }
+    if notch_slot.done.load() != 0 {
+      bad.push("notch_slot.done set before dispose")
+    }
+    reg.stop_all()
+    let said = test_quit_wait_bounded(reg.waiters())
+    if !said.is_empty() {
+      bad.push("notch quit timed out: " + said.join("; "))
+    }
+    if notch_slot.done.load() != 1 {
+      bad.push("notch_slot.done stayed 0 after dispose")
+    }
+    if child_pid > 1 && test_pid_alive(w, child_pid) {
+      bad.push("notch child process leaked after dispose: pid=" + child_pid.to_string())
+      test_pid_force_cleanup(w, child_pid)
+    }
+  })
+  let _ = fs_remove(w, pid_file)
+  let _ = fs_remove(w, script)
+  let _ = native_rmdir_ok(dir)
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+test "FileCardPresenter::dispose: quit teardown ends real child process via dispose() with zero residual PID" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = join_path(comma_store::temp_dir(), "comma-quit-fc-" + compute_uuid())
+  let _ = fs_mkdir_private(dir)
+  let script = join_path(dir, "fc-sleep.sh")
+  let pid_file = join_path(dir, "fc.pid")
+  debug_assert(test_write_pid_sleep_script(w, script, pid_file), "write file_card test script")
+  let (worker, ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let fcp = FileCardPresenter::new(Some(worker), supported=true)
+  let mut child_pid = 0
+  let bad : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    let reg = QuitRegistry::new()
+    reg.on_quit("shell_dispose", fn() { fcp.dispose() })
+    let fc_slot = reg.register_slot("proactivity_file_card", fn() { worker.close() })
+    spawn(s, fn() -> Unit {
+      fc_slot.run(fn() { file_card_worker_run(w, ctx) })
+    })
+    fcp.set_helper_path(script)
+    fcp.prewarm()
+    child_pid = test_wait_pid_file(w, pid_file)
+    if child_pid <= 1 {
+      bad.push("file_card child did not start via FileCardPresenter")
+    } else if !test_pid_alive(w, child_pid) {
+      bad.push("file_card child was not alive before dispose")
+    }
+    if fc_slot.done.load() != 0 {
+      bad.push("fc_slot.done set before dispose")
+    }
+    reg.stop_all()
+    let said = test_quit_wait_bounded(reg.waiters())
+    if !said.is_empty() {
+      bad.push("file_card quit timed out: " + said.join("; "))
+    }
+    if fc_slot.done.load() != 1 {
+      bad.push("fc_slot.done stayed 0 after dispose")
+    }
+    if child_pid > 1 && test_pid_alive(w, child_pid) {
+      bad.push("file_card child process leaked after dispose: pid=" + child_pid.to_string())
+      test_pid_force_cleanup(w, child_pid)
+    }
+  })
+  let _ = fs_remove(w, pid_file)
+  let _ = fs_remove(w, script)
+  let _ = native_rmdir_ok(dir)
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+test "voice_sample workers: quit stop terminates playback child and removes temp files" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = join_path(comma_store::temp_dir(), "comma-quit-sample-" + compute_uuid())
+  let _ = fs_mkdir_private(dir)
+  let fake_player = join_path(dir, "fake-player.sh")
+  debug_assert(test_write_pid_sleep_script(w, fake_player, ""), "write fake player script")
+  let sample_file = join_path(dir, "sample-1.mp3")
+  let pid_file = sample_pid_file(sample_file)
+  let stop_file = sample_stop_file(sample_file)
+  let (sample_worker, sample_ctx) : (ui::Worker[SampleCmd, SampleEv], ui::WorkerCtx[SampleCmd, SampleEv]) = ui::Worker::pair()
+  let (stop_worker, stop_ctx) : (ui::Worker[SampleStopCmd, SampleEv], ui::WorkerCtx[SampleStopCmd, SampleEv]) = ui::Worker::pair()
+  let mut player_pid = 0
+  let bad : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    let reg = QuitRegistry::new()
+    let vs_slot = reg.register_slot("voice_sample", fn() {
+      let _ = stop_worker.send(SampleStopCmd::Stop(sample_file))
+      stop_worker.close()
+      sample_worker.close()
+    }, count=2)
+    spawn(s, fn() -> Unit {
+      vs_slot.run(fn() {
+        sample_ctx.run_loop(fn(cmd : SampleCmd, emit : (SampleEv) -> Unit) {
+          sample_step_with(w, cmd, emit, play_cmd=fn(f, pf, sf) { sample_play_command_with(fake_player, f, pf, sf) })
+        })
+      })
+    })
+    spawn(s, fn() -> Unit {
+      vs_slot.run(fn() {
+        stop_ctx.run_loop(fn(cmd : SampleStopCmd, emit : (SampleEv) -> Unit) {
+          sample_stop_step_with(w, cmd, emit, stop_cmd=fn(pf, sf) { sample_stop_command_with("sleep", pf, sf) })
+        })
+      })
+    })
+    // "YWJj" is valid base64 ("abc")
+    let _ = sample_worker.send(SampleCmd::Play(1, sample_file, "YWJj"))
+    player_pid = test_wait_pid_file(w, pid_file)
+    if player_pid <= 1 {
+      bad.push("voice_sample player did not write PID file")
+    } else if !test_pid_alive(w, player_pid) {
+      bad.push("voice_sample player was not alive before quit")
+    }
+    reg.stop_all()
+    let said = test_quit_wait_bounded(reg.waiters())
+    if !said.is_empty() {
+      bad.push("voice_sample quit timed out: " + said.join("; "))
+    }
+    if vs_slot.done.load() != 1 {
+      bad.push("vs_slot.done stayed 0 after quit")
+    }
+    if player_pid > 1 && test_pid_alive(w, player_pid) {
+      bad.push("voice_sample player leaked after quit: pid=" + player_pid.to_string())
+      test_pid_force_cleanup(w, player_pid)
+    }
+    if fs_exists(w, sample_file) { bad.push("sample audio file remained after quit") }
+    if fs_exists(w, pid_file) { bad.push("sample pid file remained after quit") }
+    if fs_exists(w, stop_file) { bad.push("sample stop file remained after quit") }
+  })
+  let _ = fs_remove(w, fake_player)
+  let _ = native_rmdir_ok(dir)
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+test "prepare_sensor_app_bundle: aborts on cancel instead of waiting for helper completion or 15s deadline" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = join_path(comma_store::temp_dir(), "comma-quit-prep-" + compute_uuid())
+  let _ = fs_mkdir_private(dir)
+  let script = join_path(dir, "prep-bundle.sh")
+  let pid_file = join_path(dir, "prep.pid")
+  // If `cancelled()` is ignored, this helper finishes after 2s and outputs a valid `.app` path (making the test fail red),
+  // while the frozen `now_ms=fn() { 0L }` clock ensures the 15s timeout cannot mask a missing cancel check.
+  let body = "#!/bin/sh\necho $$ > \"" + pid_file + "\"\nsleep 2\necho /tmp/ShouldNotReturn.app\n"
+  let wrote = match fs_write(w, script, body) {
+    Ok(_) => fs_chmod(w, script, 493)
+    Err(_) => false
+  }
+  debug_assert(wrote, "write prepare script")
+  let stop = AtomicInt::new(0)
+  let child_pid = AtomicInt::new(0)
+  let mut result : Option[String] = Some("unexpected")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let pid = test_wait_pid_file(w, pid_file)
+      child_pid.store(pid)
+      stop.store(1)
+    })
+    result = prepare_sensor_app_bundle(w, script, cancelled=fn() { stop.load() != 0 }, now_ms=fn() { 0L })
+  })
+  let pid = child_pid.load()
+  let leaked = pid > 1 && test_pid_alive(w, pid)
+  if leaked {
+    test_pid_force_cleanup(w, pid)
+  }
+  let _ = fs_remove(w, pid_file)
+  let _ = fs_remove(w, script)
+  let _ = native_rmdir_ok(dir)
+  debug_assert(pid > 1, "prepare_sensor_app_bundle child did not start")
+  debug_assert(result.is_none(), "cancelled prepare_sensor_app_bundle must return None, not completed bundle path")
+  debug_assert(!leaked, "prepare_sensor_app_bundle child leaked after cancel: pid=" + pid.to_string())
+}
+
+test "QuitController: begin triggers registered stop hooks, waiter blocks until managed workers finish, then on_frame finishes exit" (w : World) {
+  let ctl = QuitController::new(limit_ms=5000L)
+  let worker_started : Channel[Int] = Channel::new(1)
+  let allow_exit : Channel[Int] = Channel::new(1)
+  let waiter_done : Channel[Int] = Channel::new(1)
+  let stop_called = AtomicInt::new(0)
+  let worker_exited = AtomicInt::new(0)
+  let woke = AtomicInt::new(0)
+  let forced = AtomicInt::new(0)
+  let ticks = AtomicInt::new(0)
+  let said_out : Mutex[Array[String]] = Mutex::new([])
+  let mut hid = 0
+  let mut finished = 0
+  let bad : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    let slot = ctl.reg.register_slot("managed_worker", fn() { stop_called.store(1) })
+    spawn(s, fn() -> Unit {
+      slot.run(fn() {
+        let _ = worker_started.send(1)
+        let _ = allow_exit.recv()
+        worker_exited.store(1)
+      })
+    })
+    let waiter = ctl.waiter_handle()
+    spawn(s, fn() -> Unit {
+      waiter.run(
+        w,
+        say=fn(line : String) { said_out.with_lock(fn(xs : Array[String]) { xs.push(line) }) },
+        wake=fn() { woke.store(1) },
+        sleep_fn=fn(_ms : Int) { () },
+        now_ms=fn() { ticks.fetch_add(20).to_int64() },
+        grace_ms=0,
+        force_exit=fn() {
+          forced.store(1)
+          let _ = waiter_done.send(1)
+        },
+      )
+    })
+    let _ = worker_started.recv()
+    if !ctl.begin(now_ms=fn() { 0L }) {
+      bad.push("first ctl.begin() returned false")
+    }
+    if ctl.begin(now_ms=fn() { 0L }) {
+      bad.push("second ctl.begin() must be idempotent and return false")
+    }
+    // Verify begin() runs registered stop hooks immediately.
+    if stop_called.load() != 1 {
+      bad.push("ctl.begin() did not invoke registered stop hook")
+    }
+    // Verify waiter blocks on registered workers rather than marking ready early while managed_worker is still running.
+    ls_sleep_ms(60)
+    if ctl.ready() {
+      bad.push("ctl.ready() became true before managed_worker exited")
+    }
+    if woke.load() != 0 || forced.load() != 0 {
+      bad.push("waiter woke or forced exit before managed_worker exited")
+    }
+    ctl.on_frame(fn() { hid = hid + 1 }, fn() { finished = finished + 1 })
+    if hid != 1 || finished != 0 {
+      bad.push("on_frame before ready must hide window without finishing exit")
+    }
+    // Unblock managed_worker and wait for waiter thread to complete cleanly.
+    let _ = allow_exit.send(1)
+    let _ = waiter_done.recv()
+    if worker_exited.load() != 1 {
+      bad.push("managed_worker did not exit")
+    }
+    if !ctl.ready() || woke.load() != 1 || forced.load() != 1 {
+      bad.push("waiter did not mark ready, wake, and reach force_exit after worker finished")
+    }
+    ctl.on_frame(fn() { hid = hid + 1 }, fn() { finished = finished + 1 })
+    ctl.on_frame(fn() { hid = hid + 1 }, fn() { finished = finished + 1 })
+    if finished != 1 {
+      bad.push("on_frame after ready must call finish_exit exactly once, got " + finished.to_string())
+    }
+    ctl.close()
+  })
+  let said = said_out.with_lock(fn(xs : Array[String]) -> ImmArray[String] { xs.to_imm() }).to_array()
+  if !said.is_empty() {
+    bad.push("unexpected timeout message: " + said.join("; "))
+  }
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+test "QuitController: deadline fires on waiter thread even while a synchronous stop hook is blocked" (w : World) {
+  let ctl = QuitController::new(limit_ms=60L)
+  let unblock_hook : Channel[Int] = Channel::new(1)
+  let hook_entered = AtomicInt::new(0)
+  let forced = AtomicInt::new(0)
+  let ticks = AtomicInt::new(0)
+  let said_out : Mutex[Array[String]] = Mutex::new([])
+  let bad : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    ctl.reg.wait_for("hung_worker", AtomicInt::new(0))
+    ctl.reg.on_quit("blocking_hook", fn() {
+      hook_entered.store(1)
+      let _ = unblock_hook.recv()
+    })
+    let waiter = ctl.waiter_handle()
+    spawn(s, fn() -> Unit {
+      waiter.run(
+        w,
+        say=fn(line : String) { said_out.with_lock(fn(xs : Array[String]) { xs.push(line) }) },
+        wake=fn() { () },
+        sleep_fn=fn(_ms : Int) { () },
+        now_ms=fn() { ticks.fetch_add(20).to_int64() },
+        grace_ms=0,
+        force_exit=fn() {
+          forced.store(1)
+          let _ = unblock_hook.send(1)
+        },
+      )
+    })
+    // Safety watchdog so a blocked stop hook never hangs the test if the deadline fails to fire before stop_all().
+    spawn(s, fn() -> Unit {
+      let mut waited = 0
+      while forced.load() == 0 && waited < 600 {
+        ls_sleep_ms(20)
+        waited = waited + 20
+      }
+      if forced.load() == 0 {
+        let _ = unblock_hook.send(0)
+      }
+    })
+    let _ = ctl.begin(now_ms=fn() { 0L })
+    if hook_entered.load() != 1 {
+      bad.push("blocking_hook was not entered")
+    }
+    if forced.load() != 1 {
+      bad.push("waiter deadline did not fire while synchronous stop hook was blocked")
+    }
+    ctl.close()
+  })
+  let said = said_out.with_lock(fn(xs : Array[String]) -> ImmArray[String] { xs.to_imm() }).to_array()
+  if said.length() != 1 || !said[0].contains("hung_worker") {
+    bad.push("expected timeout report naming hung_worker, got: " + said.join("; "))
+  }
+  debug_assert(bad.is_empty(), bad.join("; "))
+}
+
+test "QuitController::install_before_quit: defers host exit, runs stop hooks once, and is idempotent on re-entry" {
+  let ctl = QuitController::new(limit_ms=5000L)
+  let mut stops = 0
+  ctl.reg.on_quit("sub", fn() { stops = stops + 1 })
+  let installed : Array[() -> Bool] = []
+  ctl.install_before_quit(register=fn(cb : () -> Bool) { installed.push(cb) })
+  debug_assert(installed.length() == 1, "expected 1 before-quit callback registered")
+  debug_assert(!ctl.quitting() && stops == 0, "must not start quit on install")
+  let cb = installed[0]
+  debug_assert(!cb(), "first host before-quit callback must return false to defer exit")
+  debug_assert(ctl.quitting() && stops == 1, "first callback must enter quit and run stop hooks once")
+  debug_assert(!cb(), "re-entrant host before-quit callback must return false")
+  debug_assert(stops == 1, "re-entrant callback must not re-run stop hooks")
+  ctl.close()
+}

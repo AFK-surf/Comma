@@ -5,7 +5,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
   """
   use BridgeForTeamsWeb.DashboardCase, async: false
 
-  alias BridgeForTeams.{Memberships, Operators, Projects, Repo}
+  alias BridgeForTeams.{Memberships, Projects, Repo}
   alias BridgeForTeams.Salix.{Erpc, Reconciler}
   alias BridgeForTeams.Schema.Project
 
@@ -38,38 +38,6 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
       bystander: bystander,
       bystander_conn: log_in_user(build_conn(), bystander)
     }
-  end
-
-  test "only a Swarm admin reads learned docs, and nobody writes retired doc routes", ctx do
-    %{conn: conn, org: org, bystander: bystander, bystander_conn: bystander_conn} = ctx
-    project = hire!(ctx.owner, org)
-    [memory_doc, _people_doc] = Operators.memory_docs()
-    rule = "Refunds over 500 need a second review."
-    {:ok, _} = Erpc.write_agent_file(router_id(project), memory_doc, rule)
-
-    assert %{
-             "brain" => %{
-               "status" => "ok",
-               "memory" => %{"status" => "ready", "content" => ^rule, "revision" => revision},
-               "people" => %{"status" => "pending", "revision" => nil}
-             }
-           } = badge(conn, org, project)
-
-    {:ok, _} = Memberships.put_project_member(project.id, bystander.id, "user")
-    seen = badge(bystander_conn, org, project)
-    assert seen["brain"] == %{"status" => "forbidden"}
-    refute Jason.encode!(seen) =~ rule
-
-    for doc <- ["memory", "people", "plan"] do
-      assert conn
-             |> put(api(org, "/projects/#{project.id}/operator/docs/#{doc}"), %{
-               "content" => "Changed.",
-               "base_revision" => revision
-             })
-             |> response(404)
-    end
-
-    assert {:ok, ^rule} = Erpc.read_agent_file(router_id(project), memory_doc)
   end
 
   test "Swarm admin edits a playbook; stale base, non-admin, and system skills are refused",
@@ -147,31 +115,6 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
     assert revision(conn, org, project, id) == kept
   end
 
-  test "after archive, owner and lead read handover without brain while a member gets forbidden",
-       %{org: org, owner: owner, bystander: member, bystander_conn: member_conn} do
-    lead = user_fixture()
-    {:ok, _} = Memberships.put_org_member(org.id, lead.id, "member")
-
-    project =
-      BridgeForTeams.TestSupport.OperatorFixture.existing!(org, owner, %{
-        "name" => "Leaving colleague",
-        "lead_user_id" => lead.id
-      })
-
-    drain_all()
-    {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
-    {:ok, _} = Projects.archive_project(Repo.get!(Project, project.id))
-    drain_all()
-
-    for user <- [owner, lead] do
-      seen = badge(log_in_user(build_conn(), user), org, project)
-      assert %{"status" => "ok"} = seen["handover"]
-      refute Map.has_key?(seen, "brain")
-    end
-
-    assert %{"status" => "forbidden"} = badge(member_conn, org, project)["handover"]
-  end
-
   defp api(org, rest), do: "/dashboard/api/v1/orgs/#{org.slug}#{rest}"
   defp data(%{"data" => data}), do: data
 
@@ -204,18 +147,6 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
     drain_all()
     Repo.get!(Project, project.id)
   end
-
-  defp badge(conn, org, project),
-    do:
-      conn
-      |> get(api(org, "/projects/#{project.id}/operator"))
-      |> json_response(200)
-      |> data()
-      |> Map.fetch!("operator")
-
-  defp router_id(project),
-    do:
-      Enum.find(Repo.preload(project, :agents, force: true).agents, &(&1.role == "router")).salix_agent_id
 
   defp drain_all do
     case Reconciler.drain_once() do

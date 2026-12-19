@@ -107,4 +107,34 @@ struct HostWireTests {
         #expect(try decode(#"{"type":"cuaTranscriptError","epoch":3,"commandId":"u1","code":"asr_failed"}"#) ==
             .cuaTranscriptError(epoch: 3, commandId: "u1", code: "asr_failed"))
     }
+
+    @Test func skydiveReplyKeepsLineBreaksAndStatusFitsOneLine() throws {
+        let line = #"{"type":"cuaStatus","epoch":5,"running":0,"steps":[],"speech":"  Ready\n  for review\n","statusLabel":" All\n done "}"#
+        guard case let .cuaStatus(status, _) = try decode(line) else { Issue.record(); return }
+        #expect(status.speech == "Ready\n  for review")
+        #expect(status.statusLabel == "All done")
+        let blank = #"{"type":"cuaStatus","epoch":5,"running":0,"steps":[],"speech":" \n\t","statusLabel":""}"#
+        #expect(try decode(blank) == .cuaStatus(.none, epoch: 5))
+    }
+
+    @Test func skydiveListenStatusConfirmAndReplyWire() throws {
+        let encode = { (event: HostEvent) in
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: AnyHashable]
+        }
+        #expect(try decode(#"{"type":"listenCua","epoch":5,"skydive":true}"#) ==
+            .listenCua(epoch: 5, liveAudio: false, skydive: true))
+        let statusCmd = try decode(
+            #"{"type":"cuaStatus","epoch":5,"running":1,"steps":[{"text":"Click Save","state":"working"}],"level":0.45,"confirm":{"id":"c1","action":"Delete file","remainingMs":4200,"totalMs":8000}}"#
+        )
+        #expect(statusCmd == .cuaStatus(QuickCuaStatus(
+            steps: [QuickCuaStep(text: "Click Save", state: .working)],
+            running: 1,
+            level: 0.45,
+            confirm: QuickCuaConfirm(id: "c1", action: "Delete file", remainingMs: 4200, totalMs: 8000)
+        ), epoch: 5))
+        #expect(try encode(.cuaConfirmReply(commandId: "c1", proceed: true)) ==
+            ["type": "cuaConfirmReply", "commandId": "c1", "continue": true])
+        #expect(try encode(.cuaConfirmReply(commandId: "c1", proceed: false)) ==
+            ["type": "cuaConfirmReply", "commandId": "c1", "continue": false])
+    }
 }

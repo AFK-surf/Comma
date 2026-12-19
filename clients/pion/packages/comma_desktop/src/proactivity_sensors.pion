@@ -928,7 +928,10 @@ pub fn redact_local_doc(text : String, path : String) -> String {
       lines.push(l)
     }
   }
-  redact_sensitive_text(lines.join("\n"))
+  match redact_sensitive_text_safe(lines.join("\n")) {
+    RedactionOutcome::Redacted(out, _) => out
+    RedactionOutcome::Blocked(_) => ""
+  }
 }
 
 fn is_under_authorized_roots(path : String, roots : Array[String], aborted : () -> Bool) -> Bool {
@@ -1217,31 +1220,185 @@ pub fn matches_writing_refusal(text : String) -> Bool {
 }
 
 #derive(Eq)
+pub enum LocalWritingIntent {
+  Prd
+  Comparison
+  Summary
+  ReplyDraft
+  Prototype
+}
+
+pub fn LocalWritingIntent::to_wire(self : LocalWritingIntent) -> String {
+  match self {
+    LocalWritingIntent::Prd => "prd"
+    LocalWritingIntent::Comparison => "comparison"
+    LocalWritingIntent::Summary => "summary"
+    LocalWritingIntent::ReplyDraft => "reply_draft"
+    LocalWritingIntent::Prototype => "prototype"
+  }
+}
+
+fn looks_like_code_snippet(raw : String) -> Bool {
+  let trimmed = raw.trim().to_string()
+  let lower = proactivity_ascii_lower(trimmed)
+  let prefixes = [
+    "import ", "export ", "const ", "let ", "var ", "function ", "class ",
+    "def ", "fn ", "pub ", "struct ", "enum ", "return ", "if (", "for (", "while (",
+  ]
+  for p in prefixes {
+    if lower.starts_with(p) {
+      return true
+    }
+  }
+  trimmed.contains("=> {") || trimmed.contains("}\n") || trimmed.contains("};")
+}
+
+fn has_prose_structure(text : String) -> Bool {
+  let punct = ["，", "。", "！", "？", "；", ",", ".", "!", "?", ";", ":", "：", "-", "•", "·"]
+  if contains_any(text, punct) {
+    return true
+  }
+  let mut words = 0
+  let mut in_word = false
+  let mut cjk = 0
+  for cp in proactivity_decode_codepoints(text) {
+    if cp >= 0x4E00 && cp <= 0x9FFF {
+      cjk = cjk + 1
+    }
+    if cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+      in_word = false
+    } else if !in_word {
+      in_word = true
+      words = words + 1
+    }
+  }
+  words >= 6 || cjk >= 15
+}
+
+/// Deterministic <50ms multi-intent classifier (1:1 parity with Electron's `classifyLocalWritingIntent`).
+pub fn classify_local_writing_intent(
+  raw_text : String,
+  selection_mode~ : Bool = false,
+) -> Option[LocalWritingIntent] {
+  let text = clean_utf8(raw_text, 2000)
+  if matches_writing_refusal(text) {
+    return None
+  }
+  let bytes = proactivity_utf8_bytes(text)
+  if bytes < 12 {
+    return None
+  }
+  let lower = proactivity_ascii_lower(text)
+  // 1. comparison
+  if contains_any(text, ["对比", "比较", "优缺点", "选型", "利弊", "异同"]) ||
+    contains_any(lower, ["pros and cons", "trade-off", "tradeoff", "trade-offs", "tradeoffs"]) ||
+    has_ascii_word(lower, "compare") ||
+    has_ascii_word(lower, "comparison") ||
+    has_ascii_word(lower, "versus") ||
+    has_ascii_word(lower, "vs") {
+    return Some(LocalWritingIntent::Comparison)
+  }
+  // 2. summary
+  if contains_any(text, ["总结", "摘要", "纪要", "复盘", "要点", "行动项", "核心结论", "会议记录"]) ||
+    contains_any(lower, ["action item", "action items", "tl;dr", "tldr", "meeting notes", "meeting note"]) ||
+    has_ascii_word(lower, "summary") ||
+    has_ascii_word(lower, "summarize") ||
+    has_ascii_word(lower, "summarise") ||
+    has_ascii_word(lower, "takeaways") ||
+    has_ascii_word(lower, "takeaway") ||
+    has_ascii_word(lower, "recap") {
+    return Some(LocalWritingIntent::Summary)
+  }
+  // 3. reply_draft
+  if contains_any(text, ["帮我回复", "回邮件", "怎么回", "拟一封", "草拟回复", "回复一下", "起草邮件", "代写回复"]) ||
+    contains_any(lower, [
+      "reply to",
+      "draft an email",
+      "draft a email",
+      "draft email",
+      "draft a reply",
+      "draft reply",
+      "draft a response",
+      "draft response",
+      "respond to",
+      "write back",
+    ]) {
+    return Some(LocalWritingIntent::ReplyDraft)
+  }
+  // 4. prototype
+  if contains_any(text, ["原型", "交互稿", "页面草图", "低保真", "高保真", "界面草图"]) ||
+    contains_any(lower, ["interactive demo"]) ||
+    has_ascii_word(lower, "wireframe") ||
+    has_ascii_word(lower, "wireframes") ||
+    has_ascii_word(lower, "prototype") ||
+    has_ascii_word(lower, "prototypes") ||
+    has_ascii_word(lower, "mockup") ||
+    has_ascii_word(lower, "mockups") {
+    return Some(LocalWritingIntent::Prototype)
+  }
+  // 5. prd
+  if matches_writing_intent(text) {
+    return Some(LocalWritingIntent::Prd)
+  }
+  // 6. selection_mode substantive prose fallback (>= 40 UTF-8 bytes, non-code)
+  if selection_mode && bytes >= 40 {
+    if looks_like_code_snippet(raw_text) || !has_prose_structure(text) {
+      return None
+    }
+    if text.contains("|") || text.contains("对比") || has_ascii_word(lower, "vs") {
+      return Some(LocalWritingIntent::Comparison)
+    }
+    if text.contains("?") ||
+      text.contains("？") ||
+      contains_any(text, ["你好", "您好", "请问", "麻烦", "回复"]) ||
+      has_ascii_word(lower, "hi") ||
+      has_ascii_word(lower, "hello") ||
+      has_ascii_word(lower, "dear") ||
+      lower.contains("re:") ||
+      lower.contains("subject:") {
+      return Some(LocalWritingIntent::ReplyDraft)
+    }
+    return Some(LocalWritingIntent::Summary)
+  }
+  None
+}
+
+#derive(Eq)
 pub struct LocalWritingPayload {
   pub app_name : String
   pub title : Option[String]
   pub text : String
+  pub selection_mode : Bool
+  pub intent_hint : Option[LocalWritingIntent]
 }
 
 pub struct LocalWritingObservation {
   pub has_strong_url_anchor : Bool
+  pub doc_anchor : Option[StrongAnchor]
+  pub page_origin : Option[String]
+  pub anchor_url : Option[String]
   pub window_id : Option[Int64]
   pub bundle_id : String
   pub app_name : String
   pub title : Option[String]
   pub element_hash : Option[String]
   pub text : String
+  pub selection_mode : Bool
 }
 
 #derive(Eq)
 pub struct DesktopNoteFire {
+  pub anchor : StrongAnchor
   pub anchor_key : String
+  pub breakpoint_kind : BreakpointKind
   pub payload : LocalWritingPayload
 }
 
 struct PendingDesktopNote {
   dedup_key : String
+  anchor : StrongAnchor
   anchor_key : String
+  breakpoint_kind : BreakpointKind
   window_id : Option[Int64]
   content_hash : String
   payload : LocalWritingPayload
@@ -1328,7 +1485,18 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
       return
     }
   }
-  if lw.has_strong_url_anchor || is_excluded_writing_bundle(lw.bundle_id) {
+  let is_doc_anchor = match lw.doc_anchor {
+    Some(a) => a.anchor_type == AnchorType::Notion || a.anchor_type == AnchorType::Drive
+    None => false
+  }
+  if lw.has_strong_url_anchor && !is_doc_anchor {
+    self.cancel(clear_anchor=true)
+    return
+  }
+  let is_allowed_browser_doc = browser_bundle_ids().contains(lw.bundle_id) &&
+    (is_allowed_browser_doc_origin(lw.page_origin, anchor_url=lw.anchor_url) || is_doc_anchor)
+  if (!is_allowed_browser_doc && is_excluded_writing_bundle(lw.bundle_id)) ||
+    lw.bundle_id.starts_with("com.jetbrains.") {
     self.cancel(clear_anchor=true)
     return
   }
@@ -1337,22 +1505,41 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
     Some(t) => clean_utf8(t, 160)
     None => ""
   }
-  let anchor_key = desktop_note_anchor_key(lw.bundle_id, title, lw.window_id)
+  let target_anchor = match lw.doc_anchor {
+    Some(a) if a.anchor_type == AnchorType::Notion || a.anchor_type == AnchorType::Drive => a
+    _ => StrongAnchor::{
+      anchor_type: AnchorType::DesktopNote,
+      key: desktop_note_anchor_key(lw.bundle_id, title, lw.window_id),
+      document_edge: false,
+    }
+  }
+  let anchor_key = target_anchor.key
   if self.active_anchor_key != Some(anchor_key) {
     self.cancel(clear_anchor=false)
   }
   self.active_anchor_key = Some(anchor_key)
   self.active_window_id = lw.window_id
-  let text = clean_utf8(redact_sensitive_text(lw.text), 2000)
-  if app_name == "" ||
-    proactivity_decode_codepoints(text).length() < 12 ||
-    proactivity_utf8_bytes(text) < 12 ||
-    matches_writing_refusal(text) ||
-    !matches_writing_intent(text) {
+  let redacted_text = match redact_sensitive_text_safe(lw.text) {
+    RedactionOutcome::Redacted(out, _) => out
+    RedactionOutcome::Blocked(_) => {
+      self.cancel(clear_anchor=false)
+      return
+    }
+  }
+  let text = clean_utf8(redacted_text, 2000)
+  let intent = match classify_local_writing_intent(text, selection_mode=lw.selection_mode) {
+    Some(i) => i
+    None => {
+      self.cancel(clear_anchor=false)
+      return
+    }
+  }
+  if app_name == "" {
     self.cancel(clear_anchor=false)
     return
   }
-  let content_hash = proactivity_sha256_hex(app_name + "\u{0}" + title + "\u{0}" + text)
+  let mode_tag = if lw.selection_mode { "1" } else { "0" }
+  let content_hash = proactivity_sha256_hex(app_name + "\u{0}" + title + "\u{0}" + mode_tag + "\u{0}" + intent.to_wire() + "\u{0}" + text)
   if self.triggered_hash.get(anchor_key) == Some(content_hash) {
     self.cancel(clear_anchor=false)
     return
@@ -1370,17 +1557,23 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
       }
     None => ()
   }
+  let delay_ms = if lw.selection_mode { SELECTION_PAUSE_MS } else { DESKTOP_NOTE_DEBOUNCE_MS }
+  let breakpoint_kind = if lw.selection_mode { BreakpointKind::SelectionPause } else { BreakpointKind::IdlePause }
   self.pending = Some(PendingDesktopNote::{
     dedup_key,
+    anchor: target_anchor,
     anchor_key,
+    breakpoint_kind,
     window_id: lw.window_id,
     content_hash,
     payload: LocalWritingPayload::{
       app_name,
       title: if title == "" { None } else { Some(title) },
       text,
+      selection_mode: lw.selection_mode,
+      intent_hint: Some(intent),
     },
-    due_at_ms: now_ms + DESKTOP_NOTE_DEBOUNCE_MS,
+    due_at_ms: now_ms + delay_ms,
   })
 }
 
@@ -1485,7 +1678,9 @@ pub fn DesktopNoteTrigger::poll_due(
     self.triggered_hash.remove(oldest)
   }
   Some(DesktopNoteFire::{
+    anchor: p.anchor,
     anchor_key: p.anchor_key,
+    breakpoint_kind: p.breakpoint_kind,
     payload: p.payload,
   })
 }
@@ -1591,7 +1786,10 @@ pub fn is_allowed_clip_shot_path(path : String, sensor_pid : Option[Int]) -> Boo
 }
 
 pub fn clean_screenshot_text(s : String) -> String {
-  let redacted = redact_sensitive_text(s)
+  let redacted = match redact_sensitive_text_safe(s) {
+    RedactionOutcome::Redacted(out, _) => out
+    RedactionOutcome::Blocked(_) => return ""
+  }
   let cps = proactivity_decode_codepoints(redacted)
   let out : Array[Int] = []
   let mut prev_space = true

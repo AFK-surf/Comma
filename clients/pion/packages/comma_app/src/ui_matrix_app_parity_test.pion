@@ -1,0 +1,224 @@
+// Regression tests for Wave P-UI-MATRIX-APP (12 P1 visual/state fixes in comma_app).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn uima_has_shadow_around(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Bool {
+  let (rx, ry, rw, rh) = rect
+  for s in t.drawn_shadows() {
+    let (sx, sy, sw, sh, _, sblur, _) = s
+    if sblur > 0.0 && sx + sw > rx && sx < rx + rw && sy + sh > ry && sy < ry + rh && sw >= rw - 40.0 && sh >= rh - 40.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn uima_outer_surface_clips(t : ui::Tester, rect : (Double, Double, Double, Double), ground : Int64) -> Option[Bool] {
+  let (rx, ry, rw, rh) = rect
+  for d in t.drawn() {
+    if d.ground == ground && (d.x - rx).abs() <= 2.0 && (d.y - ry).abs() <= 2.0 && (d.w - rw).abs() <= 2.0 && (d.h - rh).abs() <= 2.0 {
+      return Some(d.clips)
+    }
+  }
+  None
+}
+
+test "ui-matrix-app: Command Palette modal and Composer @ menu do not clip outer shadow" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let c = comma_ui::colors()
+
+  // 1. Command Palette modal outer box must not clip and must paint shadow_3xl.
+  let m_pal = comma_app_state::AppModel::new(tasks=comma_app_state::fixture_tasks())
+  let t_pal = page(m_pal, w=1200.0, h=760.0)
+  t_pal.run_for(200.0)
+  m_pal.act(comma_app_state::AppAction::OpenPalette)
+  t_pal.run_for(400.0)
+  let pal_rect = t_pal.get(view::Role::Dialog, label=msg("search_palette_label")).rect
+  debug_assert(uima_outer_surface_clips(t_pal, pal_rect, c.main_panel_bg) == Some(false), "Command Palette outer dialog must not set clips(true)")
+  debug_assert(uima_has_shadow_around(t_pal, pal_rect), "Command Palette outer dialog must draw shadow_3xl")
+  t_pal.dispose()
+
+  // 2. Composer `@` mention menu outer box must not clip and must paint shadow_lg.
+  let m_chat = comma_app_state::AppModel::new(tasks=comma_app_state::fixture_tasks())
+  let t_chat = page(m_chat, w=1200.0, h=760.0)
+  t_chat.run_for(300.0)
+  let tf_label = t_chat.all(view::Role::TextField)[0].label
+  t_chat.click(view::Role::TextField, label=tf_label)
+  t_chat.type_text("@")
+  t_chat.run_for(400.0)
+  let menu_rect = t_chat.get(view::Role::List, label=msg("chat_mention_menu")).rect
+  debug_assert(uima_outer_surface_clips(t_chat, menu_rect, c.bg_popup_secondary) == Some(false), "Composer @ menu outer panel must not set clips(true)")
+  debug_assert(uima_has_shadow_around(t_chat, menu_rect), "Composer @ menu outer panel must draw shadow_lg")
+  t_chat.dispose()
+}
+
+test "ui-matrix-app: MessageReplyPreview brightens to alpha=1.0 on hover" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let target = comma_app_state::Message::{
+    id: "m-orig",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms - 60000L,
+    parts: [comma_app_state::Part::Markdown("Original target message")],
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    message_reply_preview(root, "m-orig", Some(target), fn(_id) { () }, author="Comma")
+  }, w=480.0, h=160.0, theme=comma_ui::ui_theme)
+  t.run_for(100.0)
+
+  let reply_rect = t.get(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Comma: Original target message")])).rect
+  let bubble_alpha = fn() -> Double {
+    for d in t.drawn() {
+      if d.edge.0 > 0.0 && d.x >= reply_rect.0 - 2.0 && d.x + d.w <= reply_rect.0 + reply_rect.2 + 2.0 && d.y >= reply_rect.1 - 2.0 && d.y + d.h <= reply_rect.1 + reply_rect.3 + 2.0 {
+        return d.alpha
+      }
+    }
+    -1.0
+  }
+
+  t.move_to(470.0, 150.0)
+  t.run_for(100.0)
+  let rest_a = bubble_alpha()
+  debug_assert((rest_a - 0.7).abs() < 0.05, "MessageReplyPreview rests at alpha=0.7, got \{rest_a}")
+
+  t.move_to(reply_rect.0 + reply_rect.2 * 0.5, reply_rect.1 + reply_rect.3 * 0.5)
+  t.run_for(200.0)
+  let hover_a = bubble_alpha()
+  debug_assert((hover_a - 1.0).abs() < 0.02, "MessageReplyPreview brightens to alpha=1.0 on hover, got \{hover_a}")
+  t.dispose()
+}
+
+test "ui-matrix-app: disabled round_button does not change ground on hover" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  comma_ui::set_dark(Some(false))
+  let c = comma_ui::colors()
+  let rest_bg = c.ai_input_panel_bg_disabled
+  let hover_bg = c.button_primary_bg_hover
+  debug_assert(rest_bg != hover_bg, "test requires distinct rest and hover grounds")
+
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = round_button(
+      root,
+      ic("ArrowUpIcon"),
+      fn() { "Send" },
+      fn() { () },
+      fn() { rest_bg },
+      fn() { hover_bg },
+      fn() { c.ai_input_panel_icon_disabled },
+      disabled=fn() { true },
+    )
+  }, w=200.0, h=120.0, theme=comma_ui::ui_theme)
+  t.run_for(100.0)
+  let rect = t.get(view::Role::Button, label="Send").rect
+  let btn_ground = fn() -> Int64 {
+    for d in t.drawn() {
+      if d.ground != 0L && (d.x - rect.0).abs() <= 1.0 && (d.y - rect.1).abs() <= 1.0 && (d.w - rect.2).abs() <= 1.0 && (d.h - rect.3).abs() <= 1.0 {
+        return d.ground
+      }
+    }
+    0L
+  }
+  debug_assert(btn_ground() == rest_bg, "disabled round_button rests on rest_bg")
+  t.move_to(rect.0 + rect.2 * 0.5, rect.1 + rect.3 * 0.5)
+  t.run_for(300.0)
+  debug_assert(btn_ground() == rest_bg, "disabled round_button must not change ground on hover")
+  t.dispose()
+}
+
+test "ui-matrix-app: PreviewViewToggle hovers unselected icon to fg_primary and draws shadow on selected" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  comma_ui::set_dark(Some(false))
+  let c = comma_ui::colors()
+  let chosen = signals::signal(0)
+
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = preview_view_toggle_node(root, "View mode", [("FileTextIcon", "Tree"), ("CodeIcon", "Source")], chosen)
+  }, w=200.0, h=120.0, theme=comma_ui::ui_theme)
+  t.run_for(100.0)
+
+  let tree_rect = t.get(view::Role::Button, label="Tree").rect
+  let src_rect = t.get(view::Role::Button, label="Source").rect
+  debug_assert(uima_has_shadow_around(t, tree_rect), "selected PreviewViewToggle option must draw shadow_xs")
+
+  let icon_tint_in = fn(rect : (Double, Double, Double, Double)) -> Int64 {
+    for d in t.drawn() {
+      if d.tint != 0L && (d.w - comma_tokens::space_xl).abs() < 0.5 && (d.h - comma_tokens::space_xl).abs() < 0.5 && d.x >= rect.0 - 1.0 && d.x + d.w <= rect.0 + rect.2 + 1.0 && d.y >= rect.1 - 1.0 && d.y + d.h <= rect.1 + rect.3 + 1.0 {
+        return d.tint
+      }
+    }
+    0L
+  }
+
+  t.move_to(1.0, 1.0)
+  t.run_for(100.0)
+  debug_assert(icon_tint_in(src_rect) == c.fg_tertiary, "unselected PreviewViewToggle option rests in fg_tertiary")
+
+  t.move_to(src_rect.0 + src_rect.2 * 0.5, src_rect.1 + src_rect.3 * 0.5)
+  t.run_for(100.0)
+  debug_assert(icon_tint_in(src_rect) == c.fg_primary, "hovered unselected PreviewViewToggle option switches to fg_primary")
+  t.dispose()
+}
+
+test "ui-matrix-app: composer_place_row shows focus ring on Tab focus" {
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    composer_place_row(root, "Cloud", "CloudIcon", false, true, fn() { () })
+  }, w=320.0, h=120.0, theme=comma_ui::ui_theme)
+  t.run_for(100.0)
+  let rect = t.get(view::Role::Button, label="Cloud").rect
+  t.key(ui::key_tab)
+  t.run_for(100.0)
+  let mut has_ring = false
+  for d in t.drawn() {
+    if d.ring.0 >= comma_ui::focus_ring_width() - 0.01 && (d.x - rect.0).abs() <= 2.0 && (d.y - rect.1).abs() <= 2.0 {
+      has_ring = true
+    }
+  }
+  debug_assert(has_ring, "composer_place_row must show focus ring on Tab focus")
+  t.dispose()
+}
+
+test "ui-matrix-app: settings_devices row hover ground contrasts with dark card surface" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(true))
+  let c = comma_ui::colors()
+  debug_assert(c.bg_secondary != c.main_panel_item_bg, "dark bg_secondary must differ from main_panel_item_bg")
+
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1200.0, h=760.0, dark=true, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+
+  let row_rect = t.get(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")])).rect
+  let row_ground = fn() -> Int64 {
+    for d in t.drawn() {
+      if d.ground != 0L && (d.x - row_rect.0).abs() <= 1.0 && (d.y - row_rect.1).abs() <= 1.0 && (d.w - row_rect.2).abs() <= 1.0 && (d.h - row_rect.3).abs() <= 1.0 {
+        return d.ground
+      }
+    }
+    0L
+  }
+
+  t.move_to(1.0, 1.0)
+  t.run_for(200.0)
+  debug_assert(row_ground() == 0L, "settings_devices row rests transparent over card surface")
+
+  t.move_to(row_rect.0 + row_rect.2 * 0.5, row_rect.1 + row_rect.3 * 0.5)
+  t.run_for(300.0)
+  let hover_g = row_ground()
+  debug_assert(hover_g == c.bg_secondary && hover_g != c.main_panel_item_bg, "settings_devices dark hover ground must be bg_secondary (distinct from main_panel_item_bg)")
+
+  t.dispose()
+  comma_ui::set_dark(Some(false))
+}

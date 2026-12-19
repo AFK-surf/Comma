@@ -34,7 +34,13 @@
     "com.vivaldi.Vivaldi",
     "com.operasoftware.Opera"
   ],
-  "allowedBrowserOriginHosts": [],
+  "allowedBrowserOriginHosts": [
+    "notion.so",
+    "docs.google.com",
+    "drive.google.com",
+    "feishu.cn",
+    "larksuite.com"
+  ],
   "blockedWindowPatterns": [],
   "webAreaComposerBundleIds": [
     "com.apple.mail",

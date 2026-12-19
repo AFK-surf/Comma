@@ -54,6 +54,7 @@ defmodule SalixIM.PhotonIMessage do
   @list_page_size 100
   # Photon limits a project to 50 dedicated lines of each type.
   @line_page_size 100
+  @max_xml_tag_bytes 2_048
 
   def config, do: SystemsRuntime.get_env(:salix_im, :imessage_photon, [])
 
@@ -63,6 +64,9 @@ defmodule SalixIM.PhotonIMessage do
         is_binary(config()[key]) and String.trim(config()[key]) != ""
       end)
   end
+
+  @doc "True when Photon iMessage group replies are enabled."
+  def group_replies_enabled?, do: config()[:group_replies] == true
 
   @doc "The largest file, in bytes, that Comma uploads to or downloads from Photon."
   def max_file_bytes, do: @max_file_bytes
@@ -407,6 +411,33 @@ defmodule SalixIM.PhotonIMessage do
     do: {:error, :imessage_unavailable}
 
   @doc """
+  Lists the newest Messages of one Space in both directions, newest first, one page.
+  """
+  def list_space_messages(space_id, perspective_user_id, page_size \\ 25)
+
+  def list_space_messages(space_id, perspective_user_id, page_size)
+      when is_binary(space_id) and space_id != "" and
+             is_binary(perspective_user_id) and perspective_user_id != "" and
+             is_integer(page_size) and page_size > 0 do
+    params = [
+      spaceId: space_id,
+      perspectiveUserId: perspective_user_id,
+      order: "desc",
+      pageSize: page_size,
+      includeDeleted: false
+    ]
+
+    case request(:get, "/messages", params: params) do
+      {:ok, %{"items" => items}} when is_list(items) -> {:ok, Enum.filter(items, &is_map/1)}
+      {:ok, _body} -> {:error, :imessage_unavailable}
+      error -> error
+    end
+  end
+
+  def list_space_messages(_space_id, _perspective_user_id, _page_size),
+    do: {:error, :imessage_unavailable}
+
+  @doc """
   Maps one received Photon Message to the transport-neutral iMessage event
   that `CommaWeb.IMessageIntegration.handle_event/1` handles.
   Read receipts, typing and other content without text or attachments map to `:ignore`.
@@ -414,11 +445,20 @@ defmodule SalixIM.PhotonIMessage do
   def to_event(%{"id" => id, "sentBy" => sent_by, "space" => space, "content" => content} = msg)
       when is_binary(id) and is_map(sent_by) and is_map(space) and is_map(content) do
     participants = List.wrap(space["participantIds"])
+    is_group = group_space?(space, participants)
 
     agent_user_id =
-      get_in(msg, ["receivedBy", "id"]) || Enum.find(participants, &(&1 != sent_by["id"]))
+      if is_group do
+        get_in(msg, ["receivedBy", "id"])
+      else
+        get_in(msg, ["receivedBy", "id"]) || Enum.find(participants, &(&1 != sent_by["id"]))
+      end
 
-    {text, attachments} = content_parts(content)
+    {text, attachments, mentions} = parse_content(content)
+
+    bot_mentioned =
+      is_binary(agent_user_id) and agent_user_id != "" and
+        Enum.any?(mentions, &(&1["user"] == agent_user_id))
 
     if (text in [nil, ""] and attachments == []) or msg["status"] not in [nil, "received"] do
       :ignore
@@ -434,9 +474,11 @@ defmodule SalixIM.PhotonIMessage do
              "sender_handle" => normalize_handle(sent_by["handle"]) || "",
              "chat_guid" => space["id"],
              "agent_user_id" => agent_user_id,
-             "is_group" => group_space?(space, participants),
+             "is_group" => is_group,
              "text" => text,
              "attachments" => attachments,
+             "mentions" => mentions,
+             "bot_mentioned" => bot_mentioned,
              "reply_to_message_id" => msg["parentMessageId"]
            }
            |> put_message_transport(message_transport(msg))
@@ -473,25 +515,240 @@ defmodule SalixIM.PhotonIMessage do
 
   defp group_space?(_space, participants), do: length(participants) != 2
 
+  @doc """
+  Parses Photon message content into `{text, attachments, mentions}`.
+  Only `type: "text"` with `format: "xml"` is scanned for `<mention>` tags;
+  all other formats yield `mentions == []`. Tags are tokenized before XML
+  entities are unescaped so `&lt;mention ...&gt;` stays plain text.
+  """
+  def parse_content(%{"type" => "text", "format" => "xml", "text" => text})
+      when is_binary(text) do
+    cleaned = String.replace(text, <<0>>, "")
+    {rendered, mentions} = parse_xml_text(cleaned)
+    {rendered, [], mentions}
+  end
+
   # Pasted text can hold NUL characters, which PostgreSQL text and jsonb refuse.
   # Keeping one would fail every later receiver pass.
-  defp content_parts(%{"type" => "text", "text" => text}) when is_binary(text),
-    do: {String.replace(text, <<0>>, ""), []}
+  def parse_content(%{"type" => "text", "text" => text}) when is_binary(text),
+    do: {String.replace(text, <<0>>, ""), [], []}
 
   # iMessage reports a voice memo as an `audio/*` attachment. The v2 schema
   # also reserves a `voice` content type with the same attachment ID.
-  defp content_parts(%{"type" => type, "attachmentId" => id})
-       when type in ["attachment", "voice"] and is_binary(id) and id != "",
-       do: {nil, [%{"attachment_id" => id}]}
+  def parse_content(%{"type" => type, "attachmentId" => id})
+      when type in ["attachment", "voice"] and is_binary(id) and id != "",
+      do: {nil, [%{"attachment_id" => id}], []}
 
-  defp content_parts(%{"type" => "group", "parts" => parts}) when is_list(parts) do
-    parts = Enum.map(parts, &content_parts/1)
-    texts = parts |> Enum.map(&elem(&1, 0)) |> Enum.reject(&(&1 in [nil, ""]))
+  def parse_content(%{"type" => "group", "parts" => parts}) when is_list(parts) do
+    parsed = Enum.map(parts, &parse_content/1)
+    texts = parsed |> Enum.map(&elem(&1, 0)) |> Enum.reject(&(&1 in [nil, ""]))
     text = if texts == [], do: nil, else: Enum.join(texts, "\n")
-    {text, Enum.flat_map(parts, &elem(&1, 1))}
+    attachments = Enum.flat_map(parsed, &elem(&1, 1))
+    mentions = Enum.flat_map(parsed, &elem(&1, 2))
+    {text, attachments, mentions}
   end
 
-  defp content_parts(_content), do: {nil, []}
+  def parse_content(_content), do: {nil, [], []}
+
+  # Hand-written XML lexical scanner: splits tags before unescaping XML entities
+  # so escaped tags like `&lt;mention user="..."&gt;` can never forge a mention.
+  defp parse_xml_text(binary) do
+    tokens = tokenize_xml(binary, [])
+    render_xml_tokens(tokens, [], [])
+  end
+
+  defp tokenize_xml(<<>>, acc), do: Enum.reverse(acc)
+
+  defp tokenize_xml(binary, acc) do
+    case :binary.match(binary, "<") do
+      :nomatch ->
+        Enum.reverse([{:text, binary} | acc])
+
+      {0, 1} ->
+        case scan_xml_tag(binary) do
+          {:tag, inner, rest} ->
+            tokenize_xml(rest, [{:tag, inner} | acc])
+
+          :literal ->
+            <<char::binary-size(1), rest::binary>> = binary
+            tokenize_xml(rest, [{:text, char} | acc])
+        end
+
+      {pos, 1} ->
+        <<head::binary-size(^pos), rest::binary>> = binary
+        tokenize_xml(rest, [{:text, head} | acc])
+    end
+  end
+
+  # Recognizes `<name ...>`, `</name>`, `<name .../>` where name starts with ASCII letter.
+  defp scan_xml_tag(<<"</", first, _rest::binary>> = bin)
+       when first in ?a..?z or first in ?A..?Z do
+    find_tag_end(bin, 2, nil)
+  end
+
+  defp scan_xml_tag(<<"<", first, _rest::binary>> = bin)
+       when first in ?a..?z or first in ?A..?Z do
+    find_tag_end(bin, 1, nil)
+  end
+
+  defp scan_xml_tag(_bin), do: :literal
+
+  defp find_tag_end(bin, pos, _quote)
+       when pos >= byte_size(bin) or pos > @max_xml_tag_bytes,
+       do: :literal
+
+  defp find_tag_end(bin, pos, nil) do
+    case :binary.at(bin, pos) do
+      ?> ->
+        inner = binary_part(bin, 1, pos - 1)
+        rest = binary_part(bin, pos + 1, byte_size(bin) - pos - 1)
+        {:tag, inner, rest}
+
+      ?" ->
+        find_tag_end(bin, pos + 1, ?")
+
+      ?' ->
+        find_tag_end(bin, pos + 1, ?')
+
+      _ ->
+        find_tag_end(bin, pos + 1, nil)
+    end
+  end
+
+  defp find_tag_end(bin, pos, quote_char) do
+    if :binary.at(bin, pos) == quote_char do
+      find_tag_end(bin, pos + 1, nil)
+    else
+      find_tag_end(bin, pos + 1, quote_char)
+    end
+  end
+
+  defp render_xml_tokens([], text_acc, mentions_acc) do
+    text = text_acc |> Enum.reverse() |> IO.iodata_to_binary()
+    {text, Enum.reverse(mentions_acc)}
+  end
+
+  defp render_xml_tokens([{:text, raw} | rest], text_acc, mentions_acc) do
+    render_xml_tokens(rest, [unescape_xml(raw) | text_acc], mentions_acc)
+  end
+
+  defp render_xml_tokens([{:tag, inner} | rest], text_acc, mentions_acc) do
+    case classify_tag(inner) do
+      {:open, "mention", attrs} ->
+        case take_until_close_mention(rest, []) do
+          {:ok, inner_text, after_close} ->
+            mention = build_mention(attrs, inner_text)
+
+            mentions_acc =
+              if is_map(mention), do: [mention | mentions_acc], else: mentions_acc
+
+            rendered = format_mention_display(inner_text)
+            render_xml_tokens(after_close, [rendered | text_acc], mentions_acc)
+
+          :unclosed ->
+            render_xml_tokens(rest, text_acc, mentions_acc)
+        end
+
+      _other_tag ->
+        # Strip known/unknown XML tags (`<b>`, `<i>`, `<u>`, `<s>`, `<effect>`, `<emoji>`, closing tags), keeping inner text.
+        render_xml_tokens(rest, text_acc, mentions_acc)
+    end
+  end
+
+  defp take_until_close_mention([], _acc), do: :unclosed
+
+  defp take_until_close_mention([{:tag, inner} | rest], acc) do
+    case classify_tag(inner) do
+      {:close, "mention"} ->
+        {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+
+      _ ->
+        take_until_close_mention(rest, acc)
+    end
+  end
+
+  defp take_until_close_mention([{:text, raw} | rest], acc) do
+    take_until_close_mention(rest, [unescape_xml(raw) | acc])
+  end
+
+  defp classify_tag(inner) do
+    trimmed = String.trim(inner)
+
+    cond do
+      String.starts_with?(trimmed, "/") ->
+        name =
+          trimmed
+          |> String.trim_leading("/")
+          |> String.trim()
+          |> String.downcase()
+
+        {:close, name}
+
+      String.ends_with?(trimmed, "/") ->
+        {:self_closing, tag_name(trimmed)}
+
+      true ->
+        case Regex.run(~r/^([A-Za-z][A-Za-z0-9:_-]*)(?:\s+(.*))?$/s, trimmed) do
+          [_, name] ->
+            {:open, String.downcase(name), %{}}
+
+          [_, name, attr_str] ->
+            {:open, String.downcase(name), parse_xml_attrs(attr_str)}
+
+          _ ->
+            :other
+        end
+    end
+  end
+
+  defp tag_name(trimmed) do
+    case Regex.run(~r/^([A-Za-z][A-Za-z0-9:_-]*)/, trimmed) do
+      [_, name] -> String.downcase(name)
+      _ -> ""
+    end
+  end
+
+  defp parse_xml_attrs(str) do
+    Regex.scan(~r/([A-Za-z][A-Za-z0-9:_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/, str)
+    |> Enum.reduce(%{}, fn
+      [_, name, dq], acc -> Map.put(acc, String.downcase(name), unescape_xml(dq))
+      [_, name, "", sq], acc -> Map.put(acc, String.downcase(name), unescape_xml(sq))
+      [_, name, dq, _], acc -> Map.put(acc, String.downcase(name), unescape_xml(dq))
+      _, acc -> acc
+    end)
+  end
+
+  defp build_mention(attrs, display) do
+    user = attrs["user"] && String.trim(attrs["user"])
+    handle = normalize_handle(attrs["handle"])
+
+    mention =
+      %{}
+      |> then(fn m ->
+        if is_binary(user) and user != "", do: Map.put(m, "user", user), else: m
+      end)
+      |> then(fn m -> if is_binary(handle), do: Map.put(m, "handle", handle), else: m end)
+
+    if map_size(mention) > 0 do
+      if display != "", do: Map.put(mention, "display", display), else: mention
+    else
+      nil
+    end
+  end
+
+  defp format_mention_display(""), do: ""
+  defp format_mention_display("@" <> _ = display), do: display
+  defp format_mention_display(display), do: "@" <> display
+
+  defp unescape_xml(text) when is_binary(text) do
+    Regex.replace(~r/&(amp|lt|gt|quot|apos);/, text, fn
+      "&amp;" -> "&"
+      "&lt;" -> "<"
+      "&gt;" -> ">"
+      "&quot;" -> "\""
+      "&apos;" -> "'"
+    end)
+  end
 
   @doc "Reads attachment metadata: content type, file name and size."
   def get_attachment(attachment_id) when is_binary(attachment_id) and attachment_id != "" do
@@ -632,6 +889,26 @@ defmodule SalixIM.PhotonIMessage do
   end
 
   defp text_content(text), do: %{"type" => "text", "format" => "plain", "text" => text}
+
+  @doc """
+  Sends text with a caller-supplied deterministic idempotency key.
+  If Photon reports `IDEMPOTENCY_KEY_REUSED`, treats the message as already
+  sent rather than resending or failing.
+  """
+  def send_text_idempotent(sender_id, space_id, text, parent_id, idempotency_key)
+      when is_binary(sender_id) and sender_id != "" and
+             is_binary(space_id) and space_id != "" and
+             is_binary(text) and text != "" and
+             (is_nil(parent_id) or is_binary(parent_id)) and
+             is_binary(idempotency_key) and idempotency_key != "" do
+    case send_content(sender_id, space_id, text_content(text), parent_id, idempotency_key, nil) do
+      {:error, %{"provider_code" => "IDEMPOTENCY_KEY_REUSED"}} ->
+        {:ok, %{"idempotency_key" => idempotency_key, "already_sent" => true}}
+
+      other ->
+        other
+    end
+  end
 
   defp resend_token(key, since, parent_id) do
     %{"k" => key, "t" => since, "p" => parent_id}
@@ -891,11 +1168,11 @@ defmodule SalixIM.PhotonIMessage do
     end
   end
 
-  defp send_content(sender_id, space_id, content, parent_id, key \\ nil, since \\ nil) do
+  defp send_content(sender_id, space_id, content, parent_id, explicit_key \\ nil, since \\ nil) do
     body = %{"spaceId" => space_id, "senderId" => sender_id, "content" => content}
     body = if parent_id, do: Map.put(body, "parentMessageId", parent_id), else: body
 
-    key = key || idempotency_key("send")
+    key = explicit_key || idempotency_key("send")
     since = since || SystemsClock.system_time(:millisecond)
     deadline = SystemsClock.monotonic_time(:millisecond) + @send_budget_ms
     result = post_message(body, key, deadline, 1)
@@ -910,7 +1187,13 @@ defmodule SalixIM.PhotonIMessage do
       when is_binary(parent_id) ->
         case content["type"] do
           type when type in ["text", "attachment"] ->
-            with {:ok, message} <- send_content(sender_id, space_id, content, nil) do
+            fallback_key =
+              if is_binary(explicit_key) and explicit_key != "",
+                do: binary_part(explicit_key, 0, min(byte_size(explicit_key), 58)) <> "-plain",
+                else: nil
+
+            with {:ok, message} <-
+                   send_content(sender_id, space_id, content, nil, fallback_key, since) do
               {:ok, Map.put(message, "reply_fallback", "ordinary_message")}
             end
 

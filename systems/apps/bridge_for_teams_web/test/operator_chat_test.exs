@@ -95,7 +95,7 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
         end
 
       assert {:error, _, _, _, _} = reason
-      {:ok, badge} = Operators.overview(org, Repo.get!(Project, plain.id), owner)
+      paused? = not is_nil(Repo.get!(Project, plain.id).operator_paused_at)
 
       intake =
         SalixIM.ProviderConnects.enqueue_group_router_im_provider_message(
@@ -110,7 +110,7 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
           "om_pause_mark_unavailable"
         )
 
-      refute {badge["operator"]["status"], intake} == {"paused", {:ok, :queued}}
+      refute {paused?, intake} == {true, {:ok, :queued}}
     end)
   end
 

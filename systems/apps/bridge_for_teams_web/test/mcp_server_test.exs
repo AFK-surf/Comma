@@ -352,24 +352,25 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
 
       assert [_only] = Repo.get_by(BridgeForTeams.Schema.Project, org_id: org.id) |> List.wrap()
 
-      for {method, path, body} <- [
-            {"GET", "#{swarm}/operator", nil},
-            {"POST", "#{swarm}/operator/pause", %{"paused" => true}}
-          ] do
-        args = %{"method" => method, "path" => path}
-        args = if body, do: Map.put(args, "body", body), else: args
+      assert %{"status" => 404} =
+               error!(token, "cft_api_call", %{
+                 "method" => "GET",
+                 "path" => "#{swarm}/operator"
+               })
 
-        assert %{"status" => 404, "code" => "operator_not_found"} =
-                 error!(token, "cft_api_call", args),
-               "#{method} #{path}"
-      end
+      assert %{"status" => 404, "code" => "operator_not_found"} =
+               error!(token, "cft_api_call", %{
+                 "method" => "POST",
+                 "path" => "#{swarm}/operator/pause",
+                 "body" => %{"paused" => true}
+               })
 
-      # On an existing AI colleague they answer.
+      # On an existing AI colleague pause answers while GET /operator stays 404.
       existing = BridgeForTeams.TestSupport.OperatorFixture.existing!(org, user, hire)
       existing_swarm = "#{base}/projects/#{existing.id}"
 
-      assert %{"operator" => %{"operator" => %{"role_template" => "custom"}}} =
-               ok!(token, "cft_api_call", %{
+      assert %{"status" => 404} =
+               error!(token, "cft_api_call", %{
                  "method" => "GET",
                  "path" => "#{existing_swarm}/operator"
                })

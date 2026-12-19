@@ -113,7 +113,7 @@ Sec-WebSocket-Protocol: comma.cua.v1
 | `session.start` | `device_id`、`environment`、`crop`、`model_override`、可选 `audio` | 绑定设备和环境。`model_override` 为获准的模型名或 `null`；`audio` 省略或 `null` 为纯文本旧模式，仅 `{"format":"pcm16_16k"}` 开启单连接音频 |
 | `frame.prefetch` | 可选 `draft` | 空闲时预拉首帧。若有实时转写，Salix 可用它做预推理，并在命中坐标动作后异步发送无副作用虚拟光标预瞄 `point(x, y)`（无 OS 输入、Daemon 不置 `_acting`）。运行中忽略 |
 | `user.command` | `command_id`、`text` | 确认指令并打断上一条指令。ID 在会话内唯一 |
-| `user.cancel` | 无 | 取消当前指令并回到 `idle`，保留连接、租约和心跳。空闲时也清除在途取帧、草稿和预推理；开启单连接音频时同步丢弃活跃与已封口未定稿音频 `Segment`（绝不执行迟到 `final`）并在缺少 standby 时重开预热 |
+| `user.cancel` | 可选 `command_id`（非空，≤128 B） | 省略或 `null` 时取消当前指令并回到 `idle`，保留连接、租约和心跳；空闲时清除在途取帧、草稿和预推理，开启单连接音频时丢弃全部活跃与已封口未定稿音频 `Segment`（绝不执行迟到 `final`）并在缺少 standby 时重开预热。指定 `command_id` 时仅精准取消匹配的在跑/排队指令及对应音频 `Segment`，不误杀新指令或清空新一轮预拉；`acting` 期间任何被接纳的新指令或取消均单调置位在跑指令取消标记，后续撤回排队新指令不会复活在跑指令，被覆盖或取消的排队 ID 暂存至 `end_act` 回执屏障后顺序结清 |
 | `audio.begin` | `command_id`（非空，≤128 B） | 开启单句音频采集；若有未封口旧句则先丢弃（绝不执行），并立即触发 `Session.prefetch(nil)` 预拉热帧 |
 | `audio.end` | `command_id` | 仅匹配当前活跃句时封口 ASR `Segment`（15 s 封口超时）并预建下一个 standby `Segment` |
 | `audio.cancel` | 可选 `command_id` | 立即丢弃匹配（或全部未提交）的活跃/已封口音频 `Segment` 并重开 standby，不触发 `Session.command` |
@@ -129,7 +129,7 @@ Session 在接纳指令时登记 `command_id`，包括等待上一条回执的�
 | `type` | 字段 | 语义 |
 | --- | --- | --- |
 | `session.started` | `session_id`、`model`、`coord_space` | 设备打开成功后报告会话初始默认模型和坐标空间；实际逐步路由（如触发降级切 Terra）以已发出的 `step` 事件为准 |
-| `status` | `state`、`step`、`detail` | 当前状态、步骤号和简短说明。未开始时步骤号为 0 |
+| `status` | `state`、`step`、`detail`、可选 `command_id` | 当前状态、步骤号和简短说明（未开始时步骤号为 0）；仅取消与替换发出的 `idle` 携带被结清的 `command_id`，启动、正常 `done` 与普通错误仍发会话级无 `command_id` 的 `idle` |
 | `step` | `command_id`、`speculated`、`step`、`action_id`、`action`、`receipt`、`queue_ms`、`observe_ms`、`model_ms`、`ttft_ms`、`elapsed_ms` | 一次决策及结果。按命令编号 |
 | `say` | `command_id`、`text` | 即时反馈，不写入 IM |
 | `done` | `command_id`、`say`、`steps` | 最终答复和已报告的步骤总数 |
@@ -189,9 +189,9 @@ Quick CUA 在静音 0.15 秒时预热。预热之后到断句之前，开放草�
 已预热或指令已完成的空闲会话也发送 `session.stop`，不等 15 秒保活期结束。`user.cancel` 仅用于程序化取消或本地抢占。
 停止时同一工作区剩余超过 60 秒的 voice key 保留，供下次唤起复用；关闭、切换工作区、登出或退出时立即吊销。
 macOS 客户端同时发送本机通知 `com.comma.cua.daemonStopRequested`。守护进程收到后立即停止采集并收起物理屏幕上的光标，无需等待云端回执。
-设备已开始执行动作时，取消和新指令只更新待处理意图。以最后一次为准。
-Salix 先报告原指令的真实回执，再回到空闲或执行新指令。新指令沿用已提交动作的帧序号和采集时间下限。
-回执未知，或等待回执期间命令超时、心跳失败或心跳超时，均报告 `outcome_unknown`，立即停止控制并丢弃待处理意图。
+设备已开始执行动作时，采用单命令单调性：任何通过接纳校验（非重复、未满 256 上限、非交接中）的新指令或取消均单调置位在跑指令的取消标记，后续撤回排队新指令绝不复活在跑指令的后续步骤；被拒绝的新指令不改变在跑或排队状态。
+`acting` 期间被覆盖或被取消的排队指令 ID 暂存而不提前发 `idle`；Salix 先报告原在跑指令的真实回执 `step`，再在 `end_act` 回执屏障处按入队顺序对暂存排队 ID 发出 `status`（`state: "idle"`、`command_id: <id>`），最后结清原在跑指令（`status(idle, command_id)`）并回到空闲或沿用已提交动作的帧序号与采集时间下限启动最新排队指令。
+异常停控绝对优先：回执未知，或等待回执期间命令超时、心跳失败、心跳超时、安全输入暂停或用户接管时，立即上报对应异常（如 `outcome_unknown`），清空暂存队列与待处理意图且绝不补发任何 `idle`。
 暂停时丢弃未提交的决策。用户解除本机阻塞并明确恢复后，重新校验权限与租约。
 回到 `idle` 后等待新命令。禁止自动执行暂停前的动作。
 任何状态都接受 `session.stop`。连接断开时同样停止决策并清理租约。
@@ -337,7 +337,7 @@ Daemon 只返回同时满足两个下限的帧。到期仍无合格帧则返回 
 Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进程和几何版本。
 持续采集产生的新帧不使已交付的观察自动失效。
 指针动作可命中同一观察帧中已可见的非隐私窗口及应用弹窗。执行前重验目标的 `(window_id, pid)`、几何漂移和实时顶层遮挡。
-对 `click`/`double_click`/`right_click`/`drag`（起点）与 `point`，若未发生唯一可信 AX 吸附，Daemon 在纯内存中对比最近交付观察帧与 SCK 最新帧的目标 16×16 灰度块（补偿窗口平移，非 32BGRA 或无帧时放行），平均绝对差 MAD > 36.0 时直接拒绝返回 `stale_target`（持续动画的无 AX 区域可能触发重取帧）；观察帧像素缓冲仅保留 1 份，随新观察、失效或停止立即释放。
+对 `click`/`double_click`/`right_click`/`drag`（起点）、`point` 与带坐标 `type(x, y)`，若未发生唯一可信 AX 吸附，Daemon 在纯内存中对比最近交付观察帧与 SCK 最新帧的目标 16×16 灰度块（补偿窗口平移，非 32BGRA 或无帧时放行），平均绝对差 MAD > 36.0 时直接拒绝返回 `stale_target`（持续动画的无 AX 区域可能触发重取帧）；观察帧像素缓冲仅保留 1 份，随新观察、失效或停止立即释放。
 无副作用预瞄动作 `point(x, y)` 走与 `click` 相同的窗口、隐私、吸附与局部画面校验，仅以 `hover` 驱动虚拟光标滑行（不播点击波纹），不提交任何 OS 输入事件、不推进 `post_action_ts_ms`、不采集回执后帧。
 无坐标键盘动作仍绑定 `anchor_window_id`，并在执行前重验该窗口仍为实时前台活跃窗口；前台应用切换时 Daemon 立即失效已缓存观察。带坐标 `type(x, y, text, submit)` 在 `windowLayer == 0` 目标点击后、派发首个字符前复核目标窗口归属、隐私遮挡，以及（当点前本就处于前台时）实时前台进程未逃逸，否则立即中止输入与回车并返回 `unknown`（`stale_target`）。未观察的新窗或失效的目标一律返回 `stale_target`。
 设备级 `system` 动作（`volume_up`/`volume_down`/`mute`/`unmute`/`set_volume`/`brightness_up`/`brightness_down`/`play_pause`/`next_track`/`previous_track`；仅 `set_volume` 必填 `0..100` 整数 `value`，其余禁带 `value`）不依赖 `active_window`（空桌面亦可执行），但仍执行全套安全前提检查（`user_takeover`/`lease_lost`/`screen_locked`/`secure_input`）与 64 槽 `action_id` 幂等环。音量与静音直接调用 CoreAudio（优先主音量，回退声道 0/1/2，禁止 `osascript`；不可写时返回 `unsupported_action`，多声道或取消静音部分写入失败返回 `unknown`），亮度与媒体键派发 `NX_KEYTYPE_*` 系统键事件且不移动光标（外接显示器硬件亮度键由 macOS HID 接管，不受支持的显示器可能无效果）。
@@ -417,7 +417,7 @@ Adapter B 按本次请求的坐标空间投影控件。切换模型时重新投�
 
 模型只接收最新一张 JPEG。设备上下文、当前帧非空的 `active_window.app_name`（`active_app`，不依赖 `device_context`）和控件均为不可信数据，只放在用户消息中。
 最近六次动作历史记录动作类型、结果、模型原计划（吸附前）归一化坐标 `at`、吸附控件 `role`（`target`，不含 `label`）、非敏感参数（`key`、`name`、`system` 枚举、`open_url` 的安全 origin `scheme://host[:port]`，剥离 `userinfo`/`path`/`query`/`fragment` 且超 268 字节省略 `url`、绝不截断域名、`typed_len`/`submit`、`dx`/`dy`）、回执布尔值 `effect_changed`、重试拒绝 `reason` 与可用的 `ax_change`；不含原始输入 `text`，交接 `confirmed_steps` 仍仅保留 `posted` 的 `step`/`action`/`outcome`。
-图像哈希相同计一次无进展（`stuck + 1`）；非滚动指针动作（`click`/`double_click`/`right_click`/`drag`）回执明确返回 `effect_changed: false` 时标记本步未产生局部效果（`no_effect?: true`），驱动下一步升级纠偏并在后续步骤产生效果后复位 `no_effect?` 标记（同命令后续步骤仍按第 5.1 节沿用 Terra）；历史仍只读记录可用的 `ax_change`（含 `unchanged` 与 `unchanged_truncated`），不以 AX 未变化单独判定卡顿。
+图像哈希相同计一次无进展（`stuck + 1`）；非滚动指针动作（`click`/`double_click`/`right_click`/`drag`）回执明确返回 `effect_changed: false` 时标记本步未产生局部效果（`no_effect?: true`），驱动下一步升级纠偏并在后续步骤产生效果后复位 `no_effect?` 标记（该单步升级不锁死同命令后续步骤，复位后无其他升级条件时恢复 Haiku）；历史仍只读记录可用的 `ax_change`（含 `unchanged` 与 `unchanged_truncated`），不以 AX 未变化单独判定卡顿。
 
 **只读复用 Standing Memory**
 
@@ -445,8 +445,8 @@ LiveControl 不调用记忆整合器，不写回偏好、截图或 AX 内容，�
 Adapter B 默认使用 `claude-haiku-5-5`，关闭 thinking，使用 AX Diff 和 `:pixel` 原生像素坐标，记录 `fallback: false`。
 显式指定 `model_override: "claude-haiku-5-5"` 时使用相同路由。
 当 Haiku 路由不可用（`:unavailable`）、Adapter B 返回 `:model_response`（含 `Protocol.action/1` 动作语法/基础字段校验失败）、当前帧经完整非截断 AX 扫描确认零交互控件（`ax_empty?: true`，即 `ax_mode != "off"`、`ax_state.nodes` 为空且本帧非截断 `mode in ["full", "unchanged"]` 或保留空基线；严格排除扫描超时/`ax == nil` 无空基线及 `truncated: true`，且 `model_override != "claude-haiku-5-5"`）、上一非滚动指针动作（`click`/`double_click`/`right_click`/`drag`）回执明确返回 `effect_changed: false`（`no_effect?: true` 且 `model_override != "claude-haiku-5-5"`）、当前命令出现 `stuck >= 1`（像素哈希未变）或 `rejected >= 1`，或显式指定 `model_override: "gpt-6.1-terra"` 时，路由至 `gpt-6.1-terra`（`:normalized_1000`）。
-仅当 Haiku 路由不可用（`:unavailable`）、Adapter B 返回 `:model_response`，或 Haiku 在首步零动作（`step == 1`、`history == []`、`model_override != "claude-haiku-5-5"`）直接返回 `done` 时，当步立即用 `gpt-6.1-terra` 重试或复核一次（诚实累加首轮与复核耗时到 `model_ms`；首步 `done` 复核若 Terra 不可用或失败则 fail-open 保留 Haiku 的 `done` 响应，并将失败复核耗时一并计入 `model_ms`）；计费拒绝、后续 `Session` 帧坐标投影越界（`:bounds`）或零面积/反向 `zoom` 几何校验失败不触发当步自动重试。
-由 Haiku 升级后，该命令的后续步骤沿用 Terra，升级当步和后续步骤均记录 `fallback: true`。
+仅当 Haiku 路由不可用（`:unavailable`）、Adapter B 返回 `:model_response`，或 Haiku 在首步零动作（`step == 1`、`history == []`、`model_override != "claude-haiku-5-5"`）直接返回 `done` 时，当步立即用 `gpt-6.1-terra` 重试或复核一次（诚实累加首轮与复核耗时到 `model_ms`；首步 `done` 复核若 Terra 不可用或失败则 fail-open 保留 Haiku 的 `done` 响应，并将失败复核耗时一并计入 `model_ms`；流式预推理阶段 Haiku 首步返回 `done` 时跳过 Terra 复核并标记 `recheck_pending: true`，正式命令命中同文本时不复用该 `done`，复用热帧重跑正式首步并执行 Terra 复核）；计费拒绝、后续 `Session` 帧坐标投影越界（`:bounds`）或零面积/反向 `zoom` 几何校验失败不触发当步自动重试。
+仅当 Haiku 自身路由不可用（`:unavailable`）或返回 `:model_response` 触发回退时，该命令的后续步骤粘性沿用 Terra（`sticky_fallback: true`）；因 `ax_empty?`、`no_effect?`、`stuck`、`rejected` 或首步 `done` 复核触发的单步 Terra 路由仅作用于当步（仍记录 `fallback: true`），条件解除后后续步骤恢复 Haiku。
 Session 在纯内存状态维护同会话最近 3 条有动作命令的脱敏结构化摘要 `recent_commands`（每条仅保留最近 3 条已脱敏动作的 `action`/`target`/`key`/`name`/`system`/`dx`/`dy`/`submit`/`typed_len`/安全 origin `url`/`outcome` 与命令 `outcome`，空动作命令不入队；绝不存原指令文本、`typed_inputs`/原文 `text`、完整 URL 或控件 `label`），仅在非空时作为不可信上下文放入用户消息，随会话进程销毁；严禁写入日志、`session.started`、`step`、`receipt`、`history` 或 `handoff` 交接载荷，且一旦非空即维持 `private_ui` 隔离。
 
 显式指定 `model_override: "gpt-6.1-terra"` 时，所有步骤直接使用 Terra，记录 `fallback: false`。

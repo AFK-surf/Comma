@@ -1014,6 +1014,11 @@ pub enum SettingsCmd {
   // the host says how it goes (`MoreFeed::VoiceSample`) and offers it where it can (`voice_preview_audio`))
   VoiceSamplePlay(String, String)
   VoiceSampleStop
+  // SkydiveHost ChatGPT sign-in actions (handled by desktop host).
+  SkydiveLogin
+  SkydiveCancelLogin
+  SkydiveImportAuth
+  SkydiveLogout
   VoiceCreateKey(String)
   VoiceSetKeyActive(String, Bool)
   ClearVoiceCreatedKey
@@ -2454,8 +2459,27 @@ pub let point_to_ask_pref : String = "pointToAskShortcut"
 pub let quick_chat_pref : String = "quickChatShortcut"
 
 ///|
-/// Quick Control Computer (`quickControlComputerEnabled`, Settings › Debug, macOS): off unless turned on.
+/// Quick Control Computer (`quickControlComputerEnabled`, Settings › Debug, macOS and Windows): off unless turned on.
+pub let quick_cua_shortcut_pref : String = "quickControlComputerShortcut"
+pub let quick_cua_shortcut_default : String = "Alt+Space"
+
+pub fn AppModel::quick_cua_shortcut(self : AppModel) -> String {
+  if (self.platform == Platform::MacOS || self.platform == Platform::Windows) && self.pref_on(quick_cua_pref, false) {
+    self.pref(quick_cua_shortcut_pref, quick_cua_shortcut_default)
+  } else {
+    ""
+  }
+}
+
 pub let quick_cua_pref : String = "quickControlComputerEnabled"
+
+///|
+/// Quick Control Computer engine (`live_control` or `skydive`, default `live_control`).
+pub let quick_cua_engine_pref : String = "quickControlComputerEngine"
+
+///|
+/// Quick Control Computer Skydive observe-only (Dry Run) switch: off by default.
+pub let quick_cua_dry_run_pref : String = "quickControlComputerDryRun"
 
 pub let open_comma_default : String = "Alt+,"
 
@@ -2537,6 +2561,9 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
   let chord = Binding::Chord(press)
   let accel = accel_of(press)
   let refuse = fn() { self.settings_dialog.set(SettingsDialog::ShortcutError(target, "conflict")); none }
+  if target != "quick_cua" && accel == self.quick_cua_shortcut() {
+    return refuse()
+  }
   let active_pa = self.point_to_ask_shortcut()
   if target.starts_with("app:") {
     let slug = target.slice(4, target.length()).to_string()
@@ -2574,11 +2601,13 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
   } else {
     (open_cur != "" && accel == open_cur) || (active_pa != "" && accel == active_pa)
   }
-  if conflict_global {
+  if conflict_global || (target == "quick_cua" && accel == quick_cur) {
     return refuse()
   }
   let pref_key = if target == "open_comma" {
     open_comma_pref
+  } else if target == "quick_cua" {
+    quick_cua_shortcut_pref
   } else if target == "point_to_ask" {
     point_to_ask_pref
   } else {
@@ -2593,6 +2622,9 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
 /// there): Quick Chat's only where it is not the platform's own already (AppSettingsRoute.tsx `quickChatShortcut !==
 /// null`); Open Comma's, Point to Ask's, and each app shortcut's where they have keys.
 pub fn AppModel::shortcut_clearable(self : AppModel, target : String) -> Bool {
+  if target == "quick_cua" {
+    return self.pref(quick_cua_shortcut_pref, quick_cua_shortcut_default) != ""
+  }
   if target == "quick_chat" {
     return self.pref(quick_chat_pref, "") != ""
   }
@@ -2623,6 +2655,9 @@ pub fn AppModel::clear_shortcut(self : AppModel, target : String) -> Array[Effec
     return none
   }
   self.settings_dialog.set(SettingsDialog::NoDialog)
+  if target == "quick_cua" {
+    return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(quick_cua_shortcut_pref, "")))
+  }
   if target == "quick_chat" || target == "open_comma" || target == "point_to_ask" {
     let pref_key = if target == "open_comma" {
       open_comma_pref

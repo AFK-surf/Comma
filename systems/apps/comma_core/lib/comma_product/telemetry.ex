@@ -238,6 +238,11 @@ defmodule CommaProduct.Telemetry do
         event_name: [:comma_product, :proactive_tr, :outcome],
         tags: [:lane, :outcome],
         tag_values: &proactive_tr_outcome_tags/1
+      ),
+      counter("comma.product.imessage_group_reply.outcomes.total",
+        event_name: [:comma_product, :imessage_group_reply, :outcome],
+        tags: [:outcome],
+        tag_values: &imessage_group_reply_tags/1
       )
     ]
   end
@@ -256,6 +261,10 @@ defmodule CommaProduct.Telemetry do
   @im_guest_claim_outcomes ~w(ok converted already_redeemed conflict provisioning busy invalid forbidden error)
   @proactive_tr_lanes ~w(t r_prd r_image r_demo other)
   @proactive_tr_outcomes ~w(delivered accepted dismissed discarded other)
+  @imessage_group_reply_outcomes ~w(
+    replied ignored_disabled ignored_not_addressed ignored_unbound ignored_guest
+    ignored_unpaid ignored_busy billing_refused model_failed send_failed error
+  )
 
   def emit_client_session(client_header, kind \\ :session) do
     caps = Comma.ClientCapabilities.from_headers(client_header, nil)
@@ -294,6 +303,20 @@ defmodule CommaProduct.Telemetry do
       lane: lane,
       outcome: outcome
     })
+  end
+
+  def emit_imessage_group_reply(outcome) do
+    SystemsRuntime.Telemetry.execute(
+      [:comma_product, :imessage_group_reply, :outcome],
+      %{count: 1},
+      %{outcome: finite(outcome, @imessage_group_reply_outcomes)}
+    )
+  catch
+    _, _ -> :ok
+  end
+
+  defp imessage_group_reply_tags(metadata) do
+    %{outcome: finite(metadata[:outcome], @imessage_group_reply_outcomes)}
   end
 
   defp proactive_tr_outcome_tags(metadata) do

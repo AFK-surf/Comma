@@ -1192,7 +1192,7 @@ pub fn home_reel_node(
                       m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled))
                     }, fn(ub : view::View) {
                       let _ = words_node(ub, fn() { msg("home_review_undo") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_brand_secondary }, weight=comma_tokens::weight_medium)
-                    })
+                    }, hover_ground=false)
                   }
                 })
               }
@@ -1286,6 +1286,7 @@ pub fn home_reel_node(
         })
       })
       comma_ui::layer_node(s, reel_layer)
+      comma_ui::provide_modal_layer(s, reel_layer.node())
       })
     })
   })

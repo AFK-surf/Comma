@@ -57,6 +57,7 @@ import {
   macAppsStateChangedEvent,
   blenderStateCapability,
   blenderStateChangedEvent,
+  skydiveAuthStateChangedEvent,
   generatedNativeCapabilityManifest,
   messageNotificationsEvent,
   sessionStateChangedEvent,
@@ -69,6 +70,7 @@ import {
   proactivityLocalRunChangedEvent,
   computeNodeStateChangedEvent,
   unavailableBrowserSidebarState,
+  type GlobalShortcutBinding,
   type AppPreferences,
   type CommaOperatingSystem,
   type ProactiveDraftPreviewState,
@@ -76,7 +78,7 @@ import {
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
-import { baseLocale, type CommaLocale } from "@comma/i18n";
+import { baseLocale, messages, type CommaLocale } from "@comma/i18n";
 import {
   sessionPresenceExpectationHeader,
   sessionProductLease,
@@ -141,6 +143,17 @@ import { QuickChatService, type QuickChatNotch } from "../quick-chat";
 import { isLiveControlEnabled, LiveControlClient } from "../live-control-client";
 import { QuickCua, type QuickCuaOptions } from "../quick-cua";
 import { localApps } from "../quick-cua-local";
+import {
+  SkydiveHost,
+  safeStorageTokenStore,
+  unavailableSkydiveAuth,
+  type SafeStorageLike,
+} from "../skydive-host";
+import { QuickCuaRouter, SkydiveClient } from "../skydive-client";
+import {
+  SkydiveOverlayWindow,
+  type SkydiveOverlayOptions,
+} from "../skydive-overlay-win";
 import {
   openSystemNotificationSettings,
   systemNotificationsMayPost,
@@ -281,6 +294,13 @@ export interface ElectronMainRuntimeDeps {
     "getPermissions" | "openComputerUsePermissionFlow"
   >;
   /** Receives the menu-bar menu's shortcuts and recent Tasks as they change. */
+  followQuickCuaShortcut?: (
+    available: boolean,
+    shortcut: GlobalShortcutBinding
+  ) => {
+    status: "registered" | "unset" | "unavailable";
+    accelerator: string | undefined;
+  };
   onStatusTrayChanged?: (content: StatusTrayContent) => void;
   /** The client core's meeting recorder as it changes (the recorder window follows it). */
   onMeetingRecorderStateChanged?: (state: MeetingRecorderValue) => void;
@@ -455,6 +475,17 @@ export interface ElectronMainRuntimeDeps {
         openRoute(route: string): void;
       }
     | undefined;
+  /** SkydiveHost (macOS and Windows): direct ChatGPT Quick Control Computer engine. */
+  skydive?:
+    | {
+        hostPath(): string | undefined;
+        safeStorage?: SafeStorageLike | undefined;
+        pickAuthFile?: (() => Promise<string | undefined>) | undefined;
+        createOverlay?:
+          | ((options: SkydiveOverlayOptions) => SkydiveOverlayWindow)
+          | undefined;
+      }
+    | undefined;
   /**
    * The bundled synchronicity node. Absent binary (tests, unbuilt dev): the
    * node reports itself unavailable and nothing is spawned. `enabled: false`
@@ -595,6 +626,7 @@ export interface ElectronMainContext {
   synchronicity: SynchronicityProvider;
   macApps: MacAppsService;
   blender: BlenderService | undefined;
+  skydiveHost: SkydiveHost | undefined;
   gateway: IpcGateway;
   localFiles: LocalFileSnapshotStore;
   localFilePicker: LocalFilePickerProvider;
@@ -774,11 +806,33 @@ export async function createElectronMainContext(
   }
   function publishStatusTray() {
     if (!statusTrayTasks || !statusTrayPreferences) return;
+    const quickCua =
+      (quickChatAvailable && quickChat?.cuaAvailable === true) ||
+      windowsSkydiveCuaAvailable();
+    const registration = deps.followQuickCuaShortcut?.(
+      quickCua,
+      (statusTrayPreferences.clientSettings ?? defaultCommaClientSettings)
+        .quickControlComputerShortcut
+    );
+    const nextShortcutStatus = quickCua ? registration?.status : undefined;
+    if (
+      registration &&
+      nextShortcutStatus !== statusTrayPreferences.quickControlComputerShortcutStatus
+    ) {
+      void appPreferencesService
+        .setQuickControlComputerShortcutStatus(nextShortcutStatus)
+        .catch((error: unknown) => {
+          deps.logger?.warn("Quick Control Computer shortcut status update failed.", {
+            error: String(error),
+          });
+        });
+    }
     deps.onStatusTrayChanged?.({
       ...statusTrayPreferenceContent(statusTrayPreferences),
       inProgressTasks: statusTrayTasks.tasks,
       quickChat: quickChatAvailable,
-      quickCua: quickChatAvailable && quickChat?.cuaAvailable === true,
+      quickCua,
+      quickCuaAccelerator: registration?.accelerator,
       pointToAskEnabled: pointToAsk?.enabled,
       usage: statusTrayUsage?.snapshot,
     });
@@ -794,6 +848,18 @@ export async function createElectronMainContext(
   let quickChat: QuickChatService | undefined;
   let quickCua: QuickCua | undefined;
   let liveControlClient: LiveControlClient | undefined;
+  let skydiveHost: SkydiveHost | undefined;
+  let skydiveClient: SkydiveClient | undefined;
+  let skydiveOverlay: SkydiveOverlayWindow | undefined;
+  let windowsCuaEpoch = 0;
+  const windowsSkydiveCuaAvailable = () =>
+    process.platform === "win32" &&
+    skydiveOverlay !== undefined &&
+    skydiveHost?.available === true &&
+    appPreferencesService.state().clientSettings?.quickControlComputerEnabled ===
+      true &&
+    appPreferencesService.state().clientSettings?.quickControlComputerEngine ===
+      "skydive";
   let fileCardPresenter: FileCardPresenter | undefined;
   let callDelivery: CallDeliveryPresenter | undefined;
   let stopCallDelivery: (() => void) | undefined;
@@ -848,6 +914,13 @@ export async function createElectronMainContext(
       quickChat?.setCuaEnabled(
         preferences.clientSettings?.quickControlComputerEnabled === true
       );
+      skydiveHost?.setDryRun(
+        preferences.clientSettings?.quickControlComputerDryRun === true
+      );
+      if (!windowsSkydiveCuaAvailable() && skydiveOverlay?.visible) {
+        skydiveOverlay.hide();
+        skydiveClient?.shutDown();
+      }
       statusTrayPreferences = preferences;
       followStatusTrayTasks();
       publishStatusTray();
@@ -1773,9 +1846,66 @@ export async function createElectronMainContext(
       if (isLiveControlEnabled(getCommaReleaseConfig().flavor))
         liveControlClient = new LiveControlClient({ ...options, fallback: quickCua });
     }
+    if (deps.skydive) {
+      const noEncryption: SafeStorageLike = {
+        isEncryptionAvailable: () => false,
+        encryptString: (plain) => Buffer.from(plain, "utf8"),
+        decryptString: (buf) => buf.toString("utf8"),
+      };
+      skydiveHost = new SkydiveHost({
+        path: deps.skydive.hostPath,
+        store: safeStorageTokenStore({
+          file: join(dirname(deps.secureSessionFilePath), "skydive-oauth.enc"),
+          safeStorage: deps.skydive.safeStorage ?? noEncryption,
+        }),
+        openUrl: (url) => deps.openExternalUrl(url),
+        ...(deps.skydive.pickAuthFile
+          ? { pickAuthFile: deps.skydive.pickAuthFile }
+          : {}),
+        onAuthChanged: (state) =>
+          nativeEventBus.emit(skydiveAuthStateChangedEvent, state),
+      });
+      skydiveHost.setDryRun(
+        appPreferencesService.state().clientSettings?.quickControlComputerDryRun ===
+          true
+      );
+      if (process.platform === "win32" && deps.skydive.createOverlay) {
+        skydiveOverlay = deps.skydive.createOverlay({
+          onCancel: () => skydiveClient?.cancel(),
+          onDismiss: () => skydiveClient?.dismiss(),
+          onConfirmReply: (commandId, proceed) =>
+            skydiveClient?.confirmReply(commandId, proceed),
+        });
+      }
+      skydiveClient = new SkydiveClient({
+        host: skydiveHost,
+        tell: (command) => {
+          if (process.platform === "win32" && skydiveOverlay) {
+            skydiveOverlay.apply(command);
+            return;
+          }
+          quickChat?.tellCua(command);
+        },
+        dryRun: () =>
+          appPreferencesService.state().clientSettings?.quickControlComputerDryRun ===
+          true,
+        workspace: () => activeWorkspaceId,
+        locale: currentMainLocale,
+      });
+    }
+    const routedCua =
+      liveControlClient || quickCua || skydiveClient
+        ? new QuickCuaRouter({
+            liveControl: liveControlClient ?? quickCua,
+            skydive: skydiveClient,
+            engine: () =>
+              appPreferencesService.state().clientSettings
+                ?.quickControlComputerEngine ?? "live_control",
+          })
+        : undefined;
     quickChat = new QuickChatService({
       clock,
-      cua: liveControlClient ?? quickCua,
+      cua: routedCua,
       onCuaOpen: () => {
         if (pointToAsk?.isUserOwned()) pointToAsk.cancel();
       },
@@ -2620,6 +2750,7 @@ export async function createElectronMainContext(
     synchronicity: guardedSynchronicity,
     macApps,
     blender,
+    skydiveHost,
     gateway,
     localFiles,
     localFilePicker,
@@ -2634,7 +2765,27 @@ export async function createElectronMainContext(
     pointToAsk,
     readAppIcon,
     startQuickChat: () => quickChat?.listen() ?? false,
-    startQuickCua: () => quickChat?.listenCua() ?? false,
+    startQuickCua: () => {
+      if (process.platform === "win32") {
+        if (!windowsSkydiveCuaAvailable() || !skydiveOverlay || !skydiveClient)
+          return false;
+        const epoch = ++windowsCuaEpoch;
+        const locale = { locale: currentMainLocale() };
+        skydiveOverlay.show(epoch, {
+          label: messages.quick_control_computer_label({}, locale),
+          listening: messages.quick_control_computer_listening_computer({}, locale),
+          working: messages.quick_control_computer_working({}, locale),
+          stop: messages.quick_control_computer_stop({}, locale),
+          stopped: messages.quick_control_computer_stopped({}, locale),
+          confirmTitle: messages.quick_control_computer_confirm_title({}, locale),
+          confirmContinue: messages.quick_control_computer_confirm_continue({}, locale),
+          confirmCancel: messages.quick_control_computer_confirm_cancel({}, locale),
+        });
+        skydiveClient.listen(epoch);
+        return true;
+      }
+      return quickChat?.listenCua() ?? false;
+    },
     statusTrayUsageOpened: () => statusTrayUsage?.opened(),
     refreshStatusTrayUsage: () => statusTrayUsage?.refresh(),
     surfaces,
@@ -2681,6 +2832,9 @@ export async function createElectronMainContext(
       statusTrayTasks?.follow(undefined);
       // The helper takes ⌘ and the microphone; it must not outlive Main.
       quickChat?.close();
+      skydiveOverlay?.close();
+      skydiveClient?.shutDown();
+      skydiveHost?.close();
       liveControlClient?.close();
       quickCua?.close();
       stopFollowingTaskRequests();
@@ -2808,6 +2962,7 @@ export function registerNativeBridgeHandlersFromContext(context: ElectronMainCon
     connectorRuntime,
     macApps: context.macApps,
     blender: context.blender ?? unavailableBlenderProvider,
+    skydive: context.skydiveHost ?? unavailableSkydiveAuth,
     synchronicity: context.synchronicity,
     windowAppearance: context.windowAppearance,
     windows: context.windows,

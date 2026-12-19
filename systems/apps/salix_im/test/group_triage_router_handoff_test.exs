@@ -59,6 +59,11 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
     def triage_voice(_group_id), do: {:ok, :operator}
   end
 
+  defmodule RouterVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :router}
+  end
+
   setup do
     # `claim/0` takes every due batch: none of another module may be left.
     SalixStore.Repo.query!("""
@@ -159,6 +164,27 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
 
       assert reactions_on("om_ambient") == []
       assert cards_on("om_ambient") == []
+    end
+
+    test "#{provider}: :router hand_to_router reaches the Router with no receipt reaction or progress card",
+         %{connects: connects, group_id: group_id} do
+      connect = connects[@provider]
+      at = Integer.to_string(SystemsClock.system_time(:millisecond))
+
+      deliver(@provider, connect, envelope("om_router_ambient", at: at))
+      [batch] = claim()
+
+      assert %{state: "applied", reason_code: "cmft_router"} =
+               GroupTriage.process_batch(
+                 batch,
+                 Keyword.put(triage_opts(at, "om_router_ambient"), :voice_port, RouterVoice)
+               )
+
+      source_id = "im_provider:#{@provider}:#{connect["connect_id"]}:triage:#{batch.id}"
+      assert [_input] = router_inputs(group_id, source_id)
+
+      assert reactions_on("om_router_ambient") == []
+      assert cards_on("om_router_ambient") == []
     end
   end
 

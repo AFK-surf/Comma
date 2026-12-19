@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { arch, platform } from "node:process";
 import { join, resolve } from "node:path";
 import { getPackableReleaseConfig } from "../src/release-config";
+import { velopackMacSignArgs } from "./macos-release-signing";
 
 interface PackageJson {
   version?: string;
@@ -144,30 +145,11 @@ if (mainExe) {
 }
 
 if (forgePlatform === "darwin" && process.env.COMMA_MACOS_SIGN === "1") {
-  const signIdentity = process.env.COMMA_MACOS_SIGN_IDENTITY;
-  const keychain = process.env.COMMA_MACOS_KEYCHAIN;
-  const notaryProfile = process.env.COMMA_MACOS_NOTARY_PROFILE;
-
-  if (!signIdentity || !keychain || !notaryProfile) {
-    throw new Error(
-      "COMMA_MACOS_SIGN=1 requires COMMA_MACOS_SIGN_IDENTITY, COMMA_MACOS_KEYCHAIN, and COMMA_MACOS_NOTARY_PROFILE."
-    );
-  }
-
   args.push(
-    "--signAppIdentity",
-    signIdentity,
-    "--signEntitlements",
-    resolve(appDir, "build/entitlements.mac.entitlements"),
-    "--signDisableDeep",
-    "true",
-    // Comma distributes macOS first-install builds as DMGs, not Velopack PKGs.
-    "--noInst",
-    "true",
-    "--keychain",
-    keychain,
-    "--notaryProfile",
-    notaryProfile
+    ...velopackMacSignArgs(
+      process.env,
+      resolve(appDir, "build/entitlements.mac.entitlements")
+    )
   );
 
   if (process.env.COMMA_MACOS_INSTALL_SIGN_IDENTITY) {

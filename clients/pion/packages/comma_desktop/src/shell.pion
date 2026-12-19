@@ -359,6 +359,7 @@ pub struct Shell {
   mut hotkeys : (String, String)
   // Open Comma's let go of for the onboarding (not one this device keeps none of).
   mut open_suspended : Bool
+  mut cua_menu_seen : Option[String]
   mut point_ask_hotkey_seen : Option[String]
   pub mut point_ask_env_override : Bool
   mut quick_chat_enabled : Bool
@@ -491,9 +492,9 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     if quick_chat {
       rows.push(item(comma_app::msg("electron_tray_quick_chat"), "quick_chat"))
     }
-    // (status-tray.ts `quick-cua`: macOS, while Quick CUA runs, with its keys while held)
+    // (status-tray.ts `quick-cua`: macOS and Windows, while Quick CUA runs, with its keys while held)
     match quick_cua {
-      Some(keys) if mac => rows.push("{\"title\":" + quoted(comma_app::msg("electron_tray_quick_control_computer")) + ",\"action\":\"quick_cua\"" + (if keys == "" { "" } else { ",\"keys\":" + quoted(accel_menu_keys(keys, mac)) }) + "}")
+      Some(keys) if mac || windows => rows.push("{\"title\":" + quoted(comma_app::msg("electron_tray_quick_control_computer")) + ",\"action\":\"quick_cua\"" + (if keys == "" { "" } else { ",\"keys\":" + quoted(accel_menu_keys(keys, mac)) }) + "}")
       _ => ()
     }
     if tasks.length() > 0 {
@@ -672,7 +673,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -903,10 +904,14 @@ fn Shell::tray_extras_now(self : Shell) -> comma_app::TrayMenuExtras {
   }
 }
 
-// Quick CUA's menu-bar row while it runs: its keys while held ("" none).
+// Quick CUA's menu-bar row while it runs, by either engine: its keys while held ("" none).
+pub fn quick_cua_row(runs : Bool, chord : String) -> Option[String] {
+  if runs { Some(chord) } else { None }
+}
+
 fn Shell::cua_row(self : Shell) -> Option[String] {
   match self.cua {
-    Some(c) if c.cua.enabled() => Some(c.chord)
+    Some(c) => quick_cua_row(c.enabled, c.chord)
     _ => None
   }
 }
@@ -974,7 +979,7 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
     }
     comma_app::TrayMenuAction::QuickCua => {
       self.tray.hide(mono_ms)
-      match self.cua { Some(c) => { let _ = c.cua.summon() }; None => () }
+      match self.cua { Some(c) => { let _ = c.summon() }; None => () }
     }
     comma_app::TrayMenuAction::QuickChat => {
       self.tray.hide(mono_ms)
@@ -1357,7 +1362,7 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
     return
   }
   if action == "quick_cua" {
-    match self.cua { Some(c) => { let _ = c.cua.summon() }; None => () }
+    match self.cua { Some(c) => { let _ = c.summon() }; None => () }
     return
   }
   if action == "quick_chat" {
@@ -1414,7 +1419,8 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
   let pa_hotkey_changed = self.point_ask is Some(_) && !self.point_ask_env_override && self.point_ask_hotkey_seen != Some(point_ask)
   let pa_changed = pa_hotkey_changed ||
     (self.point_ask is Some(_) && signals::untracked(fn() { m.pref("pointToAskShortcutStatus", "") }) != pa_status)
-  if (open, quick) == self.hotkeys && suspended == self.open_suspended && qc_on == self.quick_chat_enabled && !pa_changed {
+  let cua_menu = self.cua_row()
+  if cua_menu == self.cua_menu_seen && (open, quick) == self.hotkeys && suspended == self.open_suspended && qc_on == self.quick_chat_enabled && !pa_changed {
     return
   }
   let status = fn(key : String, ok : Bool) {
@@ -1458,6 +1464,7 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
       None => ()
     }
   }
+  self.cua_menu_seen = cua_menu
   self.hotkeys = (open, quick)
   self.open_suspended = suspended
   self.quick_chat_enabled = qc_on
@@ -1635,6 +1642,26 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSampleStop) =>
       match self.voice_sample {
         Some(v) => v.stop()
+        None => ()
+      }
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SkydiveLogin) =>
+      match self.cua {
+        Some(c) => match c.skydive { Some(sh) => sh.login(); None => () }
+        None => ()
+      }
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SkydiveCancelLogin) =>
+      match self.cua {
+        Some(c) => match c.skydive { Some(sh) => sh.cancel_login(); None => () }
+        None => ()
+      }
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SkydiveImportAuth) =>
+      match self.cua {
+        Some(c) => match c.skydive { Some(sh) => sh.pick_auth_file(); None => () }
+        None => ()
+      }
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SkydiveLogout) =>
+      match self.cua {
+        Some(c) => match c.skydive { Some(sh) => sh.logout(); None => () }
         None => ()
       }
     // (Settings › Notifications: the system's settings of Comma's notifications, read again on the way back)

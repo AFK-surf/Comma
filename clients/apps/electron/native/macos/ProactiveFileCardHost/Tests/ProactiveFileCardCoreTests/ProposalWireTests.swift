@@ -135,3 +135,24 @@ private let item = #"{"id":"r1","mailKey":"mail:q4","lane":"R","title":"Q4 Revie
             == #"{"items":[{"itemId":"t1","mailKey":"mail:m","remainingMs":21000},{"itemId":"r1","remainingMs":0}],"type":"proposalsHeld"}"#
     )
 }
+
+@Test func decodesOptionalArtifactKindForResultRows() throws {
+    let prd = item.replacingOccurrences(of: #""sourceKind":"slack""#, with: #""sourceKind":"slack","artifactKind":"prd""#)
+    let image = item.replacingOccurrences(of: #""id":"r1""#, with: #""id":"r2""#)
+        .replacingOccurrences(of: #""sourceKind":"slack""#, with: #""sourceKind":"slack","artifactKind":"image""#)
+    let demo = item.replacingOccurrences(of: #""id":"r1""#, with: #""id":"r3""#)
+        .replacingOccurrences(of: #""sourceKind":"slack""#, with: #""sourceKind":"slack","artifactKind":"demo""#)
+    let line = #"{"type":"showProposals","items":[\#(prd),\#(image),\#(demo)],"anchorRect":{"x":0,"y":0,"width":1,"height":1},"targetWindowNumber":0,"appearance":"system"}"#
+    guard case let .proposals(.show(content)) = try decode(line) else {
+        Issue.record("not a show")
+        return
+    }
+    #expect(content.items.map(\.artifactKind) == ["prd", "image", "demo"])
+
+    let legacyLine = #"{"type":"showProposals","items":[\#(item)],"anchorRect":{"x":0,"y":0,"width":1,"height":1},"targetWindowNumber":0,"appearance":"system"}"#
+    guard case let .proposals(.show(legacy)) = try decode(legacyLine) else {
+        Issue.record("not a show")
+        return
+    }
+    #expect(legacy.items.first?.artifactKind == nil)
+}

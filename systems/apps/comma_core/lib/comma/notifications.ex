@@ -719,15 +719,25 @@ defmodule Comma.Notifications do
           }),
         else: aps
 
-    %{
+    latest_id = router["latest_message_id"]
+
+    base = %{
       "aps" => aps,
       "type" => if(alert?, do: "router_message", else: "router_counter"),
       "session_id" => target.auth_session_id,
       "workspace_id" => target.workspace_id,
       "group_id" => target.group_id,
       "conversation_id" => router["conversation_id"],
-      "message_id" => router["latest_message_id"]
+      "message_id" => latest_id
     }
+
+    case {alert?, router["latest_thread_root_message_id"]} do
+      {true, root_id} when is_binary(root_id) and root_id != "" and root_id != latest_id ->
+        Map.put(base, "thread_root_message_id", root_id)
+
+      _ ->
+        base
+    end
   end
 
   defp router_body(%{"latest_preview" => preview}, _locale)

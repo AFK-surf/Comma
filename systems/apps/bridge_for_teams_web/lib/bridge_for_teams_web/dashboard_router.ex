@@ -26,6 +26,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   import Plug.Conn
 
   alias BridgeForTeams.Auth
+  alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.CLI.Login, as: CLILogin
   alias BridgeForTeams.Orgs
   alias BridgeForTeamsWeb.CLISessionAuth
@@ -48,6 +49,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
   # `:dashboard_api_cli_org_grant` or `:dashboard_api_browser_only`.
   pipeline :dashboard_api_session do
     plug(:authenticate_dashboard_api)
+    plug(:authorize_sso_session_api_org)
   end
 
   pipeline :dashboard_api_browser_only do
@@ -316,10 +318,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     delete("/orgs/:org/departments/:department_id", DashboardAPIController, :delete_department)
     get("/orgs/:org/projects/:id/overview", DashboardAPIController, :project_overview)
 
-    # Existing AI colleagues (`BridgeForTeams.Operators`): one Swarm's badge
-    # and pause. The writes of its standing text are browser-only above.
-    get("/orgs/:org/projects/:id/operator", DashboardAPIController, :project_operator)
-
+    # Existing AI colleagues (`BridgeForTeams.Operators`): pause only.
     post(
       "/orgs/:org/projects/:id/operator/pause",
       DashboardAPIController,
@@ -1168,7 +1167,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
 
   # Authenticated dashboard pages.
   scope "/", BridgeForTeamsWeb.Dashboard do
-    pipe_through([:browser, :require_authenticated])
+    pipe_through([:browser, :require_authenticated, :authorize_sso_session_browser_org])
 
     get(
       "/orgs/:org/projects/:id/tasks/:conversation_id/messages/:message_id/attachments/:index",
@@ -1396,6 +1395,60 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       if conn.halted, do: {:halt, conn}, else: {:cont, conn}
     end)
   end
+
+  defp authorize_sso_session_api_org(conn, _opts) do
+    case check_sso_session_org_param(conn) do
+      :ok ->
+        conn
+
+      :forbidden ->
+        conn
+        |> send_cli_error(404, "org_not_found", "Organization not found.")
+        |> halt()
+    end
+  end
+
+  defp authorize_sso_session_browser_org(conn, _opts) do
+    case check_sso_session_org_param(conn) do
+      :ok ->
+        conn
+
+      :forbidden ->
+        conn
+        |> send_resp(404, "Not found")
+        |> halt()
+    end
+  end
+
+  defp check_sso_session_org_param(conn) do
+    case conn.assigns[:current_auth_session] do
+      %{sso_org_id: sso_org_id} = session when is_binary(sso_org_id) ->
+        case conn.path_params["org"] || conn.path_params["org_id"] do
+          nil ->
+            :ok
+
+          ref ->
+            with {:ok, org} <- resolve_org_ref(ref),
+                 true <- Sessions.allows_org?(session, org.id) do
+              :ok
+            else
+              _ -> :forbidden
+            end
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp resolve_org_ref(ref) when is_binary(ref) do
+    case Ecto.UUID.cast(ref) do
+      {:ok, uuid} -> Orgs.get_org(uuid)
+      :error -> Orgs.get_org_by_slug(ref)
+    end
+  end
+
+  defp resolve_org_ref(_ref), do: {:error, :not_found}
 
   # Runs after routing, so it reads the decoded `:org` path parameter. An
   # unknown org and an org not granted to the CLI session get the same 404, as

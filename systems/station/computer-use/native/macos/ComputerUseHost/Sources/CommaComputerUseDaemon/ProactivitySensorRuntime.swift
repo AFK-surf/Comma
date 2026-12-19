@@ -906,7 +906,8 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             if canActivateAX { probeAX(pid: app.pid, bundleId: app.bundleId, fallback: false) }
             var reader = AXElementReader(app: AXUIElementCreateApplication(app.pid))
             result = ProactivitySafeReadOrder.sample(
-                context: context, policy: policy, windowTitle: window?.title, pageOrigin: window?.pageOrigin,
+                context: context, policy: policy, windowTitle: window?.title,
+                pageOrigin: window?.pageOrigin, anchorUrl: window?.anchorUrl,
                 reader: &reader
             )
             if canActivateAX, result.veto == .noFocus || (result.veto == nil && result.element?.editable == false) {
@@ -1068,9 +1069,67 @@ private struct AXElementReader: ProactivityElementReader {
                    let s = parameterized(element, kAXStringForRangeParameterizedAttribute, rv) as? String, !s.isEmpty { text = s }
             }
         }
+        let (selectedText, selectionBounds) = readSelection(for: element)
         return .value(ProactivityValueRead(
-            value: text, frame: rect(position: values[1], size: values[2]), markedTextLength: marked
+            value: text,
+            frame: rect(position: values[1], size: values[2]),
+            markedTextLength: marked,
+            selectedText: selectedText,
+            selectionBounds: selectionBounds
         ))
+    }
+
+    /// Best-effort, fail-open read of selected text and its screen bounds. Unsupported attributes or errors return
+    /// `(nil, nil)` and never fail the sample.
+    private func readSelection(for element: AXUIElement) -> (String?, CGRect?) {
+        var selRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &selRef) == .success,
+              let cleaned = ProactivitySafeReadOrder.cleanedSelectedText(selRef as? String)
+        else { return (nil, nil) }
+        var rangeRef: CFTypeRef?
+        var bounds: CGRect?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef,
+           let raw = parameterized(element, kAXBoundsForRangeParameterizedAttribute, rangeRef),
+           CFGetTypeID(raw) == AXValueGetTypeID()
+        {
+            var rect = CGRect.zero
+            if AXValueGetValue(raw as! AXValue, .cgRect, &rect),
+               rect.origin.x.isFinite, rect.origin.y.isFinite,
+               rect.width.isFinite, rect.height.isFinite,
+               rect.width > 0, rect.height > 0
+            {
+                bounds = rect
+            }
+        }
+        return (cleaned, bounds)
+    }
+
+    /// Best-effort, fail-open read of a WebKit text-marker selection's text and screen bounds within `deadline`.
+    private func readWebAreaSelection(
+        for element: AXUIElement, markerRange: CFTypeRef, deadline: DispatchTime
+    ) -> (String?, CGRect?) {
+        guard DispatchTime.now() < deadline else { return (nil, nil) }
+        let rawText = parameterized(element, "AXStringForTextMarkerRange", markerRange) as? String
+        let cleaned = ProactivitySafeReadOrder.cleanedSelectedText(rawText)
+        guard let cleaned else {
+            return DispatchTime.now() < deadline ? readSelection(for: element) : (nil, nil)
+        }
+        var bounds: CGRect?
+        if DispatchTime.now() < deadline,
+           let rawBounds = parameterized(element, "AXBoundsForTextMarkerRange", markerRange),
+           CFGetTypeID(rawBounds) == AXValueGetTypeID()
+        {
+            var rect = CGRect.zero
+            if AXValueGetValue(rawBounds as! AXValue, .cgRect, &rect),
+               rect.origin.x.isFinite, rect.origin.y.isFinite,
+               rect.width.isFinite, rect.height.isFinite,
+               rect.width > 0, rect.height > 0
+            {
+                bounds = rect
+            }
+        }
+        return (cleaned, bounds)
     }
 
     /// Whether the web area's `AXValue` can be set: true only in an editable WebKit view (Apple Mail's compose body,
@@ -1116,12 +1175,33 @@ private struct AXElementReader: ProactivityElementReader {
         }
         guard let selection = values[0],
               CFGetTypeID(selection as CFTypeRef) == AXTextMarkerRangeGetTypeID()
-        else { return .value(ProactivityValueRead(value: nil, frame: frame, markedTextLength: marked)) }
+        else {
+            let (selectedText, selectionBounds) = DispatchTime.now() < deadline
+                ? readSelection(for: element)
+                : (nil, nil)
+            return .value(ProactivityValueRead(
+                value: nil,
+                frame: frame,
+                markedTextLength: marked,
+                selectedText: selectedText,
+                selectionBounds: selectionBounds
+            ))
+        }
         let caret = AXTextMarkerRangeCopyStartMarker(selection as! AXTextMarkerRange)
         var text = AXWebAreaText(area: element, deadline: deadline)
         switch ProactivityMailText.read(caret, in: &text) {
         case let .text(value, bounds):
-            return .value(ProactivityValueRead(value: value, frame: frame, markedTextLength: marked, textBounds: bounds))
+            let (selectedText, selectionBounds) = readWebAreaSelection(
+                for: element, markerRange: selection as CFTypeRef, deadline: deadline
+            )
+            return .value(ProactivityValueRead(
+                value: value,
+                frame: frame,
+                markedTextLength: marked,
+                textBounds: bounds,
+                selectedText: selectedText,
+                selectionBounds: selectionBounds
+            ))
         case let .quoted(bounds):
             // The caret is in someone else's quoted words: nothing of them is read.
             return .value(ProactivityValueRead(value: nil, frame: frame, markedTextLength: marked, textBounds: bounds))

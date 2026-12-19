@@ -83,7 +83,7 @@ defmodule SalixWeb.OAuthCustomProviderTest do
     tenant: tenant,
     group: group
   } do
-    back = "https://dashboard.example/orgs/acme/projects/p1/connections"
+    back = "http://localhost:4102/orgs/acme/projects/p1/connections"
 
     assert {:ok, %{"authorization_url" => url, "state" => state}} =
              OAuthFlow.start_authorization(tenant, group, "secret", %{

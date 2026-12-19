@@ -817,6 +817,88 @@ defmodule Comma.NativePushTest do
     assert :obsolete = Notifications.deliver(registration["id"], ctx.task["conversation_id"])
   end
 
+  test "router push payload includes thread_root_message_id for threaded replies and omits it for main-timeline replies",
+       ctx do
+    id = Ids.new_conversation_id()
+    root_id = Ids.new_message_id()
+
+    historical = %{
+      "message_id" => root_id,
+      "seq" => 1,
+      "actor_type" => "agent",
+      "agent_id" => ctx.workspace.salix_router_agent_id,
+      "content" => "Historical root"
+    }
+
+    Process.put(:native_push_router, %{"conversation_id" => id, "messages" => [historical]})
+    owner = SystemsRuntime.Proc.self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      SystemsRuntime.Proc.send(owner, {:router_push, Jason.decode!(body)})
+      Plug.Conn.send_resp(conn, 200, "")
+    end)
+
+    {:ok, registration} = Notifications.register(ctx.user, ctx.session, "device", ctx.attrs)
+    assert :delivered = Notifications.deliver_router(registration["id"])
+    assert_received {:router_push, %{"type" => "router_counter"}}
+
+    thread_reply = %{
+      "message_id" => Ids.new_message_id(),
+      "seq" => 2,
+      "actor_type" => "agent",
+      "agent_id" => ctx.workspace.salix_router_agent_id,
+      "thread_root_message_id" => root_id,
+      "content" => "Thread reply"
+    }
+
+    Process.put(:native_push_router, %{
+      "conversation_id" => id,
+      "messages" => [historical, thread_reply]
+    })
+
+    assert :delivered = Notifications.deliver_router(registration["id"])
+    assert_received {:router_push, thread_payload}
+    assert thread_payload["type"] == "router_message"
+    assert thread_payload["message_id"] == thread_reply["message_id"]
+    assert thread_payload["thread_root_message_id"] == root_id
+
+    # Silent counter sync (router_counter) must NOT include thread_root_message_id
+    {:ok, other_session} = Accounts.create_session(ctx.user["id"])
+
+    {:ok, counter_reg} =
+      Notifications.register(
+        ctx.user,
+        other_session,
+        "device",
+        Map.put(ctx.attrs, "token", String.duplicate("c", 64))
+      )
+
+    assert :delivered = Notifications.deliver_router(counter_reg["id"])
+    assert_received {:router_push, counter_payload}
+    assert counter_payload["type"] == "router_counter"
+    refute Map.has_key?(counter_payload, "thread_root_message_id")
+
+    main_reply = %{
+      "message_id" => Ids.new_message_id(),
+      "seq" => 3,
+      "actor_type" => "agent",
+      "agent_id" => ctx.workspace.salix_router_agent_id,
+      "content" => "Main timeline reply"
+    }
+
+    Process.put(:native_push_router, %{
+      "conversation_id" => id,
+      "messages" => [historical, thread_reply, main_reply]
+    })
+
+    assert :delivered = Notifications.deliver_router(registration["id"])
+    assert_received {:router_push, main_payload}
+    assert main_payload["type"] == "router_message"
+    assert main_payload["message_id"] == main_reply["message_id"]
+    refute Map.has_key?(main_payload, "thread_root_message_id")
+  end
+
   defp put_task(task),
     do:
       Process.put(

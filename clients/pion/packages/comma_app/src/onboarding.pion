@@ -2857,7 +2857,17 @@ fn desktop_onboarding_view(overlay : view::View, m : comma_app_state::AppModel, 
   //    the alone slot replaces it cleanly without a single-frame positional jump.
   let alone = comma_ui::eased_by(overlay, fn() { !staged() }, comma_tokens::ms_dialog_enter, comma_tokens::ease_soft_in_out)
   let close_w = comma_tokens::space_5xl
-  overlay.switch_by(fn() { ui::reduced_motion() && !staged() }, fn(vol_slot : view::View, rm_alone : Bool) -> Unit {
+  let vol_host = overlay.box(fn(v : view::View) -> Unit {
+    let _ = v.over(view::Live::Is(true)).points(view::Live::Is(false))
+  })
+  let corner = overlay.box(fn(c : view::View) -> Unit {
+    let _ = c.over(view::Live::Is(true), edges=(None, Some(corner_top), Some(comma_tokens::space_3xl), None))
+  })
+  let modal_overlay = overlay.box(fn(ov : view::View) -> Unit {
+    let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+  })
+  comma_ui::provide_modal_layer(overlay, modal_overlay)
+  vol_host.switch_by(fn() { ui::reduced_motion() && !staged() }, fn(vol_slot : view::View, rm_alone : Bool) -> Unit {
     let _ = vol_slot.over(view::Live::Is(true), edges=(None, Some(corner_top), Some(comma_tokens::space_3xl), None))
     let _ = vol_slot.box(fn(vol : view::View) -> Unit {
       let _ = vol
@@ -2872,11 +2882,8 @@ fn desktop_onboarding_view(overlay : view::View, m : comma_app_state::AppModel, 
       let _ = onboarding_sound_control(vol, layer, sound)
     })
   })
-  let _ = overlay.box(fn(corner : view::View) -> Unit {
-    let _ = corner.over(view::Live::Is(true), edges=(None, Some(corner_top), Some(comma_tokens::space_3xl), None))
-    corner.show(staged, fn(x : view::View) -> Unit {
-      let _ = comma_ui::field_disc_button(x, [ic("XIcon")], fn() { 0 }, fn() { msg("onboarding_close") }, close_explicit)
-    })
+  corner.show(staged, fn(x : view::View) -> Unit {
+    let _ = comma_ui::field_disc_button(x, [ic("XIcon")], fn() { 0 }, fn() { msg("onboarding_close") }, close_explicit)
   })
 }
 

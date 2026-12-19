@@ -72,3 +72,21 @@ test "Keyboard: Backspace or Delete while recording clears Open Comma and an app
   debug_assert(t2.query(view::Role::Button, label=msg("settings_new_task") + ": ") is Some(_) && m2.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) == "", "after a restart: both still none")
   t2.dispose()
 }
+
+test "Quick Control Computer shortcut appears in Commands when enabled and clears while recording" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  let title = msg("settings_debug_quick_control_computer_title")
+  let label = sc_label(m, title, comma_app_state::quick_cua_shortcut_default)
+  debug_assert(t.query(view::Role::Button, label=label) is None, "disabled command")
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "true"))
+  act_do(m, comma_app_state::SettingsCmd::SetPref("quickControlComputerShortcutStatus", "unavailable"))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("settings_open_comma_shortcut_registration_failed")), "registration failure")
+  t.act(view::Role::Button, view::Action::Activate, label=label)
+  t.run_for(100.0)
+  t.act(view::Role::Button, view::Action::Activate, label="Clear shortcut")
+  t.run_for(200.0)
+  debug_assert(m.pref(comma_app_state::quick_cua_shortcut_pref, "missing") == "", "cleared stored binding")
+  t.dispose()
+}

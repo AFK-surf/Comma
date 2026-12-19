@@ -102,7 +102,7 @@ defmodule Salix.Bindings.DailyBriefMemberAuthTest do
     assert query["client_id"] == "bot-client"
     assert query["user_scope"] =~ "im:history"
 
-    assert {:redirect, "https://bft.test/connected"} =
+    assert {:redirect, "http://localhost:4102/connected"} =
              OAuthFlow.handle_callback("slack", %{"state" => state, "code" => "code-1"})
 
     assert_received {:slack, "/token",
@@ -182,6 +182,6 @@ defmodule Salix.Bindings.DailyBriefMemberAuthTest do
       group_id: "group-1",
       connect_id: "imc-1",
       bft_member: @member,
-      redirect_after: "https://bft.test/connected"
+      redirect_after: "http://localhost:4102/connected"
     }
 end

@@ -142,7 +142,8 @@ fn Core::read_follow(self : Core, c : ChatState) -> Unit {
       comma_protocol::task_events_path(c.group_id, c.conversation_id)
     }
   } else {
-    self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_events_path(c.group_id, c.conversation_id, cov_tail_end(c.coverage)))
+    let sc = match c.message_scope { Some(s) => Some(s.as_str()); None => None }
+    self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_events_path(c.group_id, c.conversation_id, cov_tail_end(c.coverage), thread_scope=sc))
   }
   match self.open_stream(path) {
     Some(id) => {

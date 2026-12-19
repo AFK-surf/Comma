@@ -971,6 +971,613 @@ defmodule SalixIM.ConversationThreadsTest do
                      %{workload: :router, component: :salix_im, surface: :internal_provider}}
   end
 
+  test "platform filter normalizes casing and whitespace for Comma, third-party, and blank values" do
+    ctx = setup_user_chat()
+
+    comma_root =
+      append_msg!(ctx, %{"content" => [%{"type" => "text", "text" => "native comma root"}]})
+
+    append_msg!(ctx, %{
+      "actor_type" => "agent",
+      "agent_id" => "agt_router",
+      "reply_to_message_id" => comma_root["message_id"],
+      "thread_root_message_id" => comma_root["message_id"],
+      "content" => [%{"type" => "text", "text" => "native comma reply"}]
+    })
+
+    telegram_root =
+      append_msg!(ctx, %{
+        "actor_type" => "system",
+        "user_id" => nil,
+        "user_name" => nil,
+        "content" => [],
+        "agent_input" => %{
+          "trusted_origin" => %{
+            "provider" => "telegram",
+            "source_actor_type" => "provider_user",
+            "source_text" => "telegram root",
+            "sender_name" => "tg-user"
+          }
+        }
+      })
+
+    append_msg!(ctx, %{
+      "actor_type" => "agent",
+      "agent_id" => "agt_router",
+      "reply_to_message_id" => telegram_root["message_id"],
+      "thread_root_message_id" => telegram_root["message_id"],
+      "content" => [%{"type" => "text", "text" => "telegram reply"}]
+    })
+
+    for filter <- ["Comma", " comma "] do
+      {:ok, list} = ConversationThreads.list_active(ctx.scope, platform: filter)
+      assert Enum.map(list["data"], & &1["root_message_id"]) == [comma_root["message_id"]]
+    end
+
+    {:ok, tg_list} = ConversationThreads.list_active(ctx.scope, platform: " Telegram ")
+    assert Enum.map(tg_list["data"], & &1["root_message_id"]) == [telegram_root["message_id"]]
+
+    {:ok, all_list} = ConversationThreads.list_active(ctx.scope, platform: "  ")
+
+    assert Enum.sort(Enum.map(all_list["data"], & &1["root_message_id"])) ==
+             Enum.sort([comma_root["message_id"], telegram_root["message_id"]])
+  end
+
+  test "S3 cold-archived root receiving first reply is asynchronously hydrated by backfill worker without overwriting replies" do
+    ctx = setup_user_chat()
+
+    root =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => "usr_cold_root",
+        "user_name" => "Cold Root Author",
+        "content" => [%{"type" => "text", "text" => "cold archived root question"}]
+      })
+
+    # Archive the standalone root to S3 (`payload IS NULL`, `archive_first_seq IS NOT NULL`)
+    {:ok, pending} = ConversationPGStore.prepare_archive(ctx.scope, 1)
+    {:ok, _} = ConversationPGStore.execute(pending)
+
+    # First reply arrives while root is cold (zero S3 I/O in hot write tx)
+    reply1 =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "user_id" => nil,
+        "user_name" => nil,
+        "agent_id" => "agt_router",
+        "agent_name" => "Comma",
+        "reply_to_message_id" => root["message_id"],
+        "thread_root_message_id" => root["message_id"],
+        "content" => [%{"type" => "text", "text" => "first cold reply"}]
+      })
+
+    reply2 =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => "usr_second",
+        "user_name" => "Second Replier",
+        "reply_to_message_id" => root["message_id"],
+        "thread_root_message_id" => root["message_id"],
+        "content" => [%{"type" => "text", "text" => "second cold reply"}]
+      })
+
+    {:ok, before_summary} = ConversationThreads.get_summary(ctx.scope, root["message_id"])
+    assert before_summary["root_actor_type"] == nil
+    assert before_summary["root_preview"] == nil
+    assert before_summary["reply_count"] == 2
+    assert before_summary["last_reply_message_id"] == reply2["message_id"]
+    assert before_summary["last_reply_seq"] == reply2["seq"]
+
+    # Sweep asynchronously hydrates the cold root from S3
+    assert {:ok, _state, results} = ConversationThreadsBackfillWorker.sweep()
+    assert results != []
+
+    {:ok, after_summary} = ConversationThreads.get_summary(ctx.scope, root["message_id"])
+    assert after_summary["root_actor_type"] == "user"
+    assert after_summary["root_preview"] == "cold archived root question"
+    assert after_summary["root_created_at"] == root["created_at"]
+    assert after_summary["reply_count"] == 2
+    assert after_summary["last_reply_message_id"] == reply2["message_id"]
+    assert after_summary["last_reply_seq"] == reply2["seq"]
+    assert after_summary["last_reply_preview"] == "second cold reply"
+
+    participant_ids =
+      after_summary["participants"]
+      |> Enum.map(&(&1["user_id"] || &1["agent_id"]))
+      |> Enum.sort()
+
+    assert participant_ids == Enum.sort(["usr_cold_root", "agt_router", "usr_second"])
+    refute reply1["message_id"] == reply2["message_id"]
+  end
+
+  test "missing cold root is marked unknown by backfill worker and not re-scanned on subsequent sweep" do
+    ctx = setup_user_chat()
+    missing_root_id = Ids.new_message_id()
+
+    reply =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "reply_to_message_id" => missing_root_id,
+        "thread_root_message_id" => missing_root_id,
+        "content" => [%{"type" => "text", "text" => "reply to vanished root"}]
+      })
+
+    {:ok, before_summary} = ConversationThreads.get_summary(ctx.scope, missing_root_id)
+    assert before_summary["root_actor_type"] == nil
+    assert before_summary["reply_count"] == 1
+    assert before_summary["last_reply_message_id"] == reply["message_id"]
+
+    assert {:ok, state1, results1} = ConversationThreadsBackfillWorker.sweep()
+    assert results1 != []
+
+    {:ok, after_summary} = ConversationThreads.get_summary(ctx.scope, missing_root_id)
+    assert after_summary["root_actor_type"] == nil
+    assert after_summary["reply_count"] == 1
+    assert after_summary["last_reply_message_id"] == reply["message_id"]
+
+    %{rows: [[db_actor_type]]} =
+      Repo.query!(
+        """
+        SELECT root_actor_type
+        FROM salix_conversation_threads
+        WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
+        """,
+        [ctx.group_id, ctx.conversation_id, missing_root_id]
+      )
+
+    assert db_actor_type == "unknown"
+
+    # Second sweep finds no remaining cold roots for this conversation
+    assert {:ok, state2, []} = ConversationThreadsBackfillWorker.sweep(state1)
+    assert state2.cold_after_key == nil
+    assert {:ok, state3, []} = ConversationThreadsBackfillWorker.sweep(state2)
+    assert state3.cold_after_key == nil
+  end
+
+  test "hidden and private roots (cold-archived and hot) never leak preview or author into thread projection" do
+    ctx = setup_user_chat()
+
+    cold_hidden =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => "usr_secret_cold_hidden",
+        "user_name" => "Secret Cold Hidden",
+        "visibility" => "hidden",
+        "content" => [%{"type" => "text", "text" => "TOP SECRET COLD HIDDEN"}]
+      })
+
+    cold_private =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => "usr_secret_cold_private",
+        "user_name" => "Secret Cold Private",
+        "visibility" => "private",
+        "content" => [%{"type" => "text", "text" => "TOP SECRET COLD PRIVATE"}]
+      })
+
+    # Archive both hidden/private roots to S3 (`payload IS NULL`)
+    {:ok, pending} = ConversationPGStore.prepare_archive(ctx.scope, 2)
+    {:ok, _} = ConversationPGStore.execute(pending)
+
+    # Hot hidden root stays in PG
+    hot_hidden =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => "usr_secret_hot_hidden",
+        "user_name" => "Secret Hot Hidden",
+        "visibility" => "hidden",
+        "content" => [%{"type" => "text", "text" => "TOP SECRET HOT HIDDEN"}]
+      })
+
+    for root <- [cold_hidden, cold_private, hot_hidden] do
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "user_id" => nil,
+        "user_name" => nil,
+        "agent_id" => "agt_router",
+        "agent_name" => "Comma",
+        "reply_to_message_id" => root["message_id"],
+        "thread_root_message_id" => root["message_id"],
+        "content" => [%{"type" => "text", "text" => "public reply"}]
+      })
+    end
+
+    # Hot hidden root is immediately marked 'unknown' in DB without leaking preview or author
+    %{rows: [[hot_db_actor]]} =
+      Repo.query!(
+        """
+        SELECT root_actor_type
+        FROM salix_conversation_threads
+        WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
+        """,
+        [ctx.group_id, ctx.conversation_id, hot_hidden["message_id"]]
+      )
+
+    assert hot_db_actor == "unknown"
+
+    # Sweep processes the two cold hidden/private roots and marks them 'unknown' without leaking
+    assert {:ok, state1, results1} = ConversationThreadsBackfillWorker.sweep()
+    assert results1 != []
+
+    for {root, secret_uid} <- [
+          {cold_hidden, "usr_secret_cold_hidden"},
+          {cold_private, "usr_secret_cold_private"},
+          {hot_hidden, "usr_secret_hot_hidden"}
+        ] do
+      {:ok, summary} = ConversationThreads.get_summary(ctx.scope, root["message_id"])
+      assert summary["root_actor_type"] == nil
+      assert summary["root_preview"] == nil
+      refute Enum.any?(summary["participants"], &(&1["user_id"] == secret_uid))
+
+      %{rows: [[db_actor]]} =
+        Repo.query!(
+          """
+          SELECT root_actor_type
+          FROM salix_conversation_threads
+          WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
+          """,
+          [ctx.group_id, ctx.conversation_id, root["message_id"]]
+        )
+
+      assert db_actor == "unknown"
+    end
+
+    # Second sweep is empty (no infinite rescan)
+    assert {:ok, state2, []} = ConversationThreadsBackfillWorker.sweep(state1)
+    assert state2.cold_after_key == nil
+    assert {:ok, _state3, []} = ConversationThreadsBackfillWorker.sweep(state2)
+  end
+
+  test "concurrent cold-root hydration and reply upsert preserve both root and reply participants" do
+    ctx = setup_user_chat()
+
+    root =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => "usr_concurrent_root",
+        "user_name" => "Concurrent Root",
+        "content" => [%{"type" => "text", "text" => "concurrent cold root"}]
+      })
+
+    {:ok, pending} = ConversationPGStore.prepare_archive(ctx.scope, 1)
+    {:ok, _} = ConversationPGStore.execute(pending)
+
+    append_msg!(ctx, %{
+      "actor_type" => "agent",
+      "user_id" => nil,
+      "user_name" => nil,
+      "agent_id" => "agt_router",
+      "agent_name" => "Comma",
+      "reply_to_message_id" => root["message_id"],
+      "thread_root_message_id" => root["message_id"],
+      "content" => [%{"type" => "text", "text" => "first reply"}]
+    })
+
+    # Race cold-root hydration against concurrent reply projection
+    hydrate_task =
+      SystemsRuntime.Task.async(fn ->
+        ConversationThreads.hydrate_cold_roots(ctx.scope, 20)
+      end)
+
+    reply_task =
+      SystemsRuntime.Task.async(fn ->
+        append_msg!(ctx, %{
+          "actor_type" => "user",
+          "user_id" => "usr_concurrent_reply",
+          "user_name" => "Concurrent Replier",
+          "reply_to_message_id" => root["message_id"],
+          "thread_root_message_id" => root["message_id"],
+          "content" => [%{"type" => "text", "text" => "concurrent reply"}]
+        })
+      end)
+
+    assert {:ok, %{hydrated: 1}} = SystemsRuntime.Task.await(hydrate_task, :infinity)
+    reply2 = SystemsRuntime.Task.await(reply_task, :infinity)
+
+    {:ok, summary} = ConversationThreads.get_summary(ctx.scope, root["message_id"])
+    assert summary["root_actor_type"] == "user"
+    assert summary["root_preview"] == "concurrent cold root"
+    assert summary["reply_count"] == 2
+    assert summary["last_reply_message_id"] == reply2["message_id"]
+
+    participant_ids =
+      summary["participants"]
+      |> Enum.map(&(&1["user_id"] || &1["agent_id"]))
+      |> Enum.sort()
+
+    assert participant_ids ==
+             Enum.sort(["agt_router", "usr_concurrent_reply", "usr_concurrent_root"])
+  end
+
+  test "backfill worker backs off to idle interval when cold-root sweep makes zero progress" do
+    next_with_cold = %{after_key: nil, cursors: %{}, cold_after_key: ["grp_1", "cnv_1"]}
+
+    # All cold-root rows skipped (e.g. transient S3 error) -> idle 60s backoff while preserving cursor
+    # so subsequent pages are never starved (wrap-around happens naturally on empty page).
+    skipped_results = [{"grp_1", "cnv_1", {:ok, %{hydrated: 0, unknown: 0, skipped: 3}}}]
+
+    assert {^next_with_cold, 60_000} =
+             ConversationThreadsBackfillWorker.next_tick_decision(next_with_cold, skipped_results)
+
+    # Cold-root error -> idle 60s backoff while preserving cursor
+    errored_results = [{"grp_1", "cnv_1", {:error, :cold_root_hydration_failed}}]
+
+    assert {^next_with_cold, 60_000} =
+             ConversationThreadsBackfillWorker.next_tick_decision(next_with_cold, errored_results)
+
+    # Empty page wraps cursor to nil and backs off to idle 60s
+    empty_next = %{after_key: nil, cursors: %{}, cold_after_key: nil}
+
+    assert {^empty_next, 60_000} =
+             ConversationThreadsBackfillWorker.next_tick_decision(empty_next, [])
+
+    # Cold-root progress -> stay active (1s) and keep cursor
+    progressed_results = [{"grp_1", "cnv_1", {:ok, %{hydrated: 1, unknown: 0, skipped: 0}}}]
+
+    assert {^next_with_cold, 1_000} =
+             ConversationThreadsBackfillWorker.next_tick_decision(
+               next_with_cold,
+               progressed_results
+             )
+
+    # Legacy backfill cursor active -> stay active (1s) even if cold-root skipped
+    next_with_backfill = %{
+      after_key: ["grp_1", "cnv_1"],
+      cursors: %{},
+      cold_after_key: ["grp_1", "cnv_1"]
+    }
+
+    assert {^next_with_backfill, 1_000} =
+             ConversationThreadsBackfillWorker.next_tick_decision(
+               next_with_backfill,
+               skipped_results
+             )
+  end
+
+  test "thread summary resolves real-time task_title, preserves task ref across plain replies, and hides deleted/cross-group tasks" do
+    ctx = setup_user_chat()
+
+    task_id = Ids.new_conversation_id()
+    task_scope = ConversationPGStore.new(ctx.group_id, task_id)
+    now = SystemsClock.system_time(:millisecond)
+
+    {:ok, :inserted, task_conv, task_rev} =
+      ConversationPGStore.create(task_scope, %{
+        "agent_group_id" => ctx.group_id,
+        "conversation_id" => task_id,
+        "kind" => "agent_task",
+        "title" => "Original Task Title",
+        "status" => "active",
+        "created_at" => now,
+        "updated_at" => now
+      })
+
+    other_tenant = Ids.new_tenant_id()
+    other_group = Ids.new_group_id(other_tenant)
+    other_task_id = Ids.new_conversation_id()
+    other_task_scope = ConversationPGStore.new(other_group, other_task_id)
+
+    {:ok, :inserted, _, _} =
+      ConversationPGStore.create(other_task_scope, %{
+        "agent_group_id" => other_group,
+        "conversation_id" => other_task_id,
+        "kind" => "agent_task",
+        "title" => "Secret Cross-Group Task",
+        "status" => "active",
+        "created_at" => now,
+        "updated_at" => now
+      })
+
+    root = append_msg!(ctx, %{"content" => [%{"type" => "text", "text" => "Please analyze Q4"}]})
+
+    # Agent reply referencing the task (block-level conversation_ref)
+    _reply_with_task =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "agent_name" => "Comma",
+        "reply_to_message_id" => root["message_id"],
+        "thread_root_message_id" => root["message_id"],
+        "content" => [
+          %{"type" => "text", "text" => "Started a task:"},
+          %{
+            "type" => "conversation_ref",
+            "kind" => "agent_task",
+            "conversation_id" => task_id
+          }
+        ]
+      })
+
+    # Subsequent plain-text reply must NOT clear latest_task_conversation_id
+    _plain_followup =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "reply_to_message_id" => root["message_id"],
+        "thread_root_message_id" => root["message_id"],
+        "content" => [%{"type" => "text", "text" => "Thanks!"}]
+      })
+
+    root_id = root["message_id"]
+
+    {:ok, %{^root_id => summary}} =
+      Conversations.get_group_conversation_thread_summaries(
+        ctx.group_id,
+        ctx.conversation_id,
+        [root_id]
+      )
+
+    assert summary["task_conversation_id"] == task_id
+    assert summary["task_title"] == "Original Task Title"
+    refute Map.has_key?(summary, "_latest_task_conversation_id")
+
+    {:ok, single} = ConversationThreads.get_summary(ctx.scope, root_id)
+    assert single["task_conversation_id"] == task_id
+    assert single["task_title"] == "Original Task Title"
+
+    {:ok, %{"data" => [listed]}} = ConversationThreads.list_active(ctx.scope)
+    assert listed["task_conversation_id"] == task_id
+    assert listed["task_title"] == "Original Task Title"
+
+    # Renaming the Task immediately updates task_title on read (zero stale copy)
+    {:ok, _prev_task, _updated_task, _rev2} =
+      ConversationPGStore.update(task_scope, task_rev, fn conv ->
+        Map.put(conv, "title", "Renamed Live Task Title")
+      end)
+
+    {:ok, %{^root_id => renamed_summary}} =
+      Conversations.get_group_conversation_thread_summaries(
+        ctx.group_id,
+        ctx.conversation_id,
+        [root_id]
+      )
+
+    assert renamed_summary["task_conversation_id"] == task_id
+    assert renamed_summary["task_title"] == "Renamed Live Task Title"
+
+    # Soft-deleting the Task hides both task_conversation_id and task_title (no ghost leak)
+    Repo.query!(
+      "UPDATE salix_conversations SET deleted_at = NOW() WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group_id, task_id]
+    )
+
+    {:ok, %{^root_id => deleted_summary}} =
+      Conversations.get_group_conversation_thread_summaries(
+        ctx.group_id,
+        ctx.conversation_id,
+        [root_id]
+      )
+
+    refute Map.has_key?(deleted_summary, "task_conversation_id")
+    refute Map.has_key?(deleted_summary, "task_title")
+
+    # Cross-group task ref must never resolve across group boundary
+    cross_root = append_msg!(ctx, %{"content" => [%{"type" => "text", "text" => "Cross group"}]})
+
+    append_msg!(ctx, %{
+      "actor_type" => "agent",
+      "agent_id" => "agt_router",
+      "reply_to_message_id" => cross_root["message_id"],
+      "thread_root_message_id" => cross_root["message_id"],
+      "content" => [
+        %{
+          "type" => "conversation_ref",
+          "kind" => "agent_task",
+          "conversation_id" => other_task_id,
+          "presentation" => "inline"
+        }
+      ]
+    })
+
+    {:ok, cross_summary} = ConversationThreads.get_summary(ctx.scope, cross_root["message_id"])
+    refute Map.has_key?(cross_summary, "task_conversation_id")
+    refute Map.has_key?(cross_summary, "task_title")
+    _ = task_conv
+  end
+
+  test "origin_thread_previews resolves root, thread reply, standalone root fallback, and omits tombstone/hidden" do
+    ctx = setup_user_chat()
+
+    # 1. Active thread: root + child reply
+    thread_root =
+      append_msg!(ctx, %{"content" => [%{"type" => "text", "text" => "Thread opening sentence"}]})
+
+    thread_reply =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "reply_to_message_id" => thread_root["message_id"],
+        "thread_root_message_id" => thread_root["message_id"],
+        "content" => [%{"type" => "text", "text" => "Follow-up reply"}]
+      })
+
+    # 2. Standalone root with NO row in salix_conversation_threads
+    standalone_root =
+      append_msg!(ctx, %{
+        "content" => [%{"type" => "text", "text" => "Standalone root message"}]
+      })
+
+    # 3. Hidden message and tombstoned message
+    hidden_msg =
+      append_msg!(ctx, %{
+        "visibility" => "hidden",
+        "content" => [%{"type" => "text", "text" => "Internal secret note"}]
+      })
+
+    tombstoned_msg =
+      append_msg!(ctx, %{
+        "content" => [%{"type" => "text", "text" => "Deleted message"}]
+      })
+
+    Repo.query!(
+      "UPDATE salix_conversation_messages SET tombstone = true WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3",
+      [ctx.group_id, ctx.conversation_id, tombstoned_msg["message_id"]]
+    )
+
+    {:ok, previews} =
+      Conversations.get_group_conversation_origin_thread_previews(
+        ctx.group_id,
+        ctx.conversation_id,
+        [
+          thread_root["message_id"],
+          thread_reply["message_id"],
+          standalone_root["message_id"],
+          hidden_msg["message_id"],
+          tombstoned_msg["message_id"]
+        ]
+      )
+
+    assert previews[thread_root["message_id"]] == %{
+             "root_message_id" => thread_root["message_id"],
+             "preview" => "Thread opening sentence"
+           }
+
+    assert previews[thread_reply["message_id"]] == %{
+             "root_message_id" => thread_root["message_id"],
+             "preview" => "Thread opening sentence"
+           }
+
+    assert previews[standalone_root["message_id"]] == %{
+             "root_message_id" => standalone_root["message_id"],
+             "preview" => "Standalone root message"
+           }
+
+    refute Map.has_key?(previews, hidden_msg["message_id"])
+    refute Map.has_key?(previews, tombstoned_msg["message_id"])
+
+    # 4. Tombstoned thread root (with cleared root_preview) must NOT fall back to child reply text
+    orphan_root =
+      append_msg!(ctx, %{"content" => [%{"type" => "text", "text" => "Deleted thread root"}]})
+
+    orphan_reply =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => "agt_router",
+        "reply_to_message_id" => orphan_root["message_id"],
+        "thread_root_message_id" => orphan_root["message_id"],
+        "content" => [%{"type" => "text", "text" => "Child reply must not become root preview"}]
+      })
+
+    Repo.query!(
+      "UPDATE salix_conversation_messages SET tombstone = true WHERE group_id = $1 AND conversation_id = $2 AND message_id = $3",
+      [ctx.group_id, ctx.conversation_id, orphan_root["message_id"]]
+    )
+
+    Repo.query!(
+      "UPDATE salix_conversation_threads SET root_preview = NULL WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3",
+      [ctx.group_id, ctx.conversation_id, orphan_root["message_id"]]
+    )
+
+    {:ok, orphan_previews} =
+      Conversations.get_group_conversation_origin_thread_previews(
+        ctx.group_id,
+        ctx.conversation_id,
+        [orphan_reply["message_id"]]
+      )
+
+    refute Map.has_key?(orphan_previews, orphan_reply["message_id"])
+  end
+
   defp bulk_insert_messages!(group_id, conversation_id, all_rows) do
     for chunk <- Enum.chunk_every(all_rows, 200) do
       values_sql =

@@ -35,6 +35,7 @@ public struct ProposalItem: Equatable, Sendable, Identifiable {
     public var dismissLabel: String
     public var draftId: String?
     public var draftRev: Int?
+    public var artifactKind: String?
     public var intentEpoch: String
     public var sourceKind: String
     public var state: ProposalItemState?
@@ -47,8 +48,8 @@ public struct ProposalItem: Equatable, Sendable, Identifiable {
     public init(
         id: String, mailKey: String = "", lane: ProposalLane, title: String, subtitle: String = "",
         primaryActionLabel: String, dismissLabel: String = "", draftId: String? = nil, draftRev: Int? = nil,
-        intentEpoch: String = "", sourceKind: String = "", state: ProposalItemState? = nil, statusText: String? = nil,
-        autoDismissMs: Int? = nil
+        artifactKind: String? = nil, intentEpoch: String = "", sourceKind: String = "",
+        state: ProposalItemState? = nil, statusText: String? = nil, autoDismissMs: Int? = nil
     ) {
         self.id = id
         self.mailKey = mailKey
@@ -59,6 +60,7 @@ public struct ProposalItem: Equatable, Sendable, Identifiable {
         self.dismissLabel = dismissLabel
         self.draftId = draftId
         self.draftRev = draftRev
+        self.artifactKind = artifactKind
         self.intentEpoch = intentEpoch
         self.sourceKind = sourceKind
         self.state = state
@@ -75,7 +77,7 @@ public struct ProposalItem: Equatable, Sendable, Identifiable {
 
 extension ProposalItem: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case id, mailKey, lane, title, subtitle, primaryActionLabel, dismissLabel, draftId, draftRev
+        case id, mailKey, lane, title, subtitle, primaryActionLabel, dismissLabel, draftId, draftRev, artifactKind
         case intentEpoch, sourceKind, state, statusText, autoDismissMs
     }
 
@@ -91,6 +93,7 @@ extension ProposalItem: Decodable {
             dismissLabel: try c.decodeIfPresent(String.self, forKey: .dismissLabel) ?? "",
             draftId: try c.decodeIfPresent(String.self, forKey: .draftId),
             draftRev: try c.decodeIfPresent(Int.self, forKey: .draftRev),
+            artifactKind: try c.decodeIfPresent(String.self, forKey: .artifactKind),
             intentEpoch: try c.decodeIfPresent(String.self, forKey: .intentEpoch) ?? "",
             sourceKind: try c.decodeIfPresent(String.self, forKey: .sourceKind) ?? "",
             // A state this host does not know yet draws the row as it is.

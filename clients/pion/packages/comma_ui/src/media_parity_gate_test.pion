@@ -161,8 +161,9 @@ test "P2-026 audio: a card on bg-popup-secondary, rounded-xl, a 0.5 ring, shadow
     let card = drawn_in(t, (x, y, cw, ch), fn(d : view::Drawn) { near(d.w, cw) && near(d.h, ch) && d.ground != 0L })
     debug_assert(match card { Some(d) => d.ground == colors().bg_popup_secondary && near(d.radius, 12.0) && d.edge == (comma_tokens::border_width_0_5, colors().border_primary); None => false }, "its card")
     let mut shadowed = false
-    for d in t.drawn() {
-      if d.shadow.0 > 0.0 && d.x <= x && d.x + d.w >= x + cw - 1.0 {
+    for s in t.drawn_shadows() {
+      let (sx, _, sw, _, _, sblur, _) = s
+      if sblur > 0.0 && sx <= x + 1.0 && sx + sw >= x + cw - 1.0 {
         shadowed = true
       }
     }

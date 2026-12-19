@@ -21,6 +21,7 @@ defmodule BridgeForTeams.Schema.AuthSession do
     field(:last_seen_at, :utc_datetime_usec)
     field(:device, :string)
     field(:client_name, :string)
+    field(:sso_org_id, :binary_id)
 
     belongs_to(:user, BridgeForTeams.Schema.User)
 
@@ -34,7 +35,15 @@ defmodule BridgeForTeams.Schema.AuthSession do
   @spec changeset(t() | Ecto.Changeset.t(), map()) :: Ecto.Changeset.t()
   def changeset(session, attrs) do
     session
-    |> cast(attrs, [:user_id, :token_hash, :expires_at, :last_seen_at, :device, :client_name])
+    |> cast(attrs, [
+      :user_id,
+      :token_hash,
+      :expires_at,
+      :last_seen_at,
+      :device,
+      :client_name,
+      :sso_org_id
+    ])
     |> validate_required([:user_id, :token_hash, :expires_at])
     |> unique_constraint(:token_hash)
   end

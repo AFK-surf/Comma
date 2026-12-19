@@ -30,7 +30,14 @@ defmodule SalixWeb.GroupTriageFork do
   @behaviour SalixIM.Ports.GroupTriageFork
 
   alias SalixAgent.EventArchive.Emit
-  alias SalixAgent.{FileBackend, InternalSessionStore, LLM, LlmResolver, RouterDecision}
+
+  alias SalixAgent.{
+    BoundedToolLoop,
+    FileBackend,
+    InternalSessionStore,
+    LlmResolver,
+    RouterDecision
+  }
 
   @max_steps 5
   @max_tool_calls_per_step 8
@@ -96,20 +103,28 @@ defmodule SalixWeb.GroupTriageFork do
 
       call_opts = enrich_llm_opts(llm_opts, billing_ctx)
 
-      run_loop(
-        messages,
-        tools,
-        call_opts,
-        llm_identity,
-        %{
-          internal_chat?: internal_chat?,
-          file_ctx: file_ctx,
-          file_backend: Keyword.get(opts, :file_backend, FileBackend),
-          callbacks: callbacks,
-          archive_ctx: archive_context(llm_identity)
-        },
-        1
-      )
+      loop_ctx = %{
+        internal_chat?: internal_chat?,
+        file_ctx: file_ctx,
+        file_backend: Keyword.get(opts, :file_backend, FileBackend),
+        callbacks: callbacks
+      }
+
+      case BoundedToolLoop.run(
+             messages,
+             tools,
+             call_opts,
+             llm_identity,
+             dispatch_tool: &dispatch_tool(&1, &2, loop_ctx),
+             archive_ctx: archive_context(llm_identity),
+             max_steps: @max_steps,
+             max_tool_calls_per_step: @max_tool_calls_per_step,
+             parse_final: &parse_decision/1,
+             max_steps_error: {:error, :invalid_model_answer}
+           ) do
+        {:error, {:billing_unavailable, _decision}} -> {:error, :model_failed}
+        result -> result
+      end
     else
       {:error, :billing_unavailable} -> {:error, :billing_unavailable}
       _error -> {:error, :model_unavailable}
@@ -136,176 +151,6 @@ defmodule SalixWeb.GroupTriageFork do
       agent_id: identity[:agent_id] || identity["agent_id"],
       session_id: identity[:session_id] || identity["session_id"],
       round_id: identity[:round_id] || identity["round_id"]
-    }
-  end
-
-  defp run_loop(messages, tools, llm_opts, identity, ctx, step) do
-    case LLM.complete(messages, tools, llm_opts, identity) do
-      {:final, text} ->
-        parse_decision(text)
-
-      {:final, text, _trace} ->
-        parse_decision(text)
-
-      {:final, text, _provider, _trace} ->
-        parse_decision(text)
-
-      {:assistant, text, []} ->
-        parse_decision(text)
-
-      {:assistant, text, [], _provider_meta} ->
-        parse_decision(text)
-
-      {:assistant, text, [], _provider_meta, _trace} ->
-        parse_decision(text)
-
-      {:assistant, text, calls} when is_list(calls) ->
-        continue_with_tools(messages, tools, llm_opts, identity, ctx, step, text, calls, nil)
-
-      {:assistant, text, calls, provider_meta} when is_list(calls) ->
-        continue_with_tools(
-          messages,
-          tools,
-          llm_opts,
-          identity,
-          ctx,
-          step,
-          text,
-          calls,
-          provider_meta
-        )
-
-      {:assistant, text, calls, provider_meta, _trace} when is_list(calls) ->
-        continue_with_tools(
-          messages,
-          tools,
-          llm_opts,
-          identity,
-          ctx,
-          step,
-          text,
-          calls,
-          provider_meta
-        )
-
-      {:error, _meta} ->
-        {:error, :model_failed}
-
-      _other ->
-        {:error, :unexpected_model_result}
-    end
-  end
-
-  defp continue_with_tools(
-         _messages,
-         _tools,
-         _llm_opts,
-         _identity,
-         _ctx,
-         step,
-         _text,
-         _calls,
-         _provider_meta
-       )
-       when step >= @max_steps do
-    {:error, :invalid_model_answer}
-  end
-
-  defp continue_with_tools(
-         messages,
-         tools,
-         llm_opts,
-         identity,
-         ctx,
-         step,
-         text,
-         calls,
-         provider_meta
-       ) do
-    normalized_calls = Enum.map(calls, &normalize_tool_call/1)
-    allowed_names = MapSet.new(tools, & &1["name"])
-
-    assistant_msg =
-      %{
-        role: "assistant",
-        content: if(is_binary(text), do: text, else: ""),
-        tool_calls: normalized_calls
-      }
-      |> then(fn msg ->
-        if is_map(provider_meta), do: Map.put(msg, :provider_meta, provider_meta), else: msg
-      end)
-
-    classified =
-      normalized_calls
-      |> Enum.with_index()
-      |> Enum.map(fn {call, idx} ->
-        cond do
-          idx >= @max_tool_calls_per_step ->
-            {:withheld, call, %{"error" => "too_many_tool_calls"}}
-
-          not MapSet.member?(allowed_names, call["name"]) ->
-            {:withheld, call, %{"error" => "tool_not_allowed"}}
-
-          true ->
-            {:dispatch, call}
-        end
-      end)
-
-    dispatched_calls =
-      for {:dispatch, call} <- classified, do: call
-
-    withheld_entries =
-      for {:withheld, call, result} <- classified,
-          do: %{"call" => call, "result" => result}
-
-    # Archive tool call intent before executing any tool (matches SalixAgent.Tools.execute/2).
-    _ = Emit.tool_calls(ctx.archive_ctx, dispatched_calls)
-    _ = Emit.withheld_tool_calls(ctx.archive_ctx, withheld_entries)
-
-    {tool_msgs, archived_results} =
-      Enum.reduce(classified, {[], []}, fn entry, {msgs, res} ->
-        {call, result} =
-          case entry do
-            {:dispatch, call} -> {call, dispatch_tool(call["name"], call["args"], ctx)}
-            {:withheld, call, refusal} -> {call, refusal}
-          end
-
-        tool_msg = %{
-          role: "tool",
-          tool_call_id: call["id"],
-          content: Jason.encode!(result)
-        }
-
-        archived_result = %{
-          "tool_call_id" => call["id"],
-          "name" => call["name"],
-          "result" => result
-        }
-
-        {[tool_msg | msgs], [archived_result | res]}
-      end)
-
-    _ = Emit.tool_results(ctx.archive_ctx, Enum.reverse(archived_results))
-
-    run_loop(
-      messages ++ [assistant_msg | Enum.reverse(tool_msgs)],
-      tools,
-      llm_opts,
-      identity,
-      ctx,
-      step + 1
-    )
-  end
-
-  defp normalize_tool_call(call) when is_map(call) do
-    id = call[:id] || call["id"] || "call"
-    name = call[:name] || call["name"] || ""
-    args = call[:args] || call["args"] || call[:arguments] || call["arguments"] || %{}
-
-    %{
-      "id" => to_string(id),
-      "name" => to_string(name),
-      "args" => if(is_map(args), do: args, else: %{})
     }
   end
 

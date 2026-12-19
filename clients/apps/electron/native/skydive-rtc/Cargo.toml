@@ -1,0 +1,23 @@
+[package]
+name = "skydive-rtc"
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+
+[lib]
+name = "skydive_rtc"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1.0"
+bytes = "1.10"
+openh264 = "0.9"
+rtc = "=0.21.4"
+tokio = { version = "1.44", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+unsafe-libopus = "0.2"
+webrtc = "=0.21.4"
+
+[profile.release]
+opt-level = 2
+codegen-units = 8
+strip = false

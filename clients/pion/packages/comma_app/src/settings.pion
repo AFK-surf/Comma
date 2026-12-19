@@ -217,8 +217,8 @@ fn section(parent : view::View, label : String, rows : (view::View) -> Unit, not
 // its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; optional leading mark; its control at its end)
 // (`dense`: SettingsPanel's `density: "dense"` row, `items-center gap-xl px-xl py-md` with no least height)
 // (`whole`: the panel's `wholeDescription` row, its description shown whole however long it is)
-fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
-  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading)
+fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "") -> Unit {
+  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading, error_text~)
 }
 
 // (a stacked row (SettingsPanel's `layout: "stack"`): `flex-col items-stretch gap-md px-lg py-lg`, its control the
@@ -240,11 +240,11 @@ fn stack_row(card : view::View, title : String, control : (view::View) -> Unit, 
 }
 
 // (a row whose description changes: shown while it says something)
-fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false, whole~ : Bool = false) -> Unit {
-  row_with(card, title, Some(description), control, last~, dim=false, live=true, whole~)
+fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false, whole~ : Bool = false, error_by? : () -> String) -> Unit {
+  row_with(card, title, Some(description), control, last~, dim=false, live=true, whole~, error_by?=error_by)
 }
 
-fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
+fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", error_by? : () -> String) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
     // (the row a search result jumps to takes the focus, read out by its title: SettingsPanel's `data-setting-id`
     // row, `tabIndex={-1}`)
@@ -281,6 +281,16 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
           let _ = words_node(copy, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=if whole { 0 } else { 2 })
         }
         None => ()
+      }
+      match error_by {
+        Some(ef) =>
+          copy.show(fn() { ef() != "" }, fn(w : view::View) -> Unit {
+            let _ = words_node(w, ef, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+          })
+        None =>
+          if error_text != "" {
+            let _ = words_node(copy, fn() { error_text }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+          }
       }
     })
     let _ = r.box(fn(c : view::View) -> Unit {
@@ -851,8 +861,10 @@ pub fn check_updates(m : comma_app_state::AppModel) -> Unit {
 // (asked where there is nothing to ask the host: what holds said again, as `appUpdate.check`'s outcome is)
 fn updates_asked(m : comma_app_state::AppModel) -> Unit {
   let now = signals::untracked(fn() { m.update.get() })
+  let signed_in = signals::untracked(fn() { m.route.get() != comma_app_state::Route::Login })
   match now {
-    comma_app_state::UpdateView::NoFeed | comma_app_state::UpdateView::ReadyOnRestart(_) => say_update(m, now)
+    comma_app_state::UpdateView::NoFeed => say_update(m, now)
+    comma_app_state::UpdateView::ReadyOnRestart(_) => if signed_in { say_update(m, now) }
     _ => ()
   }
 }
@@ -871,19 +883,24 @@ fn say_update(m : comma_app_state::AppModel, u : comma_app_state::UpdateView) ->
     comma_app_state::UpdateView::ReadyOnRestart(v) =>
       m.say("", said="update_ready_title", detail=msg("update_ready_description", args=[("productName", "Comma"), ("version", v)]), tone=comma_app_state::NoticeTone::NoticeDone, actions=[("update_restart_now", comma_app_state::AppAction::RestartToUpdate)], key=update_toast, stays=true)
     comma_app_state::UpdateView::UpdateFailed(_) =>
-      m.say("Could not check for updates", title_zh="检查更新失败", detail=msg("collab_guest_unavailable_body"), tone=comma_app_state::NoticeTone::NoticeFailed, key=update_toast)
+      m.say("Could not check for updates", title_zh="检查更新失败", detail="Check your connection and try again.", detail_zh="请检查网络连接后重试。", tone=comma_app_state::NoticeTone::NoticeFailed, key=update_toast)
   }
 }
 
 // (the updater followed while the app shows, signed in: a check the person asked for said step by step, an automatic
-// one's steps and outcome not; an update ready, asked for or not, offered (AutomaticUpdates.tsx: the core's own checks
-// say nothing but the offer))
+// one's steps and outcome not; an update ready, asked for or not, offered only while signed in (AutomaticUpdates.tsx:
+// never on the login screen, dismissed on sign-out, and offered once signed in))
 fn follow_updates(f : Frame) -> Unit {
   let m = f.model
   let was : signals::Ref[Option[comma_app_state::UpdateView]] = signals::ref_new(None)
   let asks_was = signals::ref_new(-1)
-  f.layer.node().reacts(fn() { (m.update.get(), m.update_asks.get()) }, fn(seen : (comma_app_state::UpdateView, Int)) {
-    let (now, asks) = seen
+  let offered = signals::ref_new(false)
+  f.layer.node().reacts(fn() { (m.update.get(), m.update_asks.get(), m.route.get() != comma_app_state::Route::Login) }, fn(seen : (comma_app_state::UpdateView, Int, Bool)) {
+    let (now, asks, signed_in) = seen
+    if !signed_in && offered.v {
+      m.unsay(update_toast)
+      offered.v = false
+    }
     // (a check under way joined: where it is said at once, the same toast going on; asked anew, the state moves too)
     let joined = asks_was.v >= 0 && asks != asks_was.v
     asks_was.v = asks
@@ -892,12 +909,17 @@ fn follow_updates(f : Frame) -> Unit {
     if before == Some(now) {
       match now {
         comma_app_state::UpdateView::Checking | comma_app_state::UpdateView::Downloading(_, _) => if joined { say_update(m, now) }
+        comma_app_state::UpdateView::ReadyOnRestart(_) =>
+          if signed_in && !offered.v {
+            say_update(m, now)
+            offered.v = true
+          }
         _ => ()
       }
       return
     }
     let said = match (before, now) {
-      (_, comma_app_state::UpdateView::ReadyOnRestart(_)) => true
+      (_, comma_app_state::UpdateView::ReadyOnRestart(_)) => signed_in
       (None, _) => false
       // (the host telling there is no feed, not asked)
       (Some(b), comma_app_state::UpdateView::NoFeed) => b == comma_app_state::UpdateView::Checking && m.update_asked
@@ -905,6 +927,10 @@ fn follow_updates(f : Frame) -> Unit {
     }
     if said {
       say_update(m, now)
+      match now {
+        comma_app_state::UpdateView::ReadyOnRestart(_) => offered.v = true
+        _ => ()
+      }
     }
     // (the asked check over: what follows is the schedule's own)
     match now {
@@ -1686,7 +1712,9 @@ pub fn theme_studio(parent : view::View, m : comma_app_state::AppModel, back~ : 
           let btn = plain_button(sw, fn() { label }, fn() {
             let st = signals::untracked(fn() { m.studio.get() })
             set_now(comma_app_state::Studio::{ ..st, hue: h, chroma: preset_chroma })
-          }, fn(b : view::View) {
+          }, hover_ground=false, fn(b : view::View) {
+            // (round as its chip, so its focus ring is)
+            let _ = b.radius(view::Live::Is(comma_tokens::radius_full))
             let _ = b.width(view::Live::Is(Some(comma_tokens::space_5xl))).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
             let _ = b.box(fn(chip : view::View) -> Unit {
               let side = comma_tokens::space_2xl + comma_tokens::space_xxs
@@ -1754,10 +1782,11 @@ pub enum SettingsSubpage {
   // Settings › Devices: a computer's page (its id); a workload's page or New shell (`workload`, `create`).
   Device(String)
   Workload(String)
-  // Settings › Requests: a waiting request's Review (the request as it was opened), and Enter invite.
+  // Settings › Requests: a waiting request's Review (the request as it was opened), Enter invite, and chat account link.
   SwarmDetail(comma_app_state::SwarmRow)
   TaskRequestReview(comma_app_state::IncomingRequestRow)
   TaskRequestInvite
+  TaskRequestLink(String)
   // Settings › Condensed workspace: Add (None) or Edit (Some(id)) statement subpage.
   CondensedWorkspaceEditor(Option[String])
 }
@@ -1953,6 +1982,7 @@ pub fn settings_modal(f : Frame) -> Unit {
       // before) makes its menus as it is made)
       let card_at = o.box(fn(_c : view::View) -> Unit { () })
       comma_ui::layer_node(o, menus)
+      comma_ui::provide_modal_layer(o, menus.node())
       studio_popover(menus, m, studio_open)
       let make_card = fn(card : view::View) -> Unit {
         // (coming in and leaving, the card and all it holds fade as one, a group's opacity as CSS `opacity` is

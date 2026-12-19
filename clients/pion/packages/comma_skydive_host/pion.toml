@@ -1,0 +1,31 @@
+# Shared SkydiveHost daemon (Pion + thin C/ObjC OS/audio layer + dynamic skydive_rtc media library).
+# Built on its own (`pionc build --release packages/comma_skydive_host`); not in `default-members`.
+[package]
+name = "comma_skydive_host"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_skydive = { workspace = true }
+comma_tls = { workspace = true }
+json = { workspace = true }
+http1 = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+base64 = { workspace = true }
+crypto = { workspace = true }
+flate = { workspace = true }
+fs = { workspace = true }
+os = { workspace = true }
+
+[link.macos]
+c_sources = ["native/skydive_rtc_loader.c", "native/skydive_host_io.c", "native/skydive_os_mac.m"]
+frameworks = ["AppKit", "Foundation", "CoreGraphics", "ApplicationServices", "ScreenCaptureKit", "AudioToolbox", "CoreAudio"]
+
+[link.linux]
+c_sources = ["native/skydive_rtc_loader.c", "native/skydive_host_io.c", "native/skydive_os_stub.c"]
+libs = ["dl", "pthread"]
+
+[link.windows]
+c_sources = ["native/skydive_rtc_loader.c", "native/skydive_host_io.c", "native/skydive_os_win.c"]
+libs = ["user32", "gdi32", "gdiplus", "winmm", "ws2_32", "bcrypt"]

@@ -1,0 +1,691 @@
+// Shared Router Chat Thread engine (`routerThreads` & `routerThreadMessages`), 1:1 with
+// `clients/packages/core/src/router-threads.ts` (#8135, #8175, #8187, #8207).
+// Bounds: max 16 cached threads (never evicting live), 64 drafts, 512 watermarks, 2 prefetches,
+// ref-counted SSE feed keepalive (`scope=main`), strict `(workspace, group, conversation)` isolation.
+
+import "comma_protocol"
+import "json"
+
+pub let RT_MAX_CACHED_THREADS : Int = 16
+pub let RT_MAX_THREAD_DRAFTS : Int = 64
+pub let RT_MAX_WATERMARK_ENTRIES : Int = 512
+pub let RT_MAX_PREFETCH : Int = 2
+pub let RT_DEFAULT_THREADS_LIMIT : Int = 50
+pub let RT_DEFAULT_THREAD_MESSAGES_LIMIT : Int = 50
+
+#derive(Eq)
+pub struct RouterThreadFilter { pub workspace : String; pub group : String; pub conversation : String; pub unread_only : Bool; pub platform : String; pub include_muted : Bool }
+#derive(Eq)
+pub struct RouterThreadTarget { pub workspace : String; pub group : String; pub conversation : String; pub root_message_id : String }
+
+pub enum RouterThreadsCmd {
+  OpenList(RouterThreadFilter); CloseList(RouterThreadFilter); RefreshList(RouterThreadFilter); LoadMoreList(RouterThreadFilter)
+  OpenThread(RouterThreadTarget); CloseThread(RouterThreadTarget); LoadOlderThread(RouterThreadTarget)
+  Prefetch(String, String, String, ImmArray[String]); SetDraft(RouterThreadTarget, String); Send(RouterThreadTarget, Option[String], Option[String])
+  MarkRead(RouterThreadTarget, Option[Int64], Bool); SetMuted(RouterThreadTarget, Bool); MarkAllRead(String, String, String, Option[Int64])
+  SetChatScope(String, Option[comma_protocol::ThreadScope]); ReadRouterNotifications(String, String, Option[comma_protocol::ThreadScope])
+}
+
+pub struct RouterThreadsView {
+  pub status : String; pub items : Array[comma_protocol::ThreadSummary]; pub has_more : Bool; pub next_cursor : Option[String]
+  pub loading_more : Bool; pub unread_thread_count : Int; pub threads_read_all_seq : Int64; pub threads_indexed : Bool; pub error : Option[String]
+}
+
+#derive(Eq)
+pub struct RouterThreadPendingSend { pub client_request_id : String; pub created_at : Int64; pub reply_to_message_id : String; pub text : String }
+
+pub struct RouterThreadMessagesView {
+  pub status : String; pub root : Option[comma_protocol::SalixMessage]; pub summary : Option[comma_protocol::ThreadSummary]
+  pub messages : Array[comma_protocol::SalixMessage]; pub pending : Array[RouterThreadPendingSend]
+  pub assistant_draft : Option[comma_protocol::AssistantDraft]; pub has_older : Bool; pub loading_older : Bool; pub draft : String; pub error : Option[String]
+}
+
+enum RtReq {
+  List(Int, String, Int, Bool, Bool, Int)
+  Thread(Int, String, Int, Bool, Bool, Int, Bool)
+  CatchUp(Int, String, Int, Int)
+  Older(Int, String, Int64)
+  Send(Int, String, String, Option[comma_protocol::ThreadSummary], Option[comma_protocol::ThreadSummary])
+  MarkRead(Int, RouterThreadTarget, Option[Int64], Bool)
+  SetMuted(Int, RouterThreadTarget)
+  MarkAllRead(Int, String, String, String)
+  ReadNotifications(Int, String)
+}
+
+struct RtListEntry {
+  filter : RouterThreadFilter; conv_key : String; mut status : String; mut items : Array[comma_protocol::ThreadSummary]
+  items_by_id : Map[String, comma_protocol::ThreadSummary]; mut has_more : Bool; mut next_cursor : Option[String]; mut loading_more : Bool
+  mut unread_thread_count : Int; mut threads_read_all_seq : Int64; mut threads_indexed : Bool; mut synced_epoch : Int; mut synced_while_live : Bool; mut load_seq : Int; mut error : Option[String]
+}
+
+struct RtDetailEntry {
+  target : RouterThreadTarget; conv_key : String; mut status : String; mut root : Option[comma_protocol::SalixMessage]; mut summary : Option[comma_protocol::ThreadSummary]
+  mut messages : Array[comma_protocol::SalixMessage]; mut pending : Array[RouterThreadPendingSend]; mut oldest_seq : Option[Int64]; mut has_older : Bool
+  mut loading_older : Bool; mut synced_epoch : Int; mut synced_while_live : Bool; mut load_seq : Int; mut error : Option[String]
+}
+
+struct RtFeedRef { group : String; conversation : String; mut count : Int; mut opened_here : Bool }
+
+struct RouterThreadsState {
+  lists : Map[String, RtListEntry]; live_lists : Map[String, RouterThreadFilter]
+  threads : Map[String, RtDetailEntry]; mut thread_lru : Array[String]; live_threads : Map[String, RouterThreadTarget]
+  drafts : Map[String, String]; mut draft_lru : Array[String]; last_read_seq_sent : Map[String, Int64]; mut read_seq_lru : Array[String]
+  unread_count_by_conv : Map[String, Int]; unread_by_root : Map[String, Bool]; mut unread_root_lru : Array[String]
+  conv_epoch : Map[String, Int]; feed_refs : Map[String, RtFeedRef]; active_drafts : Map[String, (String, comma_protocol::AssistantDraft)]
+  prefetch_reqs : Map[String, Map[String, Int]]; mut generation : Int; mut last_error : Option[String]; mut ver : Int
+}
+
+fn new_router_threads() -> RouterThreadsState {
+  RouterThreadsState::{
+    lists: Map::new(), live_lists: Map::new(), threads: Map::new(), thread_lru: [], live_threads: Map::new(),
+    drafts: Map::new(), draft_lru: [], last_read_seq_sent: Map::new(), read_seq_lru: [],
+    unread_count_by_conv: Map::new(), unread_by_root: Map::new(), unread_root_lru: [],
+    conv_epoch: Map::new(), feed_refs: Map::new(), active_drafts: Map::new(), prefetch_reqs: Map::new(),
+    generation: 0, last_error: None, ver: 0,
+  }
+}
+
+fn rt_conv_key(ws : String, g : String, c : String) -> String { ws + "\u{1f}" + g + "\u{1f}" + c }
+fn rt_thread_key(t : RouterThreadTarget) -> String { rt_conv_key(t.workspace, t.group, t.conversation) + "\u{1f}" + t.root_message_id }
+fn rt_list_key(f : RouterThreadFilter) -> String { rt_conv_key(f.workspace, f.group, f.conversation) + "\u{1f}" + (if f.unread_only { "1" } else { "0" }) + "\u{1f}" + f.platform + "\u{1f}" + (if f.include_muted { "1" } else { "0" }) }
+
+fn lru_touch(order : Array[String], key : String) -> Unit { for i, k in order { if k == key { let _ = order.remove(i); break } }; order.push(key) }
+fn lru_remove(order : Array[String], key : String) -> Unit { for i, k in order { if k == key { let _ = order.remove(i); return } } }
+fn set_bounded_str(m : Map[String, String], o : Array[String], k : String, v : String, lim : Int) -> Unit { m.set(k, v); lru_touch(o, k); while o.length() > lim { m.remove(o.remove(0)) } }
+fn set_bounded_i64(m : Map[String, Int64], o : Array[String], k : String, v : Int64, lim : Int) -> Unit { m.set(k, v); lru_touch(o, k); while o.length() > lim { m.remove(o.remove(0)) } }
+fn set_bounded_bool(m : Map[String, Bool], o : Array[String], k : String, v : Bool, lim : Int) -> Unit { m.set(k, v); lru_touch(o, k); while o.length() > lim { m.remove(o.remove(0)) } }
+
+fn rt_truncate_utf8(s : String, max_bytes : Int) -> String {
+  if s.length() <= max_bytes { return s }
+  let mut cut = max_bytes
+  while cut > 0 && (s.code_unit_at(cut) & 0xC0) == 0x80 { cut = cut - 1 }
+  s.slice(0, cut).to_string()
+}
+
+fn rt_msg_before(a : comma_protocol::SalixMessage, b : comma_protocol::SalixMessage) -> Bool {
+  let (asq, bsq) = (a.seq.unwrap_or(9223372036854775807L), b.seq.unwrap_or(9223372036854775807L))
+  if asq != bsq { asq < bsq } else { a.created_at.unwrap_or(0.0) < b.created_at.unwrap_or(0.0) }
+}
+
+fn rt_merge_replies(existing : Array[comma_protocol::SalixMessage], incoming : Array[comma_protocol::SalixMessage], root_id : String, replace : Bool) -> Array[comma_protocol::SalixMessage] {
+  let out = if replace { [] } else { existing.copy() }
+  for m in incoming {
+    if m.message_id == root_id || comma_protocol::hidden_runtime_message(m) { continue }
+    let mut found = false
+    for i, ex in out { if ex.message_id == m.message_id { out[i] = m; found = true; break } }
+    if !found { out.push(m) }
+  }
+  let mut i = 1
+  while i < out.length() {
+    let mut j = i
+    while j > 0 && rt_msg_before(out[j], out[j - 1]) { out.swap(j - 1, j); j = j - 1 }
+    i = i + 1
+  }
+  out
+}
+
+pub fn Core::version_router_threads(self : Core) -> Int { self.rt.ver }
+pub fn Core::router_threads_last_error(self : Core) -> Option[String] { self.rt.last_error }
+fn Core::bump_rt(self : Core) -> Unit { self.rt.ver = self.rt.ver + 1 }
+
+fn Core::rt_is_agent_task(self : Core, conv : String) -> Bool {
+  match self.chats.get(conv) { Some(c) if c.kind == "agent_task" => return true; _ => () }
+  for t in self.tasks.items { if t.id == conv && t.kind == "agent_task" { return true } }
+  false
+}
+
+fn Core::rt_chat_is_live(self : Core, conv : String) -> Bool {
+  match self.chats.get(conv) { Some(c) => c.live && c.stream_id.is_some(); None => false }
+}
+
+fn Core::rt_acquire_feed(self : Core, ws : String, group : String, conv : String) -> Unit {
+  if self.rt_is_agent_task(conv) { return }
+  let c_key = rt_conv_key(ws, group, conv)
+  match self.rt.feed_refs.get(c_key) { Some(r) => { r.count = r.count + 1; return }; None => () }
+  let c = self.chat(group, conv)
+  let was_open = c.open
+  if !was_open { if c.message_scope is None { c.message_scope = Some(comma_protocol::ThreadScope::Main) }; self.open_chat(group, conv) }
+  self.rt.feed_refs.set(c_key, RtFeedRef::{ group, conversation: conv, count: 1, opened_here: !was_open })
+}
+
+fn Core::rt_release_feed(self : Core, ws : String, group : String, conv : String) -> Unit {
+  let c_key = rt_conv_key(ws, group, conv)
+  let r = match self.rt.feed_refs.get(c_key) { Some(r) => r; None => return }
+  r.count = r.count - 1
+  if r.count > 0 { return }
+  self.rt.feed_refs.remove(c_key)
+  if r.opened_here { self.close_chat(r.conversation) }
+}
+
+fn Core::rt_ensure_list(self : Core, f : RouterThreadFilter) -> RtListEntry {
+  let key = rt_list_key(f)
+  match self.rt.lists.get(key) {
+    Some(e) => e
+    None => {
+      let c_key = rt_conv_key(f.workspace, f.group, f.conversation)
+      let e = RtListEntry::{ filter: f, conv_key: c_key, status: "loading", items: [], items_by_id: Map::new(), has_more: false, next_cursor: None, loading_more: false, unread_thread_count: self.rt.unread_count_by_conv.get(c_key).unwrap_or(0), threads_read_all_seq: 0L, threads_indexed: true, synced_epoch: -1, synced_while_live: false, load_seq: 0, error: None }
+      self.rt.lists.set(key, e); e
+    }
+  }
+}
+
+fn Core::rt_ensure_thread(self : Core, t : RouterThreadTarget) -> RtDetailEntry {
+  let key = rt_thread_key(t)
+  match self.rt.threads.get(key) {
+    Some(e) => { lru_touch(self.rt.thread_lru, key); e }
+    None => {
+      let e = RtDetailEntry::{ target: t, conv_key: rt_conv_key(t.workspace, t.group, t.conversation), status: "loading", root: None, summary: None, messages: [], pending: [], oldest_seq: None, has_older: false, loading_older: false, synced_epoch: -1, synced_while_live: false, load_seq: 0, error: None }
+      self.rt.threads.set(key, e); lru_touch(self.rt.thread_lru, key); self.rt_evict_threads(); e
+    }
+  }
+}
+
+fn Core::rt_evict_threads(self : Core) -> Unit {
+  if self.rt.threads.length() <= RT_MAX_CACHED_THREADS { return }
+  let mut i = 0
+  while i < self.rt.thread_lru.length() && self.rt.threads.length() > RT_MAX_CACHED_THREADS {
+    let k = self.rt.thread_lru[i]
+    if self.rt.live_threads.contains(k) { i = i + 1 } else { let _ = self.rt.thread_lru.remove(i); self.rt.threads.remove(k) }
+  }
+}
+
+fn Core::rt_upsert_list_summary(self : Core, entry : RtListEntry, incoming : comma_protocol::ThreadSummary) -> Unit {
+  let existing = entry.items_by_id.get(incoming.root_message_id)
+  let merged = comma_protocol::merge_thread_summary_keeping_root(existing, incoming)
+  if !comma_protocol::thread_summary_matches_filter(merged, entry.filter.unread_only, entry.filter.platform, entry.filter.include_muted) {
+    if existing is None { return }
+    entry.items_by_id.remove(incoming.root_message_id)
+    let kept : Array[comma_protocol::ThreadSummary] = []
+    for item in entry.items { if item.root_message_id != incoming.root_message_id { kept.push(item) } }
+    entry.items = kept; self.bump_rt(); return
+  }
+  match existing { Some(ex) if ex == merged => return; _ => () }
+  entry.items_by_id.set(merged.root_message_id, merged)
+  let next : Array[comma_protocol::ThreadSummary] = []
+  let mut replaced = false
+  for item in entry.items { if item.root_message_id == merged.root_message_id { next.push(merged); replaced = true } else { next.push(item) } }
+  if !replaced { next.push(merged) }
+  entry.items = comma_protocol::sort_thread_summaries(next); self.bump_rt()
+}
+
+fn Core::rt_request(self : Core, method : String, path : String, body : Option[json::Json], req : RtReq) -> Option[Int] {
+  self.api_request(method, path, body, Pending::RouterThreads(self.lease_gen(), req))
+}
+
+fn Core::rt_load_list(self : Core, f : RouterThreadFilter, append : Bool, background : Bool) -> Unit {
+  let entry = self.rt_ensure_list(f)
+  if self.rt_is_agent_task(f.conversation) {
+    entry.status = "ready"; entry.items = []; entry.items_by_id.clear(); entry.has_more = false; entry.next_cursor = None; entry.loading_more = false; self.bump_rt(); return
+  }
+  let cursor = if append { entry.next_cursor } else { None }
+  if append { if !entry.has_more || cursor is None || entry.loading_more { return }; entry.loading_more = true; self.bump_rt() }
+  entry.load_seq = entry.load_seq + 1
+  let path = comma_protocol::threads_path(f.group, f.conversation, limit=Some(RT_DEFAULT_THREADS_LIMIT), cursor=cursor, unread_only=if f.unread_only { Some(true) } else { None }, platform=if f.platform != "" { Some(f.platform) } else { None }, include_muted=Some(f.include_muted))
+  let _ = self.rt_request("GET", path, None, RtReq::List(self.rt.generation, rt_list_key(f), entry.load_seq, append, background, self.rt.conv_epoch.get(entry.conv_key).unwrap_or(0)))
+}
+
+fn Core::rt_load_thread(self : Core, t : RouterThreadTarget, replace : Bool, background : Bool, is_prefetch : Bool) -> Option[Int] {
+  let entry = self.rt_ensure_thread(t)
+  if self.rt_is_agent_task(t.conversation) { entry.status = "not-found"; self.bump_rt(); return None }
+  entry.load_seq = entry.load_seq + 1
+  let path = comma_protocol::thread_messages_path(t.group, t.conversation, t.root_message_id, limit=Some(RT_DEFAULT_THREAD_MESSAGES_LIMIT))
+  self.rt_request("GET", path, None, RtReq::Thread(self.rt.generation, rt_thread_key(t), entry.load_seq, replace, background, self.rt.conv_epoch.get(entry.conv_key).unwrap_or(0), is_prefetch))
+}
+
+fn Core::rt_catch_up_thread(self : Core, t : RouterThreadTarget) -> Unit {
+  if self.rt_is_agent_task(t.conversation) { return }
+  let key = rt_thread_key(t)
+  let entry = match self.rt.threads.get(key) { Some(e) => e; None => { let _ = self.rt_load_thread(t, false, true, false); return } }
+  let last_seq = if entry.messages.length() > 0 { entry.messages[entry.messages.length() - 1].seq } else { match entry.root { Some(r) => r.seq; None => None } }
+  let after = match last_seq { Some(s) => s; None => { let _ = self.rt_load_thread(t, true, true, false); return } }
+  entry.load_seq = entry.load_seq + 1
+  let path = comma_protocol::thread_messages_path(t.group, t.conversation, t.root_message_id, limit=Some(RT_DEFAULT_THREAD_MESSAGES_LIMIT), after=Some(after))
+  let _ = self.rt_request("GET", path, None, RtReq::CatchUp(self.rt.generation, key, entry.load_seq, self.rt.conv_epoch.get(entry.conv_key).unwrap_or(0)))
+}
+
+fn Core::rt_load_older_thread(self : Core, t : RouterThreadTarget) -> Unit {
+  if self.rt_is_agent_task(t.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
+  let key = rt_thread_key(t)
+  let entry = match self.rt.threads.get(key) { Some(e) => e; None => return }
+  let before = match entry.oldest_seq { Some(s) if !entry.loading_older && entry.has_older => s; _ => return }
+  entry.loading_older = true; self.bump_rt()
+  let path = comma_protocol::thread_messages_path(t.group, t.conversation, t.root_message_id, limit=Some(RT_DEFAULT_THREAD_MESSAGES_LIMIT), before=Some(before))
+  if self.rt_request("GET", path, None, RtReq::Older(self.rt.generation, key, before)) is None { entry.loading_older = false }
+}
+
+fn Core::rt_cancel_prefetches(self : Core, c_key : String, keep : Map[String, Bool]) -> Unit {
+  let active = match self.rt.prefetch_reqs.get(c_key) { Some(m) => m; None => return }
+  for root_id in active.keys() {
+    if keep.contains(root_id) { continue }
+    match active.get(root_id) { Some(req_id) => self.cancel_request(req_id); None => () }
+    active.remove(root_id)
+    let t_key = c_key + "\u{1f}" + root_id
+    match self.rt.threads.get(t_key) {
+      Some(s) if s.status == "loading" && s.root is None && s.messages.length() == 0 && s.pending.length() == 0 && !self.rt.live_threads.contains(t_key) => { self.rt.threads.remove(t_key); lru_remove(self.rt.thread_lru, t_key) }
+      _ => ()
+    }
+  }
+  if active.length() == 0 { self.rt.prefetch_reqs.remove(c_key) }
+}
+
+fn Core::rt_finish_prefetch(self : Core, e : RtDetailEntry, pref : Bool) -> Unit {
+  if !pref { return }
+  match self.rt.prefetch_reqs.get(e.conv_key) {
+    Some(m) => { m.remove(e.target.root_message_id); if m.length() == 0 { self.rt.prefetch_reqs.remove(e.conv_key) } }
+    None => ()
+  }
+}
+
+fn Core::rt_is_known_unread(self : Core, c_key : String, root_id : String, detail : Option[RtDetailEntry]) -> Option[Bool] {
+  match detail { Some(d) => match d.summary { Some(s) => return Some(s.unread); None => () }; None => () }
+  match self.rt.unread_by_root.get(c_key + "\u{1f}" + root_id) { Some(u) => return Some(u); None => () }
+  for k in self.rt.lists.keys() {
+    match self.rt.lists.get(k) { Some(e) if e.conv_key == c_key => match e.items_by_id.get(root_id) { Some(item) => return Some(item.unread); None => () }; _ => () }
+  }
+  None
+}
+
+fn Core::rt_apply_state_mutation(self : Core, t : RouterThreadTarget, m : comma_protocol::ThreadStateMutation) -> Unit {
+  let c_key = rt_conv_key(t.workspace, t.group, t.conversation); let t_key = c_key + "\u{1f}" + t.root_message_id
+  self.rt.unread_count_by_conv.set(c_key, m.unread_thread_count)
+  set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, t_key, m.unread, RT_MAX_WATERMARK_ENTRIES)
+  let mut known : Option[comma_protocol::ThreadSummary] = None
+  match self.rt.threads.get(t_key) {
+    Some(d) => match d.summary {
+      Some(s) => { let next = comma_protocol::ThreadSummary::{ ..s, read_seq: m.read_seq, unread: m.unread, muted: m.muted }; known = Some(next); if next != s { d.summary = Some(next); self.bump_rt() } }
+      None => ()
+    }
+    None => ()
+  }
+  if known is None {
+    for k in self.rt.lists.keys() {
+      match self.rt.lists.get(k) {
+        Some(e) if e.conv_key == c_key => match e.items_by_id.get(t.root_message_id) { Some(f) => { known = Some(comma_protocol::ThreadSummary::{ ..f, read_seq: m.read_seq, unread: m.unread, muted: m.muted }); break }; None => () }
+        _ => ()
+      }
+    }
+  }
+  for k in self.rt.lists.keys() {
+    let e = match self.rt.lists.get(k) { Some(e) if e.conv_key == c_key => e; _ => continue }
+    let mut changed = false
+    if e.unread_thread_count != m.unread_thread_count { e.unread_thread_count = m.unread_thread_count; changed = true }
+    match e.items_by_id.get(t.root_message_id) {
+      Some(ex) => {
+        let upd = comma_protocol::ThreadSummary::{ ..ex, read_seq: m.read_seq, unread: m.unread, muted: m.muted }
+        if !comma_protocol::thread_summary_matches_filter(upd, e.filter.unread_only, e.filter.platform, e.filter.include_muted) {
+          e.items_by_id.remove(t.root_message_id)
+          let kept : Array[comma_protocol::ThreadSummary] = []
+          for i in e.items { if i.root_message_id != t.root_message_id { kept.push(i) } }
+          e.items = kept; changed = true
+        } else if upd != ex {
+          e.items_by_id.set(t.root_message_id, upd)
+          let next : Array[comma_protocol::ThreadSummary] = []
+          for i in e.items { next.push(if i.root_message_id == t.root_message_id { upd } else { i }) }
+          e.items = next; changed = true
+        }
+      }
+      None => match known {
+        Some(ks) if e.status == "ready" && comma_protocol::thread_summary_matches_filter(ks, e.filter.unread_only, e.filter.platform, e.filter.include_muted) => {
+          let within = !e.has_more || e.items.length() == 0 || { let tail = e.items[e.items.length() - 1]; ks.last_reply_at > tail.last_reply_at || (ks.last_reply_at == tail.last_reply_at && ks.root_message_id >= tail.root_message_id) }
+          if within { e.items_by_id.set(t.root_message_id, ks); let next = e.items.copy(); next.push(ks); e.items = comma_protocol::sort_thread_summaries(next); changed = true }
+        }
+        _ => ()
+      }
+    }
+    if changed { self.bump_rt() }
+  }
+  self.apply_chat_thread_summary_patch(t.conversation, t.root_message_id, m.read_seq, m.unread, m.muted, Some(m.unread_thread_count))
+}
+
+fn Core::rt_conv_key_for_chat(self : Core, c : ChatState) -> String { rt_conv_key(self.chat_workspace(c), c.group_id, c.conversation_id) }
+
+fn Core::rt_observe_snapshot(self : Core, c : ChatState, unread_count : Option[Int], threads_indexed : Option[Bool]) -> Unit {
+  let c_key = self.rt_conv_key_for_chat(c)
+  let next_epoch = self.rt.conv_epoch.get(c_key).unwrap_or(0) + 1
+  self.rt.conv_epoch.set(c_key, next_epoch)
+  match unread_count { Some(n) => self.rt.unread_count_by_conv.set(c_key, n); None => () }
+  for k in self.rt.lists.keys() {
+    match self.rt.lists.get(k) {
+      Some(e) if e.conv_key == c_key => {
+        let mut ch = false
+        match unread_count { Some(n) if e.unread_thread_count != n => { e.unread_thread_count = n; ch = true }; _ => () }
+        match threads_indexed { Some(ix) if e.threads_indexed != ix => { e.threads_indexed = ix; ch = true }; _ => () }
+        if ch { self.bump_rt() }
+      }
+      _ => ()
+    }
+  }
+  for k in self.rt.live_lists.keys() {
+    match (self.rt.live_lists.get(k), self.rt.lists.get(k)) { (Some(f), Some(e)) if rt_conv_key(f.workspace, f.group, f.conversation) == c_key && e.status == "ready" && e.synced_epoch < next_epoch => self.rt_load_list(f, false, true); _ => () }
+  }
+  for k in self.rt.live_threads.keys() {
+    match (self.rt.live_threads.get(k), self.rt.threads.get(k)) { (Some(t), Some(d)) if rt_conv_key(t.workspace, t.group, t.conversation) == c_key && d.status == "ready" && d.synced_epoch < next_epoch => self.rt_catch_up_thread(t); _ => () }
+  }
+}
+
+fn Core::rt_observe_draft(self : Core, c : ChatState) -> Unit {
+  let c_key = self.rt_conv_key_for_chat(c)
+  let prev = match self.rt.active_drafts.get(c_key) { Some(p) => Some(p.0); None => None }
+  match (c.presentation.active, c.presentation.active_thread_root) {
+    (Some(d), Some(root_id)) if root_id != "" => self.rt.active_drafts.set(c_key, (root_id, d))
+    _ => self.rt.active_drafts.remove(c_key)
+  }
+  let next = match self.rt.active_drafts.get(c_key) { Some(p) => Some(p.0); None => None }
+  if prev != next || next is Some(_) { self.bump_rt() }
+}
+
+fn Core::rt_observe_message(self : Core, c : ChatState, message : comma_protocol::SalixMessage, summary : Option[comma_protocol::ThreadSummary]) -> Unit {
+  let c_key = self.rt_conv_key_for_chat(c)
+  let root_id = match summary { Some(s) => s.root_message_id; None => match message.thread_root_message_id { Some(r) => r; None => return } }
+  let t_key = c_key + "\u{1f}" + root_id
+  match summary {
+    Some(s) => {
+      let prev_u = self.rt.unread_by_root.get(t_key)
+      set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, t_key, s.unread, RT_MAX_WATERMARK_ENTRIES)
+      match self.rt.unread_count_by_conv.get(c_key) {
+        Some(cur) => {
+          let next = match prev_u {
+            Some(p) => if !p && s.unread { cur + 1 } else if p && !s.unread { if cur > 0 { cur - 1 } else { 0 } } else { cur }
+            None => if s.reply_count == 1 && s.unread { cur + 1 } else { cur }
+          }
+          if next != cur {
+            self.rt.unread_count_by_conv.set(c_key, next)
+            for k in self.rt.lists.keys() { match self.rt.lists.get(k) { Some(e) if e.conv_key == c_key && e.unread_thread_count != next => { e.unread_thread_count = next; self.bump_rt() }; _ => () } }
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  match self.rt.threads.get(t_key) {
+    Some(d) => {
+      if message.message_id == root_id { d.root = Some(message) } else { d.messages = rt_merge_replies(d.messages, [message], root_id, false) }
+      match message.client_request_id {
+        Some(crid) if d.pending.length() > 0 => { let kept : Array[RouterThreadPendingSend] = []; for p in d.pending { if p.client_request_id != crid { kept.push(p) } }; d.pending = kept }
+        _ => ()
+      }
+      match summary { Some(s) => d.summary = Some(comma_protocol::merge_thread_summary_keeping_root(d.summary, s)); None => () }
+      self.bump_rt()
+    }
+    None => ()
+  }
+  match summary {
+    Some(s) => { for k in self.rt.lists.keys() { match self.rt.lists.get(k) { Some(e) if e.conv_key == c_key => self.rt_upsert_list_summary(e, s); _ => () } } }
+    None => ()
+  }
+}
+
+fn Core::rt_reset_for_account_change(self : Core) -> Unit {
+  self.rt.generation = self.rt.generation + 1
+  let empty : Map[String, Bool] = Map::new()
+  for c_key in self.rt.prefetch_reqs.keys() { self.rt_cancel_prefetches(c_key, empty) }
+  self.rt.prefetch_reqs.clear(); self.rt.feed_refs.clear(); self.rt.live_lists.clear(); self.rt.live_threads.clear()
+  self.rt.lists.clear(); self.rt.threads.clear(); self.rt.thread_lru = []
+  self.rt.drafts.clear(); self.rt.draft_lru = []; self.rt.last_read_seq_sent.clear(); self.rt.read_seq_lru = []
+  self.rt.unread_count_by_conv.clear(); self.rt.unread_by_root.clear(); self.rt.unread_root_lru = []; self.rt.conv_epoch.clear(); self.rt.active_drafts.clear(); self.rt.last_error = None
+  self.bump_rt()
+}
+
+fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
+  self.rt.last_error = None
+  match cmd {
+    RouterThreadsCmd::OpenList(f) => {
+      let key = rt_list_key(f)
+      if !self.rt.live_lists.contains(key) {
+        self.rt.live_lists.set(key, f)
+        self.rt_acquire_feed(f.workspace, f.group, f.conversation)
+      }
+      let ep = self.rt.conv_epoch.get(rt_conv_key(f.workspace, f.group, f.conversation)).unwrap_or(0)
+      match self.rt.lists.get(key) {
+        Some(ex) if ex.status == "ready" => if ex.synced_epoch != ep || !ex.synced_while_live { self.rt_load_list(f, false, true) }
+        _ => { let _ = self.rt_ensure_list(f); self.rt_load_list(f, false, false) }
+      }
+    }
+    RouterThreadsCmd::CloseList(f) => {
+      let key = rt_list_key(f)
+      if self.rt.live_lists.contains(key) { self.rt.live_lists.remove(key); self.rt_release_feed(f.workspace, f.group, f.conversation) }
+    }
+    RouterThreadsCmd::RefreshList(f) => if self.rt_is_agent_task(f.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat.") } else { self.rt_load_list(f, false, false) }
+    RouterThreadsCmd::LoadMoreList(f) => if self.rt_is_agent_task(f.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat.") } else { self.rt_load_list(f, true, false) }
+    RouterThreadsCmd::OpenThread(t) => {
+      let key = rt_thread_key(t)
+      if !self.rt.live_threads.contains(key) {
+        self.rt.live_threads.set(key, t)
+        self.rt_acquire_feed(t.workspace, t.group, t.conversation)
+      }
+      let ep = self.rt.conv_epoch.get(rt_conv_key(t.workspace, t.group, t.conversation)).unwrap_or(0)
+      match self.rt.threads.get(key) {
+        Some(ex) => { lru_touch(self.rt.thread_lru, key); if ex.status == "ready" { if ex.synced_epoch != ep || !ex.synced_while_live { self.rt_catch_up_thread(t) }; return } }
+        None => ()
+      }
+      let _ = self.rt_ensure_thread(t); let _ = self.rt_load_thread(t, false, false, false)
+    }
+    RouterThreadsCmd::CloseThread(t) => {
+      let key = rt_thread_key(t)
+      if self.rt.live_threads.contains(key) { self.rt.live_threads.remove(key); self.rt_release_feed(t.workspace, t.group, t.conversation) }
+      self.rt_evict_threads()
+    }
+    RouterThreadsCmd::LoadOlderThread(t) => self.rt_load_older_thread(t)
+    RouterThreadsCmd::Prefetch(ws, g, conv, ids) => {
+      if self.rt_is_agent_task(conv) { return }
+      let c_key = rt_conv_key(ws, g, conv); let bounded : Array[String] = []; let wanted : Map[String, Bool] = Map::new()
+      for id in ids.to_array() { if id == "" || wanted.contains(id) { continue }; wanted.set(id, true); bounded.push(id); if bounded.length() >= RT_MAX_PREFETCH { break } }
+      self.rt_cancel_prefetches(c_key, wanted)
+      let ep = self.rt.conv_epoch.get(c_key).unwrap_or(0)
+      for root_id in bounded {
+        let t = RouterThreadTarget::{ workspace: ws, group: g, conversation: conv, root_message_id: root_id }; let t_key = rt_thread_key(t)
+        match self.rt.threads.get(t_key) { Some(c) if c.status == "ready" && c.synced_epoch == ep && c.synced_while_live => { lru_touch(self.rt.thread_lru, t_key); continue }; _ => () }
+        let active = match self.rt.prefetch_reqs.get(c_key) { Some(m) => m; None => { let m : Map[String, Int] = Map::new(); self.rt.prefetch_reqs.set(c_key, m); m } }
+        if active.contains(root_id) { continue }
+        match self.rt_load_thread(t, false, true, true) { Some(id) => active.set(root_id, id); None => () }
+      }
+    }
+    RouterThreadsCmd::SetDraft(t, draft) => {
+      let t_key = rt_thread_key(t)
+      if draft == "" { if !self.rt.drafts.contains(t_key) { return }; self.rt.drafts.remove(t_key); lru_remove(self.rt.draft_lru, t_key) } else {
+        if self.rt.drafts.get(t_key) == Some(draft) { return }; set_bounded_str(self.rt.drafts, self.rt.draft_lru, t_key, draft, RT_MAX_THREAD_DRAFTS)
+      }
+      self.bump_rt()
+    }
+    RouterThreadsCmd::Send(t, text_opt, crid_opt) => {
+      if self.rt_is_agent_task(t.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
+      let t_key = rt_thread_key(t)
+      let text = (match text_opt { Some(s) => s; None => self.rt.drafts.get(t_key).unwrap_or("") }).trim(" \t\r\n").to_string()
+      if text == "" { self.rt.last_error = Some("Message text is required."); return }
+      let crid = match crid_opt { Some(id) if id != "" => id; _ => self.send_id() }
+      let entry = self.rt_ensure_thread(t)
+      let reply_to = if entry.messages.length() > 0 { entry.messages[entry.messages.length() - 1].message_id } else { t.root_message_id }
+      self.rt.drafts.remove(t_key); lru_remove(self.rt.draft_lru, t_key)
+      entry.pending.push(RouterThreadPendingSend::{ client_request_id: crid, created_at: self.now, reply_to_message_id: reply_to, text })
+      let prev_s = entry.summary
+      let opt_s = match prev_s {
+        Some(ps) => {
+          let next = comma_protocol::ThreadSummary::{ ..ps, reply_count: ps.reply_count + 1, last_reply_at: self.now.to_double(), last_reply_preview: Some(rt_truncate_utf8(text, 200)), last_reply_actor_type: Some("user") }
+          entry.summary = Some(next)
+          for k in self.rt.lists.keys() { match self.rt.lists.get(k) { Some(l) if l.conv_key == entry.conv_key => self.rt_upsert_list_summary(l, next); _ => () } }
+          Some(next)
+        }
+        None => None
+      }
+      self.bump_rt()
+      let body = comma_protocol::send_text_body(text, crid, Some(reply_to), self.info.timezone)
+      if self.rt_request("POST", comma_protocol::send_message_path(t.group, t.conversation), Some(body), RtReq::Send(self.rt.generation, t_key, crid, prev_s, opt_s)) is None {
+        self.rt_drop_failed_send(t_key, crid, prev_s, opt_s)
+      }
+    }
+    RouterThreadsCmd::MarkRead(t, read_seq, unread) => {
+      if self.rt_is_agent_task(t.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
+      let body = match comma_protocol::thread_read_body(read_seq~, unread~) {
+        Ok(b) => b
+        Err(msg) => { self.rt.last_error = Some(msg); return }
+      }
+      let c_key = rt_conv_key(t.workspace, t.group, t.conversation); let t_key = rt_thread_key(t)
+      let known_u = self.rt_is_known_unread(c_key, t.root_message_id, self.rt.threads.get(t_key))
+      if !unread { match (read_seq, self.rt.last_read_seq_sent.get(t_key)) { (Some(rs), Some(ls)) if rs <= ls && known_u == Some(false) => return; _ => () } }
+      let _ = self.rt_request("POST", comma_protocol::thread_read_path(t.group, t.conversation, t.root_message_id), Some(body), RtReq::MarkRead(self.rt.generation, t, read_seq, unread))
+    }
+    RouterThreadsCmd::SetMuted(t, muted) => {
+      if self.rt_is_agent_task(t.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
+      let _ = self.rt_request("PUT", comma_protocol::thread_mute_path(t.group, t.conversation, t.root_message_id), Some(comma_protocol::thread_mute_body(muted)), RtReq::SetMuted(self.rt.generation, t))
+    }
+    RouterThreadsCmd::MarkAllRead(ws, g, conv, up_to_seq) => {
+      if self.rt_is_agent_task(conv) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
+      let _ = self.rt_request("POST", comma_protocol::threads_read_all_path(g, conv), Some(comma_protocol::threads_read_all_body(up_to_seq~)), RtReq::MarkAllRead(self.rt.generation, ws, g, conv))
+    }
+    RouterThreadsCmd::SetChatScope(conv, thread_scope) => self.set_chat_scope(conv, thread_scope)
+    RouterThreadsCmd::ReadRouterNotifications(group, message_id, thread_scope) => {
+      let sc = match thread_scope { Some(s) => Some(s.as_str()); None => None }
+      let _ = self.rt_request("POST", comma_protocol::router_read_path(group), Some(comma_protocol::router_read_body(message_id, thread_scope=sc)), RtReq::ReadNotifications(self.rt.generation, group))
+    }
+  }
+}
+
+fn Core::rt_drop_failed_send(self : Core, t_key : String, crid : String, prev_s : Option[comma_protocol::ThreadSummary], opt_s : Option[comma_protocol::ThreadSummary]) -> Unit {
+  let cur = match self.rt.threads.get(t_key) { Some(c) => c; None => return }
+  let kept : Array[RouterThreadPendingSend] = []
+  for item in cur.pending { if item.client_request_id != crid { kept.push(item) } }
+  cur.pending = kept
+  if opt_s is Some(_) && cur.summary == opt_s {
+    cur.summary = prev_s
+    match prev_s { Some(ps) => { for k in self.rt.lists.keys() { match self.rt.lists.get(k) { Some(l) if l.conv_key == cur.conv_key => self.rt_upsert_list_summary(l, ps); _ => () } } }; None => () }
+  }
+  self.bump_rt()
+}
+
+fn Core::on_rt_http(self : Core, gen : Int, req : RtReq, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v) { self.on_rt_ok(req, v) }, fn(e) { self.on_rt_err(req, e) })
+}
+
+fn Core::rt_apply_read_all_summary(self : Core, c_key : String, s : comma_protocol::ThreadSummary, read_all_seq : Int64) -> comma_protocol::ThreadSummary {
+  let nr = if s.read_seq > read_all_seq { s.read_seq } else { read_all_seq }
+  let nu = if s.muted { false } else { s.last_reply_seq > nr }
+  set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, c_key + "\u{1f}" + s.root_message_id, nu, RT_MAX_WATERMARK_ENTRIES)
+  comma_protocol::ThreadSummary::{ ..s, read_seq: nr, unread: nu }
+}
+
+fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
+  match req {
+    RtReq::List(g, l_key, seq, append, bg, ep) => {
+      if g != self.rt.generation { return }
+      let e = match self.rt.lists.get(l_key) { Some(e) if e.load_seq == seq => e; _ => return }
+      e.loading_more = false
+      let page = match comma_protocol::decode_threads_page(v, "$") { Ok(p) => p; Err(err) => { e.status = if bg || e.items.length() > 0 { "ready" } else { "error" }; e.error = Some(err.to_string()); self.bump_rt(); return } }
+      for item in page.data { set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, e.conv_key + "\u{1f}" + item.root_message_id, item.unread, RT_MAX_WATERMARK_ENTRIES) }
+      if !append {
+        e.items_by_id.clear(); for item in page.data { e.items_by_id.set(item.root_message_id, item) }
+        e.items = comma_protocol::sort_thread_summaries(page.data)
+      } else {
+        let merged = e.items.copy()
+        for item in page.data {
+          let ex = e.items_by_id.contains(item.root_message_id); e.items_by_id.set(item.root_message_id, item)
+          if ex { for i, m in merged { if m.root_message_id == item.root_message_id { merged[i] = item; break } } } else { merged.push(item) }
+        }
+        e.items = comma_protocol::sort_thread_summaries(merged)
+      }
+      e.has_more = page.has_more; e.next_cursor = page.next_cursor; e.unread_thread_count = page.unread_thread_count
+      self.rt.unread_count_by_conv.set(e.conv_key, page.unread_thread_count); e.threads_read_all_seq = page.threads_read_all_seq; e.threads_indexed = page.threads_indexed
+      e.synced_epoch = ep; e.synced_while_live = self.rt_chat_is_live(e.filter.conversation); e.status = "ready"; e.error = None; self.bump_rt()
+    }
+    RtReq::Thread(g, t_key, seq, replace, bg, ep, pref) => {
+      if g != self.rt.generation { return }
+      let e = match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => e; _ => return }
+      self.rt_finish_prefetch(e, pref)
+      let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.status = if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.to_string()); self.bump_rt(); return } }
+      e.root = Some(page.root); e.messages = rt_merge_replies(e.messages, page.data, page.root.message_id, replace)
+      match page.thread_summary { Some(s) => { e.summary = Some(s); set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, t_key, s.unread, RT_MAX_WATERMARK_ENTRIES) }; None => () }
+      e.has_older = page.has_older; e.oldest_seq = match page.covered { Some(r) => Some(r.first); None => if e.messages.length() > 0 { e.messages[0].seq } else { page.root.seq } }
+      self.rt_reconcile_pending(e); e.synced_epoch = ep; e.synced_while_live = self.rt_chat_is_live(e.target.conversation); e.status = "ready"; e.error = None; self.bump_rt()
+    }
+    RtReq::CatchUp(g, t_key, seq, ep) => {
+      if g != self.rt.generation { return }
+      let e = match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => e; _ => return }
+      let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.error = Some(err.to_string()); self.bump_rt(); return } }
+      if page.has_newer { let _ = self.rt_load_thread(e.target, true, true, false); return }
+      e.messages = rt_merge_replies(e.messages, page.data, page.root.message_id, false)
+      match page.thread_summary { Some(s) => { e.summary = Some(s); set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, t_key, s.unread, RT_MAX_WATERMARK_ENTRIES) }; None => () }
+      self.rt_reconcile_pending(e); e.synced_epoch = ep; e.synced_while_live = self.rt_chat_is_live(e.target.conversation); e.status = "ready"; e.error = None; self.bump_rt()
+    }
+    RtReq::Older(g, t_key, before) => {
+      if g != self.rt.generation { return }
+      let e = match self.rt.threads.get(t_key) { Some(e) => e; None => return }
+      e.loading_older = false
+      let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.error = Some(err.to_string()); self.bump_rt(); return } }
+      e.messages = rt_merge_replies(e.messages, page.data, page.root.message_id, false); e.has_older = page.has_older
+      let next_old = match page.covered { Some(r) => Some(r.first); None => if e.messages.length() > 0 { e.messages[0].seq } else { None } }
+      match next_old { Some(n) if n < before => e.oldest_seq = Some(n); _ => e.has_older = false }
+      e.error = None; self.bump_rt()
+    }
+    RtReq::Send(g, t_key, _, _, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) if !self.rt_chat_is_live(e.target.conversation) => self.rt_catch_up_thread(e.target); _ => () } }
+    RtReq::MarkRead(g, t, read_seq, unread) => {
+      if g != self.rt.generation { return }
+      let m = match comma_protocol::decode_thread_state_mutation(v, "$") { Ok(m) => m; Err(_) => return }
+      let t_key = rt_thread_key(t)
+      if unread { self.rt.last_read_seq_sent.remove(t_key); lru_remove(self.rt.read_seq_lru, t_key) } else {
+        match read_seq { Some(rs) => { let prev = self.rt.last_read_seq_sent.get(t_key).unwrap_or(0L); let mut next = if prev > m.read_seq { prev } else { m.read_seq }; if rs > next { next = rs }; set_bounded_i64(self.rt.last_read_seq_sent, self.rt.read_seq_lru, t_key, next, RT_MAX_WATERMARK_ENTRIES) }; None => () }
+      }
+      self.rt_apply_state_mutation(t, m)
+    }
+    RtReq::SetMuted(g, t) => if g == self.rt.generation { match comma_protocol::decode_thread_state_mutation(v, "$") { Ok(m) => self.rt_apply_state_mutation(t, m); Err(_) => () } }
+    RtReq::MarkAllRead(g, ws, group, conv) => {
+      if g != self.rt.generation { return }
+      let res = match comma_protocol::decode_threads_read_all(v, "$") { Ok(r) => r; Err(_) => return }
+      let c_key = rt_conv_key(ws, group, conv); self.rt.unread_count_by_conv.set(c_key, res.unread_thread_count)
+      for k in self.rt.lists.keys() {
+        let e = match self.rt.lists.get(k) { Some(e) if e.conv_key == c_key => e; _ => continue }
+        e.threads_read_all_seq = res.threads_read_all_seq; e.unread_thread_count = res.unread_thread_count
+        let next : Array[comma_protocol::ThreadSummary] = []; e.items_by_id.clear()
+        for item in e.items {
+          let upd = self.rt_apply_read_all_summary(c_key, item, res.threads_read_all_seq)
+          if comma_protocol::thread_summary_matches_filter(upd, e.filter.unread_only, e.filter.platform, e.filter.include_muted) { e.items_by_id.set(upd.root_message_id, upd); next.push(upd) }
+        }
+        e.items = next
+      }
+      for k in self.rt.threads.keys() {
+        match self.rt.threads.get(k) { Some(d) if d.conv_key == c_key => match d.summary { Some(s) => d.summary = Some(self.rt_apply_read_all_summary(c_key, s, res.threads_read_all_seq)); None => () }; _ => () }
+      }
+      self.mark_chat_all_threads_read_local(conv, res.threads_read_all_seq, res.unread_thread_count); self.bump_rt()
+    }
+    RtReq::ReadNotifications(g, group) => if g == self.rt.generation { self.on_router_unread(group, v, true) }
+  }
+}
+
+fn Core::on_rt_err(self : Core, req : RtReq, err : comma_protocol::ApiError) -> Unit {
+  match req {
+    RtReq::List(g, l_key, seq, _, bg, _) => if g == self.rt.generation { match self.rt.lists.get(l_key) { Some(e) if e.load_seq == seq => { e.loading_more = false; e.status = if bg || e.items.length() > 0 { "ready" } else { "error" }; e.error = Some(err.message); self.bump_rt() }; _ => () } }
+    RtReq::Thread(g, t_key, seq, _, bg, _, pref) => if g == self.rt.generation {
+      match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => { self.rt_finish_prefetch(e, pref); e.status = if err.status == Some(404) { "not-found" } else if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.message); self.bump_rt() }; _ => () }
+    }
+    RtReq::CatchUp(g, t_key, seq, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => { if err.status == Some(404) { e.status = "not-found" }; e.error = Some(err.message); self.bump_rt() }; _ => () } }
+    RtReq::Older(g, t_key, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) => { e.loading_older = false; e.error = Some(err.message); self.bump_rt() }; None => () } }
+    RtReq::Send(g, t_key, crid, prev_s, opt_s) => if g == self.rt.generation { self.rt.last_error = Some(err.message); self.rt_drop_failed_send(t_key, crid, prev_s, opt_s) }
+    RtReq::MarkRead(_, _, _, _) | RtReq::SetMuted(_, _) | RtReq::MarkAllRead(_, _, _, _) => { self.rt.last_error = Some(err.message); self.bump_rt() }
+    RtReq::ReadNotifications(g, group) => if g == self.rt.generation { self.on_router_unread_error(group, err, true) }
+  }
+}
+
+fn Core::rt_reconcile_pending(self : Core, entry : RtDetailEntry) -> Unit {
+  if entry.pending.length() == 0 { return }
+  let seen : Map[String, Bool] = Map::new()
+  for m in entry.messages { match m.client_request_id { Some(id) if id != "" => seen.set(id, true); _ => () } }
+  let kept : Array[RouterThreadPendingSend] = []
+  for p in entry.pending { if !seen.contains(p.client_request_id) { kept.push(p) } }
+  entry.pending = kept
+}
+
+pub fn Core::router_threads(self : Core, f : RouterThreadFilter) -> RouterThreadsView {
+  match self.rt.lists.get(rt_list_key(f)) {
+    None => RouterThreadsView::{ status: "loading", items: [], has_more: false, next_cursor: None, loading_more: false, unread_thread_count: self.rt.unread_count_by_conv.get(rt_conv_key(f.workspace, f.group, f.conversation)).unwrap_or(0), threads_read_all_seq: 0L, threads_indexed: true, error: None }
+    Some(e) => RouterThreadsView::{ status: e.status, items: e.items, has_more: e.has_more, next_cursor: e.next_cursor, loading_more: e.loading_more, unread_thread_count: e.unread_thread_count, threads_read_all_seq: e.threads_read_all_seq, threads_indexed: e.threads_indexed, error: e.error }
+  }
+}
+
+pub fn Core::router_thread_messages(self : Core, t : RouterThreadTarget) -> RouterThreadMessagesView {
+  let c_key = rt_conv_key(t.workspace, t.group, t.conversation); let t_key = rt_thread_key(t)
+  let draft = self.rt.drafts.get(t_key).unwrap_or("")
+  let assistant_draft = match self.rt.active_drafts.get(c_key) { Some(p) if p.0 == t.root_message_id => Some(p.1); _ => None }
+  match self.rt.threads.get(t_key) {
+    None => RouterThreadMessagesView::{ status: "loading", root: None, summary: None, messages: [], pending: [], assistant_draft, has_older: false, loading_older: false, draft, error: None }
+    Some(e) => RouterThreadMessagesView::{ status: e.status, root: e.root, summary: e.summary, messages: e.messages, pending: e.pending, assistant_draft, has_older: e.has_older, loading_older: e.loading_older, draft, error: e.error }
+  }
+}

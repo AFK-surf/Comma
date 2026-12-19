@@ -1,0 +1,252 @@
+// Shared parts drawn as their React sources say, as a person sees them: a part with a layered shadow and a radio keep
+// a round focus ring, a segmented group's idle items rest dim and light under the pointer, a submenu's row stays lit
+// while the pointer is in its submenu, a dropdown keeps its thin border and opens on the page's ground with its own
+// option rows, a dark dialog's disabled keycap keeps an edge apart from its ground, and a dark task row's unread dot
+// is the brand's solid blue.
+
+import "comma_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+// (what is drawn exactly at `r`, as `pick` says)
+fn sp_drawn_at(t : ui::Tester, r : (Double, Double, Double, Double), pick : (view::Drawn) -> Bool) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if (d.x - r.0).abs() <= 0.5 && (d.y - r.1).abs() <= 0.5 && (d.w - r.2).abs() <= 0.5 && (d.h - r.3).abs() <= 0.5 && pick(d) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+// (what is drawn inside `r`, as `pick` says)
+fn sp_drawn_in(t : ui::Tester, r : (Double, Double, Double, Double), pick : (view::Drawn) -> Bool) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.x >= r.0 - 0.5 && d.y >= r.1 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 && pick(d) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn sp_ink_of(t : ui::Tester, words : String) -> Int64 {
+  for d in t.drawn() {
+    if d.words == words {
+      return d.ink
+    }
+  }
+  0L
+}
+
+test "face: a round part with a layered shadow keeps its corner on its own node, so its focus ring is round" {
+  let t = case(fn(p : view::View) {
+    let _ = headless::button(p, fn() { "Round" }, fn(_v : view::View) { () }, fn(b : view::View, _h : headless::Button) -> Unit {
+      let _ = b.width(view::Live::Is(Some(tw(10.0)))).height(view::Live::Is(Some(tw(10.0))))
+      face(b, fn() { tw(5.0) }, fn() { colors().bg_primary }, shadow=fn() { comma_tokens::shadow_lg() })
+      ring_node(b)
+    })
+  })
+  t.tab()
+  t.run_shown(200.0)
+  let host = sp_drawn_at(t, rect_of(t, view::Role::Button, "Round"), fn(d : view::Drawn) { d.ring.0 > 0.0 })
+  debug_assert(host is Some(_), "the focus ring is drawn on the part's node")
+  debug_assert(match host { Some(d) => (d.radius - tw(5.0)).abs() < 0.01; None => false }, "its focus ring follows the round face, not a square")
+  t.dispose()
+}
+
+test "radio: the keys' focus ring is round, a lone radio's and a group's" {
+  let lone = signals::signal(false)
+  let chosen = signals::signal(0)
+  let t = case(fn(p : view::View) {
+    let _ = radio_node(p, fn() { lone.get() }, fn() { lone.set(true) }, fn() { "Solo" })
+    let _ = radio_group_node(p, [("Fast", ""), ("Deep", "")], chosen, label="Mode")
+  })
+  t.tab()
+  t.run_shown(200.0)
+  let solo = sp_drawn_at(t, rect_of(t, view::Role::Radio, "Solo"), fn(d : view::Drawn) { d.ring.0 > 0.0 })
+  debug_assert(match solo { Some(d) => (d.radius - tw(2.0)).abs() < 0.01; None => false }, "a lone radio's focus ring is a circle")
+  t.tab()
+  t.run_shown(200.0)
+  let fast = sp_drawn_at(t, rect_of(t, view::Role::Radio, "Fast"), fn(d : view::Drawn) { d.ring.0 > 0.0 })
+  debug_assert(match fast { Some(d) => (d.radius - tw(2.0)).abs() < 0.01; None => false }, "a group's radio's focus ring is a circle")
+  t.dispose()
+}
+
+test "checkbox with a hint: its focus ring is exactly the box, the hint's offset outside it" {
+  let on = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = check_node(p, fn() { on.get() }, fn(v : Bool) { on.set(v) }, fn() { "Notify" }, hint="By email", show_label=true)
+  })
+  t.tab()
+  t.run_shown(200.0)
+  let ring = sp_drawn_in(t, rect_of(t, view::Role::Checkbox, "Notify"), fn(d : view::Drawn) { d.ring.0 > 0.0 })
+  debug_assert(match ring { Some(d) => (d.w - tw(4.0)).abs() < 0.5 && (d.h - tw(4.0)).abs() < 0.5; None => false }, "the ring is round the 16px box alone")
+  t.dispose()
+}
+
+test "segmented: an item not chosen rests text-tertiary and lights text-primary under the pointer (ButtonGroup.tsx)" {
+  for dark in [false, true] {
+    let chosen = signals::signal(0)
+    let t = case(fn(p : view::View) { let _ = segmented_button_group_node(p, ["All", "Mine"], chosen, label="Filter") }, dark~)
+    t.run_shown(300.0)
+    let c = colors()
+    debug_assert(sp_ink_of(t, "All") == c.text_primary, "the chosen one is text-primary (dark=\{dark})")
+    debug_assert(sp_ink_of(t, "Mine") == c.text_tertiary, "at rest an item not chosen is text-tertiary (dark=\{dark})")
+    let (x, y, w, h) = rect_of(t, view::Role::Radio, "Mine")
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_shown(400.0)
+    debug_assert(sp_ink_of(t, "Mine") == c.text_primary, "under the pointer it lights to text-primary (dark=\{dark})")
+    t.dispose()
+  }
+  set_dark(Some(false))
+}
+
+test "menu: a submenu's row stays lit while the pointer is in its submenu" {
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "More" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    menu_node(layer, a, open, fn() {
+      [menu_item("Rename", fn() { () }), menu_item("Open in", fn() { () }, children=[menu_item("Preview", fn() { () }), menu_item("Finder", fn() { () })])]
+    })
+  })
+  t.click(view::Role::Button, label="More")
+  t.run_shown(400.0)
+  let row = rect_of(t, view::Role::MenuItem, "Open in")
+  t.move_to(row.0 + row.2 / 2.0, row.1 + row.3 / 2.0)
+  t.run_shown(600.0)
+  let (px, py, pw, ph) = rect_of(t, view::Role::MenuItem, "Preview")
+  t.move_to(px + pw / 2.0, py + ph / 2.0)
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Preview") is Some(_), "the submenu is still open")
+  let lit_row = sp_drawn_at(t, row, fn(d : view::Drawn) { d.ground == colors().bg_quaternary })
+  debug_assert(lit_row is Some(_), "its row keeps bg-quaternary while the pointer is in the submenu")
+  t.dispose()
+}
+
+test "dropdown: open, the trigger keeps its 1px border-primary, the list is bg-primary in a 1px border, an option lights bg-secondary" {
+  for dark in [false, true] {
+    let chosen = signals::signal(0)
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let _ = dropdown_node(p, layer, ["Light", "Dark", "System"], chosen, label="Theme", width=200.0)
+    })
+    set_dark(Some(dark))
+    t.click(view::Role::Button, label="Theme: Light")
+    t.run_shown(400.0)
+    let c = colors()
+    let trig = sp_drawn_at(t, rect_of(t, view::Role::Button, "Theme: Light"), fn(d : view::Drawn) { d.ground == c.bg_primary })
+    debug_assert(match trig { Some(d) => d.edge == (comma_tokens::border_width_default, c.border_primary); None => false }, "the open trigger keeps 1px border-primary (dark=\{dark})")
+    let (ox, oy, ow, oh) = rect_of(t, view::Role::MenuItemRadio, "Dark")
+    let mut panel = false
+    for d in t.drawn() {
+      if d.ground == c.bg_primary && d.edge == (comma_tokens::border_width_default, c.border_primary) && d.x <= ox && d.y <= oy && d.x + d.w >= ox + ow && d.y + d.h >= oy + oh {
+        panel = true
+      }
+    }
+    debug_assert(panel, "the list is bg-primary in a 1px border-primary (dark=\{dark})")
+    t.move_to(ox + ow / 2.0, oy + oh / 2.0)
+    t.run_shown(400.0)
+    debug_assert(sp_drawn_at(t, (ox, oy, ow, oh), fn(d : view::Drawn) { d.ground == c.bg_secondary }) is Some(_), "an option under the pointer is bg-secondary (dark=\{dark})")
+    debug_assert(sp_ink_of(t, "Light") == c.text_primary && sp_ink_of(t, "Dark") == c.text_secondary, "the chosen option is text-primary, the rest text-secondary (dark=\{dark})")
+    t.dispose()
+  }
+  set_dark(Some(false))
+}
+
+test "dialog keycap: disabled in the dark it is bg-disabled edged white/10, its edge apart from its ground" {
+  let t = case(fn(p : view::View) { let _ = dialog_shortcut_node(p, DialogShortcut::Enter, true, muted=fn() { true }) }, dark=true)
+  t.run_shown(100.0)
+  let mut cap : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if (d.w - comma_tokens::space_3xl).abs() < 0.5 && (d.h - comma_tokens::space_xl).abs() < 0.5 && d.ground != 0L {
+      cap = Some(d)
+    }
+  }
+  let c = colors()
+  debug_assert(match cap { Some(d) => d.ground == c.bg_disabled && d.edge == (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_white10) && d.edge.1 != d.ground; None => false }, "dark:bg-disabled dark:border-white/10")
+  t.dispose()
+  set_dark(Some(false))
+}
+
+test "task row: in the dark its unread dot is bg-brand-solid (taskListItemDot)" {
+  let t = case(fn(p : view::View) { let _ = task_list_item_node(p, fn() { "Weekly sync" }, TaskStatus::NeedsReview, fn() { "2h ago" }, fn() { () }, unread=true) }, dark=true)
+  t.run_shown(100.0)
+  let mut dot = 0L
+  for d in t.drawn() {
+    if (d.w - tw(2.0)).abs() < 0.01 && (d.h - tw(2.0)).abs() < 0.01 && d.ground != 0L {
+      dot = d.ground
+    }
+  }
+  debug_assert(dot == colors().bg_brand_solid, "the unread dot is bg-brand-solid: \{dot}")
+  t.dispose()
+  set_dark(Some(false))
+}
+
+test "face: clipped_outer_shadows detects host clips(true) with child shadow box and passes when clipping moves to inner box" {
+  let t_bad = case(fn(p : view::View) {
+    let _ = p.box(fn(v : view::View) -> Unit {
+      let _ = v.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(100.0))).clips(view::Live::Is(true))
+      let _ = v.box(fn(s : view::View) -> Unit {
+        let _ = s.over(view::Live::Is(true)).points(view::Live::Is(false)).shadow(view::Live::Is((8.0, 12.0, 0x10182814L))).shadow_outside(view::Live::Is(true))
+      })
+    })
+  })
+  t_bad.run_shown(100.0)
+  debug_assert(clipped_outer_shadows(t_bad).length() > 0, "host clips(true) + child shadow box must be flagged")
+  t_bad.dispose()
+
+  let t_good = case(fn(p : view::View) {
+    let _ = p.box(fn(v : view::View) -> Unit {
+      let _ = v.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(100.0)))
+      face(v, fn() { comma_tokens::radius_xl }, fn() { colors().bg_primary }, shadow=fn() { comma_tokens::shadow_lg() })
+      let _ = v.box(fn(inner : view::View) -> Unit {
+        let _ = inner.fill().clips(view::Live::Is(true)).radius(view::Live::Is(comma_tokens::radius_xl))
+      })
+    })
+  })
+  t_good.run_shown(100.0)
+  let faults = clipped_outer_shadows(t_good)
+  debug_assert(faults.length() == 0, "inner clips(true) must not clip outer shadow: \{faults.join("; ")}")
+  t_good.dispose()
+}
+
+test "face: native View::shadows on host with clips(true) is never clipped" {
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(v : view::View) -> Unit {
+      let _ = v.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(100.0))).clips(view::Live::Is(true))
+      face(v, fn() { comma_tokens::radius_xl }, fn() { colors().bg_primary }, shadow=fn() { comma_tokens::shadow_lg() })
+    })
+  })
+  t.run_shown(100.0)
+  let faults = clipped_outer_shadows(t)
+  debug_assert(faults.length() == 0, "native View::shadows with host clips(true) must not clip outer shadow: \{faults.join("; ")}")
+  let clip_faults = t.shadow_clip_faults()
+  debug_assert(clip_faults.length() == 0, "Invar shadow_clip_faults must be empty for native View::shadows: \{clip_faults.join("; ")}")
+  let ds = t.drawn_shadows()
+  debug_assert(ds.length() == 2, "shadow_lg must emit both outer shadow layers, got \{ds.length()}")
+  t.dispose()
+}
+
+test "face: dynamic single-layer to multi-layer shadow transition emits all layers without clipping" {
+  let multi = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(v : view::View) -> Unit {
+      let _ = v.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(100.0))).clips(view::Live::Is(true))
+      face(v, fn() { comma_tokens::radius_xl }, fn() { colors().bg_primary }, shadow=fn() {
+        if multi.get() { comma_tokens::shadow_lg() } else { comma_tokens::shadow_xs() }
+      })
+    })
+  })
+  t.run_shown(100.0)
+  let ds1 = t.drawn_shadows()
+  debug_assert(ds1.length() == 1, "initial shadow_xs must emit 1 shadow layer, got \{ds1.length()}")
+  multi.set(true)
+  t.run_shown(100.0)
+  let ds2 = t.drawn_shadows()
+  debug_assert(ds2.length() == 2, "transitioned shadow_lg must emit both shadow layers, got \{ds2.length()}")
+  let faults = clipped_outer_shadows(t)
+  debug_assert(faults.length() == 0, "transitioned multi-layer shadow must not be clipped: \{faults.join("; ")}")
+  let clip_faults = t.shadow_clip_faults()
+  debug_assert(clip_faults.length() == 0, "Invar shadow_clip_faults must stay empty after transition: \{clip_faults.join("; ")}")
+  t.dispose()
+}

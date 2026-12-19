@@ -1,7 +1,11 @@
 import { isValidDemoHtml, proactiveDraftPreviewSchema } from "@comma/native-bridge";
 import { describe, expect, it } from "vitest";
 
-import { createProactiveApi, previewLeaseWireSchema } from "../proactive-api";
+import {
+  createProactiveApi,
+  previewLeaseWireSchema,
+  SseFrameParser,
+} from "../proactive-api";
 
 const LEASE = {
   authorityInstanceId: "auth-1",
@@ -369,5 +373,216 @@ describe("proactive-api wire validation (B1, S2, S3)", () => {
         proposal: null,
       },
     });
+  });
+
+  it("maps proposal artifact_kind for prd/image/demo, omits when null/absent, and rejects unknown values", async () => {
+    const claimReq = {
+      workspace_id: "ws-1",
+      anchor_type: "slack" as const,
+      anchor_key: "rk1:0123456789abcdef0123456789abcdef",
+      device_id: "dev-1",
+      auth_epoch: 1,
+      client_ts: 1_000_000,
+    };
+    const signal = new AbortController().signal;
+
+    for (const kind of ["prd", "image", "demo"] as const) {
+      const api = apiFor(() =>
+        Response.json({
+          ok: true,
+          proposal: { ...makeProposalWire("Draft"), artifact_kind: kind },
+        })
+      );
+      const res = await api.claim(claimReq, signal);
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.value.proposal?.artifactKind).toBe(kind);
+    }
+
+    for (const extra of [{}, { artifact_kind: null }]) {
+      const api = apiFor(() =>
+        Response.json({
+          ok: true,
+          proposal: { ...makeProposalWire("Draft"), ...extra },
+        })
+      );
+      const res = await api.claim(claimReq, signal);
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.value.proposal?.artifactKind).toBeUndefined();
+    }
+
+    const badApi = apiFor(() =>
+      Response.json({
+        ok: true,
+        proposal: { ...makeProposalWire("Draft"), artifact_kind: "video" },
+      })
+    );
+    expect(await badApi.claim(claimReq, signal)).toMatchObject({
+      ok: false,
+      errorCode: "bad_answer",
+    });
+  });
+
+  it("SseFrameParser handles split lines, CRLF, keepalive comments, and multi-line data", () => {
+    const parser = new SseFrameParser();
+    expect(parser.feed(": keepalive\n\nevent: connec")).toEqual([]);
+    expect(parser.feed('ted\r\ndata: {"ok":true}\r\n\r\nevent: draft_ready\n')).toEqual(
+      [{ event: "connected", data: '{"ok":true}' }]
+    );
+    expect(parser.feed('data: {"a":1,\ndata: "b":2}\n\n')).toEqual([
+      { event: "draft_ready", data: '{"a":1,\n"b":2}' },
+    ]);
+  });
+
+  it("subscribeEvents, streamDraft, steerDraft (JSON & SSE), and muteScope wire contracts", async () => {
+    const signal = new AbortController().signal;
+    const prdPreview = {
+      draft_id: "draft-1",
+      draft_rev: 2,
+      row_generation: 1,
+      valid_until_ms: 2_000_000,
+      expires_at_ms: 3_000_000,
+      stale_unverified: false,
+      discussion_updated: false,
+      root_key: "notion:0123456789abcdef0123456789abcdef",
+      mail_key: "mail-1",
+      intent_epoch: "ie-1",
+      title: "Comparison",
+      body_markdown: "# Comparison\nOption A vs B",
+      evidence_rev: "ev-1",
+      snapshot_at_ms: 1_000_000,
+      contributing_sources: [],
+    };
+
+    const seenRequests: Array<{ method: string; path: string; body?: unknown }> = [];
+    const api = apiFor((request, url) => {
+      seenRequests.push({
+        method: request.method,
+        path: `${url.pathname}${url.search}`,
+      });
+      if (url.pathname.endsWith("/events")) {
+        const sse = `: keepalive\n\nevent: connected\ndata: {}\n\nevent: draft_ready\ndata: ${JSON.stringify(
+          {
+            workspace_id: "ws-1",
+            root_key: "notion:0123456789abcdef0123456789abcdef",
+            draft_id: "draft-1",
+            draft_rev: 2,
+            artifact_kind: "prd",
+            title: "Comparison",
+            expires_at_ms: 3_000_000,
+          }
+        )}\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (url.pathname.endsWith("/stream")) {
+        const sse =
+          `event: chunk\ndata: {"delta":"# Comp"}\n\n` +
+          `event: chunk\ndata: {"delta":"arison"}\n\n` +
+          `event: done\ndata: ${JSON.stringify(prdPreview)}\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (url.pathname.endsWith("/steer")) {
+        const accept = request.headers.get("accept") ?? "";
+        if (accept.includes("text/event-stream")) {
+          const sse =
+            `event: chunk\ndata: {"delta":"Shorter"}\n\n` +
+            `event: done\ndata: ${JSON.stringify({ ...prdPreview, draft_rev: 3 })}\n\n`;
+          return new Response(sse, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return Response.json({ ...prdPreview, draft_rev: 3 });
+      }
+      if (url.pathname.endsWith("/scopes/mute")) {
+        return Response.json({ ok: true });
+      }
+      return Response.json({ error: "not_found" }, { status: 404 });
+    });
+
+    let connected = 0;
+    const ready: unknown[] = [];
+    const sub = await api.subscribeEvents!(
+      "ws-1",
+      {
+        onConnected: () => connected++,
+        onDraftReady: (ev) => ready.push(ev),
+      },
+      signal
+    );
+    expect(sub).toEqual({ ok: true, value: null });
+    expect(connected).toBe(1);
+    expect(ready).toEqual([
+      {
+        workspaceId: "ws-1",
+        rootKey: "notion:0123456789abcdef0123456789abcdef",
+        draftId: "draft-1",
+        draftRev: 2,
+        artifactKind: "prd",
+        title: "Comparison",
+        expiresAtMs: 3_000_000,
+      },
+    ]);
+
+    const chunks: string[] = [];
+    const streamed = await api.streamDraft!(
+      { workspaceId: "ws-1", draftId: "draft-1", expectedDraftRev: 2 },
+      (d) => chunks.push(d),
+      signal
+    );
+    expect(chunks).toEqual(["# Comp", "arison"]);
+    expect(streamed.ok).toBe(true);
+    if (streamed.ok) expect(streamed.value.draftRev).toBe(2);
+
+    const steerChunks: string[] = [];
+    const steeredSse = await api.steerDraft!(
+      {
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 2,
+        instruction: "Make it shorter",
+        stream: true,
+      },
+      (d) => steerChunks.push(d),
+      signal
+    );
+    expect(steerChunks).toEqual(["Shorter"]);
+    expect(steeredSse.ok).toBe(true);
+    if (steeredSse.ok) expect(steeredSse.value.draftRev).toBe(3);
+
+    const steeredJson = await api.steerDraft!(
+      {
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 2,
+        instruction: "Make it shorter",
+      },
+      undefined,
+      signal
+    );
+    expect(steeredJson.ok).toBe(true);
+
+    const muted = await api.muteScope!(
+      {
+        workspaceId: "ws-1",
+        scopeKey: "notion:0123456789abcdef0123456789abcdef",
+        mode: "brief_only",
+        label: "Q3 Spec",
+      },
+      signal
+    );
+    expect(muted).toEqual({ ok: true, value: null });
+    expect(seenRequests.map((r) => `${r.method} ${r.path}`)).toEqual([
+      "GET /v1/comma/proactive/events?workspace_id=ws-1",
+      "GET /v1/comma/proactive/drafts/draft-1/stream?workspace_id=ws-1&expected_draft_rev=2",
+      "POST /v1/comma/proactive/drafts/draft-1/steer",
+      "POST /v1/comma/proactive/drafts/draft-1/steer",
+      "POST /v1/comma/proactive/scopes/mute",
+    ]);
   });
 });

@@ -111,11 +111,54 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         self.allowAllApps = allowAllApps
     }
 
-    /// The focused `AXWebArea` is a composer only in a non-blocked app Main named for it, never in a browser.
-    public func readsWebArea(bundleId: String?, role: String) -> Bool {
-        guard role == ProactivitySensor.webAreaRole, let bundleId, !isBrowser(bundleId),
+    /// Document path prefixes allowed on Feishu / Lark hosts; web IM (`/messenger`) and mail (`/mail`) are never allowed.
+    public static let suiteDocPathPrefixes: [String] = [
+        "/docx/", "/docs/", "/wiki/", "/sheets/", "/base/", "/minutes/", "/mindnotes/",
+    ]
+
+    static func isSuiteHost(_ host: String) -> Bool {
+        host == "feishu.cn" || host.hasSuffix(".feishu.cn")
+            || host == "larksuite.com" || host.hasSuffix(".larksuite.com")
+    }
+
+    static func isAllowedSuiteDocURL(_ anchorUrl: String?) -> Bool {
+        guard let anchorUrl, !anchorUrl.contains("@"),
+              let components = URLComponents(string: anchorUrl),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              let host = components.host?.lowercased(), isSuiteHost(host)
+        else { return false }
+        let path = components.path.lowercased()
+        return suiteDocPathPrefixes.contains { path.hasPrefix($0) }
+    }
+
+    /// Whether `pageOrigin` (and `anchorUrl` for Feishu/Lark suite hosts) is a credential-free HTTPS origin belonging
+    /// to an allowlisted browser document host.
+    public func isAllowedBrowserOrigin(_ pageOrigin: String?, anchorUrl: String? = nil) -> Bool {
+        guard let pageOrigin, !pageOrigin.contains("@"),
+              let components = URLComponents(string: pageOrigin),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              let host = components.host?.lowercased(), !host.isEmpty,
+              Self.host(host, isIn: allowedBrowserOriginHosts)
+        else { return false }
+        if Self.isSuiteHost(host) {
+            return Self.isAllowedSuiteDocURL(anchorUrl)
+        }
+        return true
+    }
+
+    /// The focused `AXWebArea` is readable in a named native web-area composer app, or in a browser whose
+    /// `pageOrigin` (and `anchorUrl` for Feishu/Lark) matches `allowedBrowserOriginHosts`.
+    public func readsWebArea(
+        bundleId: String?, role: String, pageOrigin: String? = nil, anchorUrl: String? = nil
+    ) -> Bool {
+        guard role == ProactivitySensor.webAreaRole, let bundleId,
               !ProactivitySensor.isBuiltInBlocked(bundleId)
         else { return false }
+        if isBrowser(bundleId) {
+            return configured && isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl)
+        }
         return (allowAllApps || allowedBundleIds.contains(bundleId)) && webAreaComposerBundleIds.contains(bundleId)
     }
 
@@ -165,7 +208,9 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
     /// The veto that applies before any element read: a private window, unconfigured, an excluded window or site,
     /// an app that is neither an allowlisted composer nor a browser, or a browser page whose origin is missing or not
     /// an allowed composer site.
-    public func preElementVeto(bundleId: String?, windowTitle: String?, pageOrigin: String?) -> ProactivitySensorVeto? {
+    public func preElementVeto(
+        bundleId: String?, windowTitle: String?, pageOrigin: String?, anchorUrl: String? = nil
+    ) -> ProactivitySensorVeto? {
         let title = (windowTitle ?? "").lowercased()
         if ProactivitySensor.privateWindowTitleMarkers.contains(where: { title.contains($0) }) {
             return .unknownPrivacy
@@ -175,19 +220,27 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         if excludes(windowTitle: windowTitle, pageOrigin: pageOrigin) { return .blockedWindow }
         if allowAllApps { return nil }
         if allowedBundleIds.contains(bundleId) { return nil }
-        if browserBundleIds.contains(bundleId), let host = Self.host(of: pageOrigin),
-           Self.host(host, isIn: allowedBrowserOriginHosts)
-        {
+        if browserBundleIds.contains(bundleId), isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl) {
             return nil
         }
         return .notAllowlisted
     }
 
     /// The veto that applies once the role is known, still before the value: search fields, and in a browser any
-    /// field that is not a multiline text area.
-    public func roleVeto(bundleId: String?, role: String, subrole: String?) -> ProactivitySensorVeto? {
+    /// field that is not a multiline text area (or an `AXWebArea` on an allowlisted document origin).
+    public func roleVeto(
+        bundleId: String?, role: String, subrole: String?, pageOrigin: String? = nil, anchorUrl: String? = nil
+    ) -> ProactivitySensorVeto? {
         if subrole == "AXSearchField" { return .notAllowlisted }
-        if isBrowser(bundleId), role != "AXTextArea" { return .notAllowlisted }
+        if isBrowser(bundleId) {
+            if role == "AXTextArea" { return nil }
+            if role == ProactivitySensor.webAreaRole, configured,
+               isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl)
+            {
+                return nil
+            }
+            return .notAllowlisted
+        }
         return nil
     }
 }
@@ -304,11 +357,24 @@ public struct ProactivityValueRead: Sendable, Equatable {
     public var markedTextLength: Int?
     /// Where a mail body's text is on screen (all of it, its bounds only, never its words); nil elsewhere.
     public var textBounds: CGRect?
-    public init(value: String?, frame: CGRect?, markedTextLength: Int?, textBounds: CGRect? = nil) {
+    /// Selected text (best-effort, C0-cleaned and truncated); nil when empty or unsupported.
+    public var selectedText: String?
+    /// Screen bounds of the current selection (best-effort); nil when unavailable.
+    public var selectionBounds: CGRect?
+    public init(
+        value: String?,
+        frame: CGRect?,
+        markedTextLength: Int?,
+        textBounds: CGRect? = nil,
+        selectedText: String? = nil,
+        selectionBounds: CGRect? = nil
+    ) {
         self.value = value
         self.frame = frame
         self.markedTextLength = markedTextLength
         self.textBounds = textBounds
+        self.selectedText = selectedText
+        self.selectionBounds = selectionBounds
     }
 }
 
@@ -379,6 +445,10 @@ public struct ProactivityElementSample: Sendable, Equatable {
     public var markedTextLength: Int?
     /// A mail body's text bounds, so the card can sit clear of the text.
     public var textBounds: CGRect?
+    /// Selected text (C0-cleaned, truncated, omitted on wire when empty).
+    public var selectedText: String?
+    /// Screen bounds of the current selection (omitted on wire when unavailable).
+    public var selectionBounds: CGRect?
 
     public init(
         role: String? = nil,
@@ -387,7 +457,9 @@ public struct ProactivityElementSample: Sendable, Equatable {
         value: String? = nil,
         frame: CGRect? = nil,
         markedTextLength: Int? = nil,
-        textBounds: CGRect? = nil
+        textBounds: CGRect? = nil,
+        selectedText: String? = nil,
+        selectionBounds: CGRect? = nil
     ) {
         self.role = role
         self.subrole = subrole
@@ -396,6 +468,8 @@ public struct ProactivityElementSample: Sendable, Equatable {
         self.frame = frame
         self.markedTextLength = markedTextLength
         self.textBounds = textBounds
+        self.selectedText = selectedText
+        self.selectionBounds = selectionBounds
     }
 }
 
@@ -443,12 +517,15 @@ public enum ProactivitySafeReadOrder {
         policy: ProactivityComposerPolicy,
         windowTitle: String?,
         pageOrigin: String? = nil,
+        anchorUrl: String? = nil,
         reader: inout Reader
     ) -> ProactivitySampleResult {
         if let veto = contextVeto(context, policy: policy) {
             return ProactivitySampleResult(element: nil, veto: veto, axCalls: 0)
         }
-        if let veto = policy.preElementVeto(bundleId: context.bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin) {
+        if let veto = policy.preElementVeto(
+            bundleId: context.bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin, anchorUrl: anchorUrl
+        ) {
             return ProactivitySampleResult(element: nil, veto: veto, axCalls: 0)
         }
         switch reader.readFocusedElement() {
@@ -476,24 +553,36 @@ public enum ProactivitySafeReadOrder {
                 axCalls: 2
             )
         }
-        if let veto = policy.roleVeto(bundleId: context.bundleId, role: role, subrole: roles.subrole) {
+        if let veto = policy.roleVeto(
+            bundleId: context.bundleId, role: role, subrole: roles.subrole,
+            pageOrigin: pageOrigin, anchorUrl: anchorUrl
+        ) {
             return ProactivitySampleResult(
                 element: ProactivityElementSample(role: role, subrole: roles.subrole),
                 veto: veto,
                 axCalls: 2
             )
         }
-        let webArea = policy.readsWebArea(bundleId: context.bundleId, role: role)
+        let webArea = policy.readsWebArea(
+            bundleId: context.bundleId, role: role, pageOrigin: pageOrigin, anchorUrl: anchorUrl
+        )
+        let browserWebArea = webArea && policy.isBrowser(context.bundleId)
+        var webAreaEditable = true
         if webArea {
             // A received message is a web area that cannot be edited: never read. Unknown is never read either.
+            // Allowlisted browser document web areas may still expose selected text or document text even when
+            // AXValue is not settable.
             switch reader.readWebAreaEditable() {
-            case .value(true): break
+            case .value(true): webAreaEditable = true
             case .value(false):
-                return ProactivitySampleResult(
-                    element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: false),
-                    veto: nil,
-                    axCalls: 3
-                )
+                if !browserWebArea {
+                    return ProactivitySampleResult(
+                        element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: false),
+                        veto: nil,
+                        axCalls: 3
+                    )
+                }
+                webAreaEditable = false
             case .timedOut:
                 return ProactivitySampleResult(
                     element: ProactivityElementSample(role: role, subrole: roles.subrole), veto: .axTimeout, axCalls: 3
@@ -506,9 +595,9 @@ public enum ProactivitySafeReadOrder {
                 )
             }
         }
-        let editable = webArea || ProactivitySensor.editableRoles.contains(role)
+        let editable = (webArea && webAreaEditable) || ProactivitySensor.editableRoles.contains(role)
         let valueCall = webArea ? 4 : 3
-        guard editable else {
+        guard editable || browserWebArea else {
             return ProactivitySampleResult(
                 element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: false),
                 veto: nil,
@@ -521,13 +610,13 @@ public enum ProactivitySafeReadOrder {
         // A failed value read never yields a value: the element may have changed under it.
         case .missing, .denied, .failed:
             return ProactivitySampleResult(
-                element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: true),
+                element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: editable),
                 veto: .unknownPrivacy,
                 axCalls: valueCall
             )
         case .timedOut:
             return ProactivitySampleResult(
-                element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: true),
+                element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: editable),
                 veto: .axTimeout,
                 axCalls: valueCall
             )
@@ -535,15 +624,19 @@ public enum ProactivitySafeReadOrder {
         var element = ProactivityElementSample(
             role: role,
             subrole: roles.subrole,
-            editable: true,
-            value: values.value.map(truncated),
+            editable: editable,
+            value: editable ? values.value.map(truncated) : nil,
             frame: values.frame,
             markedTextLength: values.markedTextLength,
-            textBounds: values.textBounds
+            textBounds: values.textBounds,
+            selectedText: cleanedSelectedText(values.selectedText),
+            selectionBounds: values.selectionBounds
         )
         if let marked = values.markedTextLength, marked > 0 {
             // Mid-composition text is not what the person means yet.
             element.value = nil
+            element.selectedText = nil
+            element.selectionBounds = nil
             return ProactivitySampleResult(element: element, veto: .imeComposing, axCalls: valueCall)
         }
         return ProactivitySampleResult(element: element, veto: nil, axCalls: valueCall)
@@ -551,6 +644,27 @@ public enum ProactivitySafeReadOrder {
 
     public static func isSecure(role: String, subrole: String?) -> Bool {
         role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
+    /// Strips C0 control characters (normalizing CR/LF/TAB to spaces), trims, and truncates to `maxValueChars`.
+    /// Returns nil when empty so wire JSON omits empty selections.
+    public static func cleanedSelectedText(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(min(value.unicodeScalars.count, ProactivitySensor.maxValueChars))
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 || v == 0x0A || v == 0x0D {
+                scalars.append(" ")
+            } else if v < 0x20 || v == 0x7F {
+                continue
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        let trimmed = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return truncated(trimmed)
     }
 
     /// At most `maxValueChars` UTF-16 code units (what JavaScript's `length` counts, Main's schema limit), cut
@@ -1308,9 +1422,9 @@ public enum ProactivitySensorWire {
             object["window"] = NSNull()
         }
         if let element = focus.element {
-            // A vetoed focus never carries a value.
+            // A vetoed focus never carries a value or selection.
             let value: Any = focus.veto == nil ? (element.value.map(ProactivitySafeReadOrder.truncated) ?? NSNull()) : NSNull()
-            object["element"] = [
+            var elemObj: [String: Any] = [
                 "role": element.role.map { String($0.prefix(64)) } ?? NSNull(),
                 "subrole": element.subrole.map { String($0.prefix(64)) } ?? NSNull(),
                 "editable": element.editable,
@@ -1318,7 +1432,20 @@ public enum ProactivitySensorWire {
                 "frame": rectObject(element.frame),
                 "markedTextLength": element.markedTextLength ?? NSNull(),
                 "textBounds": rectObject(element.textBounds),
-            ] as [String: Any]
+            ]
+            if focus.veto == nil {
+                if let selected = ProactivitySafeReadOrder.cleanedSelectedText(element.selectedText) {
+                    elemObj["selectedText"] = selected
+                }
+                if let bounds = element.selectionBounds,
+                   bounds.origin.x.isFinite, bounds.origin.y.isFinite,
+                   bounds.width.isFinite, bounds.height.isFinite,
+                   let rect = rectObject(bounds) as? [String: Double]
+                {
+                    elemObj["selectionBounds"] = rect
+                }
+            }
+            object["element"] = elemObj
         } else {
             object["element"] = NSNull()
         }

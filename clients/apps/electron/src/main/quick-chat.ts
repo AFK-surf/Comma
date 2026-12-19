@@ -47,6 +47,10 @@ export interface QuickChatCua {
   listen(epoch: number, workspace: string | undefined): void;
   /** The helper's microphone goes over Live Control's own socket (`audio`): no dictation ticket is asked for it. */
   readonly liveAudio?: boolean;
+  /** Skydive hears the person itself: the helper takes no microphone, and shows Skydive's level and cards. */
+  readonly skydive?: boolean;
+  /** The person's answer (`proceed`: Continue) to the card of the action `commandId` waits on. */
+  confirmReply?(commandId: string, proceed: boolean): void;
   /** The helper's `cuaAudio…` event, of the listening in `workspace`. */
   audio?(event: Record<string, unknown>, workspace: string | undefined): void;
   /** Request the first frame while the helper waits for the final transcript. */
@@ -498,7 +502,8 @@ export class QuickChatService {
     };
     this.#cuaListening = listening;
     const liveAudio = this.#cua.liveAudio === true;
-    if (!liveAudio && this.#dictationTicket && !this.#freshTicketAhead()) {
+    const skydive = this.#cua.skydive === true;
+    if (!liveAudio && !skydive && this.#dictationTicket && !this.#freshTicketAhead()) {
       const ticket = this.#dictationTicket();
       ticket.catch(() => {
         if (this.#ticketAhead?.ticket === ticket) this.#ticketAhead = undefined;
@@ -508,7 +513,12 @@ export class QuickChatService {
     }
     this.#cua.preemptVoiceCall?.(listening.workspace);
     const epoch = listening.epoch;
-    this.#write(host, { type: "listenCua", epoch, liveAudio: liveAudio || undefined });
+    this.#write(host, {
+      type: "listenCua",
+      epoch,
+      liveAudio: liveAudio || undefined,
+      skydive: skydive || undefined,
+    });
     this.#cua.listen(listening.epoch, listening.workspace);
     return true;
   }
@@ -868,6 +878,18 @@ export class QuickChatService {
         void this.#cua.openTask(event.taskId);
       return;
     }
+    if (
+      this.#cua &&
+      event.type === "cuaConfirmReply" &&
+      typeof event.commandId === "string" &&
+      typeof event.continue === "boolean"
+    ) {
+      // Only the open listening's card is answered.
+      if (!this.#cuaListening || !event.commandId || event.commandId.length > 256)
+        return;
+      this.#cua.confirmReply?.(event.commandId, event.continue);
+      return;
+    }
     if (this.#cua && event.type === "cuaDismiss") {
       // An earlier listening closing late leaves the open one alone.
       if (event.epoch !== this.#cuaListening?.epoch) return;
@@ -914,6 +936,15 @@ export class QuickChatService {
                 stop: messages.quick_control_computer_stop({}, locale),
                 stopped: messages.quick_control_computer_stopped({}, locale),
                 working: messages.quick_control_computer_working({}, locale),
+                confirmTitle: messages.quick_control_computer_confirm_title({}, locale),
+                confirmContinue: messages.quick_control_computer_confirm_continue(
+                  {},
+                  locale
+                ),
+                confirmCancel: messages.quick_control_computer_confirm_cancel(
+                  {},
+                  locale
+                ),
               },
             }
           : {}),

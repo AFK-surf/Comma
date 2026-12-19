@@ -70,7 +70,8 @@ defmodule Comma.Conversations do
       limit = conversation_page_limit(Keyword.get(opts, :limit))
 
       if is_binary(scoped_conversation_id) do
-        with {:ok, page} <- list_scoped_conversation_page(user, workspace, scoped_conversation_id),
+        with {:ok, page} <-
+               list_scoped_conversation_page(user, session, workspace, scoped_conversation_id),
              do: {:ok, Map.update!(page, "data", &filter_archived(&1, archive))}
       else
         with {:ok, page} <-
@@ -88,13 +89,13 @@ defmodule Comma.Conversations do
                  &(parent_reported_child_task?(&1) or quick_cua_task?(&1))
                ),
              {:ok, conversations} <-
-               present_tasks(workspace, visible_conversations, user, archive) do
+               present_tasks(workspace, visible_conversations, user, archive, session: session) do
           cursor = Keyword.get(opts, :cursor)
 
           {conversations, has_more, next_cursor} =
             if is_nil(workspace["home_group_id"]) do
               {collab_tasks, collab_has_more} =
-                hosted_collaboration_tasks(workspace, user, archive, limit, cursor)
+                hosted_collaboration_tasks(workspace, user, session, archive, limit, cursor)
 
               if collab_tasks == [] and not collab_has_more do
                 {conversations, page["has_more"] == true, page["next_cursor"]}
@@ -281,7 +282,11 @@ defmodule Comma.Conversations do
           end
         end)
 
-      with {:ok, bindings} <- put_task_loops(Enum.map(pinned, &elem(&1, 0)), workspace) do
+      with {:ok, bindings} <-
+             put_task_loops(Enum.map(pinned, &elem(&1, 0)), workspace,
+               user: user,
+               session: session
+             ) do
         data =
           Enum.zip_with(bindings, pinned, fn binding, {_binding, pinned_at} ->
             %{"conversation" => public_summary(binding), "pinned_at" => pinned_at}
@@ -304,7 +309,7 @@ defmodule Comma.Conversations do
            authorized_binding(user, workspace, conversation_id),
          {:ok, pin} <- salix_pin_group_conversation(workspace, conversation_id),
          pinned_at when is_integer(pinned_at) <- pin["pinned_at"],
-         {:ok, [binding]} <- put_task_loops([binding], workspace) do
+         {:ok, [binding]} <- put_task_loops([binding], workspace, user: user, session: session) do
       {:ok,
        %{
          "conversation" => public_summary(binding),
@@ -1170,14 +1175,14 @@ defmodule Comma.Conversations do
     end
   end
 
-  defp list_scoped_conversation_page(user, workspace, conversation_id) do
+  defp list_scoped_conversation_page(user, session, workspace, conversation_id) do
     bindings =
       case authorized_binding(user, workspace, conversation_id) do
         {:ok, binding} -> [binding]
         {:error, _reason} -> []
       end
 
-    with {:ok, bindings} <- put_task_loops(bindings, workspace) do
+    with {:ok, bindings} <- put_task_loops(bindings, workspace, user: user, session: session) do
       data =
         Enum.map(
           bindings,
@@ -1279,7 +1284,7 @@ defmodule Comma.Conversations do
 
       if Keyword.get(opts, :include_worker, false) do
         # The chat-hosted panel reads only this: a Loop Task's Loop comes with it.
-        with {:ok, [looped]} <- put_task_loops([binding], workspace) do
+        with {:ok, [looped]} <- put_task_loops([binding], workspace, user: user, session: session) do
           {:ok,
            preview
            |> Map.put("bound_worker", task_preview_worker(workspace, salix_conversation))
@@ -1311,7 +1316,8 @@ defmodule Comma.Conversations do
          {:ok, update} <- requested_task_update(workspace, attrs),
          {:ok, salix_conversation} <-
            salix_update_group_conversation(workspace, conversation_id, update),
-         {:ok, [task]} <- present_tasks(workspace, [salix_conversation], user) do
+         {:ok, [task]} <-
+           present_tasks(workspace, [salix_conversation], user, "include", session: session) do
       {:ok, task}
     else
       {:ok, %{"kind" => kind}} -> {:error, {:unsupported_for_kind, kind, "patch"}}
@@ -1341,7 +1347,8 @@ defmodule Comma.Conversations do
              action,
              version
            ),
-         {:ok, [task]} <- present_tasks(workspace, [conversation], user) do
+         {:ok, [task]} <-
+           present_tasks(workspace, [conversation], user, "include", session: session) do
       {:ok, task}
     else
       {:error, _} = error -> error
@@ -1380,7 +1387,8 @@ defmodule Comma.Conversations do
       end)
       |> case do
         {:ok, bindings} ->
-          with {:ok, bindings} <- put_task_loops(Enum.reverse(bindings), workspace),
+          with {:ok, bindings} <-
+                 put_task_loops(Enum.reverse(bindings), workspace, user: user, session: session),
                do: {:ok, %{"data" => Enum.map(bindings, &public_summary/1)}}
 
         error ->
@@ -1412,7 +1420,7 @@ defmodule Comma.Conversations do
                :ok and
                authorized_canonical_conversation?(workspace, conversation)
            end)
-           |> then(&present_tasks(workspace, &1, user)) do
+           |> then(&present_tasks(workspace, &1, user, "include", session: session)) do
       {:ok, %{"data" => data}}
     else
       false -> {:error, :salix_conversation_list_not_supported}
@@ -1421,7 +1429,14 @@ defmodule Comma.Conversations do
     end
   end
 
-  defp hosted_collaboration_tasks(workspace, %{"id" => user_id} = user, archive, limit, cursor)
+  defp hosted_collaboration_tasks(
+         workspace,
+         %{"id" => user_id} = user,
+         session,
+         archive,
+         limit,
+         cursor
+       )
        when is_binary(user_id) do
     import Ecto.Query
 
@@ -1453,13 +1468,21 @@ defmodule Comma.Conversations do
              conversation_ids: conversation_ids
            ) do
         {:ok, %{"data" => raw_convs} = collab_page} ->
-          case present_multi_group_tasks(workspace, raw_convs, user, archive) do
+          case present_multi_group_tasks(workspace, raw_convs, user, archive, session: session) do
             {:ok, presented} -> {presented, collab_page["has_more"] == true}
             _ -> {[], false}
           end
 
         {:error, :salix_client_not_configured} ->
-          hosted_collaboration_tasks_fallback(workspace, user, archive, limit, cursor, pairs)
+          hosted_collaboration_tasks_fallback(
+            workspace,
+            user,
+            session,
+            archive,
+            limit,
+            cursor,
+            pairs
+          )
 
         _ ->
           {[], false}
@@ -1467,9 +1490,18 @@ defmodule Comma.Conversations do
     end
   end
 
-  defp hosted_collaboration_tasks(_workspace, _user, _archive, _limit, _cursor), do: {[], false}
+  defp hosted_collaboration_tasks(_workspace, _user, _session, _archive, _limit, _cursor),
+    do: {[], false}
 
-  defp hosted_collaboration_tasks_fallback(workspace, user, archive, limit, cursor, pairs) do
+  defp hosted_collaboration_tasks_fallback(
+         workspace,
+         user,
+         session,
+         archive,
+         limit,
+         cursor,
+         pairs
+       ) do
     decoded_cursor = decode_task_list_cursor(cursor)
 
     items =
@@ -1480,7 +1512,8 @@ defmodule Comma.Conversations do
         with {:ok, resolved} <- Comma.Salix.Client.impl().resolve_workspace_scope(collab_ws),
              {:ok, %{"kind" => "agent_task"} = salix_conv} <-
                Comma.Salix.Client.impl().get_group_conversation(resolved, conversation_id),
-             {:ok, [presented]} <- present_tasks(resolved, [salix_conv], user, archive) do
+             {:ok, [presented]} <-
+               present_tasks(resolved, [salix_conv], user, archive, session: session) do
           [presented]
         else
           _ -> []
@@ -1493,7 +1526,7 @@ defmodule Comma.Conversations do
     {taken, overflow != []}
   end
 
-  defp present_multi_group_tasks(workspace, salix_conversations, user, archive) do
+  defp present_multi_group_tasks(workspace, salix_conversations, user, archive, opts) do
     presented =
       for conversation <- salix_conversations,
           conv_group_id = conversation["group_id"] || conversation["agent_group_id"],
@@ -1503,7 +1536,12 @@ defmodule Comma.Conversations do
           archive_kept?(binding, archive),
           do: {binding, conversation}
 
-    with {:ok, bindings} <- put_task_loops(Enum.map(presented, &elem(&1, 0)), workspace) do
+    with {:ok, bindings} <-
+           put_task_loops(
+             Enum.map(presented, &elem(&1, 0)),
+             workspace,
+             Keyword.put(opts, :user, user)
+           ) do
       {:ok,
        Enum.zip_with(bindings, presented, fn binding, {_binding, conversation} ->
          present_binding(binding, conversation)
@@ -2351,7 +2389,8 @@ defmodule Comma.Conversations do
     |> Map.put("after_seq", after_seq)
   end
 
-  def public(binding), do: Map.drop(binding, ["internal"])
+  def public(binding),
+    do: Map.drop(binding, ["internal", "_parent_conversation_id", "_latest_message"])
 
   @doc """
   The public form of one canonical Salix Conversation, such as the Router
@@ -2367,14 +2406,19 @@ defmodule Comma.Conversations do
 
   # The public forms of canonical Salix Tasks in the `archive` filter, each
   # Loop Task with its `loop`.
-  defp present_tasks(workspace, salix_conversations, user, archive \\ "include") do
+  defp present_tasks(workspace, salix_conversations, user, archive, opts) do
     presented =
       for conversation <- salix_conversations,
           binding = canonical_binding(workspace, conversation, user),
           archive_kept?(binding, archive),
           do: {binding, conversation}
 
-    with {:ok, bindings} <- put_task_loops(Enum.map(presented, &elem(&1, 0)), workspace) do
+    with {:ok, bindings} <-
+           put_task_loops(
+             Enum.map(presented, &elem(&1, 0)),
+             workspace,
+             Keyword.put(opts, :user, user)
+           ) do
       {:ok,
        Enum.zip_with(bindings, presented, fn binding, {_binding, conversation} ->
          present_binding(binding, conversation)
@@ -2966,7 +3010,7 @@ defmodule Comma.Conversations do
            ),
          true <- salix_conversation["kind"] == "agent_task",
          {:ok, refreshed} <- project_binding_from_salix(binding, salix_conversation),
-         {:ok, [refreshed]} <- put_task_loops([refreshed], workspace) do
+         {:ok, [refreshed]} <- put_task_loops([refreshed], workspace, opts) do
       {:ok,
        refreshed
        |> public_summary()
@@ -3868,6 +3912,14 @@ defmodule Comma.Conversations do
       "parent_message_id",
       nonempty_string(get_in(salix_conversation, ["source_refs", "parent_message_id"]))
     )
+    |> put_optional(
+      "_parent_conversation_id",
+      nonempty_string(get_in(salix_conversation, ["source_refs", "parent_conversation_id"]))
+    )
+    |> put_optional(
+      "_latest_message",
+      if(is_map(salix_conversation["latest_message"]), do: salix_conversation["latest_message"])
+    )
     # The text of the Task's latest Agent Message, its Worker's reply or the
     # Router's brief or request: the second line of the Task in a list.
     |> put_optional("latest_agent_text", nonempty_string(salix_conversation["latest_agent_text"]))
@@ -3934,7 +3986,10 @@ defmodule Comma.Conversations do
       "together",
       "together_count",
       "parent_message_id",
+      "origin_thread_preview",
+      "origin_thread_root_message_id",
       "latest_agent_text",
+      "latest_collab_message",
       "loop",
       "model",
       "pull_request",
@@ -4389,27 +4444,158 @@ defmodule Comma.Conversations do
     "undeliverable" => "undeliverable"
   }
 
-  # What the list adds to each Task beside its Salix row: its Loop, its model and its pull request.
-  defp put_task_loops(bindings, workspace) do
+  # What the list adds to each Task beside its Salix row: its Loop, its model,
+  # its pull request, authorized Router thread origin preview, and collab latest
+  # human message.
+  defp put_task_loops(bindings, workspace, opts) do
     ids = for %{"kind" => "agent_task", "id" => id} <- bindings, uniq: true, do: id
 
     with {:ok, loops} <- task_loops(workspace, ids) do
       pull_requests = task_pull_requests(workspace, ids)
       models = task_models(workspace, bindings)
       people = together_people(bindings)
+      origin_previews = task_origin_thread_previews(workspace, bindings, opts)
+      router_conv_id = workspace["router_conversation_id"]
+      default_group_id = workspace["default_group_id"]
+
+      with_together =
+        Enum.map(bindings, fn binding ->
+          group_id = binding["group_id"] || default_group_id
+
+          binding
+          |> put_public_task_loop(loops[binding["id"]])
+          |> put_optional("pull_request", pull_requests[binding["id"]])
+          |> put_optional("model", models[{group_id, binding["id"]}])
+          |> put_together(people)
+          |> put_origin_thread_preview(origin_previews, router_conv_id, default_group_id)
+        end)
+
+      collab_user_names = collab_latest_message_user_names(with_together)
 
       {:ok,
-       Enum.map(bindings, fn binding ->
-         group_id = binding["group_id"] || workspace["default_group_id"]
-
-         binding
-         |> put_public_task_loop(loops[binding["id"]])
-         |> put_optional("pull_request", pull_requests[binding["id"]])
-         |> put_optional("model", models[{group_id, binding["id"]}])
-         |> put_together(people)
+       Enum.map(with_together, fn binding ->
+         put_latest_collab_message(binding, collab_user_names)
        end)}
     end
   end
+
+  defp task_origin_thread_previews(workspace, bindings, opts) do
+    user = Keyword.get(opts, :user)
+    session = Keyword.get(opts, :session)
+    router_conv_id = workspace["router_conversation_id"]
+    default_group_id = workspace["default_group_id"]
+    client = Comma.Salix.Client.impl()
+
+    if is_binary(router_conv_id) and router_conv_id != "" and
+         authorized_parent_origin_read?(user, session, workspace, router_conv_id) and
+         callback_exported?(client, :get_group_conversation_origin_thread_previews, 3) do
+      parent_message_ids =
+        for %{"kind" => "agent_task"} = binding <- bindings,
+            binding["_parent_conversation_id"] == router_conv_id,
+            is_nil(binding["group_id"]) or binding["group_id"] == default_group_id,
+            parent_msg_id = nonempty_string(binding["parent_message_id"]),
+            is_binary(parent_msg_id),
+            uniq: true,
+            do: parent_msg_id
+
+      parent_message_ids
+      |> Enum.chunk_every(@task_loops_batch)
+      |> Enum.reduce(%{}, fn batch, acc ->
+        case client.get_group_conversation_origin_thread_previews(
+               workspace,
+               router_conv_id,
+               batch
+             ) do
+          {:ok, previews} when is_map(previews) -> Map.merge(acc, previews)
+          _ -> acc
+        end
+      end)
+    else
+      %{}
+    end
+  end
+
+  defp put_origin_thread_preview(
+         %{"kind" => "agent_task"} = binding,
+         origin_previews,
+         router_conv_id,
+         default_group_id
+       )
+       when is_map(origin_previews) and map_size(origin_previews) > 0 and
+              is_binary(router_conv_id) do
+    if binding["_parent_conversation_id"] == router_conv_id and
+         (is_nil(binding["group_id"]) or binding["group_id"] == default_group_id) do
+      case Map.get(origin_previews, binding["parent_message_id"]) do
+        %{"preview" => preview, "root_message_id" => root_id}
+        when is_binary(preview) and preview != "" and is_binary(root_id) and root_id != "" ->
+          binding
+          |> Map.put("origin_thread_preview", preview)
+          |> Map.put("origin_thread_root_message_id", root_id)
+
+        _ ->
+          binding
+      end
+    else
+      binding
+    end
+  end
+
+  defp put_origin_thread_preview(binding, _origin_previews, _router_conv_id, _default_group_id),
+    do: binding
+
+  defp collab_latest_message_user_names(bindings) do
+    import Ecto.Query
+
+    user_ids =
+      for %{
+            "kind" => "agent_task",
+            "together" => [_ | _],
+            "_latest_message" => %{
+              "actor_type" => "user",
+              "text" => text,
+              "user_id" => user_id
+            }
+          } <- bindings,
+          is_binary(text) and text != "",
+          is_binary(user_id) and user_id != "",
+          uniq: true,
+          do: user_id
+
+    if user_ids == [] do
+      %{}
+    else
+      from(u in Comma.Data.User,
+        where: u.id in ^user_ids,
+        select: {u.id, u.display_name}
+      )
+      |> Comma.Repo.all()
+      |> Map.new(fn {id, name} -> {id, nonempty_string(name)} end)
+    end
+  end
+
+  defp put_latest_collab_message(
+         %{
+           "kind" => "agent_task",
+           "together" => [_ | _],
+           "_latest_message" => %{"actor_type" => "user", "text" => text} = latest
+         } = binding,
+         user_names
+       )
+       when is_binary(text) and text != "" do
+    user_id = nonempty_string(latest["user_id"])
+
+    resolved_name =
+      (user_id && Map.get(user_names, user_id)) || nonempty_string(latest["user_name"])
+
+    payload =
+      %{"text" => text}
+      |> put_optional("user_id", user_id)
+      |> put_optional("user_name", resolved_name)
+
+    Map.put(binding, "latest_collab_message", payload)
+  end
+
+  defp put_latest_collab_message(binding, _user_names), do: binding
 
   # A Task together's people as they are now: its host, then the people
   # invited to or in it, in the order they were invited (`Comma.Collaborations`).

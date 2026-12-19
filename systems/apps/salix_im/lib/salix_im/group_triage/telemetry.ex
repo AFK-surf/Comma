@@ -24,6 +24,7 @@ defmodule SalixIM.GroupTriage.Telemetry do
     audience_changed
     paused
     cmft_router
+    cmft_router_low_signal
     operator_wake
     operator_fork_reply
     operator

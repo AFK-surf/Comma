@@ -179,7 +179,14 @@ pub fn conversation_path(group : String, conversation : String) -> String {
 }
 
 // `listMessages` (chat/http.ts:316).
-pub fn messages_path(group : String, conversation : String, limit : Int, before : Option[Int64], after : Option[Int64]) -> String {
+pub fn messages_path(
+  group : String,
+  conversation : String,
+  limit : Int,
+  before : Option[Int64],
+  after : Option[Int64],
+  thread_scope~ : Option[String] = None,
+) -> String {
   let sb = StringBuilder::new()
   sb.write_string(conversation_path(group, conversation))
   sb.write_string("/messages?limit=")
@@ -191,6 +198,10 @@ pub fn messages_path(group : String, conversation : String, limit : Int, before 
   match after {
     Some(a) => sb.write_string("&after=" + a.to_string())
     None => ()
+  }
+  match thread_scope {
+    Some(sc) if sc == "main" || sc == "all" => sb.write_string("&scope=" + sc)
+    _ => ()
   }
   sb.to_string()
 }
@@ -234,12 +245,25 @@ pub fn task_member_events_path(group : String, conversation : String) -> String 
 }
 
 // `streamConversationEvents` (chat/http.ts:505).
-pub fn conversation_events_path(group : String, conversation : String, after_seq : Option[Int64]) -> String {
-  let base = conversation_path(group, conversation) + "/events?message_limit=" + STREAM_MESSAGE_LIMIT.to_string()
+pub fn conversation_events_path(
+  group : String,
+  conversation : String,
+  after_seq : Option[Int64],
+  thread_scope~ : Option[String] = None,
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(conversation_path(group, conversation))
+  sb.write_string("/events?message_limit=")
+  sb.write_string(STREAM_MESSAGE_LIMIT.to_string())
   match after_seq {
-    Some(s) => base + "&after_seq=" + s.to_string()
-    None => base
+    Some(s) => sb.write_string("&after_seq=" + s.to_string())
+    None => ()
   }
+  match thread_scope {
+    Some(sc) if sc == "main" || sc == "all" => sb.write_string("&scope=" + sc)
+    _ => ()
+  }
+  sb.to_string()
 }
 
 // `streamConversationListEvents` (chat/http.ts:517, router.ex:6382): `?with=station_tasks` subscribes to

@@ -476,8 +476,18 @@ defmodule CommaWeb.ProactiveMorningBrief do
     meetings =
       gather_today_meetings(profile, enabled_ids, now_ms, local_now, local_today, timezone)
 
-    open_threads = gather_open_threads(profile, enabled_ids, now, local_today, pending_urls)
-    brief_only_items = gather_brief_only_items(profile, enabled_ids, since_ms)
+    open_threads =
+      gather_open_threads(
+        profile,
+        conversation,
+        enabled_ids,
+        now,
+        since_ms,
+        local_today,
+        pending_urls
+      )
+
+    brief_only_items = gather_brief_only_items(profile, conversation, enabled_ids, since_ms)
 
     %{
       pending_decisions: pending_decisions,
@@ -507,7 +517,13 @@ defmodule CommaWeb.ProactiveMorningBrief do
         if MapSet.member?(enabled_ids, row.source_id) and valid_https_url?(row.url) and
              not ProactiveTrust.untrusted?(row) and
              not non_decision_matter?(att["pool"], att["decision"], att["assessment"]) and
-             not otp_or_code_item?(row) do
+             not otp_or_code_item?(row) and
+             not MailInteraction.tr_dismissed_recently?(
+               conversation,
+               profile.user_id,
+               row.url,
+               since_ms
+             ) do
           facts = if is_map(row.facts), do: row.facts, else: %{}
           title = row.title |> ProviderDisplay.humanize_text(facts) |> clean_plain_text(90)
           reason = clean_plain_text(att["reason"] || row.excerpt, 100)
@@ -549,7 +565,19 @@ defmodule CommaWeb.ProactiveMorningBrief do
           not otp_text_match?(get_in(entry, ["decision", "reason"])) and
           is_integer(entry["changed_at"]) and
           entry["changed_at"] >= since_ms and
-          valid_https_url?(entry["source_url"])
+          valid_https_url?(entry["source_url"]) and
+          not MailInteraction.tr_dismissed_recently?(
+            conversation,
+            profile.user_id,
+            entry["source_url"],
+            since_ms
+          ) and
+          not MailInteraction.tr_dismissed_recently?(
+            conversation,
+            profile.user_id,
+            entry["thread_id"],
+            since_ms
+          )
       end)
       |> Enum.sort_by(& &1["changed_at"], :desc)
       |> Enum.map(fn entry ->
@@ -622,7 +650,15 @@ defmodule CommaWeb.ProactiveMorningBrief do
     end
   end
 
-  defp gather_open_threads(profile, enabled_ids, now, local_today, seen_urls) do
+  defp gather_open_threads(
+         profile,
+         conversation,
+         enabled_ids,
+         now,
+         since_ms,
+         local_today,
+         seen_urls
+       ) do
     recent_cutoff = DateTime.add(now, -@thread_recent_days * 86_400, :second)
     due_horizon = Date.add(local_today, 1)
 
@@ -633,6 +669,13 @@ defmodule CommaWeb.ProactiveMorningBrief do
         t.status == "open" and
         not open_thread_otp?(t) and
         not (is_binary(t.url) and MapSet.member?(seen_urls, canonical_dedupe_url(t.url))) and
+        not (is_binary(t.url) and
+               MailInteraction.tr_dismissed_recently?(
+                 conversation,
+                 profile.user_id,
+                 t.url,
+                 since_ms
+               )) and
         actionable_open_thread?(t, now, recent_cutoff, due_horizon)
     end)
     |> Enum.sort_by(fn %OpenThread{} = t ->
@@ -703,13 +746,19 @@ defmodule CommaWeb.ProactiveMorningBrief do
     end
   end
 
-  defp gather_brief_only_items(profile, enabled_ids, since_ms) do
+  defp gather_brief_only_items(profile, conversation, enabled_ids, since_ms) do
     profile.id
     |> MemberSourceItems.recent_brief_only_items(since_ms, @max_brief_only + 6)
     |> Enum.reduce([], fn %MemberSourceItem{} = row, acc ->
       if MapSet.member?(enabled_ids, row.source_id) and valid_https_url?(row.url) and
            not ProactiveTrust.untrusted?(row) and
-           not otp_or_code_item?(row) do
+           not otp_or_code_item?(row) and
+           not MailInteraction.tr_dismissed_recently?(
+             conversation,
+             profile.user_id,
+             row.url,
+             since_ms
+           ) do
         facts = if is_map(row.facts), do: row.facts, else: %{}
         title = row.title |> ProviderDisplay.humanize_text(facts) |> clean_plain_text(80)
         scope_label = clean_plain_text(get_in(row.attention, ["assessment", "scope_label"]), 48)

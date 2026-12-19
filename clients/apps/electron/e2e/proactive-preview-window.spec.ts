@@ -473,18 +473,29 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
 
     const incButton = demoFrame.locator("#inc");
     await expect(incButton).toHaveText("Count: 0");
+    await expect(demoFrame.locator("#fetch-status")).toHaveText("blocked");
+    await expect(demoFrame.locator("#img-status")).toHaveText("blocked");
     expect(
       window
         .frames()
         .some((candidate) => candidate.url() === "comma-preview://runtime/")
     ).toBe(true);
+    // The document frame is an out-of-process frame inside another one. Until
+    // the browser routes pointer input into it, a click at the button lands in
+    // the frame around it and is lost without an error. Move the pointer over
+    // the button until its own document has it under the pointer. A move
+    // changes no state of the demo.
+    let hoverProbes = 0;
+    do {
+      hoverProbes += 1;
+      await incButton.hover({ position: { x: 4 + (hoverProbes % 2), y: 4 } });
+    } while (!(await incButton.evaluate((element) => element.matches(":hover"))));
+    record({ type: "hover-ready", probes: hoverProbes });
+    await expect(incButton).toHaveText("Count: 0");
     record({ type: "click-start" });
     await incButton.click();
     record({ type: "click-end" });
     await expect(incButton).toHaveText("Count: 1");
-
-    await expect(demoFrame.locator("#fetch-status")).toHaveText("blocked");
-    await expect(demoFrame.locator("#img-status")).toHaveText("blocked");
   } finally {
     try {
       await closeElectronTestApp(app);

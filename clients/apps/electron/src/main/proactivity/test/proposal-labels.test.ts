@@ -53,4 +53,29 @@ describe("proposalLabels", () => {
     expect(proposalLabels("en").subtitle("slack", "R", "created")).toBe("Task created");
     expect(proposalLabels("zh").subtitle("slack", "R", "created")).toBe("任务已创建");
   });
+
+  it("distinguishes PRD, image, and interactive demo subtitles for Lane R in both languages", () => {
+    const en = proposalLabels("en");
+    const zh = proposalLabels("zh-CN");
+    expect(en.subtitle("slack", "R", undefined, "prd")).toBe(
+      "PRD draft from Slack thread"
+    );
+    expect(en.subtitle("slack", "R", undefined, "image")).toBe(
+      "Image draft from Slack thread"
+    );
+    expect(en.subtitle("slack", "R", undefined, "demo")).toBe(
+      "Interactive demo from Slack thread"
+    );
+    expect(zh.subtitle("slack", "R", undefined, "prd")).toBe(
+      "根据 Slack 讨论起草的 PRD"
+    );
+    expect(zh.subtitle("slack", "R", undefined, "image")).toBe(
+      "根据 Slack 讨论生成的图片"
+    );
+    expect(zh.subtitle("slack", "R", undefined, "demo")).toBe(
+      "根据 Slack 讨论生成的交互原型"
+    );
+    expect(en.subtitle("slack", "R", "applying", "image")).toBe("Creating Task…");
+    expect(zh.subtitle("slack", "R", "created", "demo")).toBe("任务已创建");
+  });
 });

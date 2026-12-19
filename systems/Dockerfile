@@ -123,6 +123,23 @@ RUN set -eu; \
 # The React dashboard (clients/apps/bft) builds into
 # systems/apps/bridge_for_teams_web/priv/static/bft; Phoenix serves it
 # same-origin. Only the app's workspace dependency graph is installed.
+#
+# The other apps, the Pion clients and the end-to-end suites are not build
+# inputs. Only their package and TypeScript project files stay, which pnpm and
+# the TypeScript project references of clients/ read. A later stage copies the
+# result, so a change only in those files does not rebuild the dashboard.
+FROM node:24-trixie-slim AS bft-dashboard-sources
+WORKDIR /src
+COPY clients clients
+RUN set -eu; \
+    for dir in clients/apps/admin clients/apps/android clients/apps/apple clients/apps/electron \
+      clients/apps/web clients/pion clients/e2e clients/scenarios; do \
+      find "$dir" -type f ! -name package.json ! -name 'tsconfig*.json' -delete; \
+    done; \
+    find clients -depth -type d -empty -delete; \
+    mkdir /manifests; \
+    find clients -name package.json -not -path '*/node_modules/*' | tar -cf - -T - | tar -xf - -C /manifests
+
 FROM node:24-trixie-slim AS bft-dashboard-builder
 WORKDIR /src
 RUN corepack enable
@@ -130,9 +147,13 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY patches ./patches
 COPY website/package.json website/package.json
 COPY observability/grafana/package.json observability/grafana/package.json
-COPY clients ./clients
-RUN pnpm install --frozen-lockfile --ignore-scripts --filter "@comma/bft..."
-RUN pnpm --filter @comma/i18n compile && pnpm --filter @comma/bft build
+COPY --from=bft-dashboard-sources /manifests/clients ./clients
+RUN --mount=type=cache,id=comma-bft-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
+    --mount=type=cache,id=comma-bft-corepack,target=/root/.cache/node/corepack,sharing=locked \
+    pnpm install --frozen-lockfile --ignore-scripts --filter "@comma/bft..."
+COPY --from=bft-dashboard-sources /src/clients ./clients
+RUN --mount=type=cache,id=comma-bft-corepack,target=/root/.cache/node/corepack,sharing=locked \
+    pnpm --filter @comma/i18n compile && pnpm --filter @comma/bft build
 
 FROM hexpm/elixir:1.20.1-erlang-29.0.2-debian-trixie-20260610-slim AS elixir-builder
 
@@ -223,8 +244,10 @@ COPY systems/runtime-images/runtime-dependencies.lock.json runtime-images/runtim
 COPY systems/private private
 # rustler_precompiled downloads prebuilt NIFs (mdex_native and others) from
 # GitHub releases; the builder's cache keeps them between builds.
+# .deps-layer-id names this layer. The Mix build cache below belongs to it.
 RUN --mount=type=cache,target=/root/.cache/rustler_precompiled,sharing=locked \
-    mix deps.get --only prod && mix deps.compile
+    mix deps.get --only prod && mix deps.compile \
+    && od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > .deps-layer-id
 
 # Source + release.
 COPY systems/config config
@@ -246,19 +269,31 @@ COPY --from=bft-dashboard-builder /src/systems/apps/bridge_for_teams_web/priv/st
 # BridgeForTeams.WhatsNew compares the dashboard's source with the previous
 # version's to tell people what changed. It is not served.
 COPY clients/apps/bft/src apps/bridge_for_teams_core/priv/dashboard_source
+COPY systems/rel rel
+COPY scripts/mix-build-cache.mjs /usr/local/lib/mix-build-cache.mjs
 # Build the bridge_for_teams dashboard assets (standalone tailwind+esbuild Hex
 # installers download their binaries here) into priv/static before the release,
 # which bundles each app's priv/. Harmless when the subsystem isn't run.
 # The builder's cache keeps the binaries, named by version, so a rebuild does
 # not depend on GitHub release downloads.
+# The Mix build cache keeps _build of the last successful build on the same
+# dependency layer, and the sources it compiled, so `mix compile` recompiles
+# only what changed (scripts/mix-build-cache.mjs). The release is always
+# written again from the compiled build.
 RUN --mount=type=cache,target=/root/.cache/comma-mix-assets,sharing=locked \
-    mkdir -p _build \
+    --mount=type=cache,id=comma-mix-build-prod,target=/root/.cache/comma-mix-build,sharing=locked \
+    key="$(cat .deps-layer-id)" \
+    && node /usr/local/lib/mix-build-cache.mjs prune /root/.cache/comma-mix-build "$key" 2 \
+    && node /usr/local/lib/mix-build-cache.mjs restore "/root/.cache/comma-mix-build/$key" _build \
+      /app/config /app/apps /app/rel /resources \
+    && mkdir -p _build \
     && find /root/.cache/comma-mix-assets -maxdepth 1 -type f -exec cp -p {} _build/ \; \
     && mix assets.setup \
     && cp -p _build/tailwind-* _build/esbuild-* /root/.cache/comma-mix-assets/ \
-    && mix assets.deploy
-COPY systems/rel rel
-RUN mix compile && mix release comma
+    && mix assets.deploy \
+    && mix compile \
+    && mix release comma \
+    && node /usr/local/lib/mix-build-cache.mjs save "/root/.cache/comma-mix-build/$key" _build
 
 # ---- Stage 2: runtime ------------------------------------------------------
 # MUST track the builder's Debian release. mdex_native ships a precompiled NIF

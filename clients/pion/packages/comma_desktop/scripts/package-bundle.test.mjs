@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -361,6 +361,7 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
 
     const baseEnv = {
       ...process.env,
+      PIONC: "",
       COMMA_CHANNEL: "",
       FONT_DIR: fontDir,
       COMMA_FFMPEG: fakeFfmpeg,
@@ -370,6 +371,8 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       COMMA_OPENDROPKIT: "",
       COMMA_SLEEP_GUARD_DAEMON: "",
       COMMA_SLEEP_GUARD_PLIST: "",
+      COMMA_SKYDIVE_HOST: "",
+      COMMA_SKYDIVE_RTC: "",
       APPLE_SIGN_IDENTITY: "",
       COMMA_MACOS_SIGN_IDENTITY: "",
       APPLE_NOTARY_PROFILE: "",
@@ -389,6 +392,13 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       const fileCard = join(root, "ProactiveFileCardHost");
       copyFileSync(hostBin, fileCard);
       chmodSync(fileCard, 0o755);
+      const skydiveHost = join(root, "SkydiveHost");
+      copyFileSync(hostBin, skydiveHost);
+      chmodSync(skydiveHost, 0o755);
+      const skydiveRtc = join(root, "libskydive_rtc.dylib");
+      writeFile(skydiveRtc, "rtc");
+      baseEnv.COMMA_SKYDIVE_HOST = skydiveHost;
+      macArgs.push("--skydive-rtc", skydiveRtc);
       macArgs.push("--mac-apps-host", macApps, "--notch-host", fileCard, "--file-card-host", fileCard, "--computer-use-app", fakeComputerUseApp(root, hostBin), "--notarize", "none");
     }
 
@@ -453,6 +463,15 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       ["prod", "Comma.app", "surf.comma.desktop.pion.sleep-guard.plist"],
     ]) {
       const outDir = join(root, `out-full-${channel}`);
+      const env = { ...baseEnv, COMMA_MESH_LIB: meshLib };
+      if (process.platform === "darwin" && channel === "staging") {
+        // A cache hit provides just the RTC library. Build the host with no Cargo on PATH.
+        env.COMMA_SKYDIVE_HOST = "";
+        symlinkSync(process.execPath, join(root, "node"));
+        env.PATH = `${root}:/usr/bin:/bin:/usr/sbin:/sbin`;
+        env.PIONC = join(root, "pionc");
+        writeFile(env.PIONC, '#!/bin/sh\ncp /usr/bin/true "$5"\n', { exec: true });
+      }
       const ok = spawnSync(
         "bash",
         [
@@ -470,7 +489,7 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
           ...macArgs,
           ...extraDaemonArgs,
         ],
-        { encoding: "utf8", env: { ...baseEnv, COMMA_MESH_LIB: meshLib } }
+        { encoding: "utf8", env }
       );
       assert.equal(ok.status, 0, `package.sh (${channel}) failed:\nstdout:\n${ok.stdout}\nstderr:\n${ok.stderr}`);
       assert.match(ok.stdout, /^mesh_lib \d+$/m);
@@ -499,10 +518,14 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
         const cuApp = join(native, "CommaComputerUseHelper.app");
         const bundleId = channel === "staging" ? "surf.comma.desktop.pion.staging" : "surf.comma.desktop.pion";
         assert.equal(plistJson(join(cuApp, "Contents/Info.plist")).CFBundleIdentifier, `${bundleId}.computer-use`);
-        for (const signed of [join(native, "NotchHost"), join(native, "ProactiveFileCardHost"), cuApp, appDir]) {
+        const skydiveHost = join(native, "SkydiveHost");
+        for (const signed of [join(native, "NotchHost"), join(native, "ProactiveFileCardHost"), skydiveHost, cuApp, appDir]) {
           const v = spawnSync("codesign", ["--verify", "--deep", "--strict", signed], { encoding: "utf8" });
           assert.equal(v.status, 0, `${signed}: ${v.stderr}`);
         }
+        const entitlements = spawnSync("codesign", ["-d", "--entitlements", "-", "--xml", skydiveHost], { encoding: "utf8" });
+        assert.equal(entitlements.status, 0, entitlements.stderr);
+        assert.match(entitlements.stdout, /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\s*\/>/);
       }
     }
   } finally {
@@ -582,8 +605,11 @@ test("package.sh --identity: build.json's identity is the program's, an inheriti
     copyFileSync(prebuilt, macApps);
     const fakeFfmpeg = join(root, "ffmpeg");
     writeFile(fakeFfmpeg, `#!/bin/sh\nout=""\nfor a in "$@"; do out="$a"; done\nnode -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2], "base64"))' "$out" "${makeWav().toString("base64")}"\n`, { exec: true });
+    const rtc = join(root, "libskydive_rtc.dylib");
+    writeFile(rtc, "rtc");
     const env = {
       ...process.env,
+      PIONC: "",
       COMMA_CHANNEL: "",
       COMMA_IDENTITY: "",
       COMMA_FFMPEG: fakeFfmpeg,
@@ -594,6 +620,8 @@ test("package.sh --identity: build.json's identity is the program's, an inheriti
       COMMA_OPENDROPKIT: "",
       COMMA_SLEEP_GUARD_DAEMON: "",
       COMMA_SLEEP_GUARD_PLIST: "",
+      COMMA_SKYDIVE_HOST: "",
+      COMMA_SKYDIVE_RTC: rtc,
       APPLE_SIGN_IDENTITY: "",
       COMMA_MACOS_SIGN_IDENTITY: "",
       APPLE_NOTARY_PROFILE: "",

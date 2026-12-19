@@ -57,6 +57,7 @@ defmodule CommaWeb.CmftContextBundle do
         prompt,
         group_section(project_ctx),
         if(role == "router", do: plugin_section(project_ctx, role)),
+        SalixAgent.RouterGuidanceContext.cmft_section(role, project_ctx),
         cmft_contract(role, project_ctx, target_kind)
       ]
       |> Enum.reject(&(is_nil(&1) or &1 == ""))

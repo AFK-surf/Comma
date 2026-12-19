@@ -127,7 +127,9 @@ pub fn link_cursor(disabled~ : () -> Bool = fn() { false }) -> Option[view::Curs
 ///|
 /// Overlay that reports `NotAllowed` cursor while `disabled()` is true, even on `headless` controls whose own
 /// `on_press` prevents `Tree::points_over` from selecting them directly.
-/// Lazily mounted on first `disabled() == true` so enabled controls incur zero `over(true)` / `place_absolute` layout cost.
+/// Lazily mounted on first `disabled() == true` so enabled controls incur zero `over(true)` / `place_absolute` layout cost;
+/// the watch that mounts it ends once it is mounted, so `disabled` is read by one binding at a time (the watch, then the
+/// overlay's own), never both.
 pub fn disabled_cursor_overlay(parent : view::View, disabled : () -> Bool) -> Unit {
   let mounted = signals::ref_new(false)
   let mount = fn() -> Unit {
@@ -141,11 +143,16 @@ pub fn disabled_cursor_overlay(parent : view::View, disabled : () -> Bool) -> Un
   if signals::untracked(disabled) {
     mount()
   } else {
-    parent.reacts(disabled, fn(on : Bool) -> Unit {
+    let stop : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+    stop.v = Some(parent.reacts_while(disabled, fn(on : Bool) -> Unit {
       if on {
         mount()
+        match stop.v {
+          Some(s) => s()
+          None => ()
+        }
       }
-    }, at_start=false)
+    }, at_start=false))
   }
 }
 
@@ -334,12 +341,23 @@ pub fn elevation(light : () -> Array[comma_tokens::ShadowLayer], dark : () -> Ar
 /// How many layers a part's shadow is drawn in (effects.ts: two at most).
 pub let shadow_slots : Int = 2
 
+fn shadow_layers_to_drops(layers : Array[comma_tokens::ShadowLayer]) -> Array[paint::DropShadow] {
+  let out : Array[paint::DropShadow] = []
+  // (`comma_tokens` lists CSS box-shadow layers first-on-top; `View::shadows` draws first-lowest)
+  let mut i = layers.length() - 1
+  while i >= 0 {
+    let l = layers[i]
+    out.push(paint::drop_shadow(color=l.color, dx=l.x, dy=l.y, blur=l.blur, spread=l.spread))
+    i -= 1
+  }
+  out
+}
+
 ///|
-/// A part's face in `v`, under all it holds: `shadow`'s layers each cast by a box of its own (CSS box-shadow: its
-/// offset, blur radius (σ = blur / 2) and spread, cast outside the face only), then the face (`ground`, `edge` inside
-/// its outline, `corner`), `gradient` laid over the ground (CSS's background-image) and `insets` cast inside the outline
-/// (CSS's `box-shadow: inset …`). The part's own layout (padding, row, gap) stays `v`'s.
-// (active plain_button_node host: when a caller draws `face(b, ...)` on that exact node, skip default plain hover ground)
+/// A part's face on `v` itself: `ground`, `edge` inside its outline, `corner`, `gradient` over the ground, `insets`
+/// inside the outline, and `shadow` cast outside the outline via native `View::shadows` (always outside `v`'s own
+/// `clips(true)` and supporting dynamic 0/1/multi-layer transitions without child boxes).
+// (active plain_button_face_host: when a caller draws `face(b, ...)` on that exact node, skip default plain hover ground)
 let plain_button_face_host : signals::Ref[Option[(view::View, signals::Ref[Bool])]] = signals::ref_new(None)
 
 pub fn face(
@@ -356,116 +374,28 @@ pub fn face(
     Some((host, used)) if physical_equal(v, host) => used.v = true
     _ => ()
   }
-  let apply_surface = fn(target : view::View) -> Unit {
-    match radius {
-      Some(r) => { let _ = target.radius(view::Live::Is(r)).ground(view::Live::By(ground)) }
-      None => { let _ = target.radius(view::Live::By(corner)).ground(view::Live::By(ground)) }
-    }
-    match gradient {
-      Some(g) => { let _ = target.gradient(view::Live::By(g)) }
-      None => ()
-    }
-    match insets {
-      Some(ins) => { let _ = target.inset_shadows(view::Live::By(ins)) }
-      None => ()
-    }
-    match edge {
-      Some(e) => { let _ = target.edge(view::Live::By(e)) }
-      None => ()
-    }
+  match radius {
+    Some(r) => { let _ = v.radius(view::Live::Is(r)).ground(view::Live::By(ground)) }
+    None => { let _ = v.radius(view::Live::By(corner)).ground(view::Live::By(ground)) }
+  }
+  match gradient {
+    Some(g) => { let _ = v.gradient(view::Live::By(g)) }
+    None => ()
+  }
+  match insets {
+    Some(ins) => { let _ = v.inset_shadows(view::Live::By(ins)) }
+    None => ()
+  }
+  match edge {
+    Some(e) => { let _ = v.edge(view::Live::By(e)) }
+    None => ()
   }
   match shadow {
-    None => apply_surface(v)
+    None => ()
     Some(sh) => {
-      let init = signals::untracked(sh)
-      let direct = init.length() == 0 || (init.length() == 1 && init[0].x == 0.0 && init[0].spread == 0.0)
-      if direct {
-        apply_surface(v)
-        let extra_mounted = signals::ref_new(false)
-        let _ = v
-        .shadow(view::Live::By(fn() {
-          let all = sh()
-          if all.length() > 1 && !extra_mounted.v {
-            extra_mounted.v = true
-            let _ = v.box(fn(s : view::View) -> Unit {
-              let layer = fn() -> Option[comma_tokens::ShadowLayer] {
-                let cur = sh()
-                if cur.length() > 1 { Some(cur[1]) } else { None }
-              }
-              let _ = s
-              .over(view::Live::Is(true))
-              .points(view::Live::Is(false))
-              .margin(view::Live::By(fn() {
-                match layer() {
-                  Some(l) => (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread)
-                  None => (0.0, 0.0, 0.0, 0.0)
-                }
-              }))
-              .radius(view::Live::By(fn() {
-                let r = corner()
-                match layer() {
-                  Some(l) => if r + l.spread > 0.0 { r + l.spread } else { 0.0 }
-                  None => r
-                }
-              }))
-              .shadow(view::Live::By(fn() {
-                match layer() {
-                  Some(l) => (l.blur / 2.0, l.y, l.color)
-                  None => (0.0, 0.0, 0L)
-                }
-              }))
-              .shadow_outside(view::Live::Is(true))
-            })
-          }
-          if all.length() > 0 && all[0].x == 0.0 && all[0].spread == 0.0 {
-            let l = all[0]
-            (l.blur / 2.0, l.y, l.color)
-          } else {
-            (0.0, 0.0, 0L)
-          }
-        }))
-        .shadow_outside(view::Live::Is(true))
-      } else {
-        let slots = if init.length() == 1 { 1 } else { shadow_slots }
-        let mut i = slots - 1
-        while i >= 0 {
-          let at = i
-          let layer = fn() -> Option[comma_tokens::ShadowLayer] {
-            let all = sh()
-            if at < all.length() { Some(all[at]) } else { None }
-          }
-          let _ = v.box(fn(s : view::View) -> Unit {
-            let _ = s
-            .over(view::Live::Is(true))
-            .points(view::Live::Is(false))
-            .margin(view::Live::By(fn() {
-              match layer() {
-                Some(l) => (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread)
-                None => (0.0, 0.0, 0.0, 0.0)
-              }
-            }))
-            .radius(view::Live::By(fn() {
-              let r = corner()
-              match layer() {
-                Some(l) => if r + l.spread > 0.0 { r + l.spread } else { 0.0 }
-                None => r
-              }
-            }))
-            .shadow(view::Live::By(fn() {
-              match layer() {
-                Some(l) => (l.blur / 2.0, l.y, l.color)
-                None => (0.0, 0.0, 0L)
-              }
-            }))
-            .shadow_outside(view::Live::Is(true))
-          })
-          i -= 1
-        }
-        let _ = v.box(fn(f : view::View) -> Unit {
-          let _ = f.over(view::Live::Is(true)).points(view::Live::Is(false))
-          apply_surface(f)
-        })
-      }
+      let _ = v
+      .shadows(view::Live::By(fn() { shadow_layers_to_drops(sh()) }))
+      .shadow_outside(view::Live::Is(true))
     }
   }
 }
@@ -850,4 +780,47 @@ pub fn Fade::put(self : Fade, v : Double) -> Unit {
 /// Where it is as `n` is drawn.
 pub fn Fade::shown(self : Fade, n : view::View) -> Double {
   self.inner.shown(n)
+}
+
+///|
+/// Test-only guard: scans `t.drawn()` for any `clips == true` host immediately followed by a layered outer-shadow
+/// child box (`shadow.0 > 0.0`, `ground == 0L`, `edge.0 == 0.0`) whose geometry matches the host (from `face()`'s
+/// non-direct branch) and whose outer shadow extends past the host's clip rect.
+pub fn clipped_outer_shadows(t : ui::Tester) -> Array[String] {
+  let drawn = t.drawn()
+  let out : Array[String] = []
+  let n = drawn.length()
+  let mut i = 0
+  while i < n {
+    let d = drawn[i]
+    if d.clips && d.w > 0.0 && d.h > 0.0 {
+      let mut j = i + 1
+      let mut hit = false
+      while j < n && !hit {
+        let s = drawn[j]
+        if s.shadow.0 > 0.0 && s.shadow.2 != 0L && s.ground == 0L && s.edge.0 == 0.0 && s.w > 0.0 && s.h > 0.0 {
+          let top_in = s.y - d.y
+          let bot_in = (d.y + d.h) - (s.y + s.h)
+          let left_in = s.x - d.x
+          let right_in = (d.x + d.w) - (s.x + s.w)
+          let avg_x = (left_in + right_in) * 0.5
+          let matches_host = (top_in - bot_in).abs() <= 1.0 && (avg_x - top_in).abs() <= 1.0 && top_in.abs() <= 24.0
+          let spills =
+            s.x - s.shadow.0 < d.x - 0.5 ||
+            s.x + s.w + s.shadow.0 > d.x + d.w + 0.5 ||
+            s.y + s.shadow.1 - s.shadow.0 < d.y - 0.5 ||
+            s.y + s.h + s.shadow.1 + s.shadow.0 > d.y + d.h + 0.5
+          if matches_host && spills {
+            out.push("clipped outer shadow host=(\{d.x.to_int()},\{d.y.to_int()},\{d.w.to_int()},\{d.h.to_int()}) shadow=(\{s.x.to_int()},\{s.y.to_int()},\{s.w.to_int()},\{s.h.to_int()}) blur=\{s.shadow.0} dy=\{s.shadow.1}")
+            hit = true
+          }
+          j += 1
+        } else {
+          break
+        }
+      }
+    }
+    i += 1
+  }
+  out
 }

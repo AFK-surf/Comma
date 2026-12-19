@@ -40,7 +40,7 @@ defmodule SalixWeb.OAuthFlow do
 
   require Logger
 
-  alias Salix.Control.{OAuthApps, OAuthBindings}
+  alias Salix.Control.{OAuthApps, OAuthBindings, RemoteMCPOAuth}
   alias SalixStore.OAuth, as: Connections
   alias SalixStore.OAuth.{Adapters, AuthState, LarkDevice}
   alias SalixStore.OAuth.LarkSuite.{AppScopes, OrgPolicy, ScopeCatalog}
@@ -72,6 +72,7 @@ defmodule SalixWeb.OAuthFlow do
 
     with {:ok, adapter} <- lookup_adapter(provider),
          {:ok, alias_name} <- require_alias(params),
+         {:ok, redirect_after} <- validate_redirect_after(params["redirect_after"]),
          {:ok, fields} <- secret_fields(provider, params["fields"]),
          :ok <- app_source_owner(opts),
          {:ok, app} <- require_app(tenant_id, provider, Keyword.get(opts, :app_source)),
@@ -112,7 +113,7 @@ defmodule SalixWeb.OAuthFlow do
             "scopes" => scopes,
             "code_verifier" => verifier,
             "redirect_uri" => redirect_uri,
-            "redirect_after" => blank_to_nil(params["redirect_after"]),
+            "redirect_after" => redirect_after,
             "origin" => "web",
             "comma_member" => Keyword.get(opts, :comma_member),
             "workspace_name" => blank_to_nil(Keyword.get(opts, :workspace_name)),
@@ -1041,7 +1042,14 @@ defmodule SalixWeb.OAuthFlow do
       end
     end
 
-    redirect_after = auth && blank_to_nil(auth["redirect_after"])
+    redirect_after =
+      case auth && blank_to_nil(auth["redirect_after"]) do
+        value when is_binary(value) ->
+          if RemoteMCPOAuth.redirect_after_allowed?(value), do: value, else: nil
+
+        _ ->
+          nil
+      end
 
     cond do
       error_message && redirect_after ->
@@ -1147,6 +1155,20 @@ defmodule SalixWeb.OAuthFlow do
     case blank_to_nil(params["alias"]) do
       nil -> {:error, {:bad_request, "alias is required"}}
       alias_name -> {:ok, alias_name}
+    end
+  end
+
+  defp validate_redirect_after(value) do
+    case blank_to_nil(value) do
+      nil ->
+        {:ok, nil}
+
+      redirect_after ->
+        if RemoteMCPOAuth.redirect_after_allowed?(redirect_after) do
+          {:ok, redirect_after}
+        else
+          {:error, {:bad_request, "redirect_after must use a configured Comma web origin"}}
+        end
     end
   end
 

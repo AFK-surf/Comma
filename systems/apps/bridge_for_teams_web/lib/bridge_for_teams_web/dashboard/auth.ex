@@ -23,17 +23,18 @@ defmodule BridgeForTeamsWeb.Dashboard.Auth do
   @doc "Plug: resolve the session token from the signed cookie into :current_user."
   @spec fetch_current_user(Plug.Conn.t(), keyword()) :: Plug.Conn.t()
   def fetch_current_user(conn, _opts) do
-    user =
+    {user, auth_session} =
       with token when is_binary(token) <- get_session(conn, @session_token_key),
-           {:ok, %{user_id: user_id}} <- Sessions.fetch(token),
+           {:ok, %{user_id: user_id} = session} <- Sessions.fetch(token),
            {:ok, user} <- Accounts.get_user(user_id) do
-        user
+        {user, session}
       else
-        _ -> nil
+        _ -> {nil, nil}
       end
 
     conn
     |> assign(:current_user, user)
+    |> assign(:current_auth_session, auth_session)
     |> assign(:current_session_token, get_session(conn, @session_token_key))
   end
 

@@ -41,7 +41,8 @@ defmodule BridgeForTeams.Auth.Sessions do
       expires_at: DateTime.add(now, ttl, :second),
       last_seen_at: now,
       device: Keyword.get(opts, :device),
-      client_name: Keyword.get(opts, :client_name)
+      client_name: Keyword.get(opts, :client_name),
+      sso_org_id: Keyword.get(opts, :sso_org_id)
     }
 
     case %AuthSession{} |> AuthSession.changeset(attrs) |> Repo.insert() do
@@ -79,6 +80,18 @@ defmodule BridgeForTeams.Auth.Sessions do
   end
 
   def fetch(_, _opts), do: {:error, :invalid}
+
+  @doc """
+  Whether an auth session is permitted to access `org_id`.
+
+  Sessions issued by an organization's SSO flow are permanently scoped to that
+  organization (`sso_org_id`); non-SSO sessions (`sso_org_id: nil`) are not
+  restricted to a single org.
+  """
+  @spec allows_org?(AuthSession.t() | nil, Ecto.UUID.t() | nil) :: boolean()
+  def allows_org?(%AuthSession{sso_org_id: nil}, _org_id), do: true
+  def allows_org?(%AuthSession{sso_org_id: sso_org_id}, org_id), do: sso_org_id == org_id
+  def allows_org?(nil, _org_id), do: true
 
   @doc "Revoke (delete) a session by token. Idempotent."
   @spec revoke(token :: String.t()) :: :ok

@@ -5323,4 +5323,125 @@ defmodule SalixWeb.RouterTest do
     updated_checkbox = get_in(hd(updated_blocks), ["elements", Access.at(0)])
     assert updated_checkbox["initial_options"] == [first]
   end
+
+  test "POST /v1/im/slack/events rejects non-JSON content-type with 415" do
+    resp =
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/events",
+        headers: [{"content-type", "application/x-www-form-urlencoded"}],
+        body: "type=url_verification&challenge=hello",
+        retry: false
+      )
+
+    assert resp.status == 415
+    assert resp.body == %{"error" => "Slack events require application/json"}
+  end
+
+  test "POST /v1/im/slack/events url_verification enforces challenge bounds and returns JSON" do
+    payload = Jason.encode!(%{"type" => "url_verification", "challenge" => "chal-manifest-123"})
+
+    # Blank challenge -> 400
+    blank =
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/events",
+        headers: [{"content-type", "application/json"}],
+        body: Jason.encode!(%{"type" => "url_verification", "challenge" => "   "}),
+        retry: false
+      )
+
+    assert blank.status == 400
+
+    # Overlong challenge -> 400
+    overlong =
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/events",
+        headers: [{"content-type", "application/json"}],
+        body:
+          Jason.encode!(%{
+            "type" => "url_verification",
+            "challenge" => String.duplicate("a", 1025)
+          }),
+        retry: false
+      )
+
+    assert overlong.status == 400
+
+    # Without api_app_id (Slack App Manifest creation flow) -> 200 JSON
+    ok =
+      SalixWeb.TestSupport.EndpointClient.request!(:post, "/v1/im/slack/events",
+        headers: [{"content-type", "application/json"}],
+        body: payload,
+        retry: false
+      )
+
+    assert ok.status == 200
+    assert ok.body == %{"challenge" => "chal-manifest-123"}
+
+    assert Enum.any?(
+             ok.headers["content-type"] || [],
+             &String.starts_with?(&1, "application/json")
+           )
+  end
+
+  test "POST /v1/im/slack/events url_verification with api_app_id verifies registered connect HMAC",
+       %{tenant_id: tenant_id} do
+    {:ok, %{"group_id" => group_id}} =
+      Salix.Control.Groups.create(%{"name" => "UV Group"}, tenant_id)
+
+    router =
+      treq(:post, "/v1/runtime/agents",
+        json: %{group_id: group_id, name: "UV Router", is_router: true}
+      )
+
+    assert treq(:patch, "/v1/runtime/agent-groups/#{group_id}",
+             json: %{router_agent_id: router.body["agent_id"]}
+           ).status == 200
+
+    {:ok, connect} =
+      ProviderConnects.create_slack_im_connect(tenant_id, group_id, %{
+        "client_id" => "cid-uv",
+        "client_secret" => "csec-uv",
+        "signing_secret" => "sign-uv-secret",
+        "app_id" => "A-UV-APP"
+      })
+
+    {:ok, _} =
+      ProviderConnects.complete_slack_im_connect_oauth(connect, %{
+        "bot_token" => "xoxb-uv",
+        "bot_id" => "BUV",
+        "bot_user_id" => "UUV",
+        "workspace_id" => "TUV",
+        "workspace_name" => "WS UV",
+        "enterprise_id" => nil,
+        "owner_user_id" => "U999"
+      })
+
+    ts = Integer.to_string(SystemsClock.system_time(:second))
+
+    payload =
+      Jason.encode!(%{
+        "type" => "url_verification",
+        "api_app_id" => "A-UV-APP",
+        "challenge" => "chal-signed-ok"
+      })
+
+    # Wrong HMAC -> 401
+    wrong = post_slack_event(payload, ts, slack_sig("wrong-secret", ts, payload))
+    assert wrong.status == 401
+
+    # Unknown api_app_id -> 404
+    unknown_payload =
+      Jason.encode!(%{
+        "type" => "url_verification",
+        "api_app_id" => "A-UNKNOWN-UV",
+        "challenge" => "chal-unknown"
+      })
+
+    unknown =
+      post_slack_event(unknown_payload, ts, slack_sig("sign-uv-secret", ts, unknown_payload))
+
+    assert unknown.status == 404
+
+    # Valid HMAC -> 200 JSON
+    ok = post_slack_event(payload, ts, slack_sig("sign-uv-secret", ts, payload))
+    assert ok.status == 200
+    assert ok.body == %{"challenge" => "chal-signed-ok"}
+  end
 end

@@ -331,7 +331,24 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
              "chat_id" => "-1001",
              "event_id" => "interaction:req_1",
              "user_id" => "tg_1"
-           }, "src-tg-int", [trusted_source_text: "{\"action\":\"approve\"}"]}
+           }, "src-tg-int", [trusted_source_text: "{\"action\":\"approve\"}"]},
+          {%{
+             "provider" => "slack",
+             "connect_id" => slack_connect,
+             "channel_id" => "C_MEETING_1",
+             "user_id" => "U_1"
+           }, "meeting-activation:mtg_1", [trusted_source_text: "deploy window"]},
+          {%{
+             "provider" => "slack",
+             "connect_id" => slack_connect,
+             "channel_id" => "C_SYS_1"
+           }, "src-sys-no-sender", [trusted_source_text: "deploy window"]},
+          {%{
+             "provider" => "slack",
+             "connect_id" => slack_connect,
+             "channel_id" => "C_EMPTY_1",
+             "source_bot_id" => "B_ALERT"
+           }, "src-empty-query", [knowledge_query: ""]}
         ] do
       assert nil ==
                Knowledge.mention_pre_delivery(
@@ -346,7 +363,7 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
     assert :atomics.get(skip_reads, 1) == 0
 
     # End-to-end hand_to_router metadata -> mention_pre_delivery chain (no command_text):
-    # human batch returns unified workspace knowledge; bot-only batch returns nil.
+    # both human and bot/app batches return unified workspace knowledge.
     slack_rec = %{
       "provider" => "slack",
       "tenant_id" => ctx.tenant_id,
@@ -382,7 +399,7 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
                %{"agent_id" => ctx.router_id},
                human_meta,
                "im_provider:slack:#{slack_connect}:triage:#{human_batch.id}",
-               knowledge_query: Knowledge.human_batch_query(human_batch)
+               knowledge_query: Knowledge.batch_query(human_batch)
              )
 
     assert c_router_human =~ "Tuesday 10:00"
@@ -401,8 +418,20 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
     }
 
     bot_meta = SalixIM.GroupTriage.Slack.router_metadata(bot_batch, slack_rec)
-    assert Knowledge.human_batch_query(bot_batch) == ""
+    assert Knowledge.batch_query(bot_batch) == "deploy window"
 
+    assert %{content: c_router_bot} =
+             Knowledge.mention_pre_delivery(
+               %{"tenant_id" => ctx.tenant_id, "group_id" => ctx.group_id},
+               %{"agent_id" => ctx.router_id},
+               bot_meta,
+               "im_provider:slack:#{slack_connect}:triage:#{bot_batch.id}",
+               knowledge_query: Knowledge.batch_query(bot_batch)
+             )
+
+    assert c_router_bot =~ "Tuesday 10:00"
+
+    # Bot/app batch with no query source still returns nil.
     assert nil ==
              Knowledge.mention_pre_delivery(
                %{"tenant_id" => ctx.tenant_id, "group_id" => ctx.group_id},
@@ -457,7 +486,7 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
     end
   end
 
-  test "non-person, missing query source, or bare mention inputs read nothing and never call the provider",
+  test "missing sender, missing query source, or bare mention inputs read nothing and never call the provider; app senders retrieve knowledge",
        ctx do
     {provider_call, calls} = audience(%{"external" => false})
     reads = :atomics.new(1, [])
@@ -471,7 +500,7 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
 
     for {chat, metadata, mention_opts} <- [
           {"oc_a", %{}, [command_text: nil, channel_mention_query: nil]},
-          {"oc_a", %{"sender_type" => "app"}, []},
+          {"oc_a", %{"sender_open_id" => ""}, []},
           {"oc_a", %{},
            [
              command_text: "@Comma",
@@ -483,6 +512,11 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
     end
 
     assert :atomics.get(reads, 1) == 0
+
+    assert %{content: app_content} =
+             mention(ctx, "oc_a", [provider_call: provider_call], %{"sender_type" => "app"})
+
+    assert app_content =~ "Ship to 10% on Friday"
 
     assert nil ==
              mention(ctx, "oc_a", provider_call: provider_call, channel_mention_query: "lunch")

@@ -20,6 +20,8 @@ extern "C" fn comma_os_sleep_guard_open_login_items() -> Int
 extern "C" fn comma_os_sleep_guard_set(disable : Int) -> Int
 extern "C" fn comma_os_notch_stop() -> Int
 extern "C" fn comma_os_listen_any(port : Ptr) -> Int
+extern "C" fn comma_os_bonjour_start(name : Ptr, regtype : Ptr, port : Int, lan_id : Ptr, airdrop : Ptr) -> Int
+extern "C" fn comma_os_bonjour_stop() -> Int
 
 pub enum DesktopOs {
   MacOS
@@ -214,4 +216,19 @@ pub fn os_listen_any() -> Option[(Int, Int)] {
   let port = ptr_read_i64(pb, 0L).to_int()
   ptr_free(pb)
   if fd < 0 { None } else { Some((fd, port)) }
+}
+
+///|
+/// Registers this computer's local network receiver with macOS Bonjour (`DNSServiceRegister`, in-process so the
+/// advertisement ends on `os_bonjour_stop` or process exit). Returns `false` off macOS or on registration error.
+pub fn os_bonjour_start(name : String, regtype : String, port : Int, lan_id : String, air_drop : String) -> Bool {
+  let rc = comma_os_bonjour_start(name.as_cstr(), regtype.as_cstr(), port, lan_id.as_cstr(), air_drop.as_cstr())
+  let _ = name.length() + regtype.length() + lan_id.length() + air_drop.length()
+  rc != 0
+}
+
+///|
+/// Unregisters the in-process macOS Bonjour advertisement (no-op if none is active or off macOS).
+pub fn os_bonjour_stop() -> Unit {
+  let _ = comma_os_bonjour_stop()
 }

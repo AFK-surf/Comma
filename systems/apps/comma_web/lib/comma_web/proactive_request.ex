@@ -48,11 +48,21 @@ defmodule CommaWeb.ProactiveRequest do
 
   @conflicts ~w(already_accepted burn_window_elapsed draft_rev_changed
     intent_epoch_changed proposal_dismissed source_closed source_revoked
-    daily_budget_exhausted draft_mismatch unsupported_artifact_kind)a
+    daily_budget_exhausted draft_mismatch unsupported_artifact_kind
+    tr_rewrite_limit tr_draft_changed tr_already_accepted tr_already_delivered
+    mail_source_changed mail_source_handled profile_reset)a
 
   @denied ~w(proactivity_unavailable forbidden not_eligible consent_revoked object_access_denied local_cli_consent_required)a
   @missing [:draft_unavailable, :proposal_unavailable]
-  @statuses [{400, [:invalid]}, {403, @denied}, {404, @missing}, {409, @conflicts}]
+  @unprocessable [:invalid_draft, :draft_too_large]
+
+  @statuses [
+    {400, [:invalid]},
+    {403, @denied},
+    {404, @missing},
+    {409, @conflicts},
+    {422, @unprocessable}
+  ]
   @status for {status, codes} <- @statuses, code <- codes, into: %{}, do: {code, status}
 
   def respond(conn, {:ok, body}), do: json(conn, 200, body)

@@ -791,15 +791,24 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             == .unknownPrivacy)
         #expect(!unknown.asked.contains("webAreaValues"))
 
-        // A browser page is never a composer web area, even when Main names the browser and the origin is allowed.
-        var safari = FakeElement(roles: webArea)
-        let page = sample(
-            &safari, ProactivitySampleContext(bundleId: "com.apple.Safari"), policy: mailPolicy,
+        // A non-allowlisted browser page is never a composer web area, even when Main names the browser.
+        var safariBlocked = FakeElement(roles: webArea)
+        let blockedPage = sample(
+            &safariBlocked, ProactivitySampleContext(bundleId: "com.apple.Safari"), policy: mailPolicy,
+            title: "Bank", origin: "https://bank.example.com"
+        )
+        #expect(blockedPage.veto == .notAllowlisted)
+        #expect(!safariBlocked.asked.contains("values") && !safariBlocked.asked.contains("webAreaValues"))
+        #expect(blockedPage.element?.value == nil)
+
+        // An allowlisted browser origin may read its web area.
+        var safariAllowed = FakeElement(roles: webArea)
+        let allowedPage = sample(
+            &safariAllowed, ProactivitySampleContext(bundleId: "com.apple.Safari"), policy: mailPolicy,
             title: "Inbox", origin: "https://mail.google.com"
         )
-        #expect(page.veto == .notAllowlisted)
-        #expect(!safari.asked.contains("values") && !safari.asked.contains("webAreaValues"))
-        #expect(page.element?.value == nil)
+        #expect(allowedPage.veto == nil)
+        #expect(safariAllowed.asked.contains("webAreaValues"))
 
         // Another allowlisted app's web area is no composer: its value is never asked for.
         var slack = FakeElement(roles: webArea)
@@ -1451,5 +1460,159 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             let fb = ProactivityAXActivationPolicy.nextAttemptFlags(current: 6, fallback: true, readError: -25212, setError: permanent)
             #expect(fb.flags == 6 && !fb.clearedTransient, "fallback set \(permanent)")
         }
+    }
+
+    @Test func allowlistedBrowserDocHostsReadWebAreaSelectionAndVetoNonAllowlistedOrPrivate() throws {
+        let docPolicy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome", "com.apple.Safari"],
+            allowedBrowserOriginHosts: ["notion.so", "docs.google.com", "drive.google.com", "feishu.cn", "larksuite.com"],
+            blockedWindowPatterns: [],
+            webAreaComposerBundleIds: ["com.apple.mail"],
+            allowAllApps: true
+        )
+        let webArea = ProactivityAXRead<ProactivityRoleRead>.value(.init(role: "AXWebArea", subrole: nil))
+        let selRect = CGRect(x: 120, y: 240, width: 280, height: 32)
+        let values = ProactivityAXRead<ProactivityValueRead>.value(.init(
+            value: "Draft PRD for Q3",
+            frame: CGRect(x: 40, y: 120, width: 900, height: 600),
+            markedTextLength: 0,
+            selectedText: "Compare\u{0000}\toption A\nvs option B",
+            selectionBounds: selRect
+        ))
+
+        // Allowlisted doc hosts (notion.so, docs.google.com) allow AXWebArea (both editable and document-class)
+        // and carry C0-cleaned selectedText + selectionBounds.
+        for origin in ["https://www.notion.so", "https://docs.google.com"] {
+            var editableReader = FakeElement(roles: webArea, values: values, webAreaEditable: .value(true))
+            let editableRes = sample(
+                &editableReader, ProactivitySampleContext(bundleId: "com.google.Chrome"),
+                policy: docPolicy, title: "Q3 Spec", origin: origin
+            )
+            #expect(editableRes.veto == nil, "\(origin)")
+            #expect(editableRes.element?.editable == true)
+            #expect(editableRes.element?.selectedText == "Compare option A vs option B")
+            #expect(editableRes.element?.selectionBounds == selRect)
+
+            var docReader = FakeElement(roles: webArea, values: values, webAreaEditable: .value(false))
+            let docRes = sample(
+                &docReader, ProactivitySampleContext(bundleId: "com.apple.Safari"),
+                policy: docPolicy, title: "Q3 Spec", origin: origin
+            )
+            #expect(docRes.veto == nil, "\(origin) doc")
+            #expect(docRes.element?.editable == false)
+            #expect(docRes.element?.value == nil)
+            #expect(docRes.element?.selectedText == "Compare option A vs option B")
+            #expect(docRes.element?.selectionBounds == selRect)
+        }
+
+        // Non-HTTPS or userinfo browser origins (http://notion.so, https://user@notion.so) must be rejected.
+        for badOrigin in ["http://notion.so", "http://docs.google.com", "https://user@notion.so", "javascript://notion.so"] {
+            var badReader = FakeElement(roles: webArea, values: values)
+            let badRes = sample(
+                &badReader, ProactivitySampleContext(bundleId: "com.google.Chrome"),
+                policy: docPolicy, title: "Q3 Spec", origin: badOrigin
+            )
+            #expect(badRes.veto == .notAllowlisted, "\(badOrigin)")
+            #expect(!badReader.asked.contains("webAreaValues") && !badReader.asked.contains("values"))
+        }
+
+        // Feishu / Lark suite hosts require a document path prefix (/docx/, /docs/, /wiki/, etc.);
+        // web IM (/messenger) and mail (/mail) or bare origin are strictly vetoed.
+        var feishuDocReader = FakeElement(roles: webArea, values: values, webAreaEditable: .value(true))
+        let feishuDocRes = ProactivitySafeReadOrder.sample(
+            context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+            policy: docPolicy,
+            windowTitle: "Q3 Spec",
+            pageOrigin: "https://acme.feishu.cn",
+            anchorUrl: "https://acme.feishu.cn/docx/abc123",
+            reader: &feishuDocReader
+        )
+        #expect(feishuDocRes.veto == nil)
+        #expect(feishuDocRes.element?.selectedText == "Compare option A vs option B")
+
+        for disallowedSuiteUrl in [
+            nil,
+            "https://acme.feishu.cn/messenger/chat/oc_123",
+            "https://acme.feishu.cn/mail/",
+            "https://acme.larksuite.com/messenger/",
+            "https://acme.larksuite.com/client/chat/open?openChatId=oc_123",
+        ] as [String?] {
+            var suiteReader = FakeElement(roles: webArea, values: values)
+            let suiteRes = ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+                policy: docPolicy,
+                windowTitle: "Feishu",
+                pageOrigin: disallowedSuiteUrl?.contains("larksuite") == true ? "https://acme.larksuite.com" : "https://acme.feishu.cn",
+                anchorUrl: disallowedSuiteUrl,
+                reader: &suiteReader
+            )
+            #expect(suiteRes.veto == .notAllowlisted, "\(String(describing: disallowedSuiteUrl))")
+            #expect(!suiteReader.asked.contains("webAreaValues") && !suiteReader.asked.contains("values"))
+        }
+
+        // Non-allowlisted browser origin (bank.example.com) is vetoed before reading values.
+        var bankReader = FakeElement(roles: webArea, values: values)
+        let bankRes = sample(
+            &bankReader, ProactivitySampleContext(bundleId: "com.google.Chrome"),
+            policy: docPolicy, title: "Checking Account", origin: "https://bank.example.com"
+        )
+        #expect(bankRes.veto == .notAllowlisted)
+        #expect(!bankReader.asked.contains("webAreaValues") && !bankReader.asked.contains("values"))
+        #expect(bankRes.element?.selectedText == nil)
+        #expect(bankRes.element?.selectionBounds == nil)
+
+        // Private/incognito window is still vetoed with .unknownPrivacy even on an allowlisted doc host.
+        var privateReader = FakeElement(roles: webArea, values: values)
+        let privateRes = sample(
+            &privateReader, ProactivitySampleContext(bundleId: "com.google.Chrome"),
+            policy: docPolicy, title: "Q3 Spec - Incognito", origin: "https://notion.so"
+        )
+        #expect(privateRes.veto == .unknownPrivacy)
+        #expect(privateReader.asked.isEmpty)
+
+        // Wire JSON emits selectedText and selectionBounds when present and non-vetoed,
+        // and omits them when empty/absent (backward compatible with old JSON) or vetoed.
+        let withSelection = ProactivityFocus(
+            seq: 1,
+            app: ProactivityAppInfo(bundleId: "com.google.Chrome", name: "Google Chrome", pid: 42),
+            window: ProactivityWindowInfo(windowId: 10, title: "Q3 Spec", frame: CGRect(x: 0, y: 0, width: 1200, height: 800), documentPath: nil, pageOrigin: "https://docs.google.com", anchorUrl: nil, fullscreen: false),
+            element: ProactivityElementSample(
+                role: "AXWebArea", subrole: nil, editable: true, value: "body",
+                frame: CGRect(x: 40, y: 120, width: 900, height: 600), markedTextLength: 0,
+                selectedText: "Option A\u{0007} vs Option B", selectionBounds: selRect
+            ),
+            cjkInputSource: false, focusChangeEpoch: 1, elementHash: 99, veto: nil
+        )
+        let withJson = try #require(JSONSerialization.jsonObject(with: ProactivitySensorWire.encode(.focus(withSelection))) as? [String: Any])
+        let withElem = try #require(withJson["element"] as? [String: Any])
+        #expect(withElem["selectedText"] as? String == "Option A vs Option B")
+        #expect((withElem["selectionBounds"] as? [String: Double]) == ["x": 120, "y": 240, "width": 280, "height": 32])
+
+        // Empty/absent selection omits both keys (backward compatible).
+        let withoutSelection = ProactivityFocus(
+            seq: 2,
+            app: ProactivityAppInfo(bundleId: "com.google.Chrome", name: "Google Chrome", pid: 42),
+            window: nil,
+            element: ProactivityElementSample(
+                role: "AXTextArea", subrole: nil, editable: true, value: "hello",
+                frame: CGRect(x: 0, y: 0, width: 400, height: 100), markedTextLength: 0,
+                selectedText: " \u{0000}\n\t ", selectionBounds: nil
+            ),
+            cjkInputSource: false, focusChangeEpoch: 1, elementHash: 99, veto: nil
+        )
+        let withoutJson = try #require(JSONSerialization.jsonObject(with: ProactivitySensorWire.encode(.focus(withoutSelection))) as? [String: Any])
+        let withoutElem = try #require(withoutJson["element"] as? [String: Any])
+        #expect(withoutElem["selectedText"] == nil)
+        #expect(withoutElem["selectionBounds"] == nil)
+
+        // Vetoed focus never emits selectedText or selectionBounds.
+        var vetoedFocus = withSelection
+        vetoedFocus.veto = .secureField
+        let vetoedJson = try #require(JSONSerialization.jsonObject(with: ProactivitySensorWire.encode(.focus(vetoedFocus))) as? [String: Any])
+        let vetoedElem = try #require(vetoedJson["element"] as? [String: Any])
+        #expect(vetoedElem["selectedText"] == nil)
+        #expect(vetoedElem["selectionBounds"] == nil)
     }
 }

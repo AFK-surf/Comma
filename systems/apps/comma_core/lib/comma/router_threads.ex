@@ -550,6 +550,7 @@ defmodule Comma.RouterThreads do
     unread = thread_unread?(summary["last_reply_seq"] || 0, state, baseline_seq)
 
     summary
+    |> Map.delete("_latest_task_conversation_id")
     |> Map.put("unread", unread)
     |> Map.put("muted", muted)
     |> Map.put("read_seq", read_seq)

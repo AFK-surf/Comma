@@ -1,6 +1,7 @@
 import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useBrowserSettingsCategory } from "./chat/useBrowserSettingsCategory";
 import { useAirDropNameSetting } from "./useAirDropNameSetting";
+import { useSkydiveAuth } from "./useSkydiveAuth";
 import { useProactiveSetting } from "./recommendations/useProactiveSetting";
 import { useProactivityNativeSettings } from "./proactivity/useProactivityNativeSettings";
 import { useProactivitySettingsCategory } from "./proactivity/useProactivitySettingsCategory";
@@ -605,6 +606,187 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   // unless the person chose another modifier or a global shortcut.
   const quickChatOnWindows = detectAppKeybindingPlatform() === "windows";
   const proactivitySupported = electronRuntime && !quickChatOnWindows;
+  const quickControlEngine = clientSettings.settings.quickControlComputerEngine;
+  const skydiveAuth = useSkydiveAuth({ enabled: quickControlEngine === "skydive" });
+  // Settings › Debug › Quick Control Computer: the switch, what drives it, and Skydive's own ChatGPT sign-in and Dry
+  // Run. Comma Live Control runs on macOS alone; on Windows Skydive is the one engine there is.
+  function quickControlShortcutItem(id: string, title: string): SettingsPanelItem {
+    const state = globalShortcutState.quickControlComputerShortcut;
+    const save = (binding: GlobalShortcut | null) =>
+      saveGlobalShortcut(
+        "quickControlComputerShortcut",
+        binding,
+        clientSettings.settings.openCommaShortcut
+      );
+    return {
+      id,
+      title,
+      description: m.settings_open_comma_description(),
+      control: {
+        type: "shortcut",
+        value: clientSettings.settings.quickControlComputerShortcut,
+        recordingLabel: m.settings_press_shortcut(),
+        disabled: Boolean(state?.pending),
+        onClear: () => save(null),
+        onChange: save,
+        ...(state?.error ||
+        appPreferences?.quickControlComputerShortcutStatus === "unavailable"
+          ? {
+              errorMessage:
+                state?.error === "conflict"
+                  ? m.settings_shortcut_conflict()
+                  : m.settings_open_comma_shortcut_registration_failed(),
+            }
+          : {}),
+      },
+    };
+  }
+  function quickControlComputerItems(): SettingsPanelItem[] {
+    const items: SettingsPanelItem[] = [
+      {
+        id: "debug.quick-control-computer.enabled",
+        title: m.settings_debug_quick_control_computer(),
+        description: m.settings_debug_quick_control_computer_description(),
+        control: {
+          type: "toggle",
+          checked: clientSettings.settings.quickControlComputerEnabled,
+          disabled: clientSettingsPending,
+          onChange: (event) =>
+            void clientSettings.update({
+              quickControlComputerEnabled: event.target.checked,
+            }),
+        },
+      },
+      quickControlShortcutItem(
+        "debug.quick-control-computer.shortcut",
+        m.settings_debug_quick_control_computer_shortcut()
+      ),
+      {
+        id: "debug.quick-control-computer.engine",
+        title: m.settings_debug_quick_control_computer_engine(),
+        description:
+          quickChatOnWindows && quickControlEngine !== "skydive"
+            ? m.settings_debug_quick_control_computer_engine_macos_only()
+            : m.settings_debug_quick_control_computer_engine_description(),
+        control: {
+          type: "dropdown",
+          value: quickControlEngine,
+          placeholder: m.settings_debug_quick_control_computer_engine(),
+          disabled: clientSettingsPending,
+          items: [
+            {
+              id: "live_control",
+              label: m.settings_debug_quick_control_computer_engine_live_control(),
+              ...(quickChatOnWindows ? { disabled: true } : {}),
+            },
+            {
+              id: "skydive",
+              label: m.settings_debug_quick_control_computer_engine_skydive(),
+            },
+          ],
+          onChange: (id) => {
+            if (id === "live_control" || id === "skydive")
+              void clientSettings.update({ quickControlComputerEngine: id });
+          },
+        },
+      },
+    ];
+    if (quickControlEngine !== "skydive") return items;
+    items.push(skydiveAccountItem(), {
+      id: "debug.quick-control-computer.dry-run",
+      title: m.settings_debug_skydive_dry_run(),
+      description: m.settings_debug_skydive_dry_run_description(),
+      control: {
+        type: "toggle",
+        checked: clientSettings.settings.quickControlComputerDryRun,
+        disabled: clientSettingsPending,
+        onChange: (event) =>
+          void clientSettings.update({
+            quickControlComputerDryRun: event.target.checked,
+          }),
+      },
+    });
+    return items;
+  }
+  // As Model & API's ChatGPT sign-in: connect (or bring a Codex auth.json), wait for the browser, or disconnect.
+  function skydiveAccountItem(): SettingsPanelItem {
+    const base = {
+      id: "debug.quick-control-computer.chatgpt",
+      title: m.settings_debug_skydive_account(),
+    };
+    const state = skydiveAuth.state;
+    const busy = skydiveAuth.pending;
+    if (!state) return { ...base, descriptionLoading: true };
+    switch (state.status) {
+      case "unavailable":
+        return { ...base, description: m.settings_debug_skydive_account_unavailable() };
+      case "pending":
+        return {
+          ...base,
+          description: m.settings_debug_skydive_account_pending(),
+          status: {
+            label: m.settings_debug_skydive_status_waiting(),
+            color: "gray",
+            loading: true,
+          },
+          control: {
+            type: "button",
+            label: m.settings_debug_skydive_cancel(),
+            disabled: busy,
+            onPress: () => void skydiveAuth.cancelLogin(),
+          },
+        };
+      case "signed_in":
+        return {
+          ...base,
+          description: state.email
+            ? m.settings_debug_skydive_account_signed_in({ email: state.email })
+            : m.settings_debug_skydive_account_signed_in_unnamed(),
+          status: {
+            label: m.settings_debug_skydive_status_connected(),
+            color: "success",
+          },
+          control: {
+            type: "button",
+            label: m.settings_debug_skydive_disconnect(),
+            tone: "danger",
+            disabled: busy,
+            onPress: () => void skydiveAuth.logout(),
+          },
+        };
+      default: {
+        const failed = state.status === "error";
+        return {
+          ...base,
+          description: m.settings_debug_skydive_account_signed_out(),
+          ...(failed
+            ? {
+                errorMessage: m.settings_debug_skydive_account_error({
+                  error: state.error ?? m.settings_debug_skydive_status_failed(),
+                }),
+              }
+            : {}),
+          status: failed
+            ? { label: m.settings_debug_skydive_status_failed(), color: "warning" }
+            : { label: m.settings_debug_skydive_status_off(), color: "gray" },
+          ...(busy
+            ? {}
+            : {
+                action: {
+                  label: m.settings_debug_skydive_import(),
+                  onPress: () => void skydiveAuth.importAuthFile(),
+                },
+              }),
+          control: {
+            type: "button",
+            label: m.settings_debug_skydive_connect(),
+            disabled: busy,
+            onPress: () => void skydiveAuth.login(),
+          },
+        };
+      }
+    }
+  }
   const [savingFlags, setSavingFlags] = useState({
     proactivity: false,
   });
@@ -740,20 +922,33 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
         });
   const [globalShortcutState, setGlobalShortcutState] = useState<{
     openCommaShortcut?: { error?: "conflict" | "registration"; pending?: boolean };
+    quickControlComputerShortcut?: {
+      error?: "conflict" | "registration";
+      pending?: boolean;
+    };
     pointToAskShortcut?: { error?: "conflict" | "registration"; pending?: boolean };
   }>({});
   const pointToAskShortcutVisible = proactivitySupported;
   const activePointToAskShortcut = pointToAskShortcutVisible
     ? clientSettings.settings.pointToAskShortcut
     : null;
+  const quickControlShortcutVisible =
+    electronRuntime && clientSettings.settings.quickControlComputerEnabled;
+  const activeQuickControlShortcut = quickControlShortcutVisible
+    ? clientSettings.settings.quickControlComputerShortcut
+    : null;
   const saveGlobalShortcut = async (
-    field: "openCommaShortcut" | "pointToAskShortcut",
+    field: "openCommaShortcut" | "pointToAskShortcut" | "quickControlComputerShortcut",
     shortcut: GlobalShortcut | null,
     otherGlobal: GlobalShortcut | null
   ) => {
     if (
       findAppShortcutConflictForGlobalShortcut(appShortcutBindings, shortcut) ||
       sameGlobalShortcut(shortcut, quickChatChord) ||
+      (field !== "quickControlComputerShortcut" &&
+        sameGlobalShortcut(shortcut, activeQuickControlShortcut)) ||
+      (field === "quickControlComputerShortcut" &&
+        sameGlobalShortcut(shortcut, activePointToAskShortcut)) ||
       sameGlobalShortcut(shortcut, otherGlobal)
     ) {
       setGlobalShortcutState((s) => ({ ...s, [field]: { error: "conflict" } }));
@@ -793,6 +988,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     if (
       findAppShortcutConflictForGlobalShortcut(appShortcutBindings, chord) ||
       sameGlobalShortcut(chord, clientSettings.settings.openCommaShortcut) ||
+      sameGlobalShortcut(chord, activeQuickControlShortcut) ||
       sameGlobalShortcut(chord, activePointToAskShortcut)
     ) {
       setQuickChatShortcutError("conflict");
@@ -2366,6 +2562,10 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                       findAppShortcutConflictForGlobalShortcut(
                         defaultAppShortcutBindings,
                         activePointToAskShortcut
+                      ) ??
+                      findAppShortcutConflictForGlobalShortcut(
+                        defaultAppShortcutBindings,
+                        activeQuickControlShortcut
                       ))
                     : undefined;
                   if (openCommaConflict) {
@@ -2418,6 +2618,10 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                             appBindingConflictsWithGlobalShortcut(
                               binding,
                               activePointToAskShortcut
+                            ) ||
+                            appBindingConflictsWithGlobalShortcut(
+                              binding,
+                              activeQuickControlShortcut
                             ));
                         if (
                           conflictFor(definition.id, binding) ||
@@ -2540,6 +2744,14 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                               : {}),
                           },
                         },
+                      ]
+                    : []),
+                  ...(quickControlShortcutVisible
+                    ? [
+                        quickControlShortcutItem(
+                          "keyboard.quick-control-computer",
+                          m.settings_debug_quick_control_computer_title()
+                        ),
                       ]
                     : []),
                 ],
@@ -3009,30 +3221,13 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                   },
                 ],
               },
-              // Quick Control Computer runs beside Quick Chat's helper, on macOS.
-              ...(appPreferences?.quickChatSupported && !quickChatOnWindows
+              // Quick Control Computer runs beside Quick Chat's helper, on macOS and Windows.
+              ...(appPreferences?.quickChatSupported
                 ? [
                     {
                       id: "debug.quick-control-computer",
                       title: m.settings_debug_quick_control_computer_title(),
-                      items: [
-                        {
-                          id: "debug.quick-control-computer.enabled",
-                          title: m.settings_debug_quick_control_computer(),
-                          description:
-                            m.settings_debug_quick_control_computer_description(),
-                          control: {
-                            type: "toggle" as const,
-                            checked:
-                              clientSettings.settings.quickControlComputerEnabled,
-                            disabled: clientSettingsPending,
-                            onChange: (event: { target: { checked: boolean } }) =>
-                              void clientSettings.update({
-                                quickControlComputerEnabled: event.target.checked,
-                              }),
-                          },
-                        },
-                      ],
+                      items: quickControlComputerItems(),
                     },
                   ]
                 : []),

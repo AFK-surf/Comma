@@ -22,18 +22,25 @@ pub let proactivity_doc_roots_pref : String = "proactivityDocRoots"
 pub let proactivity_max_doc_roots : Int = 16
 
 ///|
-/// A coding tool on this Mac (`LocalCliPreference`): turned on for this account here, and whether this Mac can run it.
+/// Known coding tools in their default order (`localCliRuntimes`): used while the station's list is loading.
+pub let proactivity_local_runtimes : Array[String] = ["claude", "codex", "cursor", "dsh", "agy"]
+
+///|
+/// A coding tool on this Mac (`LocalCliPreference`): turned on for this account here, whether this Mac can run it,
+/// and whose account a run uses (`workspace`, `local_cli`, `local_model`, `mixed`, or "" when unreported).
 #derive(Eq)
 pub struct ProactivityLocalTool {
   pub runtime : String
   pub enabled : Bool
   pub available : Bool
+  pub account_source : String
 }
 
 ///|
 /// Coding tools on this Mac as the host's local run says them (`LocalCliSettings`): `loaded` once its read answered
 /// (the switches and the remembered choice), `failed` when it could not be read, the remembered tool and folder (None:
-/// the next run asks), and whether forgetting them failed.
+/// the next run asks), whether forgetting them failed, switches in flight (`wanted`), the runtime whose save failed
+/// (`failed_runtime`), and this Mac's name (`device_name`).
 #derive(Eq)
 pub struct ProactivityLocalCli {
   pub loaded : Bool
@@ -41,6 +48,21 @@ pub struct ProactivityLocalCli {
   pub tools : ImmArray[ProactivityLocalTool]
   pub choice : Option[(String, String)]
   pub forget_failed : Bool
+  pub wanted : ImmArray[(String, Bool)]
+  pub failed_runtime : String
+  pub device_name : String
+}
+
+///|
+pub let proactivity_local_cli_empty : ProactivityLocalCli = ProactivityLocalCli::{
+  loaded: false,
+  failed: false,
+  tools: [].to_imm(),
+  choice: None,
+  forget_failed: false,
+  wanted: [].to_imm(),
+  failed_runtime: "",
+  device_name: "",
 }
 
 ///|
@@ -138,10 +160,12 @@ pub enum ProactivityCmd {
   TryOnDesktop(String)
   // A ready draft's preview opened (its id).
   OpenDraft(String)
-  // A coding tool chosen as the default for Tasks run here; the folder asked again; both forgotten.
+  // A coding tool chosen as the default for Tasks run here; the folder asked again; both forgotten; a tool's toggle
+  // switched under Settings › Devices › This Mac.
   ChooseLocalTool(String)
   ChangeLocalFolder
   ClearLocalChoice
+  SetLocalToolEnabled(String, Bool)
 }
 
 ///|

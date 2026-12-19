@@ -433,9 +433,19 @@ test "nearby local network receiver: advertised beside the AirDrop one, an invit
   // (the receiver started before the AirDrop one named its id says it serves first, then the current one)
   r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48000))
   r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
-  let (_, argv, _) = r.child(NearbyLane::Advertise)
-  debug_assert(argv.length() >= 9 && argv[0] == "/usr/bin/dns-sd" && argv[1] == "-R" && argv[2] == "Lin’s Comma" && argv[3] == "_comma-nearby._tcp" && argv[5] == "48123", "advertised under the AirDrop name")
-  debug_assert(argv.contains("v=1") && argv.contains("id=" + r.host.lan_id) && argv.contains("airdrop=ad-self"), "its id and its AirDrop receiver's")
+  let mut adv : Option[(Int, String, Int, String, String)] = None
+  let mut adv_child = false
+  for a in r.asked {
+    match a {
+      (NearbyLane::Advertise, NearbyCmd::Advertise(tag, name, port, lan_id, air_drop)) => adv = Some((tag, name, port, lan_id, air_drop))
+      (NearbyLane::Advertise, NearbyCmd::Child(_, _, _, _, _)) => adv_child = true
+      _ => ()
+    }
+  }
+  debug_assert(!adv_child, "macOS uses in-process Bonjour, never a dns-sd -R child process")
+  let (_, adv_name, adv_port, adv_id, adv_air) = nb_need(adv)
+  debug_assert(adv_name == "Lin’s Comma" && adv_port == 48123, "advertised under the AirDrop name and port")
+  debug_assert(adv_id == r.host.lan_id && adv_air == "ad-self", "its id and its AirDrop receiver's")
   r.host.heard(NearbyLane::Serve, NearbyEv::LanInvite(7, "{\"version\":1,\"url\":\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\",\"senderName\":\"Ada’s Comma\"}"))
   let held = r.nearby().offers
   debug_assert(held.length() == 1 && held[0].sender_name == "Ada’s Comma", "held for the card")
@@ -539,11 +549,11 @@ test "nearby local network receiver: on with the account and Show in AirDrop, wi
   }
   debug_assert(serve is Some(_), "no AirDrop receiver needed")
   r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
-  let (_, argv, _) = r.child(NearbyLane::Advertise)
+  let (_, argv, adv_link) = r.child(NearbyLane::Advertise)
   debug_assert(argv[0] == "/usr/bin/avahi-publish-service" && argv[2] == "_comma-nearby._tcp" && argv[3] == "48123" && argv.length() == 6, "Avahi, no AirDrop id")
   r.model.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInAirDrop", "false"))))
   r.host.sync_lan()
-  debug_assert(nb_need(serve).stop.load() != 0, "hidden nearby: off")
+  debug_assert(nb_need(serve).stop.load() != 0 && adv_link.stop.load() != 0, "hidden nearby: listener and avahi-publish-service off")
 }
 
 test "nearby reset: an ask on its way over the local network is called off" {
@@ -644,4 +654,116 @@ test "nearby io: an invite goes straight to the receiver, never through the syst
   }
   debug_assert(at >= 0 && argv[at + 1] == "*", "--noproxy '*'")
   debug_assert(argv[argv.length() - 1] == "http://192.168.1.20:48123/v1/nearby/invite" && argv.contains("@-"), "the link on stdin, never in the arguments")
+}
+
+test "nearby shutdown: stops macOS Bonjour, receiver, listener, send/post, and blocks late restarts" {
+  let r = rig()
+  r.listening()
+  let (_, _, rx_link) = r.child(NearbyLane::Receive)
+  let mut serve : Option[LanLink] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Serve, NearbyCmd::Serve(l)) => serve = Some(l)
+      _ => ()
+    }
+  }
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48000))
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
+  r.host.find()
+  let (_, _, send_link) = r.child(NearbyLane::Send)
+  r.host.heard(NearbyLane::Browse, NearbyEv::Browsed(true, "[{\"name\":\"Kai\",\"id\":\"r-3\",\"airDrop\":\"\",\"addresses\":[\"192.168.1.30\"],\"port\":4000}]"))
+  r.host.ask("https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde", "lan:r-3")
+  let mut post_link : Option[ChildLink] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Post, NearbyCmd::Post(_, _, _, _, _, l)) => post_link = Some(l)
+      _ => ()
+    }
+  }
+  r.host.heard(NearbyLane::Serve, NearbyEv::LanInvite(12, "{\"version\":1,\"url\":\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\",\"senderName\":\"Ada\"}"))
+  debug_assert(r.nearby().offers.length() == 1, "offer held before shutdown")
+
+  let before_stop = r.asked.length()
+  r.host.shutdown()
+  debug_assert(rx_link.stop.load() != 0, "AirDrop receiver stopped")
+  debug_assert(nb_need(serve).stop.load() != 0, "LAN listener stopped")
+  debug_assert(send_link.stop.load() != 0, "in-flight send/scan stopped")
+  debug_assert(nb_need(post_link).stop.load() != 0, "in-flight LAN post stopped")
+  debug_assert(r.nearby().offers.length() == 0, "held offers cleared")
+
+  let mut stop_adv_count = 0
+  for i in before_stop..<r.asked.length() {
+    match r.asked[i] {
+      (NearbyLane::Advertise, NearbyCmd::StopAdvertise) => stop_adv_count += 1
+      _ => ()
+    }
+  }
+  debug_assert(stop_adv_count == 1, "shutdown sends StopAdvertise once")
+
+  // Idempotent second shutdown and late callbacks/starts must not dispatch any new work.
+  let after_shutdown = r.asked.length()
+  r.host.shutdown()
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(49000))
+  r.host.sync_lan()
+  r.host.receive_start("/App/opendropkit", "Lin’s Comma", "/data/airdrop/received", "/data/airdrop/identity")
+  r.host.find()
+  r.host.ask("https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde", "lan:r-3")
+  let cc_f = r.host.cc_find()
+  let cc_s = r.host.cc_send("req-1", "ad-9", ["/tmp/a.txt"])
+  debug_assert(cc_f.get_str("status") == Some("failed") && cc_s.get_str("status") == Some("failed"), "client control refuses after shutdown")
+  debug_assert(r.asked.length() == after_shutdown, "no new commands dispatched after shutdown")
+}
+
+test "nearby shutdown: Linux stops avahi-publish-service and listener cleanly" {
+  let r = rig(odk="", mdns="/usr/bin/avahi-browse")
+  let mut serve : Option[LanLink] = None
+  for a in r.asked {
+    match a {
+      (NearbyLane::Serve, NearbyCmd::Serve(l)) => serve = Some(l)
+      _ => ()
+    }
+  }
+  r.host.heard(NearbyLane::Serve, NearbyEv::Serving(48123))
+  let (_, _, adv_link) = r.child(NearbyLane::Advertise)
+  r.host.shutdown()
+  debug_assert(nb_need(serve).stop.load() != 0 && adv_link.stop.load() != 0, "Linux shutdown stops listener and avahi-publish-service")
+}
+
+test "nearby_run: signals nearby_stopped only after blocking critical lane exits" (w : World) {
+  let (workers, ctxs) = nearby_workers()
+  let stopped = AtomicInt::new(0)
+  let lan_link = LanLink::new()
+  let mut serve_idx = -1
+  for i, l in NEARBY_LANES {
+    if l == NearbyLane::Serve {
+      serve_idx = i
+    }
+  }
+  debug_assert(serve_idx >= 0, "Serve lane present")
+  let serving = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    nearby_run(w, s, ctxs, stopped=Some(stopped))
+    debug_assert(workers[serve_idx].send(NearbyCmd::Serve(lan_link)), "Serve command queued")
+    let mut waited = 0
+    while serving.load() == 0 && waited < 5000 {
+      let _ = workers[serve_idx].drain(fn(ev : NearbyEv) {
+        match ev {
+          NearbyEv::Serving(_) => serving.store(1)
+          _ => ()
+        }
+      })
+      if serving.load() == 0 {
+        ls_sleep_ms(10)
+        waited += 10
+      }
+    }
+    debug_assert(serving.load() == 1, "Serve lane listening")
+    for nw in workers {
+      nw.close()
+    }
+    ls_sleep_ms(50)
+    debug_assert(stopped.load() == 0, "nearby_stopped stays 0 while Serve lane is still running")
+    lan_link.end()
+  })
+  debug_assert(stopped.load() == 1, "nearby_stopped set to 1 after all critical lanes exit")
 }

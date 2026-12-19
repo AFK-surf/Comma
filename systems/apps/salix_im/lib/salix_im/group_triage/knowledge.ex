@@ -143,7 +143,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
       when is_binary(project_id) and is_map(batch) and is_list(opts) do
     if Keyword.get(opts, :connect_resync_pending, false) == true,
       do: [],
-      else: read_entries(project_id, knowledge_query(batch), opts)
+      else: read_entries(project_id, batch_query(batch), opts)
   end
 
   def read_for_batch(_scope, _batch, _opts), do: []
@@ -302,9 +302,9 @@ defmodule SalixIM.GroupTriage.Knowledge do
   @doc """
   A `pre_delivery` of unified workspace knowledge (with active `project` rows
   taking precedence over any legacy channel rows when this chat holds an active
-  channel grant) for a person's IM chat/DM message or `:router` triage batch
-  (`opts[:knowledge_query]`, `opts[:channel_mention_query]`, `opts[:command_text]`,
-  or `opts[:trusted_source_text]`), or `nil`.
+  channel grant) for an IM chat/DM message (from a person or bot/app) or `:router`
+  triage batch (`opts[:knowledge_query]`, `opts[:channel_mention_query]`,
+  `opts[:command_text]`, or `opts[:trusted_source_text]`), or `nil`.
   `opts[:channel_knowledge_fits?]` (a function of the delivery) also bounds
   how many entries it carries.
   """
@@ -366,9 +366,23 @@ defmodule SalixIM.GroupTriage.Knowledge do
          not String.starts_with?(event_id, "interaction:") and
          has_query_source?(opts) and
          Enum.all?(required, &(is_binary(&1) and &1 != "")) and
-         SalixIM.AgentDeliveryPayload.person_message?(metadata, source_message_id),
+         has_message_sender?(metadata, source_message_id),
        do: target
   end
+
+  @message_sender_keys ~w(
+    user_id sender_open_id sender_user_id sender_app_id
+    source_app_id source_bot_id source_bot_user_id
+    from_user_id wechat_id sender_id
+  )
+
+  defp has_message_sender?(metadata, source_message_id)
+       when is_map(metadata) and is_binary(source_message_id) do
+    not String.starts_with?(source_message_id, "meeting-activation:") and
+      Enum.any?(@message_sender_keys, &(text(metadata[&1]) != ""))
+  end
+
+  defp has_message_sender?(_metadata, _source_message_id), do: false
 
   defp has_query_source?(opts) do
     is_binary(opts[:knowledge_query]) or is_binary(opts[:channel_mention_query]) or
@@ -600,10 +614,9 @@ defmodule SalixIM.GroupTriage.Knowledge do
   defp shareable_entry?(_entry, _channel), do: false
 
   @doc false
-  def human_batch_query(%{messages_json: messages}) do
+  def batch_query(%{messages_json: messages}) do
     messages
     |> List.wrap()
-    |> Enum.filter(&human_batch_message?/1)
     |> Enum.flat_map(&[quoted_text(&1), text(&1["text"])])
     |> Enum.reject(&(&1 == ""))
     |> Enum.uniq()
@@ -611,27 +624,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
     |> bounded(@max_knowledge_query_bytes)
   end
 
-  def human_batch_query(_batch), do: ""
-
-  defp human_batch_message?(%{} = msg) do
-    text(msg["sender_id"]) != "" and
-      text(msg["sender_type"]) not in ["app", "bot", "system"] and
-      msg["app_authored"] != true and
-      text(msg["bot_user_id"]) == "" and
-      text(msg["bot_team_id"]) == ""
-  end
-
-  defp human_batch_message?(_msg), do: false
-
-  defp knowledge_query(batch) do
-    batch.messages_json
-    |> List.wrap()
-    |> Enum.flat_map(&[quoted_text(&1), text(&1["text"])])
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.uniq()
-    |> Enum.join(" ")
-    |> bounded(@max_knowledge_query_bytes)
-  end
+  def batch_query(_batch), do: ""
 
   # A short "same here" names its subject only through the message it quotes.
   defp quoted_text(%{"reply_to" => %{"text" => quoted}}), do: text(quoted)

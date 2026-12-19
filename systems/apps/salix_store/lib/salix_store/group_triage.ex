@@ -1411,6 +1411,13 @@ defmodule SalixStore.GroupTriage do
         opts \\ []
       ) do
     t = family(opts)
+    reason_codes = Keyword.get(opts, :reason_codes, ["operator_wake", "cmft_router"])
+
+    fork_clause =
+      if "operator_wake" in reason_codes,
+        do:
+          "\n                 OR (decision_kind = 'reply' AND reason_code = 'operator_fork_reply')",
+        else: ""
 
     if provider in t.providers do
       case Repo.query(
@@ -1420,13 +1427,12 @@ defmodule SalixStore.GroupTriage do
                AND inserted_at >= $5
                AND state = 'applied'
                AND (
-                 (decision_kind = 'delegate' AND reason_code IN ('operator_wake', 'cmft_router'))
-                 OR (decision_kind = 'reply' AND reason_code = 'operator_fork_reply')
+                 (decision_kind = 'delegate' AND reason_code = ANY($6::text[]))#{fork_clause}
                )
              ORDER BY inserted_at DESC
              LIMIT 50
              """,
-             [tenant_id, provider, connect_id, chat_id, since_naive]
+             [tenant_id, provider, connect_id, chat_id, since_naive, reason_codes]
            ) do
         {:ok, %{rows: rows}} ->
           count =

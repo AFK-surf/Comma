@@ -37,6 +37,7 @@ pub enum Helper {
   Blender
   ProactiveFileCardHost
   ComputerUseDaemon
+  SkydiveHost
 }
 
 ///|
@@ -51,6 +52,7 @@ pub fn all_helpers() -> Array[Helper] {
     Helper::Blender,
     Helper::ProactiveFileCardHost,
     Helper::ComputerUseDaemon,
+    Helper::SkydiveHost,
   ]
 }
 
@@ -67,6 +69,7 @@ pub fn Helper::name(self : Helper) -> String {
     Helper::Blender => "blender"
     Helper::ProactiveFileCardHost => "proactive-file-card-host"
     Helper::ComputerUseDaemon => "computer-use-daemon"
+    Helper::SkydiveHost => "skydive-host"
   }
 }
 
@@ -82,6 +85,7 @@ pub fn Helper::on(self : Helper, os : DesktopOs) -> Bool {
     | Helper::ProactiveFileCardHost
     | Helper::ComputerUseDaemon => os == DesktopOs::MacOS
     Helper::ComputerUse => os == DesktopOs::Windows
+    Helper::SkydiveHost => os == DesktopOs::MacOS || os == DesktopOs::Windows
   }
 }
 
@@ -99,6 +103,7 @@ pub fn Helper::programs(self : Helper, os : DesktopOs) -> Array[String] {
     Helper::Blender => [exe("blender"), "Blender"]
     Helper::ProactiveFileCardHost => ["ProactiveFileCardHost"]
     Helper::ComputerUseDaemon => ["CommaComputerUseDaemon", "CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon"]
+    Helper::SkydiveHost => if os == DesktopOs::Windows { ["SkydiveHost.exe"] } else { ["SkydiveHost"] }
   }
 }
 
@@ -171,6 +176,7 @@ pub fn Helper::guide(self : Helper) -> String {
     Helper::ComputerUse => comma_app::msg("desktop_helper_hint_computer_use")
     Helper::Blender => comma_app::msg("desktop_helper_hint_blender")
     Helper::ProactiveFileCardHost | Helper::ComputerUseDaemon => comma_app::msg("desktop_helper_hint_mac_package")
+    Helper::SkydiveHost => comma_app::msg("settings_debug_skydive_account_unavailable")
   }
 }
 
@@ -242,6 +248,7 @@ pub fn Helper::env_name(self : Helper) -> String {
     Helper::Blender => "COMMA_HELPER_BLENDER"
     Helper::ProactiveFileCardHost => "COMMA_HELPER_PROACTIVE_FILE_CARD_HOST"
     Helper::ComputerUseDaemon => "COMMA_HELPER_COMPUTER_USE_DAEMON"
+    Helper::SkydiveHost => "SKYDIVE_HOST_BIN"
   }
 }
 

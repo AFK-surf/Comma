@@ -109,7 +109,6 @@ defmodule CommaWeb.ProactiveTrTest do
       )
       |> Repo.update!()
 
-    start_supervised!(CommaWeb.ProactiveLocalDocs)
     start_supervised!({Fake, fake_state()})
     SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, ports())
 
@@ -2696,7 +2695,7 @@ defmodule CommaWeb.ProactiveTrTest do
 
     assert {:ok, row} = CommaWeb.ProactiveTr.draft(job)
     assert row.root_key == root_key
-    # One-time ETS take: second take returns :error
+    # One-time Redis take: second take returns :error
     assert :error = CommaWeb.ProactiveLocalDocs.take_writing(job)
 
     # Claim delivers proposal without external reread
@@ -2743,7 +2742,7 @@ defmodule CommaWeb.ProactiveTrTest do
     assert is_binary(task_id) and task_id != ""
   end
 
-  test "desktop_note is strictly R-only (never lane T) and handles missing ETS writing safely",
+  test "desktop_note is strictly R-only (never lane T) and handles missing Redis handoff safely",
        ctx do
     ctx.profile |> Ecto.Changeset.change(sources: []) |> Repo.update!()
     Fake.put(:grants, [])
@@ -2775,7 +2774,7 @@ defmodule CommaWeb.ProactiveTrTest do
 
     assert Fake.calls(:enqueue) == []
 
-    # High R score queues job; if ETS entry is already gone/expired, draft/1 returns :ok safely
+    # High R score queues job; if Redis handoff entry is already gone/expired, draft/1 returns :ok safely
     Fake.update(:decide, &%{&1 | r: 9_300, t: 7_000})
 
     assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
@@ -2785,9 +2784,967 @@ defmodule CommaWeb.ProactiveTrTest do
              })
 
     assert [%{args: job}] = Fake.calls(:enqueue)
-    # Consume the ETS entry first to simulate expiry/eviction before worker runs
+    # Consume the Redis handoff entry first to simulate expiry/eviction before worker runs
     assert {:ok, _} = CommaWeb.ProactiveLocalDocs.take_writing(job)
     assert :ok = CommaWeb.ProactiveTr.draft(job)
     refute ProactiveDrafts.for_root(ctx.workspace.id, ctx.user["id"], job["root_key"])
+  end
+
+  test "browser document notion/drive local_writing + selection_pause + comparison format + PubSub broadcast + stream + steer + mute",
+       ctx do
+    ctx.profile |> Ecto.Changeset.change(sources: []) |> Repo.update!()
+    Fake.put(:grants, [])
+
+    notion_key = "notion:" <> String.duplicate("a1", 16)
+    drive_key = "drive:" <> String.duplicate("B2", 12)
+
+    # Without local_writing, notion still skips as document_edge_only
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "document_edge_only"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "notion",
+               "anchor_key" => notion_key,
+               "device_id" => "mac-browser",
+               "auth_epoch" => 1,
+               "client_ts" => @t0,
+               "breakpoint_kind" => "idle_pause"
+             })
+
+    # Subscribe to PubSub events topic before drafting
+    topic = CommaWeb.ProactiveTr.events_topic(ctx.user["id"], ctx.workspace.id)
+    :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
+    on_exit(fn -> Phoenix.PubSub.unsubscribe(SalixWeb.PubSub, topic) end)
+
+    # Comparison format output for intent_hint="comparison"
+    Fake.put(:prd, %{
+      "title" => "方案对比表",
+      "abstain" => false,
+      "table" => %{
+        "headers" => ["方案", "延迟 | 成本"],
+        "rows" => [
+          ["SSE", "低 | 极低"],
+          ["轮询", "高 | 较高"]
+        ]
+      },
+      "takeaways" => [
+        %{
+          "text" => "SSE 推送延迟显著更低，适合实时草稿通知。",
+          "cites" => ["root#note#1"]
+        }
+      ],
+      "open_questions" => []
+    })
+
+    secret_note = "对比 SSE 推送和盲轮询的延迟与成本，决定是否迁移到实时事件流。"
+
+    trigger_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "notion",
+      "anchor_key" => notion_key,
+      "device_id" => "mac-browser",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "selection_pause",
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Proactive Architecture",
+        "text" => secret_note,
+        "selection_mode" => true,
+        "intent_hint" => "comparison"
+      }
+    }
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R", "root_key" => root_key}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", trigger_req)
+
+    assert [%{args: job}] = Fake.calls(:enqueue)
+    assert job["local_writing"] == true
+    assert is_binary(job["context_token"])
+    refute Jason.encode!(job) =~ secret_note
+
+    assert {:ok, row} = CommaWeb.ProactiveTr.draft(job)
+    assert row.root_key == root_key
+    assert row.body_markdown =~ "| 方案 | 延迟 \\| 成本 |"
+    assert row.body_markdown =~ "## Key takeaways"
+
+    # PubSub draft_ready broadcast received in-mailbox immediately
+    draft_id = row.id
+
+    assert_received {:proactive_draft_ready,
+                     %{draft_id: ^draft_id, draft_rev: 1, root_key: ^root_key}}
+
+    # Claim delivers proposal for notion local_writing without external connectors
+    assert %{status: 200, body: %{"ok" => true, "proposal" => proposal}} =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "notion",
+               "anchor_key" => notion_key,
+               "device_id" => "mac-browser",
+               "auth_epoch" => 1,
+               "client_ts" => @t0 + 2_000
+             })
+
+    assert proposal["draft_id"] == row.id
+
+    # SSE /stream streams UTF-8 chunks + done JSON
+    assert %{status: 200, body: stream_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert is_binary(stream_body)
+    assert stream_body =~ "event: chunk\n"
+    assert stream_body =~ "event: done\n"
+    assert String.valid?(stream_body)
+
+    # Wrong expected_draft_rev on /stream returns 409
+    assert %{status: 409, body: %{"error" => "draft_rev_changed"}} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/stream?workspace_id=#{ctx.workspace.id}&expected_draft_rev=99"
+             )
+
+    # /steer validates instruction (rejects empty and >500 bytes)
+    assert %{status: 400} =
+             post(ctx, "/v1/comma/proactive/drafts/#{row.id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1,
+               "instruction" => "   "
+             })
+
+    assert %{status: 400} =
+             post(ctx, "/v1/comma/proactive/drafts/#{row.id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1,
+               "instruction" => String.duplicate("x", 501)
+             })
+
+    # /steer JSON mode bumps draft_rev atomically via CAS and broadcasts draft_ready
+    Fake.put(:prd, %{
+      "title" => "方案对比表（精简版）",
+      "markdown" => "# 方案对比表（精简版）\n\n- 结论：直接切到 SSE 推送。\n"
+    })
+
+    assert %{
+             status: 200,
+             body: %{
+               "draft_id" => ^draft_id,
+               "draft_rev" => 2,
+               "title" => "方案对比表（精简版）",
+               "body_markdown" => steered_md
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/drafts/#{row.id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1,
+               "instruction" => "精简成一句话结论"
+             })
+
+    assert steered_md =~ "直接切到 SSE 推送"
+    assert_received {:proactive_draft_ready, %{draft_id: ^draft_id, draft_rev: 2}}
+
+    # Stale draft_rev on /steer returns 409 draft_mismatch
+    assert %{status: 409, body: %{"error" => "draft_mismatch"}} =
+             post(ctx, "/v1/comma/proactive/drafts/#{row.id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1,
+               "instruction" => "再用旧版本改一次"
+             })
+
+    # /steer with stream: true returns SSE chunks + done with draft_rev 3
+    Fake.put(:prd, %{
+      "title" => "SSE Summary (EN)",
+      "markdown" => "# SSE Summary (EN)\n\n- Switch to SSE push.\n"
+    })
+
+    assert %{status: 200, body: steer_sse} =
+             post(ctx, "/v1/comma/proactive/drafts/#{row.id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 2,
+               "instruction" => "Translate to English",
+               "stream" => true
+             })
+
+    assert steer_sse =~ "event: chunk\n"
+    assert steer_sse =~ "event: done\n"
+    assert steer_sse =~ "\"draft_rev\":3"
+    assert_received {:proactive_draft_ready, %{draft_id: ^draft_id, draft_rev: 3}}
+
+    # /events SSE endpoint forwards queued draft_ready and exits cleanly on draining (0ms deterministic)
+    sample_event = %{
+      workspace_id: ctx.workspace.id,
+      root_key: root_key,
+      draft_id: draft_id,
+      draft_rev: 3,
+      artifact_kind: "prd",
+      title: "SSE Summary (EN)",
+      expires_at_ms: @t0 + 86_400_000
+    }
+
+    send(self(), {:proactive_draft_ready, sample_event})
+    send(self(), {SalixWeb.EventStream, :draining})
+
+    assert %{status: 200, body: events_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/events?workspace_id=#{ctx.workspace.id}&max_wait_ms=5000"
+             )
+
+    assert events_body =~ "event: connected\n"
+    assert events_body =~ "event: draft_ready\n"
+    assert events_body =~ draft_id
+
+    # B3: max_wait_ms > 55_000 returns 400; omitting max_wait_ms exits cleanly on :proactive_events_timeout
+    assert %{status: 400} =
+             get(
+               ctx,
+               "/v1/comma/proactive/events?workspace_id=#{ctx.workspace.id}&max_wait_ms=55001"
+             )
+
+    send(self(), :proactive_events_timeout)
+
+    assert %{status: 200, body: default_events_body} =
+             get(ctx, "/v1/comma/proactive/events?workspace_id=#{ctx.workspace.id}")
+
+    assert default_events_body =~ "event: connected\n"
+
+    # Unified mute: mute site_host:docs.google.com via /scopes/mute -> drive trigger returns scope_muted
+    assert %{
+             status: 200,
+             body: %{"ok" => true, "scope_key" => "site_host:docs.google.com", "mode" => "muted"}
+           } =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:docs.google.com",
+               "mode" => "muted",
+               "label" => "Google Docs"
+             })
+
+    drive_req = %{
+      trigger_req
+      | "anchor_type" => "drive",
+        "anchor_key" => drive_key,
+        "local_writing" => %{
+          "app_name" => "Chrome",
+          "title" => "Q1 Design Doc",
+          "text" => "Drafting a Q1 design spec for unified proactive mute ledger."
+        }
+    }
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", drive_req)
+
+    # Clear mute -> drive trigger is evaluated again (and stays strictly R-only when T-only scored)
+    assert %{status: 200, body: %{"ok" => true, "mode" => "clear"}} =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:docs.google.com",
+               "mode" => "clear"
+             })
+
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_200})
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "abstain"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", drive_req)
+
+    # Muting site_host:drive.google.com also suppresses bare drive triggers
+    assert %{
+             status: 200,
+             body: %{"ok" => true, "scope_key" => "site_host:drive.google.com", "mode" => "muted"}
+           } =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:drive.google.com",
+               "mode" => "muted",
+               "label" => "Google Drive"
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", drive_req)
+  end
+
+  test "notion local_writing works end-to-end when Notion OAuth grant is connected, and steer maps 422/409 errors",
+       ctx do
+    Fake.put(:grants, %{
+      "notion" => %{
+        source: %{"connectionId" => "src_notion", "enabled" => true, "appId" => "notion"},
+        identity: %{"provider_user_id" => "u_notion", "provider_workspace_id" => "ws_notion"},
+        subject: "notion:ws_notion:u_notion"
+      }
+    })
+
+    notion_key = "notion:" <> String.duplicate("c3", 16)
+
+    Fake.put(:prd, %{
+      "title" => "Connected Notion Spec",
+      "abstain" => false,
+      "verbatim_facts" => [
+        %{"text" => "Draft from connected Notion.", "cites" => ["root#note#1"]}
+      ],
+      "agreed_scope" => [%{"text" => "Keep subject consistent.", "cites" => ["root#note#1"]}],
+      "deferred" => [],
+      "open_questions" => []
+    })
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "notion",
+               "anchor_key" => notion_key,
+               "device_id" => "mac-browser",
+               "auth_epoch" => 1,
+               "client_ts" => @t0,
+               "breakpoint_kind" => "idle_pause",
+               "local_writing" => %{
+                 "app_name" => "Chrome",
+                 "title" => "Connected Notion",
+                 "text" => "Drafting a spec inside a connected Notion workspace."
+               }
+             })
+
+    assert [%{args: job}] = Fake.calls(:enqueue)
+    assert {:ok, row} = CommaWeb.ProactiveTr.draft(job)
+
+    assert %{status: 200, body: %{"ok" => true, "proposal" => %{"draft_id" => draft_id}}} =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "notion",
+               "anchor_key" => notion_key,
+               "device_id" => "mac-browser",
+               "auth_epoch" => 1,
+               "client_ts" => @t0 + 2_000
+             })
+
+    assert draft_id == row.id
+
+    # Preview and stream succeed with connected Notion OAuth grant (no 403 object_access_denied)
+    assert %{status: 200, body: %{"draft_id" => ^draft_id}} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{draft_id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert %{status: 200, body: stream_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{draft_id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert stream_body =~ "event: done\n"
+
+    # Invalid steer LLM output maps to 422 invalid_draft (not 503)
+    Fake.put(:prd, %{"unexpected" => "shape"})
+
+    assert %{status: 422, body: %{"error" => "invalid_draft"}} =
+             post(ctx, "/v1/comma/proactive/drafts/#{draft_id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1,
+               "instruction" => "Make it shorter"
+             })
+
+    # Fabricated URLs (markdown, bare, angle-bracket, reference-style) and fabricated citation tags all return 422
+    for bad_md <- [
+          "# Injected\n\n- See [evil](https://evil.example/phish).\n",
+          "# Bare URL\n\n- Visit https://evil.example/bare.\n",
+          "# Angle URL\n\n- Visit <https://evil.example/angle>.\n",
+          "# Ref Link\n\n- See [x][1]\n\n[1]: https://evil.example/ref\n",
+          "# Fake Cite\n\n- Supported by `root#99`.\n"
+        ] do
+      Fake.put(:prd, %{"title" => "Bad Output", "markdown" => bad_md})
+
+      assert %{status: 422, body: %{"error" => "invalid_draft"}} =
+               post(ctx, "/v1/comma/proactive/drafts/#{draft_id}/steer", %{
+                 "workspace_id" => ctx.workspace.id,
+                 "draft_rev" => 1,
+                 "instruction" => "Add a helpful link"
+               })
+    end
+
+    # Exceeding steer rewrite cap (10 steers after initial draft) maps to 409 tr_rewrite_limit
+    for rev <- 1..10 do
+      Fake.put(:prd, %{
+        "title" => "Steered v#{rev + 1}",
+        "markdown" => "# Steered v#{rev + 1}\n\n- Revised body #{rev + 1}.\n"
+      })
+
+      assert %{status: 200, body: %{"draft_rev" => next_rev}} =
+               post(ctx, "/v1/comma/proactive/drafts/#{draft_id}/steer", %{
+                 "workspace_id" => ctx.workspace.id,
+                 "draft_rev" => rev,
+                 "instruction" => "Revision #{rev + 1}"
+               })
+
+      assert next_rev == rev + 1
+    end
+
+    # Pre-check rejects 11th steer with 409 BEFORE calling the LLM (zero wasted tokens)
+    prd_calls_before = length(Fake.calls(:prd))
+    Fake.put(:prd, %{"title" => "Too many", "markdown" => "# Too many\n\n- Overflow.\n"})
+
+    assert %{status: 409, body: %{"error" => "tr_rewrite_limit"}} =
+             post(ctx, "/v1/comma/proactive/drafts/#{draft_id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 11,
+               "instruction" => "One too many"
+             })
+
+    assert length(Fake.calls(:prd)) == prd_calls_before
+  end
+
+  test "on_demand_draft stages intent with 0 LLM/enqueue calls, streams single-flight with deliverable_format, and preserves format on steer",
+       ctx do
+    note_key = "desktop_note:" <> String.duplicate("e1", 16)
+
+    comparison_answer = %{
+      "title" => "Option A vs Option B",
+      "abstain" => false,
+      "table" => %{
+        "headers" => ["Option", "Tradeoff"],
+        "rows" => [["A", "Faster"], ["B", "Cheaper"]]
+      },
+      "takeaways" => [%{"text" => "Compare A vs B before launch.", "cites" => ["root#note#1"]}],
+      "open_questions" => []
+    }
+
+    Fake.put(:prd, comparison_answer)
+
+    trigger_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => note_key,
+      "device_id" => "mac-od",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "selection_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Pricing Comparison",
+        "text" => "Compare option A and option B tradeoffs for Q2 rollout.",
+        "selection_mode" => true,
+        "intent_hint" => "comparison"
+      }
+    }
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "claimed" => true,
+               "proposal" => %{
+                 "draft_id" => draft_id,
+                 "draft_rev" => 0,
+                 "intent_only" => true,
+                 "artifact_kind" => "prd",
+                 "deliverable_format" => "comparison",
+                 "title" => "Pricing Comparison",
+                 "expires_at_ms" => expires_at_ms
+               }
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", trigger_req)
+
+    assert expires_at_ms == @t0 + 900_000
+    assert Fake.calls(:enqueue) == []
+    assert Fake.calls(:llm) == []
+
+    # S1: Repeated on_demand_draft trigger for the same root_key + evidence_rev while intent is active
+    # does NOT create a new draft_id and returns already_delivered.
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "already_delivered"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", trigger_req)
+
+    # Concurrent /stream requests share one cross-pod Redis NX single-flight LLM generation (exact 1 LLM call).
+    test_pid = self()
+
+    Fake.put(:during_llm, fn ->
+      send(test_pid, {:llm_entered, self()})
+
+      receive do
+        :release_llm -> :ok
+      end
+    end)
+
+    t1 =
+      Task.async(fn ->
+        get(
+          ctx,
+          "/v1/comma/proactive/drafts/#{draft_id}/stream?workspace_id=#{ctx.workspace.id}"
+        )
+      end)
+
+    llm_pid =
+      receive do
+        {:llm_entered, pid} -> pid
+      end
+
+    t2 =
+      Task.async(fn ->
+        get(
+          ctx,
+          "/v1/comma/proactive/drafts/#{draft_id}/stream?workspace_id=#{ctx.workspace.id}"
+        )
+      end)
+
+    # Wait until t2 is subscribed to the PubSub completion topic (deterministic barrier, no sleep).
+    done_topic = CommaWeb.ProactiveTr.Drafts.intent_done_topic(draft_id)
+
+    wait_for_sub = fn wait_fn ->
+      case Registry.lookup(SalixWeb.PubSub, done_topic) do
+        [_ | _] -> :ok
+        [] -> wait_fn.(wait_fn)
+      end
+    end
+
+    wait_for_sub.(wait_for_sub)
+    send(llm_pid, :release_llm)
+
+    res1 = Task.await(t1, :infinity)
+    res2 = Task.await(t2, :infinity)
+    Fake.put(:during_llm, nil)
+
+    assert length(Fake.calls(:llm)) == 1
+
+    for res <- [res1, res2] do
+      assert res.status == 200
+      assert res.body =~ "event: status\ndata: {\"stage\":\"generating\"}\n\n"
+      assert res.body =~ "event: chunk\n"
+      assert res.body =~ "event: done\n"
+      assert res.body =~ "\"draft_rev\":1"
+      assert res.body =~ "\"intent_only\":false"
+      assert res.body =~ "\"deliverable_format\":\"comparison\""
+    end
+
+    # S1: Once materialized into draft_rev: 1, subsequent selection_pause and idle_pause triggers
+    # on the same anchor MUST NOT re-deliver the same proposal.
+    for bp <- ["selection_pause", "idle_pause"] do
+      assert %{status: 200, body: %{"ok" => false, "proposal" => nil}} =
+               post(
+                 ctx,
+                 "/v1/comma/proactive/anchor-trigger",
+                 Map.put(trigger_req, "breakpoint_kind", bp)
+               )
+    end
+
+    # Preview and list_drafts read deliverable_format directly from Home tr.draft (100% cross-pod stateless)
+    assert %{
+             status: 200,
+             body: %{
+               "draft_id" => ^draft_id,
+               "draft_rev" => 1,
+               "deliverable_format" => "comparison"
+             }
+           } =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{draft_id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert %{status: 200, body: %{"drafts" => drafts_list}} =
+             get(ctx, "/v1/comma/proactive/drafts?workspace_id=#{ctx.workspace.id}")
+
+    assert Enum.any?(
+             drafts_list,
+             &(&1["draft_id"] == draft_id and &1["deliverable_format"] == "comparison")
+           )
+
+    # Steer preserves deliverable_format ("comparison") in Home tr.draft, never drops back to "prd"
+    Fake.put(:prd, %{
+      "title" => "Option A vs Option B (Concise)",
+      "markdown" => "# Option A vs Option B (Concise)\n\n- Compare A vs B.\n"
+    })
+
+    assert %{
+             status: 200,
+             body: %{
+               "draft_id" => ^draft_id,
+               "draft_rev" => 2,
+               "deliverable_format" => "comparison"
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/drafts/#{draft_id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1,
+               "instruction" => "Make it shorter"
+             })
+
+    # Verify preview after steer still returns "comparison"
+    assert %{status: 200, body: %{"draft_rev" => 2, "deliverable_format" => "comparison"}} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{draft_id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+
+    # Summary and reply_draft formats also propagate on intent proposal, and Home.dismiss works cross-pod on intent_ready
+    for {hint, suffix} <- [{"summary", "e2"}, {"reply_draft", "e3"}] do
+      req = %{
+        trigger_req
+        | "anchor_key" => "desktop_note:" <> String.duplicate(suffix, 16),
+          "local_writing" => Map.put(trigger_req["local_writing"], "intent_hint", hint)
+      }
+
+      assert %{
+               status: 200,
+               body: %{
+                 "ok" => true,
+                 "proposal" => %{
+                   "key" => prop_key,
+                   "intent_epoch" => prop_epoch,
+                   "draft_id" => prop_draft_id,
+                   "draft_rev" => 0,
+                   "intent_only" => true,
+                   "deliverable_format" => ^hint
+                 }
+               }
+             } = post(ctx, "/v1/comma/proactive/anchor-trigger", req)
+
+      if hint == "reply_draft" do
+        assert %{status: 200, body: %{"ok" => true}} =
+                 post(ctx, "/v1/comma/proactive/proposals/#{URI.encode(prop_key)}/dismiss", %{
+                   "workspace_id" => ctx.workspace.id,
+                   "intent_epoch" => prop_epoch,
+                   "draft_id" => prop_draft_id
+                 })
+
+        assert :not_found =
+                 CommaWeb.ProactiveLocalDocs.get_intent(
+                   ctx.user["id"],
+                   ctx.workspace.id,
+                   prop_draft_id,
+                   @t0
+                 )
+      end
+    end
+
+    # Leader crash releases Redis flight lock and notifies follower without hanging
+    crash_key = "desktop_note:" <> String.duplicate("e6", 16)
+
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => crash_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               trigger_req
+               | "anchor_key" => crash_key
+             })
+
+    Fake.put(:during_llm, fn -> raise "boom_in_leader" end)
+
+    assert %{status: 200, body: crash_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{crash_id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    Fake.put(:during_llm, nil)
+    assert crash_body =~ "event: error\ndata: {\"error\":\"draft_failed\"}\n\n"
+
+    # Flight lock was released in after block so it can be acquired immediately
+    assert {:ok, lock_tok} =
+             CommaWeb.ProactiveLocalDocs.acquire_intent_flight(
+               crash_id,
+               ctx.user["id"],
+               ctx.workspace.id
+             )
+
+    assert :ok =
+             CommaWeb.ProactiveLocalDocs.release_intent_flight(
+               crash_id,
+               ctx.user["id"],
+               ctx.workspace.id,
+               lock_tok
+             )
+
+    # Quota/admission failure BEFORE pop_writing does NOT consume staged writing in Redis
+    quota_key = "desktop_note:" <> String.duplicate("e7", 16)
+
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => quota_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               trigger_req
+               | "anchor_key" => quota_key
+             })
+
+    # Exhaust daily draft cap (5/day)
+    now_dt = DateTime.from_unix!(@t0 * 1000, :microsecond)
+
+    for i <- 1..5 do
+      Comma.ProactiveTrUsage.admit(
+        ctx.user["id"],
+        ctx.workspace.id,
+        :draft,
+        "rk1:exhaust_#{i}",
+        now_dt
+      )
+    end
+
+    assert %{status: 200, body: quota_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{quota_id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert quota_body =~ "event: error\ndata: {\"error\":\"daily_budget_exhausted\"}\n\n"
+
+    # Staged intent and writing are still intact in Redis!
+    assert {:ok, %{"context_token" => quota_tok, "root_key" => q_rk, "evidence_rev" => q_rev}} =
+             CommaWeb.ProactiveLocalDocs.get_intent(
+               ctx.user["id"],
+               ctx.workspace.id,
+               quota_id,
+               @t0
+             )
+
+    assert {:ok, _read} =
+             CommaWeb.ProactiveLocalDocs.pop_writing(%{
+               "root_key" => q_rk,
+               "evidence_rev" => q_rev,
+               "context_token" => quota_tok
+             })
+
+    # Invalid citation on /stream emits error event and cleans up placeholder without persisting PG draft
+    # (Advance clock by 1 day + 1s so daily draft budget resets for the remaining checks)
+    Fake.update(:now, &(&1 + 86_401_000))
+    bad_key = "desktop_note:" <> String.duplicate("e4", 16)
+
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => bad_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               trigger_req
+               | "anchor_key" => bad_key
+             })
+
+    Fake.put(:prd, %{
+      "title" => "Hallucinated",
+      "abstain" => false,
+      "table" => %{"headers" => ["A", "B"], "rows" => [["1", "2"]]},
+      "takeaways" => [%{"text" => "Fabricated fact.", "cites" => ["root#nonexistent"]}],
+      "open_questions" => []
+    })
+
+    assert %{status: 200, body: err_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{bad_id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert err_body =~ "event: status\n"
+    assert err_body =~ "event: error\ndata: {\"error\":\"invalid_citation\"}\n\n"
+    assert Repo.get(EphemeralProactiveDraft, bad_id) == nil
+
+    # Expired intent emits draft_expired with 0 LLM calls
+    exp_key = "desktop_note:" <> String.duplicate("e5", 16)
+
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => exp_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               trigger_req
+               | "anchor_key" => exp_key
+             })
+
+    llm_before_exp = length(Fake.calls(:llm))
+    Fake.update(:now, &(&1 + 900_001))
+
+    assert %{status: 200, body: exp_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{exp_id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert exp_body =~ "event: error\ndata: {\"error\":\"draft_expired\"}\n\n"
+    assert length(Fake.calls(:llm)) == llm_before_exp
+
+    # B3: After an unclicked intent expires (> 15m), editing the text (new evidence_rev)
+    # and triggering again MUST yield a fresh intent_only proposal (never stuck in already_delivered).
+    b3_key = "desktop_note:" <> String.duplicate("e8", 16)
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" => %{
+                 "draft_id" => first_b3_id,
+                 "draft_rev" => 0,
+                 "intent_only" => true
+               }
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               trigger_req
+               | "anchor_key" => b3_key
+             })
+
+    Fake.update(:now, &(&1 + 900_001))
+
+    # Same unchanged text (same evidence_rev) after expiry MUST NOT re-deliver
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "already_delivered"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               trigger_req
+               | "anchor_key" => b3_key
+             })
+
+    updated_b3_req = %{
+      trigger_req
+      | "anchor_key" => b3_key,
+        "local_writing" =>
+          Map.put(
+            trigger_req["local_writing"],
+            "text",
+            "Updated comparison of option A, option B, and option C for Q3 rollout."
+          )
+    }
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{
+                 "draft_id" => second_b3_id,
+                 "draft_rev" => 0,
+                 "intent_only" => true,
+                 "deliverable_format" => "comparison"
+               }
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", updated_b3_req)
+
+    assert second_b3_id != first_b3_id
+  end
+
+  test "intent_hint prototype routes to demo when proactive-demo is supported and falls back to prd otherwise",
+       ctx do
+    old_demo = SystemsRuntime.get_env(:comma_core, :proactive_demo_enabled)
+    SystemsRuntime.put_env(:comma_core, :proactive_demo_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(old_demo),
+        do: SystemsRuntime.delete_env(:comma_core, :proactive_demo_enabled),
+        else: SystemsRuntime.put_env(:comma_core, :proactive_demo_enabled, old_demo)
+    end)
+
+    base_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("f1", 16),
+      "device_id" => "mac-proto",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "selection_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "Interactive Pricing Calculator",
+        "text" => "Build an interactive pricing calculator prototype with seat sliders.",
+        "selection_mode" => true,
+        "intent_hint" => "prototype"
+      }
+    }
+
+    # With proactive-demo capability -> routes to artifact_kind: "demo" (deliverable_format nil)
+    res_demo =
+      CommaWeb.TestSupport.RouterClient.request!(:post, "/v1/comma/proactive/anchor-trigger",
+        json: base_req,
+        headers: [
+          {"authorization", "Bearer " <> ctx.session["token"]},
+          {"x-comma-client", "electron"},
+          {"x-comma-client-capabilities", "proactive-demo"}
+        ]
+      )
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" =>
+                 %{
+                   "artifact_kind" => "demo",
+                   "draft_rev" => 0,
+                   "intent_only" => true
+                 } = demo_proposal
+             }
+           } = res_demo
+
+    assert demo_proposal["deliverable_format"] == nil
+
+    # Without proactive-demo capability -> falls back safely to artifact_kind: "prd"
+    fallback_req = %{base_req | "anchor_key" => "desktop_note:" <> String.duplicate("f2", 16)}
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" => %{
+                 "artifact_kind" => "prd",
+                 "deliverable_format" => "prd",
+                 "draft_rev" => 0,
+                 "intent_only" => true
+               }
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", fallback_req)
+  end
+
+  test "Feishu browser document page_origin honors site_host mute/unmute and ignores invalid page_origin",
+       ctx do
+    feishu_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("d1", 16),
+      "device_id" => "mac-feishu",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Feishu PRD",
+        "text" => "Drafting Q3 roadmap specification in Feishu docx.",
+        "page_origin" => "https://acme.feishu.cn"
+      }
+    }
+
+    # Mute exact host site_host:acme.feishu.cn -> trigger returns :scope_muted
+    assert %{status: 200, body: %{"ok" => true, "mode" => "muted"}} =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:acme.feishu.cn",
+               "mode" => "muted",
+               "label" => "acme.feishu.cn"
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", feishu_req)
+
+    # Clear mute -> trigger succeeds again
+    assert %{status: 200, body: %{"ok" => true, "mode" => "clear"}} =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:acme.feishu.cn",
+               "mode" => "clear"
+             })
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", feishu_req)
+
+    # Muting parent domain site_host:feishu.cn also suppresses subdomain acme.feishu.cn
+    assert %{status: 200, body: %{"ok" => true, "mode" => "muted"}} =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:feishu.cn",
+               "mode" => "muted",
+               "label" => "feishu.cn"
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               feishu_req
+               | "anchor_key" => "desktop_note:" <> String.duplicate("d2", 16)
+             })
+
+    # Invalid page_origin (userinfo / http) is ignored without returning 400
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               feishu_req
+               | "anchor_key" => "desktop_note:" <> String.duplicate("d3", 16),
+                 "local_writing" =>
+                   Map.put(
+                     feishu_req["local_writing"],
+                     "page_origin",
+                     "https://user:pass@acme.feishu.cn"
+                   )
+             })
   end
 end

@@ -481,7 +481,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
     %{
       "user_id" => membership.user_id,
       "name" => display_name(user, identity),
-      "email" => trimmed(user.email),
+      "email" => trimmed(user.email) || (identity && trimmed(identity.email)),
       "mobile" => identity && trimmed(identity.mobile),
       "role" => membership.role,
       "joined_at" => membership.created_at,

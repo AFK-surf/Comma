@@ -1359,7 +1359,7 @@ describe("Router Chat Threads — shared core engine", () => {
     await t.time.pass(50);
     expect(view.get()?.state?.messages.map((m) => m.messageId)).toEqual(["m_root1"]);
     expect(detail.get()?.summary?.replyCount).toBe(2);
-    expect(detail.get()?.pending[0]?.status).toBe("failed");
+    expect(detail.get()?.pending).toEqual([]);
 
     // P1-9: failed markRead must NOT advance dedupe watermark; retry with same readSeq must hit server.
     await expect(
@@ -2078,5 +2078,517 @@ describe("Router Chat Threads — shared core engine", () => {
     expect(work.waste()).toEqual([]);
 
     list.stop();
+  });
+
+  it("drops failed optimistic pending send so resending the same text leaves only one committed reply and no ghost pending row", async () => {
+    const t = setup();
+    const root1 = makeMsg("m_root1", 1, "user", "Root 1", {
+      thread_root_message_id: "m_root1",
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [root1],
+    });
+    t.api.on("GET", THREADS, {
+      data: [makeSummary("m_root1", 1, { reply_count: 0, unread: false })],
+      next_cursor: null,
+      has_more: false,
+      unread_thread_count: 0,
+      threads_read_all_seq: 1,
+      threads_indexed: true,
+    });
+    t.api.on("GET", `${THREADS}/m_root1/messages`, {
+      root: root1,
+      thread_summary: makeSummary("m_root1", 1, { reply_count: 0, unread: false }),
+      data: [],
+      covered: { first: 1, last: 1 },
+      has_older: false,
+      has_newer: false,
+    });
+
+    let sendAttempts = 0;
+    let secondClientRequestId = "";
+    t.api.on("POST", `${BASE}/messages`, (req) => {
+      sendAttempts += 1;
+      const body = req.body as {
+        client_request_id: string;
+        reply_to_message_id?: string;
+        text?: string;
+      };
+      if (sendAttempts === 1) {
+        return json(500, { error: "transient failure" });
+      }
+      secondClientRequestId = body.client_request_id;
+      return json(200, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "user_chat",
+        title: "Router",
+        status: "completed",
+        accepted_message_id: "m_r1",
+        messages: [
+          makeMsg("m_r1", 2, "user", body.text ?? "Retry me", {
+            client_request_id: body.client_request_id,
+            reply_to_message_id: body.reply_to_message_id,
+            thread_root_message_id: "m_root1",
+          }),
+        ],
+      });
+    });
+
+    const list = t.watch<RouterThreadsValue>({
+      topic: "routerThreads",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+    });
+    const detail = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root1",
+    });
+    await t.time.pass(100);
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [root1],
+        unread_thread_count: 0,
+      },
+      "snapshot"
+    );
+    await t.time.pass(50);
+
+    // 1. First send fails: must reject, drop optimistic pending row, and roll back replyCount.
+    await expect(
+      t.client.call("routerThreads.send", {
+        workspace: "wsp_1",
+        group: "grp_1",
+        conversation: "cnv_1",
+        rootMessageId: "m_root1",
+        text: "Retry me",
+      })
+    ).rejects.toThrow();
+    await t.time.pass(50);
+
+    expect(detail.get()?.pending).toEqual([]);
+    expect(detail.get()?.messages).toEqual([]);
+    expect(detail.get()?.summary?.replyCount).toBe(0);
+    expect(list.get()?.items[0]?.replyCount).toBe(0);
+
+    // 2. User resends the same text: succeeds and SSE echoes committed message with zero ghost rows.
+    const resendRes = await t.client.call("routerThreads.send", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root1",
+      text: "Retry me",
+    });
+    expect(resendRes).toEqual({ messageId: "m_r1" });
+    expect(sendAttempts).toBe(2);
+
+    t.sendEvent(
+      {
+        type: "message",
+        conversation_id: "cnv_1",
+        message: makeMsg("m_r1", 2, "user", "Retry me", {
+          client_request_id: secondClientRequestId,
+          reply_to_message_id: "m_root1",
+          thread_root_message_id: "m_root1",
+        }),
+        thread_summary: makeSummary("m_root1", 1, {
+          reply_count: 1,
+          last_reply_seq: 2,
+          last_reply_message_id: "m_r1",
+          last_reply_preview: "Retry me",
+          unread: false,
+        }),
+      },
+      "message"
+    );
+    await t.time.pass(50);
+
+    expect(detail.get()?.messages.map((m) => m.messageId)).toEqual(["m_r1"]);
+    expect(detail.get()?.pending).toEqual([]);
+    expect(detail.get()?.summary?.replyCount).toBe(1);
+
+    detail.stop();
+    list.stop();
+  });
+
+  it("reinserts threads in canonical order when markRead(unread) or setMuted(false) makes them match a filtered list again", async () => {
+    const t = setup();
+    const rootNew = makeMsg("m_root_new", 1, "user", "Root New", {
+      thread_root_message_id: "m_root_new",
+    });
+    const rootMidB = makeMsg("m_root_mid_b", 2, "user", "Root Mid B", {
+      thread_root_message_id: "m_root_mid_b",
+    });
+    const rootMidA = makeMsg("m_root_mid_a", 3, "user", "Root Mid A", {
+      thread_root_message_id: "m_root_mid_a",
+    });
+    const rootOld = makeMsg("m_root_old", 4, "user", "Root Old", {
+      thread_root_message_id: "m_root_old",
+    });
+
+    const summaryNew = makeSummary("m_root_new", 1, {
+      last_reply_at: 1_700_000_030_000,
+      unread: true,
+      muted: false,
+    });
+    const summaryMidB = makeSummary("m_root_mid_b", 2, {
+      last_reply_at: 1_700_000_020_000,
+      last_reply_seq: 5,
+      unread: true,
+      muted: false,
+    });
+    const summaryMidA = makeSummary("m_root_mid_a", 3, {
+      last_reply_at: 1_700_000_020_000,
+      last_reply_seq: 4,
+      unread: true,
+      muted: false,
+    });
+    const summaryOld = makeSummary("m_root_old", 4, {
+      last_reply_at: 1_700_000_010_000,
+      unread: true,
+      muted: false,
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [rootNew, rootMidB, rootMidA, rootOld],
+    });
+    t.api.on("GET", THREADS, {
+      data: [summaryNew, summaryMidB, summaryMidA, summaryOld],
+      next_cursor: null,
+      has_more: false,
+      unread_thread_count: 4,
+      threads_read_all_seq: 0,
+      threads_indexed: true,
+    });
+    t.api.on("GET", `${THREADS}/m_root_mid_b/messages`, {
+      root: rootMidB,
+      thread_summary: summaryMidB,
+      data: [],
+      covered: { first: 2, last: 5 },
+      has_older: false,
+      has_newer: false,
+    });
+
+    t.api.on("POST", `${THREADS}/m_root_mid_b/read`, (req) => {
+      const body = req.body as { read_seq?: number; unread?: boolean };
+      const isUnread = body.unread === true;
+      return json(200, {
+        root_message_id: "m_root_mid_b",
+        read_seq: isUnread ? 0 : (body.read_seq ?? 5),
+        unread: isUnread,
+        muted: false,
+        unread_thread_count: isUnread ? 4 : 3,
+      });
+    });
+    t.api.on("PUT", `${THREADS}/m_root_mid_a/mute`, (req) => {
+      const body = req.body as { muted: boolean };
+      return json(200, {
+        root_message_id: "m_root_mid_a",
+        read_seq: 0,
+        unread: true,
+        muted: body.muted,
+        unread_thread_count: 4,
+      });
+    });
+
+    const allList = t.watch<RouterThreadsValue>({
+      topic: "routerThreads",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+    });
+    const unreadList = t.watch<RouterThreadsValue>({
+      topic: "routerThreads",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      unreadOnly: "true",
+    });
+    const unmutedList = t.watch<RouterThreadsValue>({
+      topic: "routerThreads",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      includeMuted: "false",
+    });
+    const detailMidB = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_mid_b",
+    });
+    await t.time.pass(100);
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [rootNew, rootMidB, rootMidA, rootOld],
+        unread_thread_count: 4,
+      },
+      "snapshot"
+    );
+    await t.time.pass(50);
+
+    expect(unreadList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_mid_b",
+      "m_root_mid_a",
+      "m_root_old",
+    ]);
+
+    // 1. Mark read removes m_root_mid_b from unreadOnly list; markUnread must reinsert it in canonical
+    //    (lastReplyAt DESC, rootMessageId DESC) order via detail.summary.
+    await t.client.call("routerThreads.markRead", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_mid_b",
+      readSeq: 5,
+    });
+    await t.time.pass(50);
+    expect(unreadList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_mid_a",
+      "m_root_old",
+    ]);
+    expect(unreadList.get()?.unreadThreadCount).toBe(3);
+
+    await t.client.call("routerThreads.markRead", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_mid_b",
+      unread: true,
+    });
+    await t.time.pass(50);
+    expect(unreadList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_mid_b",
+      "m_root_mid_a",
+      "m_root_old",
+    ]);
+    expect(
+      unreadList.get()?.items.find((i) => i.rootMessageId === "m_root_mid_b")?.unread
+    ).toBe(true);
+    expect(unreadList.get()?.unreadThreadCount).toBe(4);
+
+    // 2. Mute removes m_root_mid_a (no open detail) from includeMuted=false list; unmute must reinsert it
+    //    in canonical order via sibling list fallback (allList).
+    await t.client.call("routerThreads.setMuted", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_mid_a",
+      muted: true,
+    });
+    await t.time.pass(50);
+    expect(unmutedList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_mid_b",
+      "m_root_old",
+    ]);
+
+    await t.client.call("routerThreads.setMuted", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_mid_a",
+      muted: false,
+    });
+    await t.time.pass(50);
+    expect(unmutedList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_mid_b",
+      "m_root_mid_a",
+      "m_root_old",
+    ]);
+    expect(
+      unmutedList.get()?.items.find((i) => i.rootMessageId === "m_root_mid_a")?.muted
+    ).toBe(false);
+
+    detailMidB.stop();
+    unmutedList.stop();
+    unreadList.stop();
+    allList.stop();
+  });
+
+  it("respects keyset pagination boundary when reinserting newly matching threads into a paginated unreadOnly list", async () => {
+    const t = setup();
+    const rootNew = makeMsg("m_root_new", 1, "user", "Root New", {
+      thread_root_message_id: "m_root_new",
+    });
+    const rootBetween = makeMsg("m_root_between", 2, "user", "Root Between", {
+      thread_root_message_id: "m_root_between",
+    });
+    const rootTail = makeMsg("m_root_tail", 3, "user", "Root Tail", {
+      thread_root_message_id: "m_root_tail",
+    });
+    const rootOlder = makeMsg("m_root_older", 4, "user", "Root Older", {
+      thread_root_message_id: "m_root_older",
+    });
+
+    const summaryNew = makeSummary("m_root_new", 1, {
+      last_reply_at: 1_700_000_030_000,
+      unread: true,
+    });
+    const summaryBetween = makeSummary("m_root_between", 2, {
+      last_reply_at: 1_700_000_025_000,
+      unread: false,
+      read_seq: 3,
+    });
+    const summaryTail = makeSummary("m_root_tail", 3, {
+      last_reply_at: 1_700_000_020_000,
+      unread: true,
+    });
+    const summaryOlder = makeSummary("m_root_older", 4, {
+      last_reply_at: 1_700_000_010_000,
+      unread: false,
+      read_seq: 5,
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [rootNew, rootBetween, rootTail, rootOlder],
+    });
+    t.api.on("GET", THREADS, {
+      data: [summaryNew, summaryTail],
+      next_cursor: "cur_page_2",
+      has_more: true,
+      unread_thread_count: 3,
+      threads_read_all_seq: 0,
+      threads_indexed: true,
+    });
+    t.api.on("GET", `${THREADS}/m_root_older/messages`, {
+      root: rootOlder,
+      thread_summary: summaryOlder,
+      data: [],
+      covered: { first: 4, last: 5 },
+      has_older: false,
+      has_newer: false,
+    });
+    t.api.on("GET", `${THREADS}/m_root_between/messages`, {
+      root: rootBetween,
+      thread_summary: summaryBetween,
+      data: [],
+      covered: { first: 2, last: 3 },
+      has_older: false,
+      has_newer: false,
+    });
+    t.api.on("POST", `${THREADS}/m_root_older/read`, {
+      root_message_id: "m_root_older",
+      read_seq: 0,
+      unread: true,
+      muted: false,
+      unread_thread_count: 4,
+    });
+    t.api.on("POST", `${THREADS}/m_root_between/read`, {
+      root_message_id: "m_root_between",
+      read_seq: 0,
+      unread: true,
+      muted: false,
+      unread_thread_count: 5,
+    });
+
+    const unreadList = t.watch<RouterThreadsValue>({
+      topic: "routerThreads",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      unreadOnly: "true",
+    });
+    const detailOlder = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_older",
+    });
+    const detailBetween = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_between",
+    });
+    await t.time.pass(100);
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [rootNew, rootBetween, rootTail, rootOlder],
+        unread_thread_count: 3,
+      },
+      "snapshot"
+    );
+    await t.time.pass(50);
+
+    expect(unreadList.get()?.hasMore).toBe(true);
+    expect(unreadList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_tail",
+    ]);
+
+    // 1. Thread older than the loaded page tail must NOT be appended past the keyset page window.
+    await t.client.call("routerThreads.markRead", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_older",
+      unread: true,
+    });
+    await t.time.pass(50);
+    expect(unreadList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_tail",
+    ]);
+    expect(unreadList.get()?.unreadThreadCount).toBe(4);
+
+    // 2. Thread newer than the loaded page tail IS within the loaded window and must be inserted in order.
+    await t.client.call("routerThreads.markRead", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root_between",
+      unread: true,
+    });
+    await t.time.pass(50);
+    expect(unreadList.get()?.items.map((i) => i.rootMessageId)).toEqual([
+      "m_root_new",
+      "m_root_between",
+      "m_root_tail",
+    ]);
+    expect(unreadList.get()?.unreadThreadCount).toBe(5);
+
+    detailBetween.stop();
+    detailOlder.stop();
+    unreadList.stop();
   });
 });

@@ -687,7 +687,6 @@ defmodule SalixCluster.Schedules do
       }
       |> put_creator_origin(id, payload)
       |> put_meeting_origin(id, payload, scheduled_for_ms)
-      |> put_operator_digest_origin(id, payload, scheduled_for_ms)
 
     delivery_opts =
       [source_message_id: source]
@@ -719,24 +718,6 @@ defmodule SalixCluster.Schedules do
 
         :none ->
           inbox_payload
-      end
-    else
-      inbox_payload
-    end
-  end
-
-  defp put_operator_digest_origin(%{trusted_origin: _} = inbox_payload, _id, _payload, _ms),
-    do: inbox_payload
-
-  defp put_operator_digest_origin(inbox_payload, id, payload, scheduled_for_ms) do
-    module = SystemsRuntime.get_env(:salix_agent, :operator_digest_mod)
-
-    if is_atom(module) and not is_nil(module) and
-         SystemsRuntime.Proc.ensure_loaded?(module) and
-         function_exported?(module, :seal_digest_schedule, 3) do
-      case module.seal_digest_schedule(id, payload, scheduled_for_ms) do
-        {:ok, %{} = origin} -> Map.put(inbox_payload, :trusted_origin, origin)
-        _none -> inbox_payload
       end
     else
       inbox_payload

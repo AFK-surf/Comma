@@ -598,6 +598,37 @@ defmodule SalixIM.ConversationPGStore do
     )
   end
 
+  def threads_cold_root_work_page(after_key, limit) when limit in 1..100 do
+    query(
+      """
+      WITH RECURSIVE candidates(group_id, conversation_id, n) AS (
+        (SELECT group_id, conversation_id, 1
+         FROM salix_conversation_threads
+         WHERE root_actor_type IS NULL
+           AND (group_id, conversation_id) > ($1, $2)
+         ORDER BY group_id, conversation_id, root_message_id
+         LIMIT 1)
+        UNION ALL
+        SELECT next_conv.group_id, next_conv.conversation_id, previous.n + 1
+        FROM candidates previous
+        CROSS JOIN LATERAL (
+          SELECT group_id, conversation_id
+          FROM salix_conversation_threads
+          WHERE root_actor_type IS NULL
+            AND (group_id, conversation_id) > (previous.group_id, previous.conversation_id)
+          ORDER BY group_id, conversation_id, root_message_id
+          LIMIT 1
+        ) next_conv
+        WHERE previous.n < $3
+      )
+      SELECT group_id, conversation_id
+      FROM candidates
+      ORDER BY group_id, conversation_id
+      """,
+      (after_key || ["", ""]) ++ [limit]
+    )
+  end
+
   def archive_work_page(after_key, limit, idle_before, batch_size)
       when limit in 1..100 and batch_size in 1..1_000 do
     query(
@@ -1640,6 +1671,9 @@ defmodule SalixIM.ConversationPGStore do
 
   def thread_summaries_by_roots(%__MODULE__{} = scope, root_message_ids),
     do: SalixIM.ConversationThreads.summaries_by_roots(scope, root_message_ids)
+
+  def origin_thread_previews(%__MODULE__{} = scope, parent_message_ids),
+    do: SalixIM.ConversationThreads.origin_thread_previews(scope, parent_message_ids)
 
   def thread_summary(%__MODULE__{} = scope, root_message_id),
     do: SalixIM.ConversationThreads.get_summary(scope, root_message_id)

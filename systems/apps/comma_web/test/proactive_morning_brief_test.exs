@@ -1413,6 +1413,254 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert rendered =~ "Nightly build digest"
       refute String.ends_with?(rendered, ":")
     end
+
+    test "excludes items dismissed on desktop (tr_dismiss) within the past 24 hours" do
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
+      group_id = workspace["default_group_id"]
+      now = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now, :millisecond)
+
+      profile =
+        profile
+        |> Ecto.Changeset.change(%{
+          sources: [
+            %{
+              "connectionId" => "src_slack",
+              "toolkit" => "slack",
+              "appId" => "slack",
+              "enabled" => true
+            }
+          ]
+        })
+        |> Repo.update!()
+
+      dismissed_url = "https://afk-ai.slack.com/archives/C0CS287C316/p1797583807334609"
+      kept_url = "https://afk-ai.slack.com/archives/C0CS287C316/p1797583807334700"
+
+      # Record a desktop tr_observe + tr_dismiss for dismissed_url
+      root_key = "rk1:" <> String.duplicate("9", 32)
+      mail_key = MailInteraction.tr_key(root_key)
+
+      {:ok, observed} =
+        ConversationServer.mail_tr(group_id, home, owner["id"], %{
+          "action" => "tr_observe",
+          "key" => mail_key,
+          "root_key" => root_key,
+          "anchor" => "slack:afk-ai/C0CS287C316/1797583807.334609",
+          "title" => "Dismissed desktop thread",
+          "source_url" => dismissed_url,
+          "evidence_rev" => "rev1",
+          "edges" => [],
+          "reopen" => false
+        })
+
+      {:ok, _} =
+        ConversationServer.mail_tr(group_id, home, owner["id"], %{
+          "action" => "tr_dismiss",
+          "key" => mail_key,
+          "intent_epoch" => observed["message_id"]
+        })
+
+      # Add two active Home matters: one matching dismissed_url, one different
+      for {id, url, subj} <- [
+            {"mi_dismissed", dismissed_url, "Already dismissed on desktop"},
+            {"mi_kept", kept_url, "Still needs attention"}
+          ] do
+        {:ok, _} =
+          ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+            "action" => "present",
+            "automatic" => true,
+            "key" => MailInteraction.key("src_slack", id),
+            "owner_id" => owner["id"],
+            "request_id" => "req_" <> id,
+            "account_id" => "src_slack",
+            "channel" => "slack",
+            "thread_id" => id,
+            "message_id" => "msg_" <> id,
+            "subject" => subj,
+            "source_url" => url,
+            "pool" => "ordinary",
+            "urgency" => "normal",
+            "decision" => "notify",
+            "reason" => "Needs owner review",
+            "assessment" => %{"role" => "decision"},
+            "text" => subj
+          })
+      end
+
+      # Also add an OpenThread matching dismissed_url (with query params)
+      {:ok, _} =
+        OpenThreads.record(
+          profile.id,
+          "src_slack",
+          "slack",
+          [
+            %{
+              "thread_key" => "sl_desktop_dismissed",
+              "kind" => "promised",
+              "status" => "open",
+              "summary" => "Desktop dismissed promise",
+              "quote" => "Desktop dismissed promise",
+              "counterpart" => "Alex",
+              "url" => dismissed_url <> "?thread_ts=1797583807.334609",
+              "due_on" => DateTime.to_date(now),
+              "evidence_at" => now
+            }
+          ],
+          now: now
+        )
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+      local_now = DateTime.shift_zone!(now, "Asia/Shanghai")
+
+      sections =
+        ProactiveMorningBrief.gather_sections(
+          profile,
+          conv,
+          now,
+          now_ms,
+          local_now,
+          "Asia/Shanghai"
+        )
+
+      refute Enum.any?(sections.pending_decisions, &(&1["url"] == dismissed_url))
+      assert Enum.any?(sections.pending_decisions, &(&1["url"] == kept_url))
+      assert sections.open_threads == []
+
+      # B1 + N5: Feishu openChatId & Gmail fragment only suppress the dismissed item, not siblings;
+      # brief_only_items also excludes desktop-dismissed URLs.
+      feishu_a = "https://applink.feishu.cn/client/chat/open?openChatId=oc_dismissed_a"
+      feishu_b = "https://applink.feishu.cn/client/chat/open?openChatId=oc_kept_b"
+      gmail_a = "https://mail.google.com/mail/u/0/#inbox/msg_dismissed_a"
+      gmail_b = "https://mail.google.com/mail/u/0/#inbox/msg_kept_b"
+
+      for {tag, rk, url} <- [
+            {"fa", "rk1:" <> String.duplicate("c", 32), feishu_a},
+            {"ga", "rk1:" <> String.duplicate("d", 32), gmail_a}
+          ] do
+        mk = MailInteraction.tr_key(rk)
+
+        {:ok, obs} =
+          ConversationServer.mail_tr(group_id, home, owner["id"], %{
+            "action" => "tr_observe",
+            "key" => mk,
+            "root_key" => rk,
+            "anchor" => "github:afk-surf/cue/issues/1",
+            "title" => "Dismissed " <> tag,
+            "source_url" => url,
+            "evidence_rev" => "rev1",
+            "edges" => [],
+            "reopen" => false
+          })
+
+        {:ok, _} =
+          ConversationServer.mail_tr(group_id, home, owner["id"], %{
+            "action" => "tr_dismiss",
+            "key" => mk,
+            "intent_epoch" => obs["message_id"]
+          })
+      end
+
+      for {id, url, subj} <- [
+            {"mi_feishu_a", feishu_a, "Feishu A dismissed"},
+            {"mi_feishu_b", feishu_b, "Feishu B kept"},
+            {"mi_gmail_a", gmail_a, "Gmail A dismissed"},
+            {"mi_gmail_b", gmail_b, "Gmail B kept"}
+          ] do
+        {:ok, _} =
+          ConversationServer.mail_interaction(group_id, home, owner["id"], ctx.agent_id, %{
+            "action" => "present",
+            "automatic" => true,
+            "key" => MailInteraction.key("src_slack", id),
+            "owner_id" => owner["id"],
+            "request_id" => "req_" <> id,
+            "account_id" => "src_slack",
+            "channel" => "slack",
+            "thread_id" => id,
+            "message_id" => "msg_" <> id,
+            "subject" => subj,
+            "source_url" => url,
+            "pool" => "ordinary",
+            "urgency" => "normal",
+            "decision" => "notify",
+            "reason" => "Needs owner review",
+            "assessment" => %{"role" => "decision"},
+            "text" => subj
+          })
+      end
+
+      # brief_only_items: dismissed_url excluded, kept_url retained
+      Repo.insert!(%MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        app: "Slack",
+        current_keys: ["brief_dismissed", "brief_kept"],
+        collected_at: now,
+        baseline_at: now,
+        attempted_at: now
+      })
+
+      {:ok, _} =
+        Repo.insert(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_slack",
+          toolkit: "slack",
+          app: "Slack",
+          item_key: "brief_dismissed",
+          fingerprint: "fp_brief_dismissed",
+          title: "Brief item dismissed on desktop",
+          url: dismissed_url,
+          first_seen_at: now,
+          last_seen_at: now,
+          changed_at: now,
+          attention: %{
+            "decision" => "briefing",
+            "reason" => "scope_brief_only",
+            "assessment" => %{"scope_brief_only" => true},
+            "at" => now_ms
+          }
+        })
+
+      {:ok, _} =
+        Repo.insert(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_slack",
+          toolkit: "slack",
+          app: "Slack",
+          item_key: "brief_kept",
+          fingerprint: "fp_brief_kept",
+          title: "Brief item still relevant",
+          url: kept_url,
+          first_seen_at: now,
+          last_seen_at: now,
+          changed_at: now,
+          attention: %{
+            "decision" => "briefing",
+            "reason" => "scope_brief_only",
+            "assessment" => %{"scope_brief_only" => true},
+            "at" => now_ms
+          }
+        })
+
+      {:ok, conv2} = Conversations.get_group_conversation_record(group_id, home)
+
+      sections2 =
+        ProactiveMorningBrief.gather_sections(
+          profile,
+          conv2,
+          now,
+          now_ms,
+          local_now,
+          "Asia/Shanghai"
+        )
+
+      refute Enum.any?(sections2.pending_decisions, &(&1["url"] in [feishu_a, gmail_a]))
+      assert Enum.any?(sections2.pending_decisions, &(&1["url"] == feishu_b))
+      assert Enum.any?(sections2.pending_decisions, &(&1["url"] == gmail_b))
+      refute Enum.any?(sections2.brief_only_items, &(&1["url"] == dismissed_url))
+      assert Enum.any?(sections2.brief_only_items, &(&1["url"] == kept_url))
+    end
   end
 
   defp setup_owner_workspace(timezone) do

@@ -77,6 +77,7 @@ import {
 import { ManualMainClock } from "../test-clock";
 import * as docContext from "../proactivity/companion-context";
 import { IDLE_PAUSE_MS } from "../proactivity/anchor-trigger";
+import { ALLOWED_BROWSER_DOC_HOSTS } from "../proactivity/scope-and-veto";
 import type { FileCardHostProcess } from "../proactivity/file-card-host-bridge";
 import type { SensorLink } from "../proactivity/sensor-bridge";
 
@@ -788,12 +789,14 @@ describe("lanes T and R, assembled", () => {
   it("T: a GitHub issue left in Safari proposes a Task; Create Task makes it in the sandbox, and Open opens it", async () => {
     const t = await assembled({ reportMac: false });
     try {
-      // Main told the sensor to name anchors in Safari and read nothing there.
+      // Main told the sensor to name anchors in Safari and read only allowlisted browser document hosts (non-allowlisted sites remain unread).
       const configure = t.toSensor.find((line) => line.type === "configure") as
         | { browserBundleIds: string[]; allowedBrowserOriginHosts: string[] }
         | undefined;
       expect(configure?.browserBundleIds).toContain("com.apple.Safari");
-      expect(configure?.allowedBrowserOriginHosts).toEqual([]);
+      expect(configure?.allowedBrowserOriginHosts).toEqual([
+        ...ALLOWED_BROWSER_DOC_HOSTS,
+      ]);
 
       server.answer = (method, path) => {
         if (method === "POST" && path === "/v1/comma/proactive/anchor-trigger")

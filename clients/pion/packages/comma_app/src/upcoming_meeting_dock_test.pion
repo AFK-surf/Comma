@@ -153,3 +153,104 @@ test "upcoming meeting: with the keyboard on the peek, the arrows go through the
   debug_assert(t.query(view::Role::Region, label="Alpha sync") is Some(_), "← took the deck back to Alpha")
   t.dispose()
 }
+
+fn umd_box_ground(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Int64 {
+  for d in t.drawn() {
+    if d.ground != 0L && d.alpha > 0.0 && (d.x - rect.0).abs() < 1.0 && (d.y - rect.1).abs() < 1.0 && (d.w - rect.2).abs() < 1.0 && (d.h - rect.3).abs() < 1.0 {
+      return d.ground
+    }
+  }
+  0L
+}
+
+fn umd_outer_ground(t : ui::Tester, inner : (Double, Double, Double, Double)) -> Int64 {
+  let bubble_h = comma_tokens::space_3xl + comma_tokens::space_lg
+  for d in t.drawn() {
+    if d.ground != 0L && d.alpha > 0.5 && (d.h - bubble_h).abs() < 1.5 && d.w > inner.2 + 8.0 && d.x <= inner.0 && d.x + d.w >= inner.0 + inner.2 && d.y <= inner.1 && d.y + d.h >= inner.1 + inner.3 {
+      return d.ground
+    }
+  }
+  0L
+}
+
+fn umd_cta_ground(t : ui::Tester, action_rect : (Double, Double, Double, Double)) -> Int64 {
+  for d in t.drawn() {
+    if d.ground != 0L && d.alpha > 0.5 && (d.h - comma_tokens::space_3xl).abs() < 1.0 && d.w < action_rect.2 - 4.0 && d.x >= action_rect.0 - 0.5 && d.x + d.w <= action_rect.0 + action_rect.2 + 0.5 && d.y >= action_rect.1 - 1.0 && d.y + d.h <= action_rect.1 + action_rect.3 + 1.0 {
+      return d.ground
+    }
+  }
+  0L
+}
+
+test "dock: hovering attention focus buttons and single review task button paints no gray hover ground" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  set_locale(comma_i18n::Locale::En)
+  let q = fn(id : String, prompt : String) {
+    comma_app_state::Card::Question(id, prompt, [
+      comma_app_state::Choice::{ id: "y", label: "Yes", detail: "", recommended: true },
+      comma_app_state::Choice::{ id: "n", label: "No", detail: "", recommended: false },
+    ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true })
+  }
+  let now = comma_app_state::fixture_now_ms
+  for dark in [false, true] {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = page(m, w=1100.0, h=700.0)
+    comma_ui::set_dark(Some(dark))
+    t.run_for(400.0)
+    m.act(comma_app_state::AppAction::ChatLoaded("home", [
+      comma_app_state::Message::{ id: "m1", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Card(q("q-1", "Approve the release checklist?"))] },
+      comma_app_state::Message::{ id: "m2", from: "Comma", at_ms: now - 30000L, parts: [comma_app_state::Part::Card(q("q-2", "Ship the desktop update today?"))] },
+    ]))
+    t.run_for(600.0)
+    let c = comma_ui::colors()
+    if dark {
+      debug_assert(c.ai_input_panel_bg_input != c.bg_primary, "dark mode distinguishes rest and hover capsule grounds")
+    }
+    let title_label = "Ship the desktop update today?"
+    let action_label = attention_kind_label("question") + " · " + attention_action_label("question")
+    let title_rect = t.get(view::Role::Button, label=title_label).rect
+    let action_rect = t.get(view::Role::Button, label=action_label).rect
+    debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])) is Some(_), "+1 toggle shown with two questions")
+    debug_assert(umd_outer_ground(t, title_rect) == c.ai_input_panel_bg_input, "outer focus capsule rests on ai_input_panel_bg_input (dark=\{dark})")
+    debug_assert(umd_cta_ground(t, action_rect) == c.bg_primary, "Answer CTA rests on bg_primary (dark=\{dark})")
+
+    // Hover `Question · Answer` button: inner plain_button stays transparent, outer capsule & Answer CTA respond.
+    t.move_to(action_rect.0 + action_rect.2 * 0.5, action_rect.1 + action_rect.3 * 0.5)
+    t.run_for(300.0)
+    let action_bg = umd_box_ground(t, action_rect)
+    debug_assert(action_bg == 0L, "Question · Answer button ground stays transparent on hover (dark=\{dark}), got \{action_bg}")
+    debug_assert(umd_outer_ground(t, action_rect) == c.bg_primary, "outer focus capsule transitions to bg_primary when hovering Question · Answer (dark=\{dark})")
+    debug_assert(umd_cta_ground(t, action_rect) == c.bg_secondary_hover, "Answer CTA transitions to bg_secondary_hover on hover (dark=\{dark})")
+
+    // Hover Question title button: inner plain_button stays transparent, outer capsule & Answer CTA respond.
+    t.move_to(title_rect.0 + title_rect.2 * 0.5, title_rect.1 + title_rect.3 * 0.5)
+    t.run_for(300.0)
+    let title_bg = umd_box_ground(t, title_rect)
+    debug_assert(title_bg == 0L, "Question title button ground stays transparent on hover (dark=\{dark}), got \{title_bg}")
+    debug_assert(umd_outer_ground(t, title_rect) == c.bg_primary, "outer focus capsule transitions to bg_primary when hovering Question title (dark=\{dark})")
+    debug_assert(umd_cta_ground(t, action_rect) == c.bg_secondary_hover, "Answer CTA stays bg_secondary_hover when hovering Question title (dark=\{dark})")
+    t.dispose()
+
+    // Single NeedsReview task capsule: hovering the task title button paints no gray hover ground while outer capsule responds.
+    let task_title = "Review quarterly metrics"
+    let review_task = comma_app_state::TaskItem::{ id: "t-single-review", title: task_title, state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now, report: "" }
+    let m2 = comma_app_state::AppModel::new(tasks=[review_task])
+    let t2 = page(m2, w=1100.0, h=700.0)
+    comma_ui::set_dark(Some(dark))
+    t2.run_for(400.0)
+    m2.act(comma_app_state::AppAction::ChatLoaded("home", [
+      comma_app_state::Message::{ id: "h1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("Ready for review.")] },
+    ]))
+    t2.run_for(600.0)
+    let task_rect = t2.get(view::Role::Button, label=task_title).rect
+    debug_assert(umd_outer_ground(t2, task_rect) == c.ai_input_panel_bg_input, "single review capsule rests on ai_input_panel_bg_input (dark=\{dark})")
+    t2.move_to(task_rect.0 + task_rect.2 * 0.5, task_rect.1 + task_rect.3 * 0.5)
+    t2.run_for(300.0)
+    let task_bg = umd_box_ground(t2, task_rect)
+    debug_assert(task_bg == 0L, "single review task button ground stays transparent on hover (dark=\{dark}), got \{task_bg}")
+    debug_assert(umd_outer_ground(t2, task_rect) == c.bg_primary, "single review capsule transitions to bg_primary on hover (dark=\{dark})")
+    t2.dispose()
+  }
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+}

@@ -59,6 +59,7 @@ pub struct RouterUnread {
   pub unread_count : Int64
   pub latest_message_id : Option[String]
   pub latest_seq : Int64
+  pub latest_thread_root_message_id : Option[String]
 }
 
 pub fn decode_router_unread(v : json::Json, path : String) -> Result[RouterUnread, DecodeError] {
@@ -79,7 +80,8 @@ pub fn decode_router_unread(v : json::Json, path : String) -> Result[RouterUnrea
   if latest_seq < 0L {
     return Err(DecodeError::new(path + ".latest_seq", "expected nonnegative integer"))
   }
-  Ok(RouterUnread::{ conversation_id, unread_count, latest_message_id, latest_seq })
+  let latest_thread_root_message_id = fail_open_trimmed_str(v, "latest_thread_root_message_id", 256)
+  Ok(RouterUnread::{ conversation_id, unread_count, latest_message_id, latest_seq, latest_thread_root_message_id })
 }
 
 // GET (notifications.ts:337).
@@ -92,6 +94,11 @@ pub fn router_read_path(group : String) -> String {
   router_unread_path(group) + "/read"
 }
 
-pub fn router_read_body(message_id : String) -> json::Json {
-  jobj([("message_id", jstr(message_id))])
+pub fn router_read_body(message_id : String, thread_scope~ : Option[String] = None) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("message_id", jstr(message_id))]
+  match thread_scope {
+    Some(sc) if sc == "main" || sc == "all" => pairs.push(("scope", jstr(sc)))
+    _ => ()
+  }
+  jobj(pairs)
 }

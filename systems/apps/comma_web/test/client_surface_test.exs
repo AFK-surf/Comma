@@ -64,6 +64,9 @@ defmodule CommaWeb.ClientSurfaceTest do
     refute CommaWeb.ClientSurface.admin_cookie_path?("/v1/comma/workspaces")
     refute CommaWeb.ClientSurface.web_cookie_path?("/v1/comma/admin/users")
     assert CommaWeb.ClientSurface.admin_cookie_path?("/v1/comma/admin/users")
+    assert CommaWeb.ClientSurface.admin_cookie_path?("/v1/comma/admin/mini-apps")
+    assert CommaWeb.ClientSurface.admin_cookie_path?("/v1/comma/admin/mini-apps/app-1")
+    refute CommaWeb.ClientSurface.web_cookie_path?("/v1/comma/admin/mini-apps")
     assert CommaWeb.ClientSurface.admin_cookie_path?("/v1/comma/admin/billing/redeem-codes")
     assert CommaWeb.ClientSurface.admin_cookie_path?("/v1/comma/admin/audit-events")
     assert CommaWeb.ClientSurface.admin_cookie_path?("/v1/comma/admin/lookup")
@@ -75,6 +78,16 @@ defmodule CommaWeb.ClientSurfaceTest do
     assert CommaWeb.ClientSurface.origin_scope_violation?(
              @canonical_origin,
              "/v1/comma/admin/users"
+           )
+
+    assert CommaWeb.ClientSurface.origin_scope_violation?(
+             @canonical_origin,
+             "/v1/comma/admin/mini-apps"
+           )
+
+    refute CommaWeb.ClientSurface.origin_scope_violation?(
+             @admin_origin,
+             "/v1/comma/admin/mini-apps"
            )
 
     assert CommaWeb.ClientSurface.origin_scope_violation?(

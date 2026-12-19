@@ -989,7 +989,8 @@ defmodule BridgeForTeams.Orgs do
     end
   end
 
-  # Store a non-blank secret; a blank one keeps the existing stored secret.
+  # Store a non-blank secret; a blank one keeps the existing stored secret only
+  # while the provider (and, for generic OIDC, the canonical issuer) stays unchanged.
   defp put_secret(attrs, existing) do
     provider = Map.get(attrs, "provider") || (existing && existing.provider) || "generic_oidc"
 
@@ -998,13 +999,31 @@ defmodule BridgeForTeams.Orgs do
         Map.put(attrs, "client_secret", secret)
 
       _ ->
-        if existing && existing.provider == provider do
+        if keep_existing_secret?(existing, provider, attrs) do
           Map.put(attrs, "client_secret", existing.client_secret)
         else
           Map.put(attrs, "client_secret", nil)
         end
     end
   end
+
+  defp keep_existing_secret?(nil, _provider, _attrs), do: false
+
+  defp keep_existing_secret?(existing, "generic_oidc", attrs) do
+    existing.provider == "generic_oidc" and
+      canonical_issuer(Map.get(attrs, "issuer", existing.issuer)) ==
+        canonical_issuer(existing.issuer)
+  end
+
+  defp keep_existing_secret?(existing, provider, _attrs) do
+    existing.provider == provider
+  end
+
+  defp canonical_issuer(issuer) when is_binary(issuer) do
+    issuer |> String.trim() |> String.trim_trailing("/")
+  end
+
+  defp canonical_issuer(_issuer), do: ""
 
   defp normalize_domains(attrs) do
     case Map.get(attrs, "allowed_domains") do

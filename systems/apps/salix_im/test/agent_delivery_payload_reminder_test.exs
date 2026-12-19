@@ -68,8 +68,12 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
     end
   end
 
-  test "a Slack source tells the Router to leave a thread it is told to stop following" do
-    group_id = Ids.new_group_id(Ids.new_tenant_id())
+  test "Slack delivery stays compact without embedding the Group label catalog and keeps slash_command separate" do
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    group_id = Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(group_id, %{"name" => "Compact Slack"})
+    assert {:ok, %{"labels" => [_ | _] = labels}} = SalixIM.TaskLabels.list(group_id)
+
     router_id = Ids.new_agent_id(group_id)
     group = %{"group_id" => group_id, "router_agent_id" => router_id}
 
@@ -91,9 +95,69 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
                source_message_id: "slack-admitted-source"
              )
 
-    assert routed["content"] =~ "(stop watching, shut up, 别跟了, 闭嘴)"
-    assert routed["content"] =~ "staying silent is not enough"
-    assert routed["content"] =~ "call im_api.slack.leave_thread as your last action"
+    assert byte_size(routed["content"]) < 800
+    assert routed["trusted_origin"]["provider"] == "slack"
+    assert routed["trusted_origin"]["source_message_id"] == "slack-admitted-source"
+    assert routed["content"] =~ "\nsource_message_id=slack-admitted-source\n"
+    assert routed["content"] =~ "\nchannel_id=C1\n"
+    assert routed["content"] =~ "\nthread_ts=10.000\n"
+
+    for label <- labels do
+      refute String.contains?(routed["content"], label["id"])
+    end
+
+    slash_metadata = %{
+      "provider" => "slack",
+      "connect_id" => "sl1",
+      "channel_id" => "C1",
+      "event_type" => "slash_command"
+    }
+
+    assert {:ok, slash_routed} =
+             AgentDeliveryPayload.provider_router_delivery(
+               group,
+               router,
+               "/triage status",
+               slash_metadata,
+               source_message_id: "slack-slash-source"
+             )
+
+    assert slash_routed["trusted_origin"]["provider"] == "slack"
+    assert slash_routed["trusted_origin"]["source_message_id"] == "slack-slash-source"
+    assert slash_routed["content"] =~ "\nsource_message_id=slack-slash-source\n"
+    assert slash_routed["content"] =~ "\nchannel_id=C1\n"
+    refute slash_routed["content"] =~ "\nthread_ts="
+    assert slash_routed["content"] != routed["content"]
+
+    assert routed["provider_reply_obligation"] == %{
+             "provider" => "slack",
+             "connect_id" => "sl1",
+             "channel" => "C1",
+             "thread_ts" => "10.000"
+           }
+
+    assert is_nil(slash_routed["provider_reply_obligation"])
+
+    normal_slack_hint =
+      "hi"
+      |> AgentDeliveryPayload.provider_message_content(%{
+        "provider" => "slack",
+        "connect_id" => "sl1",
+        "channel_id" => "C1",
+        "message_ts" => "10.000"
+      })
+      |> String.split("\n")
+      |> Enum.at(3)
+
+    slash_hint =
+      "hi"
+      |> AgentDeliveryPayload.provider_message_content(slash_metadata)
+      |> String.split("\n")
+      |> Enum.at(3)
+
+    assert is_binary(normal_slack_hint) and normal_slack_hint != ""
+    assert is_binary(slash_hint) and slash_hint != ""
+    assert slash_hint != normal_slack_hint
   end
 
   test "an iMessage SMS fallback source exposes message_transport and short-SMS guidance" do

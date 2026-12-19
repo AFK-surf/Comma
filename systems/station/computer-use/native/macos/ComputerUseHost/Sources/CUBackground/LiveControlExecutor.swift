@@ -498,7 +498,9 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 let win: LiveControlWindowInfo
                 var verifyFocus: (() -> String?)?
                 if let x, let y {
-                    let (targetWin, pt, _) = try targetAt(CGPoint(x: x, y: y), snap: true)
+                    let raw = CGPoint(x: x, y: y)
+                    let (targetWin, pt, _) = try targetAt(raw, snap: true)
+                    try checkPatchGuard(observedPt: raw, currentPt: pt)
                     win = targetWin; movedPt = pt
                     cursorSink.glide(to: pt, kind: .click(button: .left, clicks: 1), window: win)
                     if win.windowLayer == 0 {

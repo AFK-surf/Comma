@@ -167,10 +167,7 @@ pub fn check_node(
         }
       }
       _ => {
-        let _ = v.box(fn(c : view::View) -> Unit {
-          if hint != "" {
-            let _ = c.padding(view::Live::Is((0.0, tw(0.5), 0.0, 0.0)))
-          }
+        let boxed = fn(c : view::View) -> Unit {
           let corner = if size == ControlSize::ControlSm { comma_tokens::radius_xs } else { comma_tokens::radius_md }
           match lazy_look {
             None => {
@@ -200,7 +197,16 @@ pub fn check_node(
               }
             }
           }
-        })
+        }
+        // (with a hint the box's `mt-0.5` is a wrapper's, so the box and its focus ring stay exactly `side` square)
+        if hint != "" {
+          let _ = v.box(fn(o : view::View) -> Unit {
+            let _ = o.padding(view::Live::Is((0.0, tw(0.5), 0.0, 0.0))).shrink(view::Live::Is(0.0))
+            let _ = o.box(boxed)
+          })
+        } else {
+          let _ = v.box(boxed)
+        }
         if show_label {
           label_column(v, label, hint, small=small_label)
         }
@@ -254,7 +260,8 @@ pub fn radio_look(b : view::View, on : () -> Bool, disabled : () -> Bool) -> Uni
 /// Comma's lone radio in `parent`, on while `on` says; pressed, `pick` is called. Read out a radio named `label`.
 pub fn radio_node(parent : view::View, on : () -> Bool, pick : () -> Unit, label : () -> String, disabled~ : () -> Bool = fn() { false }) -> view::View {
   headless::choice(parent, headless::ChoiceKind::Radio, label, on, fn(_v : view::View) { pick() }, disabled=disabled, fn(b : view::View, _c : headless::Choice) -> Unit {
-    let _ = b.cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
+    // (the host is the circle's own size: its focus ring is round, `side / 2`)
+    let _ = b.cursor(view::Live::By(fn() { interactive_cursor(disabled~) })).radius(view::Live::Is(tw(2.0)))
     radio_look(b, on, disabled)
     ring_node(b)
   })
@@ -286,7 +293,7 @@ pub fn radio_group_node(parent : view::View, options : Array[(String, String)], 
       let (l, h) = options[at]
       choice_row(g, l, h, fn(c : view::View) {
         let _ = rg.item(c, fn() { at }, fn() { l }, fn(b : view::View, it : headless::RadioItem) -> Unit {
-          let _ = b.cursor(view::Live::By(fn() { interactive_cursor(disabled=fn() { it.disabled() }) }))
+          let _ = b.cursor(view::Live::By(fn() { interactive_cursor(disabled=fn() { it.disabled() }) })).radius(view::Live::Is(tw(2.0)))
           radio_look(b, fn() { it.chosen() }, fn() { it.disabled() })
           ring_node(b)
         })

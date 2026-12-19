@@ -36,12 +36,20 @@ pub fn ProactivityHost::sensor_status(self : ProactivityHost) -> String {
 // (the coding tools on this Mac as the local run reads them: none without a run scope, as `useLocalRun`'s `scope`)
 fn ProactivityHost::local_cli_view(self : ProactivityHost) -> Option[comma_app_state::ProactivityLocalCli] {
   let st = self.local_run.state()
-  if st.run_scope.is_none() {
-    return None
+  let run_sc = match st.run_scope {
+    Some(v) => v.run_scope
+    None => return None
   }
   let tools : Array[comma_app_state::ProactivityLocalTool] = []
   for p in st.preferences {
-    tools.push(comma_app_state::ProactivityLocalTool::{ runtime: p.runtime, enabled: p.enabled, available: p.available })
+    let account_source = match p.account_source {
+      Some(LocalCliAccountSource::Workspace) => "workspace"
+      Some(LocalCliAccountSource::LocalCli) => "local_cli"
+      Some(LocalCliAccountSource::LocalModel) => "local_model"
+      Some(LocalCliAccountSource::Mixed) => "mixed"
+      None => ""
+    }
+    tools.push(comma_app_state::ProactivityLocalTool::{ runtime: p.runtime, enabled: p.enabled, available: p.available, account_source })
   }
   let loaded = st.status == Some(LocalRunStatus::Ready)
   Some(comma_app_state::ProactivityLocalCli::{
@@ -50,6 +58,9 @@ fn ProactivityHost::local_cli_view(self : ProactivityHost) -> Option[comma_app_s
     tools: tools.to_imm(),
     choice: if loaded { match st.choice { Some(c) => Some((c.runtime, c.target_dir)); None => None } } else { None },
     forget_failed: self.local_forget_failed,
+    wanted: self.local_cli_wanted.to_imm(),
+    failed_runtime: self.local_cli_failed_runtime,
+    device_name: run_sc.device_name,
   })
 }
 
@@ -241,6 +252,44 @@ pub fn ProactivityHost::settings_cmd(self : ProactivityHost, cmd : comma_app_sta
         Some(o) => {
           self.local_forget_failed = false
           self.local_run.clear_local_cli_choice(o, done=fn(a : LocalRunAnswer) { self.local_forget_failed = !a.ok })
+        }
+        None => ()
+      }
+    comma_app_state::ProactivityCmd::SetLocalToolEnabled(runtime, enabled) =>
+      match self.local_origin() {
+        Some(o) => {
+          let mut replaced = false
+          for i in 0..<self.local_cli_wanted.length() {
+            if self.local_cli_wanted[i].0 == runtime {
+              self.local_cli_wanted[i] = (runtime, enabled)
+              replaced = true
+              break
+            }
+          }
+          if !replaced {
+            self.local_cli_wanted.push((runtime, enabled))
+          }
+          if self.local_cli_failed_runtime == runtime {
+            self.local_cli_failed_runtime = ""
+          }
+          let rev = self.local_run.state().revision
+          self.local_run.set_local_cli_preference(o, runtime, enabled, revision=rev, done=fn(a : LocalRunAnswer) {
+            let next : Array[(String, Bool)] = []
+            for w in self.local_cli_wanted {
+              if w.0 != runtime {
+                next.push(w)
+              }
+            }
+            self.local_cli_wanted.clear()
+            for w in next {
+              self.local_cli_wanted.push(w)
+            }
+            if !a.ok {
+              self.local_cli_failed_runtime = runtime
+            } else if self.local_cli_failed_runtime == runtime {
+              self.local_cli_failed_runtime = ""
+            }
+          })
         }
         None => ()
       }

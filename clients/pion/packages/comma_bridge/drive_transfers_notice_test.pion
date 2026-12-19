@@ -8,7 +8,7 @@ import "comma_core"
 fn dtn_notice(b : Bridge) -> comma_app_state::Notice {
   match b.model.ui.notice.get() {
     Some(n) => n
-    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", file_name: "", progress: None }
+    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", detail_zh: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", file_name: "", progress: None }
   }
 }
 

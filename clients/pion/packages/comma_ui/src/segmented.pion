@@ -227,7 +227,7 @@ pub fn segmented_button_group_node(
         fn() { chosen.get().to_string() },
         fn() { comma_tokens::radius_md },
         fn() { let c = cs(); if dk() { c.bg_quaternary } else { c.bg_primary } },
-        shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+        shadow=fn() { if dk() { comma_tokens::shadow_dark_xs() } else { comma_tokens::shadow_xs() } },
       )
       track_ref.v = Some(seg)
       let mut i = 0
@@ -258,7 +258,7 @@ pub fn segmented_button_group_node(
             .words(view::Live::Is(l), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1))
             .ink(view::Live::By(fn() {
               let c = cs()
-              if on() { c.text_primary } else { mix(c.text_tertiary, hand.shown(b), c.text_primary) }
+              if on() { c.text_primary } else { mix(c.text_primary, hand.shown(b), c.text_tertiary) }
             }))
           })
           ring_node(b, ink=focus_ink_gray())

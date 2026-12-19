@@ -100,10 +100,11 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
 
   def teams_signup(conn, params) do
     current_user = conn.assigns[:current_user]
+    auth_session = conn.assigns[:current_auth_session]
 
     if current_user && params["mode"] != "new" do
       page = parse_page(params["page"])
-      page_data = Orgs.list_user_orgs_with_roles_page(current_user.id, page, per_page: 20)
+      page_data = session_orgs_with_roles_page(current_user.id, auth_session, page)
 
       if page_data.items != [] or page > 1 do
         render_teams_chooser(conn, current_user, page_data, params)
@@ -112,10 +113,40 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
       end
     else
       has_existing_orgs =
-        not is_nil(current_user) and not is_nil(Orgs.first_org_for_user(current_user.id))
+        not is_nil(current_user) and session_has_existing_orgs?(current_user.id, auth_session)
 
       render_teams_new_purchase(conn, params, current_user, has_existing_orgs)
     end
+  end
+
+  defp session_orgs_with_roles_page(user_id, %{sso_org_id: sso_org_id}, page)
+       when is_binary(sso_org_id) do
+    items =
+      if page == 1 do
+        with {:ok, org} <- Orgs.get_org(sso_org_id),
+             {:ok, role} <- Memberships.org_role(org.id, user_id) do
+          [%{org: org, role: role}]
+        else
+          _ -> []
+        end
+      else
+        []
+      end
+
+    %{items: items, has_next: false, page: page}
+  end
+
+  defp session_orgs_with_roles_page(user_id, _auth_session, page) do
+    Orgs.list_user_orgs_with_roles_page(user_id, page, per_page: 20)
+  end
+
+  defp session_has_existing_orgs?(user_id, %{sso_org_id: sso_org_id})
+       when is_binary(sso_org_id) do
+    match?({:ok, _role}, Memberships.org_role(sso_org_id, user_id))
+  end
+
+  defp session_has_existing_orgs?(user_id, _auth_session) do
+    not is_nil(Orgs.first_org_for_user(user_id))
   end
 
   defp render_teams_chooser(conn, current_user, page_data, params) do
@@ -287,7 +318,8 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
     current_user = conn.assigns[:current_user]
 
     has_existing_orgs =
-      not is_nil(current_user) and not is_nil(Orgs.first_org_for_user(current_user.id))
+      not is_nil(current_user) and
+        session_has_existing_orgs?(current_user.id, conn.assigns[:current_auth_session])
 
     with {:ok, purchase_id} <- Ecto.UUID.cast(get_session(conn, :teams_purchase_id) || ""),
          {:ok, snapshot} <-
@@ -1190,11 +1222,18 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
     conn
     |> clear_oidc_session()
     |> DashAuth.put_token_in_session(token)
-    |> render_remember_orgs(user, org_id, "/")
+    |> render_remember_orgs(user, org_id, "/", sso_only?: true)
   end
 
-  defp render_remember_orgs(conn, user, fallback_org_id, next_path) do
-    case login_orgs(user, fallback_org_id) do
+  defp render_remember_orgs(conn, user, fallback_org_id, next_path, opts \\ []) do
+    orgs =
+      if Keyword.get(opts, :sso_only?, false) do
+        fallback_login_orgs(fallback_org_id)
+      else
+        login_orgs(user, fallback_org_id)
+      end
+
+    case orgs do
       [_ | _] = orgs -> render(conn, :remember_orgs, layout: false, orgs: orgs, next: next_path)
       {:error, :not_found} -> redirect(conn, to: next_path)
     end

@@ -97,9 +97,9 @@ func handle(_ command: HostCommand) {
     case .listen:
         cua.close()
         controller.handle(command)
-    case let .listenCua(epoch, liveAudio):
+    case let .listenCua(epoch, liveAudio, skydive):
         controller.cancel()
-        cua.summon(epoch: epoch, liveAudio: liveAudio)
+        cua.summon(epoch: epoch, liveAudio: liveAudio, skydive: skydive)
     case let .cuaTranscript(epoch, commandId, _, isFinal):
         cua.transcript(epoch: epoch, commandId: commandId, isFinal: isFinal)
     case let .cuaTranscriptError(epoch, commandId, code):

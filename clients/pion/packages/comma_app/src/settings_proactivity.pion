@@ -268,7 +268,7 @@ fn proactivity_local_empty(m : comma_app_state::AppModel) -> Bool {
 // folder it runs in while one is chosen.
 fn proactivity_local_cli(card : view::View, f : Frame) -> Unit {
   let m = f.model
-  let cli = fn() { m.proactivity_runtime().local_cli.unwrap_or(comma_app_state::ProactivityLocalCli::{ loaded: false, failed: false, tools: [].to_imm(), choice: None, forget_failed: false }) }
+  let cli = fn() { m.proactivity_runtime().local_cli.unwrap_or(comma_app_state::proactivity_local_cli_empty) }
   card.switch_by(cli, fn(cc : view::View, l : comma_app_state::ProactivityLocalCli) -> Unit {
     let offered = comma_app_state::proactivity_local_offered(l)
     let current = comma_app_state::proactivity_local_current(l)

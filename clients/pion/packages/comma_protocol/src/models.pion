@@ -240,6 +240,13 @@ pub fn SalixMessage::source_message_ids(self : SalixMessage) -> Array[String] {
   out
 }
 
+pub fn SalixMessage::thread_summary(self : SalixMessage) -> Option[ThreadSummary] {
+  match self.raw.get("thread_summary") {
+    Some(s) => decode_thread_summary_opt(s)
+    None => None
+  }
+}
+
 // `commaConversationSchema` (api-schemas.ts:356).
 pub struct Conversation {
   pub group_id : String
@@ -321,6 +328,8 @@ pub struct MessagePage {
   pub covered : Option[SeqRange]
   pub bounds : Option[SeqRange]
   pub has_older : Bool
+  pub threads_indexed : Option[Bool]
+  pub applied_scope : Option[ThreadScope]
 }
 
 pub fn decode_message_page(v : json::Json, path : String) -> Result[MessagePage, DecodeError] {
@@ -330,12 +339,28 @@ pub fn decode_message_page(v : json::Json, path : String) -> Result[MessagePage,
   for i, r in rows {
     messages.push(decode_message(r, path + ".data[" + i.to_string() + "]")?)
   }
+  let applied_scope = match opt_enum(v, "applied_scope", path, ["main", "all"])? {
+    Some(s) => decode_thread_scope(s)
+    None => None
+  }
   Ok(MessagePage::{
     messages,
     covered: decode_range(v, "covered", path)?,
     bounds: decode_range(v, "bounds", path)?,
     has_older: opt_bool(v, "has_older", path)? == Some(true),
+    threads_indexed: opt_bool(v, "threads_indexed", path)?,
+    applied_scope,
   })
+}
+
+#derive(Eq)
+pub struct LatestCollabMessage { pub user_id : Option[String]; pub user_name : Option[String]; pub text : String }
+
+fn decode_latest_collab_message(v : json::Json) -> Option[LatestCollabMessage] {
+  match v {
+    json::Json::Object(_) => Some(LatestCollabMessage::{ user_id: fail_open_trimmed_str(v, "user_id", 256), user_name: fail_open_trimmed_str(v, "user_name", 256), text: fail_open_trimmed_str(v, "text", 2048)? })
+    _ => None
+  }
 }
 
 // `taskConversationSchema` (comma/schemas.ts:281): one row of a workspace's Task list.
@@ -367,6 +392,12 @@ pub struct TaskConversation {
   pub last_message_text : Option[String]
   // The text of the Task's latest Agent Message (`latest_agent_text`, comma/schemas.ts:413).
   pub latest_agent_text : Option[String]
+  // First sentence of the Router thread this Task was created from, when authorized (#8207 / #8211).
+  pub origin_thread_preview : Option[String]
+  // Root message id of that originating Router thread, when known (#8207 / #8211).
+  pub origin_thread_root_message_id : Option[String]
+  // Latest human speaker & message excerpt in a Collaborative Task (`together`, #8207 / #8211).
+  pub latest_collab_message : Option[LatestCollabMessage]
   // A Task together: the User ids of the people it was started with (`together`, api-schemas.ts:434; none: not one).
   pub together : Array[String]
   // A Task together: how many people it has now, its host included (`together_count`; `together` names the first 8).
@@ -540,6 +571,10 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
       }
     None => None
   }
+  let latest_collab_message = match v.get("latest_collab_message") {
+    Some(cm) => decode_latest_collab_message(cm)
+    None => None
+  }
   Ok(TaskConversation::{
     group_id: req_str_bounded(v, "group_id", path, 1, 256)?,
     id: req_str_bounded(v, "id", path, 1, 256)?,
@@ -568,6 +603,9 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     last_message_role,
     last_message_text,
     latest_agent_text,
+    origin_thread_preview: fail_open_trimmed_str(v, "origin_thread_preview", 2048),
+    origin_thread_root_message_id: fail_open_trimmed_str(v, "origin_thread_root_message_id", 256),
+    latest_collab_message,
     together: opt_str_array(v, "together", path)?.unwrap_or([]),
     together_count,
     task_loop,
@@ -783,6 +821,9 @@ pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> 
     last_message_role: None,
     last_message_text: None,
     latest_agent_text: None,
+    origin_thread_preview: None,
+    origin_thread_root_message_id: None,
+    latest_collab_message: None,
     together: [],
     together_count: None,
     task_loop: None,
@@ -867,6 +908,12 @@ pub struct ConversationEvent {
   pub source_message_ids : Array[String]
   pub messages : Option[Array[SalixMessage]]
   pub after_seq : Option[Int64]
+  pub message : Option[SalixMessage]
+  pub thread_summary : Option[ThreadSummary]
+  pub unread_thread_count : Option[Int]
+  pub threads_indexed : Option[Bool]
+  pub applied_scope : Option[ThreadScope]
+  pub thread_root_message_id : Option[String]
   pub participant_draft : Option[DraftFrame]
   pub participant_status : Option[ParticipantStatus]
   pub activity : Option[ChatActivity]
@@ -905,6 +952,15 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
       None => None
     }
   }
+  // `message` may be a SalixMessage object (`event: message`) or a string (error frame): fail-open.
+  let message = match v.get("message") {
+    Some(m_val) => match m_val { json::Json::Object(_) => match decode_message(m_val, path + ".message") { Ok(m) => Some(m); Err(_) => None }; _ => None }
+    None => None
+  }
+  let thread_summary = match v.get("thread_summary") { Some(s) => decode_thread_summary_opt(s); None => None }
+  let unread_thread_count = match opt_int(v, "unread_thread_count", path)? { Some(n) if n >= 0L => Some(n.to_int()); Some(_) => return Err(DecodeError::new(path + ".unread_thread_count", "expected nonnegative")); None => None }
+  let applied_scope = match opt_enum(v, "applied_scope", path, ["main", "all"])? { Some(s) => decode_thread_scope(s); None => None }
+  let thread_root_message_id = match opt_str(v, "thread_root_message_id", path)? { Some(s) if s != "" => Some(s); _ => None }
   Ok(ConversationEvent::{
     ty,
     conversation_id: opt_str(v, "conversation_id", path)?,
@@ -924,6 +980,12 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
     source_message_ids: opt_str_array(v, "source_message_ids", path)?.unwrap_or([]),
     messages,
     after_seq: opt_int(v, "after_seq", path)?,
+    message,
+    thread_summary,
+    unread_thread_count,
+    threads_indexed: opt_bool(v, "threads_indexed", path)?,
+    applied_scope,
+    thread_root_message_id,
     participant_draft,
     participant_status,
     activity: if ty == "activity" { decode_activity(v) } else { None },
@@ -1127,6 +1189,10 @@ fn decode_participant_draft(d : json::Json) -> Option[DraftFrame] {
   revision < 0L || ids.length() == 0 {
     return None
   }
+  let thread_root_message_id = match d.get_str("thread_root_message_id") {
+    Some(r) if r != "" => Some(r)
+    _ => None
+  }
   Some(DraftFrame::{
     conversation_id,
     delta: None,
@@ -1136,5 +1202,6 @@ fn decode_participant_draft(d : json::Json) -> Option[DraftFrame] {
     revision: Some(revision),
     source_message_ids: ids,
     text,
+    thread_root_message_id,
   })
 }

@@ -629,7 +629,7 @@ fn breadcrumb(parent : view::View, space_name : () -> String, path : Array[Strin
         }, fn(b : view::View) {
           let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_xs))
           let _ = drive_cut_words(b, crumb, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.text_secondary } else { c.text_quaternary } }, grows=true)
-        })
+        }, hover_ground=false)
         let _ = b
       }
       depth += 1
@@ -721,7 +721,7 @@ fn sort_head(parent : view::View, col : comma_app_state::DriveSortColumn, label 
   let active = fn() { sort.get().column == col }
   plain_button(parent, fn() { msg("drive_sort_by", args=[("column", label)]) }, fn() {
     comma_ui::cause(fn() { sort.set(signals::untracked(fn() { sort.get() }).pressed(col)) })
-  }, fn(b : view::View) {
+  }, hover_ground=false, fn(b : view::View) {
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).radius(view::Live::Is(comma_tokens::radius_xs)).shrink(view::Live::Is(0.0))
     .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("drive_sort_by", args=[("column", label)]), selected=active())) }))
     let _ = words_node(b, fn() { label }, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if active() { c.text_primary } else if comma_ui::lit(b, fn() { true }) { c.text_secondary } else { c.text_quaternary } }, weight=comma_tokens::weight_medium, max_lines=1)
@@ -847,7 +847,7 @@ fn row_action(parent : view::View, icon : String, label : () -> String, press : 
   plain_button(parent, label, press, fn(b : view::View) {
     let _ = b.width(view::Live::Is(Some(comma_ui::tw(5.0)))).height(view::Live::Is(Some(comma_ui::tw(5.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     let _ = comma_ui::icon_node(b, ic(icon), comma_ui::tw(5.0), fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.text_secondary } else { c.text_quaternary } })
-  })
+  }, hover_ground=false)
 }
 
 ///|

@@ -9,7 +9,7 @@ final class EscapeKey {
     /// The Carbon calls: tests replace them.
     struct System {
         var install: (_ handler: EventHandlerUPP, _ context: UnsafeMutableRawPointer, _ out: inout EventHandlerRef?) -> OSStatus
-        var register: (_ id: EventHotKeyID, _ out: inout EventHotKeyRef?) -> OSStatus
+        var register: (_ keyCode: UInt32, _ modifiers: UInt32, _ id: EventHotKeyID, _ out: inout EventHotKeyRef?) -> OSStatus
         var unregister: (EventHotKeyRef) -> Void
         var remove: (EventHandlerRef) -> Void
 
@@ -18,8 +18,8 @@ final class EscapeKey {
                 var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
                 return InstallEventHandler(GetApplicationEventTarget(), handler, 1, &pressed, context, &out)
             },
-            register: { id, out in
-                RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &out)
+            register: { keyCode, modifiers, id, out in
+                RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &out)
             },
             unregister: { _ = UnregisterEventHotKey($0) },
             remove: { _ = RemoveEventHandler($0) }
@@ -33,6 +33,7 @@ final class EscapeKey {
     private let system: System
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    private var registeredSkydive: Bool?
 
     init(system: System = .carbon, onPress: @escaping () -> Void) {
         self.system = system
@@ -43,9 +44,13 @@ final class EscapeKey {
         unregister()
     }
 
-    /// Whether Esc is now this one's; a failed step undoes the others.
-    func register() -> Bool {
-        guard hotKey == nil else { return true }
+    /// Whether the emergency stop hot key is now registered (bare Esc normally, Ctrl+Option+End in Skydive mode
+    /// so injected Esc presses never self-stop); a failed step undoes the others.
+    func register(skydive: Bool = false) -> Bool {
+        if hotKey != nil {
+            if registeredSkydive == skydive { return true }
+            unregister()
+        }
         let installed = system.install({ _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var pressed = EventHotKeyID()
@@ -58,12 +63,15 @@ final class EscapeKey {
             MainActor.assumeIsolated { key.pressed() }
             return noErr
         }, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        let keyCode = skydive ? UInt32(kVK_End) : UInt32(kVK_Escape)
+        let modifiers = skydive ? UInt32(controlKey | optionKey) : 0
         guard installed == noErr, handler != nil,
-              system.register(Self.id, &hotKey) == noErr, hotKey != nil
+              system.register(keyCode, modifiers, Self.id, &hotKey) == noErr, hotKey != nil
         else {
             unregister()
             return false
         }
+        registeredSkydive = skydive
         return true
     }
 
@@ -72,6 +80,7 @@ final class EscapeKey {
         if let handler { system.remove(handler) }
         hotKey = nil
         handler = nil
+        registeredSkydive = nil
     }
 
     /// The hot key's id says it is this Esc.

@@ -108,3 +108,54 @@ test "B9 missing roots differ from broken entries and volume scripts use fixed o
   debug_assert(cua_volume_script(.Set(35)) == "set volume output volume 35 without output muted", "positive")
   debug_assert(cua_volume_script(.Step(true)).contains("v > 90") && cua_volume_script(.Step(false)).contains("v < 10"), "clamp")
 }
+
+// Skydive: the tray and the native menu keep Quick Control Computer's row while Skydive runs it (Windows, or macOS on
+// the Skydive engine), and lose it once it stops.
+test "quick cua row: shown while Skydive runs it, gone when it does not" {
+  let win = quick_cua_runs(DesktopOs::Windows, false, true, true, true)
+  debug_assert(win, "Windows with Skydive runs it")
+  debug_assert(quick_cua_row(win, "Alt+Space") == Some("Alt+Space"), "its row with its keys")
+  debug_assert(quick_cua_runs(DesktopOs::MacOS, true, true, true, true), "macOS on the Skydive engine runs it")
+  let off = quick_cua_runs(DesktopOs::Windows, false, false, true, true)
+  debug_assert(!off && quick_cua_row(off, "Alt+Space") is None, "setting off: no row")
+  debug_assert(!quick_cua_runs(DesktopOs::Windows, false, true, true, false), "Skydive not there: not run")
+  debug_assert(!quick_cua_runs(DesktopOs::Windows, false, true, false, true), "Windows without Skydive: not run")
+  let json = menus_json(false, true, quick_cua=quick_cua_row(win, "Alt+Space"), windows=true)
+  debug_assert(json.contains("\"action\":\"quick_cua\""), "the Windows tray menu has the row")
+  debug_assert(!menus_json(false, true, quick_cua=quick_cua_row(off, "Alt+Space"), windows=true).contains("\"action\":\"quick_cua\""), "and loses it when off")
+}
+
+test "changing a Quick Control Computer chord rolls back to the old working chord when OS refuses" {
+  let calls : Array[String] = []
+  let clear = fn() { calls.push("clear") }
+  let register = fn(chord : String) { calls.push(chord); chord != "Alt+Shift+K" }
+  let custom = "Ctrl+Shift+Space"
+  debug_assert(follow_cua_binding(custom, "Alt+Space", "Alt+Space", "registered", clear, register) == (custom, "registered", false), "custom binding")
+  debug_assert(follow_cua_binding(custom, custom, custom, "registered", clear, register) == (custom, "registered", false), "unchanged frame")
+  debug_assert(follow_cua_binding("Alt+Shift+K", custom, custom, "registered", clear, register) == (custom, "unavailable", true), "OS refused: restores old working chord")
+  debug_assert(follow_cua_binding(custom, custom, custom, "unavailable", clear, register) == (custom, "unavailable", false), "unchanged frame preserves unavailable feedback")
+  debug_assert(follow_cua_binding("", custom, custom, "unavailable", clear, register) == ("", "unset", false), "cleared")
+  debug_assert(calls == ["clear", custom, "clear", "Alt+Shift+K", custom, "clear"], "failed bind re-registers old chord")
+}
+
+test "Skydive stops when Quick Control Computer is off or switches to LiveControl" {
+  debug_assert(!should_stop_skydive(true, true), "keep the active Skydive run")
+  debug_assert(should_stop_skydive(true, false), "switched to LiveControl")
+  debug_assert(should_stop_skydive(false, true) && should_stop_skydive(false, false), "turned off")
+}
+
+test "an open Quick CUA window replaces its stop shortcut when the engine changes" {
+  let calls : Array[String] = []
+  let clear = fn() { calls.push("clear") }
+  let register = fn(chord : String) { calls.push(chord); true }
+  let sky = follow_cua_stop_chord(true, "Escape", clear, register)
+  debug_assert(sky == "Ctrl+Alt+End", "Skydive stop shortcut")
+  debug_assert(follow_cua_stop_chord(true, sky, clear, register) == sky, "same engine keeps the registration")
+  debug_assert(follow_cua_stop_chord(false, sky, clear, register) == "Escape", "LiveControl stop shortcut")
+  debug_assert(calls == ["clear", "Ctrl+Alt+End", "clear", "Escape"], "clear before registering each new shortcut")
+}
+
+test "quick cua excludes only its own capture through the entire session" {
+  let spec = quick_cua_window_spec((120.0, 30.0, 1440.0, 900.0))
+  debug_assert(spec.contains("\"excludeFromOwnCapture\":true") && !spec.contains("\"excludeFromCapture\""), "system screenshots stay available")
+}

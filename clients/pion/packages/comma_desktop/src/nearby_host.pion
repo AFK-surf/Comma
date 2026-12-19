@@ -10,9 +10,9 @@
 //   minutes after it was accepted.
 // - Send: scans and sends (`opendropkit find`, `send --url`), one at a time; a scan's receivers are good for two
 //   minutes.
-// - Advertise and Serve: this computer's receiver on the local network (`_comma-nearby._tcp`, the system's Bonjour
-//   `dns-sd -R`), on while the AirDrop one is, named as it is and naming its AirDrop id, so a scan that finds both
-//   lists it once.
+// - Advertise and Serve: this computer's receiver on the local network (`_comma-nearby._tcp`, in-process Bonjour via
+//   `DNSServiceRegister` on macOS, `avahi-publish-service` on Linux), on while the AirDrop one is, named as it is and
+//   naming its AirDrop id, so a scan that finds both lists it once.
 // - Browse and Post: Comma receivers on the local network looked for, and an invite posted to one.
 //
 // The client control's `airdrop` module (client-control/index.ts over `AirDropService` and `AirDropSender`) is served
@@ -221,6 +221,8 @@ pub struct NearbyHost {
   mut lan_name : String
   mut lan_air : String
   mut adv_link : Option[ChildLink]
+  mut adv_in_process : Bool
+  mut stopped : Bool
   lan_invites : Map[Int, String]
   // (the window's root given: the timers set before it are set then)
   mut mounted : (view::View) -> Unit
@@ -286,6 +288,8 @@ pub fn NearbyHost::new(model : comma_app_state::AppModel, ports : NearbyPorts, d
     lan_name: "",
     lan_air: "",
     adv_link: None,
+    adv_in_process: false,
+    stopped: false,
     lan_invites: Map::new(),
     mounted: fn(_r : view::View) { () },
   }
@@ -397,6 +401,17 @@ pub fn NearbyHost::reset(self : NearbyHost) -> Unit {
   self.receive_stop()
   self.lan_stop()
   self.sync_lan()
+}
+
+///|
+/// Monotonic shutdown (app quit): stops AirDrop receiver, LAN listener/advertisement, in-flight sends/posts and held
+/// offers without restarting anything; subsequent start/sync calls are ignored.
+pub fn NearbyHost::shutdown(self : NearbyHost) -> Unit {
+  if self.stopped {
+    return
+  }
+  self.stopped = true
+  self.reset()
 }
 
 // --- AirDrop reception ----------------------------------------------------------------------------------------------
@@ -643,6 +658,9 @@ fn NearbyHost::progress(self : NearbyHost, id : String, fraction : Double) -> Un
 /// The receiver on under `name` (desk.pion asks; `--name` read again each start), its files in `recv_dir/<id>` and its
 /// identity in `id_dir`; a running one renamed is started again, which ends a transfer in flight.
 pub fn NearbyHost::receive_start(self : NearbyHost, prog : String, name : String, recv_dir : String, id_dir : String) -> Unit {
+  if self.stopped {
+    return
+  }
   if self.rx_link is Some(_) && self.rx_name == name && (self.phase == "receiving" || self.phase == "starting") {
     if self.phase == "receiving" {
       (self.on_receiver)(prog + "\n" + name, true)
@@ -1052,7 +1070,7 @@ fn NearbyHost::publish(self : NearbyHost) -> Unit {
 ///|
 /// A scan unless one runs (nearby.ts `find`): AirDrop's and the local network's; found receivers appear as they come.
 pub fn NearbyHost::find(self : NearbyHost) -> Unit {
-  if self.scanning_airdrop || self.scanning_lan {
+  if self.stopped || self.scanning_airdrop || self.scanning_lan {
     return
   }
   self.airdrop_peers = []
@@ -1152,6 +1170,9 @@ fn NearbyHost::lan_peer(self : NearbyHost, row : String) -> Option[LanService] {
 /// that takes no connection gets it over AirDrop when its advertisement names an AirDrop receiver in reach, else the ask
 /// ends `unreachable`.
 pub fn NearbyHost::ask(self : NearbyHost, url : String, peer : String) -> Unit {
+  if self.stopped {
+    return
+  }
   let mut found = false
   for p in self.state.peers {
     if p.id == peer {
@@ -1597,6 +1618,7 @@ pub fn NearbyHost::cc_status(self : NearbyHost) -> json::Json {
 
 /// `airdrop find`: a scan of the client control's own, answered at once with its operation.
 pub fn NearbyHost::cc_find(self : NearbyHost) -> json::Json {
+  if self.stopped { return cc_failed("Comma is quitting.") }
   let why = self.cc_refusal(begin=true)
   if why != "" { return cc_failed(why) }
   self.scanned = []
@@ -1607,6 +1629,7 @@ pub fn NearbyHost::cc_find(self : NearbyHost) -> json::Json {
 /// `airdrop send`: the files checked (a `/drive/…` one found in the local Drive folder) and then sent, answered at
 /// once with its operation; the same `requestId` again answered with that one.
 pub fn NearbyHost::cc_send(self : NearbyHost, request_id : String, peer : String, paths : Array[String]) -> json::Json {
+  if self.stopped { return cc_failed("Comma is quitting.") }
   let why = self.cc_refusal(begin=false)
   if why != "" { return cc_failed(why) }
   match self.cc_op(request_id) {
@@ -1704,6 +1727,9 @@ pub fn local_drive_root(m : comma_app_state::AppModel) -> String {
 // off), whether or not this Mac has an AirDrop receiver, under the AirDrop name and naming that receiver's id once it
 // has one; restarted when either changes, off otherwise; nothing where the system has no mDNS tool to advertise with)
 fn NearbyHost::sync_lan(self : NearbyHost) -> Unit {
+  if self.stopped {
+    return
+  }
   let wanted = self.advertiser != "" && signals::untracked(fn() { self.model.user_id.get() != "" && self.model.pref_on("showInAirDrop", true) })
   if !wanted {
     self.lan_stop()
@@ -1731,6 +1757,10 @@ fn NearbyHost::lan_stop(self : NearbyHost) -> Unit {
     Some(l) => l.end()
     None => ()
   }
+  if self.adv_in_process {
+    self.adv_in_process = false
+    let _ = (self.ports.run)(NearbyLane::Advertise, NearbyCmd::StopAdvertise)
+  }
   self.lan_link = None
   self.adv_link = None
   self.lan_port = 0
@@ -1747,29 +1777,39 @@ fn NearbyHost::serving(self : NearbyHost, port : Int) -> Unit {
   // (each receiver says it once, in the order they were asked for on their lane: only the latest one's counts, a
   // retired one's late word never owns an advertisement)
   self.servings += 1
-  if self.lan_link is None || self.servings != self.serves {
+  if self.stopped || self.lan_link is None || self.servings != self.serves {
     return
   }
   match self.adv_link {
     Some(l) => l.end()
     None => ()
   }
+  self.adv_link = None
   if port <= 0 {
+    if self.adv_in_process {
+      self.adv_in_process = false
+      let _ = (self.ports.run)(NearbyLane::Advertise, NearbyCmd::StopAdvertise)
+    }
     hostapi::log("nearby: the local network receiver could not listen.")
     return
   }
   self.lan_port = port
+  let tag = self.next_tag
+  self.next_tag += 1
+  // (macOS: in-process Bonjour via DNSServiceRegister; Linux: Avahi's `avahi-publish-service`)
+  if self.advertiser.ends_with("dns-sd") {
+    self.adv_in_process = true
+    let _ = (self.ports.run)(NearbyLane::Advertise, NearbyCmd::Advertise(tag, self.lan_name, port, self.lan_id, self.lan_air))
+    return
+  }
   let link = ChildLink::new()
   self.adv_link = Some(link)
   let txt = ["v=1", "id=" + self.lan_id]
   if self.lan_air != "" {
     txt.push("airdrop=" + self.lan_air)
   }
-  // (macOS: Bonjour's `dns-sd -R`; Linux: Avahi's `avahi-publish-service`)
-  let argv = if self.advertiser.ends_with("dns-sd") { [self.advertiser, "-R", self.lan_name, NEARBY_SERVICE, "local", port.to_string()] } else { [self.advertiser, self.lan_name, NEARBY_SERVICE, port.to_string()] }
+  let argv = [self.advertiser, self.lan_name, NEARBY_SERVICE, port.to_string()]
   argv.extend(txt)
-  let tag = self.next_tag
-  self.next_tag += 1
   let _ = (self.ports.run)(NearbyLane::Advertise, NearbyCmd::Child(tag, argv.to_imm(), link, [], 65536))
 }
 
@@ -1854,10 +1894,35 @@ pub fn nearby_workers() -> (Array[ui::Worker[NearbyCmd, NearbyEv]], ImmArray[ui:
 }
 
 ///|
-/// Each lane's thread in `s`.
-pub fn nearby_run(w : World, s : Scope, ctxs : ImmArray[ui::WorkerCtx[NearbyCmd, NearbyEv]]) -> Unit {
-  for c in ctxs {
-    spawn(s, fn() -> Unit { c.run_loop(fn(cmd : NearbyCmd, emit : (NearbyEv) -> Unit) { nearby_step(w, cmd, emit) }) })
+/// Each lane's thread in `s`. When `stopped` is given, it is set to 1 once every critical lane (Receive, Send,
+/// Advertise, Serve, Post) has exited its loop.
+pub fn nearby_run(w : World, s : Scope, ctxs : ImmArray[ui::WorkerCtx[NearbyCmd, NearbyEv]], stopped~ : Option[AtomicInt] = None) -> Unit {
+  let done = AtomicInt::new(0)
+  let mut critical = 0
+  for i, _c in ctxs {
+    if i < NEARBY_LANES.length() && NEARBY_LANES[i] != NearbyLane::Browse {
+      critical += 1
+    }
+  }
+  let total = critical
+  if total == 0 {
+    match stopped {
+      Some(flag) => flag.store(1)
+      None => ()
+    }
+  }
+  for i, c in ctxs {
+    let is_critical = i < NEARBY_LANES.length() && NEARBY_LANES[i] != NearbyLane::Browse
+    let ctx = c
+    spawn(s, fn() -> Unit {
+      ctx.run_loop(fn(cmd : NearbyCmd, emit : (NearbyEv) -> Unit) { nearby_step(w, cmd, emit) })
+      if is_critical && done.fetch_add(1) + 1 == total {
+        match stopped {
+          Some(flag) => flag.store(1)
+          None => ()
+        }
+      }
+    })
   }
 }
 

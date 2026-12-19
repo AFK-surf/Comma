@@ -1,0 +1,343 @@
+// 1:1 Pion core tests for Router Chat Threads engine (`router-threads.test.ts`: #8135, #8175, #8187, #8207).
+
+import "comma_protocol"
+
+fn rt_filter(ws : String, g : String, conv : String, unread_only~ : Bool = false, platform~ : String = "", include_muted~ : Bool = true) -> RouterThreadFilter {
+  RouterThreadFilter::{ workspace: ws, group: g, conversation: conv, unread_only, platform, include_muted }
+}
+
+fn rt_target(ws : String, g : String, conv : String, root : String) -> RouterThreadTarget {
+  RouterThreadTarget::{ workspace: ws, group: g, conversation: conv, root_message_id: root }
+}
+
+fn rt_sum_json(root : String, root_seq : Int, replies : Int, last_seq : Int, last_at : Int, unread : Bool, muted~ : Bool = false, read_seq~ : Int = 0, platform~ : String = "") -> String {
+  let p_field = if platform == "" { "" } else { ",\"root_platform_source\":\"" + platform + "\"" }
+  "{\"root_message_id\":\"" + root + "\",\"root_seq\":" + root_seq.to_string() + ",\"root_preview\":\"Root " + root + "\",\"root_actor_type\":\"user\"" + p_field + ",\"reply_count\":" + replies.to_string() + ",\"last_reply_seq\":" + last_seq.to_string() + ",\"last_reply_message_id\":\"m_" + last_seq.to_string() + "\",\"last_reply_at\":" + last_at.to_string() + ",\"last_reply_preview\":\"Reply " + last_seq.to_string() + "\",\"last_reply_actor_type\":\"agent\",\"participants\":[],\"has_pending_card\":false,\"unread\":" + (if unread { "true" } else { "false" }) + ",\"muted\":" + (if muted { "true" } else { "false" }) + ",\"read_seq\":" + read_seq.to_string() + "}"
+}
+
+fn rt_msg_json(id : String, seq : Int, actor : String, text : String, root~ : String = "", crid~ : String = "", summary_json~ : String = "") -> String {
+  let r_f = if root == "" { "" } else { ",\"thread_root_message_id\":\"" + root + "\"" }
+  let c_f = if crid == "" { "" } else { ",\"client_request_id\":\"" + crid + "\"" }
+  let s_f = if summary_json == "" { "" } else { ",\"thread_summary\":" + summary_json }
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + r_f + c_f + s_f + "}"
+}
+
+fn rt_req_count(h : FakeHost, method : String, substr : String) -> Int {
+  let mut n = 0
+  for r in h.sent { if r.req.method == method && r.req.path.contains(substr) { n = n + 1 } }
+  n
+}
+
+fn rt_conv_prefix(group : String, conv : String) -> String {
+  "/v1/comma/groups/" + group + "/conversations/" + conv
+}
+
+fn rt_open_user_chat(h : FakeHost, group : String, conv : String, snapshot_json : String) -> String {
+  h.cmd(CoreCmd::OpenChat(group, conv))
+  let _ = h.answer_detail(group, conv, "{\"data\":[]}", kind="user_chat")
+  let ev_path = rt_conv_prefix(group, conv) + "/events"
+  let _ = h.stream_accept(ev_path, 200, "")
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: " + snapshot_json + "\n\n")
+  ev_path
+}
+
+test "routerThreads: switches scope main <-> all without losing composer draft and refuses agent_task" {
+  let h = signed_in_host()
+  let snap = "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" +
+    rt_msg_json("m_root", 1, "user", "Hello") + "," +
+    rt_msg_json("m_reply", 2, "agent", "Thread reply", root="m_root") +
+    "],\"unread_thread_count\":1,\"threads_indexed\":true,\"applied_scope\":\"all\"}"
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, snap)
+  h.cmd(CoreCmd::SetComposer(CONV, "unsent draft text"))
+  debug_assert(match h.core.chat_view(CONV) { Some(v) => v.rows.length() == 2; None => false }, "all scope shows both root and reply")
+
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  debug_assert(h.core.chat_scope(CONV) == Some(comma_protocol::ThreadScope::Main), "scope set to main")
+  debug_assert(match h.core.chat_view(CONV) { Some(v) => v.composer == "unsent draft text"; None => false }, "composer preserved on scope switch")
+  let _ = h.stream_accept(ev_path + "?message_limit=24&scope=main", 200, "")
+  let snap_main = "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" +
+    rt_msg_json("m_root", 1, "user", "Hello", summary_json=rt_sum_json("m_root", 1, 1, 2, 1000, true)) + "," +
+    rt_msg_json("m_reply", 2, "agent", "Thread reply", root="m_root") + "," +
+    rt_msg_json("m_root2", 5, "user", "Second root") +
+    "],\"unread_thread_count\":1,\"threads_indexed\":true,\"applied_scope\":\"all\"}"
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: " + snap_main + "\n\n")
+  let v_main = match h.core.chat_view(CONV) { Some(v) => v; None => panic() }
+  debug_assert(v_main.rows.length() == 2, "main scope folds reply even when server says applied_scope=all (P1-2)")
+  debug_assert(rt_req_count(h, "GET", "/messages?") == 0, "non-contiguous root seqs 1 & 5 in scope=main bridge without spurious fillGaps (P1-1)")
+
+  // Agent task refuses routerThreads calls and never folds.
+  h.cmd(CoreCmd::OpenChat(GROUP, "t_task1"))
+  let _ = h.answer_detail(GROUP, "t_task1", "{\"data\":[" + rt_msg_json("tm1", 1, "user", "Hi") + "," + rt_msg_json("tm2", 2, "agent", "Reply", root="tm1") + "]}", kind="agent_task")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope("t_task1", Some(comma_protocol::ThreadScope::Main))))
+  debug_assert(h.core.chat_scope("t_task1") is None, "agent_task ignores SetChatScope")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::RefreshList(rt_filter("ws_1", GROUP, "t_task1"))))
+  debug_assert(h.core.router_threads_last_error() is Some(_), "agent_task refuses RefreshList")
+  debug_assert(rt_req_count(h, "GET", "/t_task1/threads") == 0, "never issues /threads on agent_task")
+}
+
+test "routerThreads: O(1) SSE event: message merges without reconnect, suppresses paired conversation_invalidated, routes thread drafts" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let _ = h.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  let ev_path = base + "/events"
+  let _ = h.stream_accept(ev_path, 200, "")
+  let snap = "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "],\"unread_thread_count\":0,\"threads_indexed\":true,\"applied_scope\":\"main\"}"
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: " + snap + "\n\n")
+
+  let f = rt_filter("ws_1", GROUP, CONV)
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f)))
+  let _ = h.respond("GET", base + "/threads", 200, "{\"data\":[],\"has_more\":false,\"unread_thread_count\":0,\"threads_read_all_seq\":0}")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let _ = h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"data\":[],\"has_older\":false,\"has_newer\":false}")
+
+  let _ = h.stream_push(ev_path, "event: message_draft_started\ndata: {\"type\":\"message_draft_started\",\"conversation_id\":\"cnv_1\",\"draft_id\":\"d_1\",\"response_key\":\"rk_1\",\"revision\":0,\"source_message_ids\":[\"m_root\"],\"text\":\"Thinking...\",\"thread_root_message_id\":\"m_root\"}\n\n")
+  debug_assert(h.core.router_thread_messages(t).assistant_draft is Some(_), "matching thread gets assistant_draft")
+  debug_assert(h.core.router_thread_messages(rt_target("ws_1", GROUP, CONV, "m_other")).assistant_draft is None, "other thread does not get draft")
+  debug_assert(match h.core.chat_view(CONV) { Some(v) => v.rows.length() == 1; None => false }, "folded main chat hides thread draft")
+
+  let live_sum = rt_sum_json("m_root", 1, 1, 2, 2000, true)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_r1", 2, "agent", "First reply", root="m_root") + ",\"thread_summary\":" + live_sum + "}\n\n")
+  let _ = h.stream_push(ev_path, "event: conversation_invalidated\ndata: {\"type\":\"conversation_invalidated\"}\n\n")
+  debug_assert(h.stream_open(ev_path), "paired conversation_invalidated suppressed without reconnect")
+  debug_assert(h.core.router_thread_messages(t).messages.length() == 1, "reply merged into thread detail")
+  debug_assert(h.core.router_threads(f).items.length() == 1, "summary upserted into list")
+  debug_assert(h.core.router_threads(f).unread_thread_count == 1, "brand-new replyCount=1 increments unreadThreadCount")
+  debug_assert(h.core.chat_thread_summary(CONV, "m_root") is Some(_), "root summary updated on chat")
+
+  let off_sum = rt_sum_json("m_off", 10, 5, 15, 3000, true)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_off5", 15, "agent", "Off window", root="m_off") + ",\"thread_summary\":" + off_sum + "}\n\n")
+  debug_assert(h.core.router_threads(f).unread_thread_count == 1, "off-window replyCount > 1 must not inflate unreadThreadCount")
+}
+
+test "routerThreads (#8187): drops failed pending send, rolls back optimistic summary, and resend leaves single committed reply" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let f = rt_filter("ws_1", GROUP, CONV)
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f)))
+  let _ = h.respond("GET", base + "/threads", 200, "{\"data\":[" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + "],\"has_more\":false,\"unread_thread_count\":0,\"threads_read_all_seq\":0}")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let _ = h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + ",\"data\":[" + rt_msg_json("m_r1", 2, "agent", "Old") + "],\"has_older\":false,\"has_newer\":false}")
+
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("Retry me"), Some("crid-fail-1"))))
+  debug_assert(h.core.router_thread_messages(t).pending.length() == 1, "optimistic pending added")
+  debug_assert(match h.core.router_thread_messages(t).summary { Some(s) => s.reply_count == 2; None => false }, "optimistic reply_count bumped")
+  debug_assert(h.respond("POST", base + "/messages", 500, "{\"error\":\"boom\"}"), "send failure answered")
+  debug_assert(h.core.router_thread_messages(t).pending.length() == 0, "failed pending send dropped (#8187)")
+  debug_assert(match h.core.router_thread_messages(t).summary { Some(s) => s.reply_count == 1; None => false }, "optimistic summary rolled back")
+
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("Retry me"), Some("crid-ok-2"))))
+  debug_assert(h.respond("POST", base + "/messages", 200, "{\"message_id\":\"m_r2\"}"), "resend answered")
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_r2", 3, "user", "Retry me", root="m_root", crid="crid-ok-2") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 2, 3, 4000, false) + "}\n\n")
+  let view = h.core.router_thread_messages(t)
+  debug_assert(view.pending.length() == 0, "no ghost pending row")
+  debug_assert(view.messages.length() == 2, "old + single committed reply")
+}
+
+test "routerThreads (#8175/#8187): platform filter, markRead dedupe/retry, setMuted/unread reinsertion with keyset boundary, markAllRead, and readRouter(scope)" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[]}")
+  let f_comma = rt_filter("ws_1", GROUP, CONV, platform="comma")
+  let f_unread = rt_filter("ws_1", GROUP, CONV, unread_only=true)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f_comma)))
+  debug_assert(h.respond("GET", base + "/threads?limit=50&platform=comma", 200, "{\"data\":[" + rt_sum_json("r_native", 1, 1, 2, 4000, true) + "," + rt_sum_json("r_old", 1, 1, 2, 500, false) + "],\"has_more\":false,\"unread_thread_count\":1,\"threads_read_all_seq\":0}"), "comma list answered")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f_unread)))
+  debug_assert(h.respond("GET", base + "/threads?limit=50&unread_only=true", 200, "{\"data\":[" + rt_sum_json("r_native", 1, 1, 2, 4000, true) + "],\"has_more\":true,\"next_cursor\":\"c1\",\"unread_thread_count\":1,\"threads_read_all_seq\":0}"), "unread list answered")
+
+  // External slack SSE reply does NOT enter platform="comma" list, but DOES enter unfiltered unreadOnly list.
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_s", 3, "user", "Slack", root="r_slack") + ",\"thread_summary\":" + rt_sum_json("r_slack", 3, 1, 4, 3000, true, platform="slack") + "}\n\n")
+  debug_assert(h.core.router_threads(f_comma).items.length() == 2, "slack root excluded from platform=comma")
+  debug_assert(h.core.router_threads(f_unread).items.length() == 2, "slack unread root enters unfiltered unreadOnly list")
+
+  // markRead fails first -> retries; succeeds -> dedupes stale readSeq.
+  let t_nat = rt_target("ws_1", GROUP, CONV, "r_native")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t_nat, Some(2L), false)))
+  debug_assert(h.respond("POST", base + "/threads/r_native/read", 500, "{\"error\":\"retry\"}"), "markRead fail")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t_nat, Some(2L), false)))
+  debug_assert(rt_req_count(h, "POST", "/threads/r_native/read") == 2, "failed markRead retries")
+  debug_assert(h.respond("POST", base + "/threads/r_native/read", 200, "{\"root_message_id\":\"r_native\",\"read_seq\":2,\"unread\":false,\"muted\":false,\"unread_thread_count\":1}"), "markRead ok")
+  debug_assert(h.core.router_threads(f_unread).items.length() == 1 && h.core.router_threads(f_unread).items[0].root_message_id == "r_slack", "marked read removed from unreadOnly list")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t_nat, Some(2L), false)))
+  debug_assert(rt_req_count(h, "POST", "/threads/r_native/read") == 2, "duplicate markRead deduped after success")
+
+  // Mark unread reinserts r_native into unreadOnly list; r_old (lastReplyAt=500 < tail 2000 with has_more=true) respects keyset boundary.
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t_nat, None, true)))
+  debug_assert(h.respond("POST", base + "/threads/r_native/read", 200, "{\"root_message_id\":\"r_native\",\"read_seq\":0,\"unread\":true,\"muted\":false,\"unread_thread_count\":2}"), "markUnread r_native")
+  debug_assert(h.core.router_threads(f_unread).items.length() == 2, "mark unread reinserts into unreadOnly list")
+
+  let t_old = rt_target("ws_1", GROUP, CONV, "r_old")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t_old, None, true)))
+  debug_assert(h.respond("POST", base + "/threads/r_old/read", 200, "{\"root_message_id\":\"r_old\",\"read_seq\":0,\"unread\":true,\"muted\":false,\"unread_thread_count\":3}"), "markUnread r_old")
+  debug_assert(h.core.router_threads(f_unread).items.length() == 2, "paginated unreadOnly list respects keyset boundary for older thread")
+
+  // setMuted updates summary across lists.
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetMuted(t_nat, true)))
+  debug_assert(h.respond("PUT", base + "/threads/r_native/mute", 200, "{\"root_message_id\":\"r_native\",\"read_seq\":0,\"unread\":false,\"muted\":true,\"unread_thread_count\":2}"), "setMuted ok")
+  debug_assert(h.core.router_threads(f_unread).items.length() == 1, "muted thread leaves unreadOnly")
+
+  // markAllRead clears unread across lists.
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkAllRead("ws_1", GROUP, CONV, Some(10L))))
+  debug_assert(h.respond("POST", base + "/threads/read-all", 200, "{\"threads_read_all_seq\":10,\"unread_thread_count\":0}"), "markAllRead ok")
+  debug_assert(h.core.router_threads(f_unread).items.length() == 0 && h.core.router_threads(f_comma).unread_thread_count == 0, "markAllRead updates all lists")
+
+  // ReadRouterNotifications sends scope.
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::ReadRouterNotifications(GROUP, "m_9", Some(comma_protocol::ThreadScope::Main))))
+  debug_assert(rt_req_count(h, "POST", "/router-notifications/read") == 1, "readRouterNotifications sent")
+}
+
+test "routerThreads: 16-item LRU cache, 0ms hit, bounded prefetch, reconnect after catch-up, and account switch reset" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[]}")
+
+  // Open and close 18 threads -> LRU evicts oldest beyond 16; reopening cached thread on same epoch hits 0ms (0 requests).
+  for i in 1..=18 {
+    let rid = "r_" + i.to_string()
+    let t = rt_target("ws_1", GROUP, CONV, rid)
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+    debug_assert(h.respond("GET", base + "/threads/" + rid + "/messages", 200, "{\"root\":" + rt_msg_json(rid, i, "user", "R") + ",\"data\":[" + rt_msg_json("rep_" + i.to_string(), i + 100, "agent", "A", root=rid) + "],\"covered\":{\"first\":" + (i + 100).to_string() + ",\"last\":" + (i + 100).to_string() + "},\"has_older\":true,\"has_newer\":false}"), "thread loaded")
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::CloseThread(t)))
+  }
+  let before_hit = rt_req_count(h, "GET", "/threads/r_18/messages")
+  let t18 = rt_target("ws_1", GROUP, CONV, "r_18")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t18)))
+  debug_assert(rt_req_count(h, "GET", "/threads/r_18/messages") == before_hit, "0ms cached hit on same epoch")
+
+  // Reconnect snapshot advances epoch -> triggers incremental `after` catch-up without losing oldest_seq/has_older.
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[]}\n\n")
+  debug_assert(h.respond("GET", base + "/threads/r_18/messages?limit=50&after=118", 200, "{\"root\":" + rt_msg_json("r_18", 18, "user", "R") + ",\"data\":[" + rt_msg_json("rep_new", 119, "agent", "B", root="r_18") + "],\"has_older\":false,\"has_newer\":false}"), "incremental after catch-up")
+  debug_assert(h.core.router_thread_messages(t18).messages.length() == 2 && h.core.router_thread_messages(t18).has_older, "catch-up keeps oldest_seq and has_older")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::CloseThread(t18)))
+
+  // r_1 was evicted (18 > 16), so reopening triggers a fresh GET.
+  let before_evicted = rt_req_count(h, "GET", "/threads/r_1/messages")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(rt_target("ws_1", GROUP, CONV, "r_1"))))
+  debug_assert(rt_req_count(h, "GET", "/threads/r_1/messages") == before_evicted + 1, "evicted thread reloads")
+
+  // Bounded prefetch caps at 2 concurrent requests.
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Prefetch("ws_1", GROUP, CONV, ImmArray::from_array(["p_1", "p_2", "p_3"]))))
+  debug_assert(rt_req_count(h, "GET", "/threads/p_1/messages") == 1 && rt_req_count(h, "GET", "/threads/p_2/messages") == 1 && rt_req_count(h, "GET", "/threads/p_3/messages") == 0, "prefetch bounded to 2")
+
+  // Workspace isolation & account switch reset: SignOut must NOT reopen old chats or issue new /threads requests.
+  let f_live = rt_filter("ws_1", GROUP, CONV)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f_live)))
+  debug_assert(h.respond("GET", base + "/threads?limit=50", 200, "{\"data\":[" + rt_sum_json("r_1", 1, 1, 2, 1000, false) + "],\"has_more\":false,\"unread_thread_count\":0,\"threads_read_all_seq\":0}"), "live list answered")
+  let t_ws1 = rt_target("ws_1", GROUP, CONV, "r_1")
+  let t_ws2 = rt_target("ws_2", GROUP, CONV, "r_1")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetDraft(t_ws1, "draft ws1")))
+  debug_assert(h.core.router_thread_messages(t_ws1).draft == "draft ws1" && h.core.router_thread_messages(t_ws2).draft == "", "workspace draft isolation")
+
+  // Invalid MarkRead(None, false) sets error and sends no HTTP request.
+  let reads_before_bad = rt_req_count(h, "POST", "/threads/r_1/read")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t_ws1, None, false)))
+  debug_assert(h.core.router_threads_last_error() is Some(_) && rt_req_count(h, "POST", "/threads/r_1/read") == reads_before_bad, "MarkRead(None, false) rejected without request")
+
+  // Multi-byte UTF-8 / 4-byte emoji crossing byte 200 truncates cleanly at code-point boundary.
+  let _ = h.respond("GET", base + "/threads/r_1/messages", 200, "{\"root\":" + rt_msg_json("r_1", 1, "user", "R") + ",\"thread_summary\":" + rt_sum_json("r_1", 1, 1, 2, 1000, false) + ",\"data\":[],\"has_older\":false,\"has_newer\":false}")
+  let sb = StringBuilder::new()
+  for _ in 0..<198 { sb.write_string("a") }
+  sb.write_string("🚀tail")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t_ws1, Some(sb.to_string()), Some("crid-emoji"))))
+  debug_assert(match h.core.router_thread_messages(t_ws1).summary { Some(s) => match s.last_reply_preview { Some(p) => p.length() == 198; None => false }; None => false }, "UTF-8 safe preview truncation avoids splitting 4-byte emoji")
+
+  let threads_reqs_before = rt_req_count(h, "GET", "/threads")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.router_thread_messages(t_ws1).draft == "", "account switch clears thread drafts")
+  debug_assert(h.core.open_chats().length() == 0, "SignOut does not reopen old ChatState for live_lists/live_threads")
+  debug_assert(rt_req_count(h, "GET", "/threads") == threads_reqs_before, "SignOut does not issue new /threads requests")
+}
+
+test "routerThreads R3 (P0): direct A -> B SwitchAccount clears live_lists/live_threads without reopening A's chats or leaking A's cache" {
+  let h = pb_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  // Sign in second account u_2 so we can switch directly u_2 -> u_1 without SignOut.
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+
+  let f_a = rt_filter("ws_1", GROUP, CONV)
+  let t_a = rt_target("ws_1", GROUP, CONV, "r_a")
+  // Duplicate OpenList / OpenThread must not leak feed_refs.count.
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f_a)))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f_a)))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t_a)))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t_a)))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetDraft(t_a, "secret u2 draft")))
+  let _ = h.respond("GET", base + "/threads?limit=50", 200, "{\"data\":[" + rt_sum_json("r_a", 1, 1, 2, 1000, true) + "],\"has_more\":false,\"unread_thread_count\":1,\"threads_read_all_seq\":0}")
+  let threads_before = rt_req_count(h, "GET", "/threads")
+
+  // Direct A -> B switch (u_2 -> u_1) without SignOut.
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(h.core.open_chats().length() == 0, "direct SwitchAccount must not reopen A's chats")
+  debug_assert(h.core.router_thread_messages(t_a).draft == "", "direct SwitchAccount clears A's thread draft")
+  debug_assert(h.core.router_threads(f_a).items.length() == 0, "direct SwitchAccount clears A's thread lists")
+  debug_assert(rt_req_count(h, "GET", "/threads") == threads_before, "direct SwitchAccount issues no /threads requests for A")
+}
+
+test "routerThreads R3 (P1): scope=main bridges on_older_page and empty on_gap_page coverage without spurious fill_gaps" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let _ = h.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  let ev_path = base + "/events"
+  let _ = h.stream_accept(ev_path, 200, "")
+  // Snapshot gives root at seq 20 -> coverage [(20, 20)], has_older=true.
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m20", 20, "user", "Root 20") + "]}\n\n")
+
+  // LoadOlder(before=20): server returns root at seq 10..12 (seqs 13..19 were folded replies).
+  // Bridged coverage becomes [(10, 20)] with zero gap -> no fill_gaps request!
+  h.cmd(CoreCmd::LoadOlder(CONV))
+  debug_assert(h.respond("GET", base + "/messages?limit=100&before=20&scope=main", 200, "{\"data\":[" + rt_msg_json("m10", 10, "user", "Root 10") + "," + rt_msg_json("m12", 12, "user", "Root 12") + "],\"covered\":{\"first\":10,\"last\":12},\"has_older\":true}"), "older page answered")
+  debug_assert(rt_req_count(h, "GET", "after=") == 0, "on_older_page in scope=main bridges 12..19 without triggering fill_gaps")
+
+  // Now simulate a non-resumed snapshot at seq 30 leaving a real gap between (10, 20) and (30, 30) -> fill_gaps fires once.
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m30", 30, "user", "Root 30") + "]}\n\n")
+  debug_assert(rt_req_count(h, "GET", "after=20") == 1, "gap fill fires for 21..29")
+  // Server returns empty root page (seqs 21..29 were all folded thread replies, covered=null).
+  debug_assert(h.respond("GET", base + "/messages?limit=200&after=20&scope=main", 200, "{\"data\":[],\"covered\":null,\"has_older\":false}"), "empty gap page answered")
+  // Coverage is now closed [(10, 30)]; a subsequent snapshot at seq 31 must NOT re-trigger fill_gaps on 20.
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m31", 31, "user", "Root 31") + "]}\n\n")
+  debug_assert(rt_req_count(h, "GET", "after=20") == 1, "empty scope=main gap page closes coverage and never spins")
+}
+
+test "routerThreads R3 (P1): SSE event: message retires streaming assistant_draft and updates summary + unread count in scope=all" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let snap = "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "],\"unread_thread_count\":0,\"threads_indexed\":true,\"applied_scope\":\"all\"}"
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, snap)
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  debug_assert(h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"data\":[],\"has_older\":false,\"has_newer\":false}"), "thread loaded")
+
+  // Start streaming draft targeting m_root (in scope=all, visible in both main ChatView and thread detail).
+  let _ = h.stream_push(ev_path, "event: message_draft_started\ndata: {\"type\":\"message_draft_started\",\"conversation_id\":\"cnv_1\",\"draft_id\":\"d_9\",\"response_key\":\"rk_9\",\"revision\":0,\"source_message_ids\":[\"m_root\"],\"text\":\"Drafting reply\",\"thread_root_message_id\":\"m_root\"}\n\n")
+  debug_assert(h.core.router_thread_messages(t).assistant_draft is Some(_), "thread detail shows draft before commit")
+  let has_main_draft_before = match h.core.chat_view(CONV) {
+    Some(v) => { let mut f = false; for r in v.rows { if r is ChatRow::Draft(_) { f = true } }; f }
+    None => false
+  }
+  debug_assert(has_main_draft_before, "main ChatView shows draft before commit")
+
+  // Committed agent reply arrives via SSE event: message in scope=all + paired conversation_invalidated suppressed.
+  let sum1 = rt_sum_json("m_root", 1, 1, 2, 2000, true)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_r1", 2, "agent", "Final reply", root="m_root") + ",\"thread_summary\":" + sum1 + "}\n\n")
+  let _ = h.stream_push(ev_path, "event: conversation_invalidated\ndata: {\"type\":\"conversation_invalidated\"}\n\n")
+  debug_assert(h.stream_open(ev_path), "paired conversation_invalidated suppressed")
+
+  // Both main ChatView and thread detail must retire the streaming draft!
+  debug_assert(h.core.router_thread_messages(t).assistant_draft is None, "thread detail retires draft on event: message")
+  let has_main_draft_after = match h.core.chat_view(CONV) {
+    Some(v) => { let mut f = false; for r in v.rows { if r is ChatRow::Draft(_) { f = true } }; f }
+    None => false
+  }
+  debug_assert(!has_main_draft_after, "main ChatView retires draft on event: message")
+
+  // In scope=all, reply's thread_summary AND unread_thread_count MUST both update on ChatState!
+  debug_assert(match h.core.chat_thread_summary(CONV, "m_root") { Some(s) => s.reply_count == 1 && s.unread; None => false }, "scope=all updates chat_thread_summary on thread reply")
+  debug_assert(h.core.chat_unread_thread_count(CONV) == Some(1), "scope=all increments chat_unread_thread_count on reply_count=1 unread")
+}

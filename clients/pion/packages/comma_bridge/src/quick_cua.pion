@@ -2369,6 +2369,8 @@ pub fn QuickCua::ui(self : QuickCua) -> comma_app_state::QuickCuaUi {
         (self.ports.open_task)(ws, task)
       }
     },
+    confirm_reply: fn(_id : String, _proceed : Bool) { () },
+    copy_text: fn(_text : String) { () },
   }
 }
 
@@ -2450,7 +2452,9 @@ fn QuickCua::overlay_now(self : QuickCua) -> comma_app_state::QuickCuaOverlay {
     words: if self.speech_error != "" { self.speech_error } else { "quick_chat_listening" },
     // (the Task the run is in now: none once nothing runs, while it stops, or while speech fails)
     title: if self.run.1 > 0 && !self.stopping && self.speech_error == "" { self.run.2 } else { "" },
+    speech: "",
     steps: shown,
+    confirm: None,
   }
 }
 

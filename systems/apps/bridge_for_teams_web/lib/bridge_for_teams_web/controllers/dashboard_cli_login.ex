@@ -11,6 +11,7 @@ defmodule BridgeForTeamsWeb.DashboardCLILogin do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
+  alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.CLI.Login
   alias BridgeForTeams.Orgs
 
@@ -19,23 +20,24 @@ defmodule BridgeForTeamsWeb.DashboardCLILogin do
   grant. The key is `request` because the response sanitizer redacts any
   `authorization` key.
   """
-  def show(user, user_code) do
-    with {:ok, orgs} <- manageable_orgs(user) do
+  def show(user, user_code, auth_session \\ nil) do
+    with {:ok, orgs} <- manageable_orgs(user, auth_session) do
       {:ok, payload(load(user_code), orgs)}
     end
   end
 
-  def approve(user, user_code, params) do
-    with {:ok, orgs} <- manageable_orgs(user),
-         {:ok, org_ids} <- org_ids(params) do
+  def approve(user, user_code, params, auth_session \\ nil) do
+    with {:ok, orgs} <- manageable_orgs(user, auth_session),
+         {:ok, org_ids} <- org_ids(params),
+         :ok <- ensure_session_allows_orgs(auth_session, org_ids) do
       user_code
       |> Login.approve_device_authorization(user, org_ids)
       |> result(orgs)
     end
   end
 
-  def deny(user, user_code) do
-    with {:ok, orgs} <- manageable_orgs(user) do
+  def deny(user, user_code, auth_session \\ nil) do
+    with {:ok, orgs} <- manageable_orgs(user, auth_session) do
       user_code
       |> Login.cancel_device_authorization(user)
       |> result(orgs)
@@ -48,10 +50,21 @@ defmodule BridgeForTeamsWeb.DashboardCLILogin do
       {:error, 403, "forbidden",
        gettext("You do not have permission to approve CLI login requests."), %{}}
 
-  defp manageable_orgs(user) do
-    case Orgs.list_manageable_orgs_for_user(user.id) do
+  defp manageable_orgs(user, auth_session) do
+    user.id
+    |> Orgs.list_manageable_orgs_for_user()
+    |> Enum.filter(&Sessions.allows_org?(auth_session, &1.id))
+    |> case do
       [] -> forbidden()
       orgs -> {:ok, orgs}
+    end
+  end
+
+  defp ensure_session_allows_orgs(auth_session, org_ids) do
+    if Enum.all?(org_ids, &Sessions.allows_org?(auth_session, &1)) do
+      :ok
+    else
+      forbidden()
     end
   end
 

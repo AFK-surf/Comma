@@ -1245,6 +1245,11 @@ export const defaultPointToAskShortcut: GlobalShortcut = {
   modifiers: { alt: true, control: false, meta: true, shift: false },
 };
 
+export const defaultQuickControlComputerShortcut: GlobalShortcut = {
+  key: "space",
+  modifiers: { alt: true, control: false, meta: false, shift: false },
+};
+
 /** A modifier Quick Chat opens with when it is tapped twice. */
 export const quickChatTapModifierSchema = z.enum(["alt", "control", "meta", "shift"]);
 export type QuickChatTapModifier = z.infer<typeof quickChatTapModifierSchema>;
@@ -1428,6 +1433,12 @@ export function mergeProactivitySettings(
   return proactivitySettingsSchema.parse({ ...base, ...patch });
 }
 
+/** What drives Quick Control Computer: Comma's Live Control (macOS), or Skydive to ChatGPT (macOS and Windows). */
+export const quickControlComputerEngineSchema = z.enum(["live_control", "skydive"]);
+export type QuickControlComputerEngine = z.output<
+  typeof quickControlComputerEngineSchema
+>;
+
 export const commaClientSettingsSchema = z
   .object({
     appShortcutOverrides: commaClientAppShortcutOverridesSchema,
@@ -1445,8 +1456,13 @@ export const commaClientSettingsSchema = z
     peopleEnabled: z.boolean().default(false),
     // Debug: shows personal cloud meeting bot settings, invite actions, and active bot bar.
     personalMeetingBotEnabled: z.boolean().default(false),
-    // Debug: Quick Control Computer's shortcut, menu-bar item and overlay (macOS).
+    // Debug: Quick Control Computer's shortcut, menu-bar item and overlay (macOS; Windows with Skydive).
     quickControlComputerEnabled: z.boolean().default(false),
+    // Debug: what drives Quick Control Computer: Comma's Live Control, or Skydive straight to the person's ChatGPT.
+    quickControlComputerEngine:
+      quickControlComputerEngineSchema.default("live_control"),
+    // Debug: Skydive only watches and says what it would do; it never clicks or types.
+    quickControlComputerDryRun: z.boolean().default(false),
     // Reaches this person's own computers over the mesh, which their screens' cards and views need: on by default, off
     // or through Salix alone (`salix`, to test that path) in Settings › Debug. Read when the app starts.
     computerMesh: z.enum(["off", "on", "salix"]).default("on"),
@@ -1460,6 +1476,9 @@ export const commaClientSettingsSchema = z
     slashNewTaskRemember: z.boolean().default(false),
     openCommaShortcut: globalShortcutBindingSchema.default(defaultOpenCommaShortcut),
     pointToAskShortcut: globalShortcutBindingSchema.default(defaultPointToAskShortcut),
+    quickControlComputerShortcut: globalShortcutBindingSchema.default(
+      defaultQuickControlComputerShortcut
+    ),
     // Null: the platform's own, a double tap of ⌘ (Ctrl on Windows).
     quickChatShortcut: quickChatShortcutSchema.nullable().default(null),
     // Icon-rail item ids in the reader's order. Stored loosely: an id the
@@ -1505,6 +1524,8 @@ export const commaClientSettingsPatchSchema = z
     peopleEnabled: z.boolean().optional(),
     personalMeetingBotEnabled: z.boolean().optional(),
     quickControlComputerEnabled: z.boolean().optional(),
+    quickControlComputerEngine: quickControlComputerEngineSchema.optional(),
+    quickControlComputerDryRun: z.boolean().optional(),
     computerMesh: z.enum(["off", "on", "salix"]).optional(),
     meetingStartRecording: z.enum(["reminder", "auto"]).optional(),
     meetingHideRecorder: z.boolean().optional(),
@@ -1513,6 +1534,7 @@ export const commaClientSettingsPatchSchema = z
     slashNewTaskRemember: z.boolean().optional(),
     openCommaShortcut: globalShortcutBindingSchema.optional(),
     pointToAskShortcut: globalShortcutBindingSchema.optional(),
+    quickControlComputerShortcut: globalShortcutBindingSchema.optional(),
     quickChatShortcut: quickChatShortcutSchema.nullable().optional(),
     sidebarNavOrder: z.array(z.string()).optional(),
     onboardingCompletedUserIds: z.array(z.string()).optional(),
@@ -1560,6 +1582,9 @@ const mutableAppPreferencesSchema = z
   .strict();
 export const appPreferencesSchema = mutableAppPreferencesSchema.extend({
   openCommaShortcutStatus: z.enum(["registered", "unset", "unavailable"]).optional(),
+  quickControlComputerShortcutStatus: z
+    .enum(["registered", "unset", "unavailable"])
+    .optional(),
   pointToAskShortcutStatus: z.enum(["registered", "unset", "unavailable"]).optional(),
   /** A global-shortcut Quick Chat shortcut that the OS refused; a double tap needs no registration. */
   quickChatShortcutStatus: z.enum(["registered", "unset", "unavailable"]).optional(),
@@ -2879,6 +2904,142 @@ export const blenderChooseAppCapability = defineNativeCapability({
   sessionAdmissionRationale:
     "Asks the user, in the system's file picker, for a Blender this computer has outside the usual places; no credentials or authenticated transport.",
   webFallback: unavailableBlender,
+});
+
+/**
+ * Skydive's ChatGPT sign-in on this computer, which Quick Control Computer's Skydive engine uses: Main keeps the
+ * tokens (encrypted, never in a renderer); this says only whether it is signed in, as whom, or why not.
+ * `unavailable`: this build or computer has no SkydiveHost.
+ */
+export const skydiveAuthStateSchema = z
+  .object({
+    revision: z.number().int().nonnegative(),
+    status: z.enum(["unavailable", "signed_out", "pending", "signed_in", "error"]),
+    email: z.string().max(320).optional(),
+    error: z.string().max(2000).optional(),
+  })
+  .strict();
+export type SkydiveAuthState = z.output<typeof skydiveAuthStateSchema>;
+
+const unavailableSkydiveAuth = skydiveAuthStateSchema.parse({
+  revision: 0,
+  status: "unavailable",
+});
+
+export const skydiveAuthStateCapability = defineNativeCapability({
+  bridge: { method: "authState", namespace: "skydive" },
+  channel: "comma:skydive:auth-state",
+  handler: {
+    exportName: "SkydiveAuthProvider",
+    member: "authState",
+    module: "../../../apps/electron/src/main/skydive-host",
+    provider: "skydive",
+  },
+  id: "skydive.authState",
+  input: z.void(),
+  mock: unavailableSkydiveAuth,
+  output: skydiveAuthStateSchema,
+  permission: "skydive.read",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Reads whether this computer's Skydive helper is signed in to ChatGPT and as which email; no tokens.",
+  webFallback: unavailableSkydiveAuth,
+});
+
+export const skydiveAuthStateChangedEvent = defineNativeEvent({
+  channel: "comma:skydive:auth-state-changed",
+  id: "skydive.authState.changed",
+  mock: unavailableSkydiveAuth,
+  payload: skydiveAuthStateSchema,
+  permission: skydiveAuthStateCapability.permission,
+  target: { type: "all" },
+});
+
+export const skydiveAuthStateLeaf = defineNativeState({
+  bridge: { method: "authState", namespace: "skydive" },
+  get: skydiveAuthStateCapability,
+  id: "skydive.authState",
+  subscribe: skydiveAuthStateChangedEvent,
+});
+
+export const skydiveLoginCapability = defineNativeCapability({
+  bridge: { method: "login", namespace: "skydive" },
+  channel: "comma:skydive:login",
+  handler: {
+    exportName: "SkydiveAuthProvider",
+    member: "login",
+    module: "../../../apps/electron/src/main/skydive-host",
+    provider: "skydive",
+  },
+  id: "skydive.login",
+  input: z.void(),
+  mock: unavailableSkydiveAuth,
+  output: skydiveAuthStateSchema,
+  permission: "skydive.write",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Signs this computer's Skydive helper in to the person's own ChatGPT account; the tokens stay in Main's encrypted store and never reach a renderer or a Comma Session.",
+  webFallback: unavailableSkydiveAuth,
+});
+
+export const skydiveCancelLoginCapability = defineNativeCapability({
+  bridge: { method: "cancelLogin", namespace: "skydive" },
+  channel: "comma:skydive:cancel-login",
+  handler: {
+    exportName: "SkydiveAuthProvider",
+    member: "cancelLogin",
+    module: "../../../apps/electron/src/main/skydive-host",
+    provider: "skydive",
+  },
+  id: "skydive.cancelLogin",
+  input: z.void(),
+  mock: unavailableSkydiveAuth,
+  output: skydiveAuthStateSchema,
+  permission: "skydive.write",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Signs this computer's Skydive helper in to the person's own ChatGPT account; the tokens stay in Main's encrypted store and never reach a renderer or a Comma Session.",
+  webFallback: unavailableSkydiveAuth,
+});
+
+export const skydiveImportAuthFileCapability = defineNativeCapability({
+  bridge: { method: "importAuthFile", namespace: "skydive" },
+  channel: "comma:skydive:import-auth-file",
+  handler: {
+    exportName: "SkydiveAuthProvider",
+    member: "importAuthFile",
+    module: "../../../apps/electron/src/main/skydive-host",
+    provider: "skydive",
+  },
+  id: "skydive.importAuthFile",
+  input: z.void(),
+  mock: unavailableSkydiveAuth,
+  output: skydiveAuthStateSchema,
+  permission: "skydive.write",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Asks the person, in the system's file picker, for a Codex auth.json whose ChatGPT sign-in the Skydive helper reads; the tokens stay in Main.",
+  webFallback: unavailableSkydiveAuth,
+});
+
+export const skydiveLogoutCapability = defineNativeCapability({
+  bridge: { method: "logout", namespace: "skydive" },
+  channel: "comma:skydive:logout",
+  handler: {
+    exportName: "SkydiveAuthProvider",
+    member: "logout",
+    module: "../../../apps/electron/src/main/skydive-host",
+    provider: "skydive",
+  },
+  id: "skydive.logout",
+  input: z.void(),
+  mock: unavailableSkydiveAuth,
+  output: skydiveAuthStateSchema,
+  permission: "skydive.write",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Signs this computer's Skydive helper in to the person's own ChatGPT account; the tokens stay in Main's encrypted store and never reach a renderer or a Comma Session.",
+  webFallback: unavailableSkydiveAuth,
 });
 
 export const connectorRuntimeSetScopeCapability = defineNativeCapability({
@@ -9455,6 +9616,11 @@ export const nativeCapabilityRegistry = [
   blenderSetEnabledCapability,
   blenderOpenCapability,
   blenderChooseAppCapability,
+  skydiveAuthStateCapability,
+  skydiveLoginCapability,
+  skydiveCancelLoginCapability,
+  skydiveImportAuthFileCapability,
+  skydiveLogoutCapability,
   appearanceSetResolvedThemeCapability,
   appearanceFontFamiliesCapability,
   notchStatusCapability,
@@ -9607,6 +9773,7 @@ export const nativeEventRegistry = [
   connectorRuntimeStateChangedEvent,
   macAppsStateChangedEvent,
   blenderStateChangedEvent,
+  skydiveAuthStateChangedEvent,
   browserSidebarChangedEvent,
   browserSidebarOpenTabRequestedEvent,
   browserSidebarCloseTabRequestedEvent,
@@ -9637,6 +9804,7 @@ export const nativeStateRegistry = [
   connectorRuntimeStateLeaf,
   macAppsStateLeaf,
   blenderStateLeaf,
+  skydiveAuthStateLeaf,
   surfacesStateLeaf,
   surfacesWindowFullScreenStateLeaf,
   surfacesWindowMaximizedStateLeaf,

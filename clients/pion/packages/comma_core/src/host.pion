@@ -635,6 +635,8 @@ pub enum CoreCmd {
   Team(TeamCmd)
   // --- The Task Feed (task_feed.pion) ---
   TaskFeed(TaskFeedCmd)
+  // --- Router Chat Threads (router_threads.pion) ---
+  RouterThreads(RouterThreadsCmd)
   // --- A Task's details and the sidebar's tabs (task_work.pion) ---
   TaskWork(TaskWorkCmd)
   // --- Workspace-level Always-On sandbox keepalive (workspace_keepalive.pion) ---

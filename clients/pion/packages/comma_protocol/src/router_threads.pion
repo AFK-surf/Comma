@@ -1,0 +1,175 @@
+// Router Chat Threads wire protocol, normalization, filtering, and routes, 1:1 with
+// `api-schemas.ts`, `chat/http.ts`, `conversationChannel.ts`, and `router-threads.ts` (#8135, #8175, #8183, #8207).
+
+import "json"
+
+#derive(Eq)
+pub enum ThreadScope { Main; All }
+
+pub fn ThreadScope::as_str(self : ThreadScope) -> String { match self { ThreadScope::Main => "main"; ThreadScope::All => "all" } }
+pub fn decode_thread_scope(s : String) -> Option[ThreadScope] { if s == "main" { Some(ThreadScope::Main) } else if s == "all" { Some(ThreadScope::All) } else { None } }
+
+#derive(Eq)
+pub struct ThreadParticipant { pub actor_type : String; pub user_id : Option[String]; pub agent_id : Option[String]; pub author_name : Option[String]; pub platform_source : Option[String] }
+
+#derive(Eq)
+pub struct ThreadSummary {
+  pub root_message_id : String; pub root_seq : Int64; pub root_preview : Option[String]; pub root_actor_type : Option[String]; pub root_platform_source : Option[String]; pub root_created_at : Option[Double]
+  pub reply_count : Int; pub last_reply_seq : Int64; pub last_reply_message_id : String; pub last_reply_at : Double; pub last_reply_preview : Option[String]; pub last_reply_actor_type : Option[String]; pub last_reply_platform_source : Option[String]
+  pub participants : Array[ThreadParticipant]; pub has_pending_card : Bool; pub unread : Bool; pub muted : Bool; pub read_seq : Int64
+  pub task_conversation_id : Option[String]; pub task_title : Option[String]
+}
+
+pub struct ThreadsPage { pub data : Array[ThreadSummary]; pub next_cursor : Option[String]; pub has_more : Bool; pub unread_thread_count : Int; pub threads_read_all_seq : Int64; pub threads_indexed : Bool }
+pub struct ThreadMessagesPage { pub root : SalixMessage; pub thread_summary : Option[ThreadSummary]; pub data : Array[SalixMessage]; pub covered : Option[SeqRange]; pub has_older : Bool; pub has_newer : Bool }
+#derive(Eq)
+pub struct ThreadStateMutation { pub root_message_id : String; pub read_seq : Int64; pub unread : Bool; pub muted : Bool; pub unread_thread_count : Int }
+#derive(Eq)
+pub struct ThreadsReadAll { pub threads_read_all_seq : Int64; pub unread_thread_count : Int }
+
+// Fail-open trimmed bounded string: null/absent/wrong-type/overlong/blank -> None.
+pub fn fail_open_trimmed_str(v : json::Json, key : String, max_len : Int) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) if s.length() <= max_len => { let t = s.trim(" \t\r\n").to_string(); if t == "" { None } else { Some(t) } }
+    _ => None
+  }
+}
+
+fn non_empty_nullish(v : json::Json, key : String, path : String) -> Result[Option[String], DecodeError] {
+  match nullish_str(v, key, path)? { Some(s) if s != "" => Ok(Some(s)); _ => Ok(None) }
+}
+
+fn req_nonneg_int(v : json::Json, key : String, path : String) -> Result[Int64, DecodeError] {
+  let n = req_int(v, key, path)?; if n < 0L { Err(DecodeError::new(path + "." + key, "expected nonnegative integer")) } else { Ok(n) }
+}
+
+fn opt_nonneg_int(v : json::Json, key : String, path : String, fallback : Int64) -> Result[Int64, DecodeError] {
+  match opt_int(v, key, path)? { Some(n) if n < 0L => Err(DecodeError::new(path + "." + key, "expected nonnegative integer")); Some(n) => Ok(n); None => Ok(fallback) }
+}
+
+fn decode_thread_participant(v : json::Json, path : String) -> Result[ThreadParticipant, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(ThreadParticipant::{ actor_type: req_str_bounded(v, "actor_type", path, 1, 1000000)?, user_id: non_empty_nullish(v, "user_id", path)?, agent_id: non_empty_nullish(v, "agent_id", path)?, author_name: non_empty_nullish(v, "author_name", path)?, platform_source: non_empty_nullish(v, "platform_source", path)? })
+}
+
+pub fn decode_thread_summary(v : json::Json, path : String) -> Result[ThreadSummary, DecodeError] {
+  let _ = obj_of(v, path)?
+  let participants : Array[ThreadParticipant] = []
+  match opt_array(v, "participants", path)? { Some(xs) => { for i, x in xs { participants.push(decode_thread_participant(x, path + ".participants[" + i.to_string() + "]")?) } }; None => () }
+  Ok(ThreadSummary::{
+    root_message_id: req_str_bounded(v, "root_message_id", path, 1, 1000000)?, root_seq: req_nonneg_int(v, "root_seq", path)?,
+    root_preview: nullish_str(v, "root_preview", path)?, root_actor_type: non_empty_nullish(v, "root_actor_type", path)?,
+    root_platform_source: non_empty_nullish(v, "root_platform_source", path)?, root_created_at: nullish_num(v, "root_created_at", path)?,
+    reply_count: req_nonneg_int(v, "reply_count", path)?.to_int(), last_reply_seq: req_nonneg_int(v, "last_reply_seq", path)?,
+    last_reply_message_id: req_str_bounded(v, "last_reply_message_id", path, 1, 1000000)?, last_reply_at: req_num(v, "last_reply_at", path)?,
+    last_reply_preview: nullish_str(v, "last_reply_preview", path)?, last_reply_actor_type: non_empty_nullish(v, "last_reply_actor_type", path)?,
+    last_reply_platform_source: non_empty_nullish(v, "last_reply_platform_source", path)?, participants,
+    has_pending_card: opt_bool(v, "has_pending_card", path)?.unwrap_or(false), unread: opt_bool(v, "unread", path)?.unwrap_or(false),
+    muted: opt_bool(v, "muted", path)?.unwrap_or(false), read_seq: opt_nonneg_int(v, "read_seq", path, 0L)?,
+    task_conversation_id: fail_open_trimmed_str(v, "task_conversation_id", 256), task_title: fail_open_trimmed_str(v, "task_title", 2048),
+  })
+}
+
+pub fn decode_thread_summary_opt(v : json::Json) -> Option[ThreadSummary] { match decode_thread_summary(v, "$") { Ok(s) => Some(s); Err(_) => None } }
+
+pub fn decode_threads_page(v : json::Json, path : String) -> Result[ThreadsPage, DecodeError] {
+  let _ = obj_of(v, path)?; let rows = req_array(v, "data", path)?; let data : Array[ThreadSummary] = []
+  for i, r in rows { data.push(decode_thread_summary(r, path + ".data[" + i.to_string() + "]")?) }
+  Ok(ThreadsPage::{ data, next_cursor: non_empty_nullish(v, "next_cursor", path)?, has_more: opt_bool(v, "has_more", path)?.unwrap_or(false), unread_thread_count: opt_nonneg_int(v, "unread_thread_count", path, 0L)?.to_int(), threads_read_all_seq: opt_nonneg_int(v, "threads_read_all_seq", path, 0L)?, threads_indexed: opt_bool(v, "threads_indexed", path)?.unwrap_or(true) })
+}
+
+pub fn decode_thread_messages_page(v : json::Json, path : String) -> Result[ThreadMessagesPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let root = match v.get("root") { Some(r) => decode_message(r, path + ".root")?; None => return Err(DecodeError::new(path + ".root", "expected object")) }
+  let thread_summary = match v.get("thread_summary") { None | Some(json::Json::Null) => None; Some(s) => Some(decode_thread_summary(s, path + ".thread_summary")?) }
+  let rows = req_array(v, "data", path)?; let data : Array[SalixMessage] = []
+  for i, r in rows { data.push(decode_message(r, path + ".data[" + i.to_string() + "]")?) }
+  Ok(ThreadMessagesPage::{ root, thread_summary, data, covered: decode_range(v, "covered", path)?, has_older: opt_bool(v, "has_older", path)?.unwrap_or(false), has_newer: opt_bool(v, "has_newer", path)?.unwrap_or(false) })
+}
+
+pub fn decode_thread_state_mutation(v : json::Json, path : String) -> Result[ThreadStateMutation, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(ThreadStateMutation::{ root_message_id: req_str_bounded(v, "root_message_id", path, 1, 1000000)?, read_seq: req_nonneg_int(v, "read_seq", path)?, unread: req_bool(v, "unread", path)?, muted: req_bool(v, "muted", path)?, unread_thread_count: req_nonneg_int(v, "unread_thread_count", path)?.to_int() })
+}
+
+pub fn decode_threads_read_all(v : json::Json, path : String) -> Result[ThreadsReadAll, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(ThreadsReadAll::{ threads_read_all_seq: req_nonneg_int(v, "threads_read_all_seq", path)?, unread_thread_count: req_nonneg_int(v, "unread_thread_count", path)?.to_int() })
+}
+
+pub fn normalize_platform_source(platform : Option[String]) -> String { match platform { Some(p) => ascii_lower(p.trim(" \t\r\n").to_string()); None => "" } }
+
+fn join_query(base : String, params : Array[String]) -> String {
+  if params.length() == 0 { return base }
+  let sb = StringBuilder::new(); sb.write_string(base); sb.write_string("?")
+  for i, p in params { if i > 0 { sb.write_string("&") }; sb.write_string(p) }
+  sb.to_string()
+}
+
+pub fn threads_path(group : String, conversation : String, limit~ : Option[Int] = None, cursor~ : Option[String] = None, unread_only~ : Option[Bool] = None, platform~ : Option[String] = None, include_muted~ : Option[Bool] = None) -> String {
+  let params : Array[String] = []
+  match limit { Some(n) => params.push("limit=" + n.to_string()); None => () }
+  match cursor { Some(c) if c != "" => params.push("cursor=" + enc(c)); _ => () }
+  match unread_only { Some(u) => params.push("unread_only=" + if u { "true" } else { "false" }); None => () }
+  let norm_p = normalize_platform_source(platform); if norm_p != "" { params.push("platform=" + enc(norm_p)) }
+  match include_muted { Some(m) => params.push("include_muted=" + if m { "true" } else { "false" }); None => () }
+  join_query(conversation_path(group, conversation) + "/threads", params)
+}
+
+pub fn thread_messages_path(group : String, conversation : String, root_message_id : String, limit~ : Option[Int] = None, before~ : Option[Int64] = None, after~ : Option[Int64] = None, around~ : Option[Int64] = None) -> String {
+  let params : Array[String] = []
+  match limit { Some(n) => params.push("limit=" + n.to_string()); None => () }
+  match before { Some(b) => params.push("before=" + b.to_string()); None => () }
+  match after { Some(a) => params.push("after=" + a.to_string()); None => () }
+  match around { Some(r) => params.push("around=" + r.to_string()); None => () }
+  join_query(conversation_path(group, conversation) + "/threads/" + enc(root_message_id) + "/messages", params)
+}
+
+pub fn thread_read_path(group : String, conversation : String, root_message_id : String) -> String { conversation_path(group, conversation) + "/threads/" + enc(root_message_id) + "/read" }
+pub fn thread_read_body(read_seq~ : Option[Int64] = None, unread~ : Bool = false) -> Result[json::Json, String] {
+  if unread {
+    Ok(jobj([("unread", json::Json::Bool(true))]))
+  } else {
+    match read_seq {
+      Some(s) if s >= 0L => Ok(jobj([("read_seq", jint(s))]))
+      Some(_) => Err("read_seq must be nonnegative")
+      None => Err("readSeq or unread is required")
+    }
+  }
+}
+pub fn thread_mute_path(group : String, conversation : String, root_message_id : String) -> String { conversation_path(group, conversation) + "/threads/" + enc(root_message_id) + "/mute" }
+pub fn thread_mute_body(muted : Bool) -> json::Json { jobj([("muted", json::Json::Bool(muted))]) }
+pub fn threads_read_all_path(group : String, conversation : String) -> String { conversation_path(group, conversation) + "/threads/read-all" }
+pub fn threads_read_all_body(up_to_seq~ : Option[Int64] = None) -> json::Json { match up_to_seq { Some(s) => jobj([("up_to_seq", jint(s))]); None => jobj([]) } }
+
+pub fn thread_summary_matches_filter(summary : ThreadSummary, unread_only : Bool, platform : String, include_muted : Bool) -> Bool {
+  if unread_only && !summary.unread { return false }
+  if !include_muted && summary.muted { return false }
+  let norm_filter = normalize_platform_source(if platform == "" { None } else { Some(platform) })
+  if norm_filter != "" {
+    let root_p = normalize_platform_source(summary.root_platform_source)
+    if norm_filter == "comma" { if root_p != "" && root_p != "comma" { return false } } else if root_p != norm_filter { return false }
+  }
+  true
+}
+
+pub fn merge_thread_summary_keeping_root(existing : Option[ThreadSummary], incoming : ThreadSummary) -> ThreadSummary {
+  match existing {
+    None => incoming
+    Some(ex) => ThreadSummary::{
+      ..incoming,
+      root_preview: match incoming.root_preview { Some(p) => Some(p); None => ex.root_preview },
+      root_actor_type: match incoming.root_actor_type { Some(a) => Some(a); None => ex.root_actor_type },
+      root_platform_source: if normalize_platform_source(incoming.root_platform_source) != "" { incoming.root_platform_source } else { ex.root_platform_source },
+      root_created_at: match incoming.root_created_at { Some(t) => Some(t); None => ex.root_created_at },
+    }
+  }
+}
+
+pub fn thread_summary_before(a : ThreadSummary, b : ThreadSummary) -> Bool { if a.last_reply_at != b.last_reply_at { a.last_reply_at > b.last_reply_at } else { a.root_message_id > b.root_message_id } }
+
+pub fn sort_thread_summaries(items : Array[ThreadSummary]) -> Array[ThreadSummary] {
+  let out = items.copy(); let mut i = 1
+  while i < out.length() { let mut j = i; while j > 0 && thread_summary_before(out[j], out[j - 1]) { out.swap(j - 1, j); j = j - 1 }; i = i + 1 }
+  out
+}

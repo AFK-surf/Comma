@@ -27,7 +27,7 @@ export function isBuiltInBlockedBundleId(bundleId: string): boolean {
   );
 }
 
-// Browsers allow multiline AXTextArea composers; single-line fields and web areas are vetoed.
+// Browsers allow multiline AXTextArea composers, and AXWebArea on allowlisted document hosts.
 export const BROWSER_BUNDLE_IDS: readonly string[] = [
   "com.apple.Safari",
   "com.apple.SafariTechnologyPreview",
@@ -40,6 +40,74 @@ export const BROWSER_BUNDLE_IDS: readonly string[] = [
   "com.vivaldi.Vivaldi",
   "com.operasoftware.Opera",
 ];
+
+export const ALLOWED_BROWSER_DOC_HOSTS: readonly string[] = [
+  "notion.so",
+  "docs.google.com",
+  "drive.google.com",
+  "feishu.cn",
+  "larksuite.com",
+];
+
+const SUITE_DOC_PATH_PREFIXES: readonly string[] = [
+  "/docx/",
+  "/docs/",
+  "/wiki/",
+  "/sheets/",
+  "/base/",
+  "/minutes/",
+  "/mindnotes/",
+];
+
+function isSuiteHost(host: string): boolean {
+  return (
+    host === "feishu.cn" ||
+    host.endsWith(".feishu.cn") ||
+    host === "larksuite.com" ||
+    host.endsWith(".larksuite.com")
+  );
+}
+
+function isAllowedSuiteDocUrl(anchorUrl: string | null | undefined): boolean {
+  if (!anchorUrl || anchorUrl.includes("@")) return false;
+  let url: URL;
+  try {
+    url = new URL(anchorUrl);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "")
+    return false;
+  const host = url.hostname.toLowerCase();
+  if (!isSuiteHost(host)) return false;
+  const path = url.pathname.toLowerCase();
+  return SUITE_DOC_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+export function isAllowedBrowserDocOrigin(
+  pageOrigin: string | null | undefined,
+  anchorUrl?: string | null | undefined
+): boolean {
+  if (!pageOrigin || pageOrigin.includes("@")) return false;
+  let url: URL;
+  try {
+    url = new URL(pageOrigin);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "")
+    return false;
+  const host = url.hostname.toLowerCase();
+  if (!host) return false;
+  if (
+    !ALLOWED_BROWSER_DOC_HOSTS.some(
+      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
+    )
+  )
+    return false;
+  if (isSuiteHost(host)) return isAllowedSuiteDocUrl(anchorUrl);
+  return true;
+}
 
 export const ALLOWED_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "com.apple.MobileSMS",
@@ -83,7 +151,7 @@ export function allowsFullscreenBundleId(bundleId: string): boolean {
     FULLSCREEN_WRITING_BUNDLE_IDS.has(bundleId)
   );
 }
-const NON_DRAFT_SUBROLES = new Set(["AXSearchField", "AXSecureTextField"]);
+export const NON_DRAFT_SUBROLES = new Set(["AXSearchField", "AXSecureTextField"]);
 const EDITABLE_ROLES = new Set(["AXTextArea", "AXTextField"]);
 const WEB_AREA_ROLE = "AXWebArea";
 
@@ -417,27 +485,182 @@ export function looksLikeBulkPaste(previous: string, next: string) {
   return next.length - previous.length > BULK_PASTE_CHARS;
 }
 
-const REDACTIONS: [RegExp, string][] = [
-  [/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]"],
-  [/\b(?:Bearer\s+)[\w\-.~+/]+=*/gi, "[token]"],
-  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b/g, "[token]"],
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi;
+const PEM_PRIVATE_KEY_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/i;
+const URL_SENSITIVE_PARAM_RE =
+  /([?&#](?:token|access_token|refresh_token|id_token|api_key|apikey|secret|client_secret|password|passwd|auth|sig|signature|session|session_id|jwt|code|x-amz-signature)=)([^&#\s"'<>)]+)/gi;
+const CARD_CANDIDATE_RE = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
+
+const SECRET_PREFIX_REDACTIONS: [RegExp, string][] = [
   [/\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[A-Za-z0-9_-]{16,}\b/g, "[secret]"],
   [
     /\b(?:ghp|gho|ghu|ghs|ghr|github_pat|xox[abpr]|AKIA|ASIA)[A-Za-z0-9_-]{12,}\b/g,
     "[secret]",
   ],
+  [/\bglpat-[A-Za-z0-9_-]{12,}\b/g, "[secret]"],
+  [/\bnpm_[A-Za-z0-9]{16,}\b/g, "[secret]"],
+  [/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[secret]"],
+  [/\bya29\.[0-9A-Za-z_-]{16,}\b/g, "[secret]"],
+  [/\bhf_[A-Za-z0-9]{16,}\b/g, "[secret]"],
+  [/\bwhsec_[A-Za-z0-9+/=_-]{16,}(?![A-Za-z0-9+/=_-])/g, "[secret]"],
+  [/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g, "[secret]"],
+];
+
+const PRE_CARD_REDACTIONS: [RegExp, string][] = [
+  [/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]"],
+  [/\b(?:Bearer\s+)[\w\-.~+/]+=*/gi, "[token]"],
+  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b/g, "[token]"],
+  ...SECRET_PREFIX_REDACTIONS,
+];
+
+const POST_CARD_REDACTIONS: [RegExp, string][] = [
   [/\b[A-Fa-f0-9]{32,}\b/g, "[secret]"],
   [/\b[A-Za-z0-9+/_-]{40,}={0,2}/g, "[secret]"],
   [/(?:\+?\d[\d\s-]{8,}\d)/g, "[phone]"],
 ];
 
+const RESIDUAL_SECRET_PATTERNS: RegExp[] = [
+  PEM_PRIVATE_KEY_HEADER_RE,
+  /\b(?:Bearer\s+)[\w\-.~+/]+=*/i,
+  /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b/,
+  ...SECRET_PREFIX_REDACTIONS.map(
+    ([re]) => new RegExp(re.source, re.flags.replace(/g/g, ""))
+  ),
+];
+
+function passesLuhn(digits: string): boolean {
+  if (digits.length < 13 || digits.length > 19) return false;
+  let sum = 0;
+  let doubleDigit = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let d = digits.charCodeAt(i) - 48;
+    if (d < 0 || d > 9) return false;
+    if (doubleDigit) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+    doubleDigit = !doubleDigit;
+  }
+  return sum % 10 === 0;
+}
+
+export function hasResidualSecret(text: string): boolean {
+  for (const re of RESIDUAL_SECRET_PATTERNS) {
+    if (re.test(text)) return true;
+  }
+  URL_SENSITIVE_PARAM_RE.lastIndex = 0;
+  let urlMatch: RegExpExecArray | null;
+  while ((urlMatch = URL_SENSITIVE_PARAM_RE.exec(text)) !== null) {
+    if (urlMatch[2] !== "[secret]") return true;
+  }
+  CARD_CANDIDATE_RE.lastIndex = 0;
+  let cardMatch: RegExpExecArray | null;
+  while ((cardMatch = CARD_CANDIDATE_RE.exec(text)) !== null) {
+    const digits = cardMatch[0].replace(/[ -]/g, "");
+    if (passesLuhn(digits)) return true;
+  }
+  return false;
+}
+
+export type RedactionResult =
+  | { ok: true; text: string; redactionsCount: number }
+  | { ok: false; reason: "redaction_failed" | "residual_secret" };
+
+function runRedactionPasses(text: string): { text: string; redactionsCount: number } {
+  let out = text;
+  let redactionsCount = 0;
+
+  out = out.replace(PEM_PRIVATE_KEY_RE, () => {
+    redactionsCount += 1;
+    return "[secret]";
+  });
+
+  out = out.replace(URL_SENSITIVE_PARAM_RE, (match, prefix: string, value: string) => {
+    if (value === "[secret]") return match;
+    redactionsCount += 1;
+    return `${prefix}[secret]`;
+  });
+
+  for (const [pattern, replacement] of PRE_CARD_REDACTIONS) {
+    out = out.replace(pattern, () => {
+      redactionsCount += 1;
+      return replacement;
+    });
+  }
+
+  out = out.replace(CARD_CANDIDATE_RE, (match) => {
+    const digits = match.replace(/[ -]/g, "");
+    if (!passesLuhn(digits)) return match;
+    redactionsCount += 1;
+    return "[card]";
+  });
+
+  for (const [pattern, replacement] of POST_CARD_REDACTIONS) {
+    out = out.replace(pattern, () => {
+      redactionsCount += 1;
+      return replacement;
+    });
+  }
+
+  return { text: out, redactionsCount };
+}
+
+export function redactSensitiveTextSafe(
+  text: string,
+  opts?: { transform?: (s: string) => { text: string; redactionsCount: number } }
+): RedactionResult {
+  try {
+    if (typeof text !== "string") {
+      return { ok: false, reason: "redaction_failed" };
+    }
+    const { text: out, redactionsCount } = opts?.transform
+      ? opts.transform(text)
+      : runRedactionPasses(text);
+    if (hasResidualSecret(out)) {
+      return { ok: false, reason: "residual_secret" };
+    }
+    return { ok: true, text: out, redactionsCount };
+  } catch {
+    return { ok: false, reason: "redaction_failed" };
+  }
+}
+
+function trimTruncatedTrailingUrlParam(clipped: string): string {
+  URL_SENSITIVE_PARAM_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_SENSITIVE_PARAM_RE.exec(clipped)) !== null) {
+    if (match.index + match[0].length === clipped.length && match[2] !== "[secret]") {
+      return clipped.slice(0, match.index);
+    }
+  }
+  return clipped;
+}
+
+export function redactOutboundTextSafe(
+  text: string,
+  opts?: { transform?: (s: string) => { text: string; redactionsCount: number } }
+): RedactionResult {
+  const res = redactSensitiveTextSafe(text, opts);
+  if (!res.ok) return res;
+  const chars = [...res.text];
+  const clipped =
+    chars.length > MAX_TEXT_CHARS
+      ? trimTruncatedTrailingUrlParam(chars.slice(0, MAX_TEXT_CHARS).join(""))
+      : res.text;
+  if (hasResidualSecret(clipped)) {
+    return { ok: false, reason: "residual_secret" };
+  }
+  return { ok: true, text: clipped, redactionsCount: res.redactionsCount };
+}
+
 export function redactOutboundText(text: string) {
-  return [...redactSensitiveText(text)].slice(0, MAX_TEXT_CHARS).join("");
+  const res = redactOutboundTextSafe(text);
+  return res.ok ? res.text : "";
 }
 
 export function redactSensitiveText(text: string) {
-  let out = text;
-  for (const [pattern, replacement] of REDACTIONS)
-    out = out.replace(pattern, replacement);
-  return out;
+  const res = redactSensitiveTextSafe(text);
+  return res.ok ? res.text : "";
 }

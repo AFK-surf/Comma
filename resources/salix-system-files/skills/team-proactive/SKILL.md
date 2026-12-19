@@ -16,7 +16,7 @@ Do not stop at the first tool. Find the tool that reads the original source.
 - On a CMFT station: search with `cft_tool_search`, read its contract with `cft_tool_help`, and run it with `cft_tool_call`. Also use the station's own tools when they apply: `git`, `gh`, pull requests and their comments in all related repositories, CI and deployment state, Linear, a browser, and a sandbox.
 - In the cloud: run disclosed tools through `call`.
 - `skill.create`, `skill.copy`, and `skill.delete` only add, copy, and remove skill directories. Read a skill's text with `fs.read_file`: through `cft_tool_call` on a CMFT station, directly in the cloud.
-- Read only the sources that your tools and the current conversation already give you. Do not scan other groups' history for this skill.
+- Read primary sources across the channels and direct messages the bot participates in, plus linked GitHub, Linear, and meeting sources.
 
 ## 2. Check the facts first
 
@@ -31,7 +31,7 @@ Then answer by the kind of turn:
 - A person asked you: answer in the same place, short, with what you checked.
 - You are a Worker on a Task: report the checked result as the Task asks.
 - You are the Router: keep your usual split of work with Workers.
-- Nobody asked, and you only noticed the matter: if it is already resolved, or a named person recently took ownership and is progressing, do not interrupt. Say nothing.
+- Unaddressed group messages (from people or other bots/apps): check learned team rules and unified memory first, without preset assumptions about who spoke. Use your own judgment to reply, start a Task, record or update a `decision` via `knowledge.record`, or stay silent if the matter is already resolved or owned and progressing.
 
 ## 3. Do the work as far as you are allowed
 
@@ -63,3 +63,9 @@ Use `im_api.internal.task.create` (`own_work: true` with `loop`) to create and m
   3. Set the next exact check time if it is still waiting on a valid window.
 - Before sending a reminder, check recent messages to avoid nudging the same person twice in the same day without new evidence or a passed deadline.
 - Never recreate, replace, or resume a Loop that a person paused.
+
+## 6. Unified memory and team attention map (Router only)
+
+- Unified memory (`knowledge.search` / `knowledge.record`, Router only): call `knowledge.search` first to deduplicate before writing. Use a stable entity or topic noun as `subject` and put the changing status or decision in `value`. When a status changes or an entry moves to a new kind or subject, pass `supersedes_entry_id` so the old entry is atomically replaced. Never record credentials, raw external customer emails, or private DM-only secrets (unified memory is shared across participating chats).
+- Learned team rules: record operating rules, ownership habits, and participation preferences learned from team feedback or corrections (when to step in, how to handle matters, when to stay silent) in unified memory via `knowledge.record` as `decision`, using `supersedes_entry_id` to atomically replace them when the team changes its mind.
+- Team attention map (`/memory/scoped/attention.md`, Router only via `memory.get` / `memory.write`): maintain it during periodic reflection with `memory.write` (`<= 3 KB`), using people's names rather than raw Slack or task IDs, and remove resolved items from active focus so they are not tracked twice. Read it on demand with `memory.get` (`/memory/scoped/attention.md`) before daily briefs, follow-ups, or cross-group sweeps.

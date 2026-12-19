@@ -925,10 +925,12 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
   App ID updates that app. Secrets are write-only; a blank one keeps the
   stored value.
   """
-  def save_feishu_app(org, user, id, params) do
+  def save_feishu_app(org, user, role, id, params) do
     attrs = Map.take(params, @feishu_app_fields)
+    action = if is_nil(id), do: "feishu_app_binding.created", else: "feishu_app_binding.updated"
 
-    with {:ok, attrs} <- put_feishu_app_id(attrs, id) do
+    with {:ok, attrs} <- put_feishu_app_id(attrs, id),
+         :ok <- authorize_feishu_sso_change(org, user, role, action, id, attrs) do
       case FeishuAppBindings.upsert_binding(org.id, attrs, audit_opts(user)) do
         {:ok, _binding} -> {:ok, feishu(org)}
         {:error, reason} -> feishu_app_error(reason)
@@ -946,8 +948,9 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
   end
 
   @doc "Delete a Feishu app and disconnect the SSO and bot secrets it owns."
-  def delete_feishu_app(org, user, id) do
-    with {:ok, id} <- cast_feishu_app_id(id) do
+  def delete_feishu_app(org, user, role, id) do
+    with {:ok, id} <- cast_feishu_app_id(id),
+         :ok <- authorize_feishu_sso_delete(org, user, role, id) do
       case FeishuAppBindings.delete_binding(org.id, id, audit_opts(user)) do
         {:ok, _binding} ->
           {:ok, feishu(org)}
@@ -963,6 +966,50 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
       end
     end
   end
+
+  defp authorize_feishu_sso_change(_org, _user, "owner", _action, _id, _attrs), do: :ok
+
+  defp authorize_feishu_sso_change(org, user, _role, action, id, attrs) do
+    existing = existing_feishu_binding(org.id, id, attrs)
+
+    if truthy?(attrs["sso_enabled"]) or (existing && existing.sso_enabled == true) do
+      _ = deny(org, user, action)
+      sso_owner_forbidden()
+    else
+      :ok
+    end
+  end
+
+  defp authorize_feishu_sso_delete(_org, _user, "owner", _id), do: :ok
+
+  defp authorize_feishu_sso_delete(org, user, _role, id) do
+    case FeishuAppBindings.get_binding(org.id, id) do
+      {:ok, %{sso_enabled: true}} ->
+        _ = deny(org, user, "feishu_app_binding.deleted")
+        sso_owner_forbidden()
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp existing_feishu_binding(org_id, nil, attrs) do
+    case trim(attrs["app_id"]) do
+      "" -> nil
+      app_id -> FeishuAppBindings.get_binding_for_app(org_id, app_id)
+    end
+  end
+
+  defp existing_feishu_binding(org_id, id, _attrs) do
+    case FeishuAppBindings.get_binding(org_id, id) do
+      {:ok, binding} -> binding
+      _ -> nil
+    end
+  end
+
+  defp truthy?(true), do: true
+  defp truthy?("true"), do: true
+  defp truthy?(_), do: false
 
   defp cast_feishu_app_id(id) do
     case Ecto.UUID.cast(id) do
@@ -1302,6 +1349,12 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
   @doc "The 403 error for a caller who cannot manage settings."
   def forbidden,
     do: {:error, 403, "forbidden", gettext("Only organization admins can manage settings."), %{}}
+
+  @doc "The 403 error for a caller who cannot change SSO settings."
+  def sso_owner_forbidden,
+    do:
+      {:error, 403, "forbidden",
+       gettext("Only organization owners can change Single Sign-On settings."), %{}}
 
   # The SSO redirect URI an admin registers in the Feishu app or the Lark app.
   defp redirect_uri, do: MacMiniRelease.api_base_url() <> "/auth/callback"

@@ -370,16 +370,14 @@ defmodule SalixAgent.RoundConfig do
   end
 
   # The `group.*` tools and their target list follow the Group's
-  # `search_group_ids` and its targets' names, the `cxo.*` tools its
-  # `cxo_global_read`, and `swarm.slack_lead_briefing` its `operator` mark (set
-  # after the Group exists), which no agent record or catalog revision covers.
+  # `search_group_ids` and its targets' names, and the `cxo.*` tools its
+  # `cxo_global_read`, which no agent record or catalog revision covers.
   defp group_search_fingerprint(runtime, role, agent_id),
     do:
       {SalixAgent.Tools.GroupSearch.disclosure_fingerprint(
          runtime[:tenant_id],
          runtime[:group_id]
        ), SalixAgent.Tools.CxoTaskSearch.enabled?(runtime[:tenant_id], runtime[:group_id]),
-       SalixAgent.Tools.OperatorLeadBriefing.offered_in?(runtime[:tenant_id], runtime[:group_id]),
        SalixAgent.Tools.WorkspaceKnowledge.disclosure_fingerprint(
          role,
          runtime[:tenant_id],
@@ -898,10 +896,7 @@ defmodule SalixAgent.RoundConfig do
       cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group),
       # Every Agent of a `"standard"` CFT Swarm sees its audience-scoped
       # built-in skills (`SalixAgent.SkillProjection.standard_cft_swarm_group?/1`).
-      standard_cft_swarm: SalixAgent.SkillProjection.standard_cft_swarm_group?(group),
-      # Only an AI colleague's Group (marked `operator` by CFT) is offered
-      # `swarm.slack_lead_briefing` (`SalixAgent.Tools.OperatorLeadBriefing`).
-      operator_swarm: role == "router" and SalixAgent.Tools.OperatorLeadBriefing.offered?(group)
+      standard_cft_swarm: SalixAgent.SkillProjection.standard_cft_swarm_group?(group)
     }
   end
 
@@ -972,7 +967,6 @@ defmodule SalixAgent.RoundConfig do
              personal_meeting_bot_enabled: false
          }
          |> Map.put(:cross_swarm_ask, false)
-         |> Map.put(:operator_swarm, false)
 
   defp isolate_group_flags(flags, _policy), do: flags
 

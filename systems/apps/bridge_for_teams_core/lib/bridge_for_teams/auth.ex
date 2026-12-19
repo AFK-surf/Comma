@@ -121,7 +121,10 @@ defmodule BridgeForTeams.Auth do
          {:ok, code} <- fetch_param(params, "code"),
          {:ok, user} <- callback_with_provider(conn, sso, code, params, opts),
          {:ok, %{token: token, session: session}} <-
-           Sessions.create(user, Keyword.take(opts, [:device, :ttl_seconds])) do
+           Sessions.create(
+             user,
+             opts |> Keyword.take([:device, :ttl_seconds]) |> Keyword.put(:sso_org_id, org_id)
+           ) do
       {:ok, %{user: user, token: token, session: session}}
     end
   end
@@ -392,12 +395,14 @@ defmodule BridgeForTeams.Auth do
           {:ok, User.t()} | {:error, term()}
   def provision_from_claims(%OrgSsoConnection{} = conn, claims, opts \\ []) do
     with {:ok, email} <- claim_email(claims),
+         {:ok, {canonical_issuer, bound_subject}} <- claim_subject(conn, claims),
          :ok <- check_domain(conn, email) do
       Repo.transaction(fn ->
-        user = upsert_user(email, claims)
-
-        case ensure_org_membership(conn, user, opts) do
-          {:ok, _membership} -> user
+        with {:ok, user} <-
+               upsert_user_for_oidc_identity(conn, email, canonical_issuer, bound_subject, claims),
+             {:ok, _membership} <- ensure_org_membership(conn, user, opts) do
+          user
+        else
           {:error, reason} -> Repo.rollback(reason)
         end
       end)
@@ -592,13 +597,33 @@ defmodule BridgeForTeams.Auth do
   defp auth_status_code(_reason), do: nil
 
   defp claim_email(claims) do
-    email = claims["email"] || claims[:email]
+    email =
+      case claims["email"] || claims[:email] do
+        value when is_binary(value) -> String.trim(value)
+        _ -> ""
+      end
+
     verified = Map.get(claims, "email_verified", Map.get(claims, :email_verified, false))
 
     cond do
-      not is_binary(email) or email == "" -> {:error, :no_email_claim}
-      verified == false -> {:error, :email_not_verified}
+      email == "" -> {:error, :no_email_claim}
+      verified !== true -> {:error, :email_not_verified}
       true -> {:ok, String.downcase(email)}
+    end
+  end
+
+  defp claim_subject(%OrgSsoConnection{issuer: issuer}, claims) do
+    sub =
+      case claims["sub"] || claims[:sub] do
+        value when is_binary(value) -> String.trim(value)
+        _ -> ""
+      end
+
+    if sub == "" do
+      {:error, :missing_subject}
+    else
+      canonical_issuer = issuer |> to_string() |> String.trim() |> String.trim_trailing("/")
+      {:ok, {canonical_issuer, canonical_issuer <> " " <> sub}}
     end
   end
 
@@ -615,25 +640,242 @@ defmodule BridgeForTeams.Auth do
 
   defp check_domain(_conn, _email), do: :ok
 
-  defp upsert_user(email, claims) do
-    name = claims["name"] || claims[:name]
+  defp upsert_user_for_oidc_identity(
+         %OrgSsoConnection{org_id: org_id},
+         email,
+         canonical_issuer,
+         bound_subject,
+         claims
+       ) do
+    display_name = normalize_optional(claims["name"] || claims[:name])
+    issuer_prefix = canonical_issuer <> " "
 
-    case Repo.get_by(User, email: email) do
+    identity_attrs = %{
+      org_id: org_id,
+      provider: "generic_oidc",
+      provider_subject_type: "sub",
+      provider_subject: bound_subject,
+      email: email,
+      display_name: display_name,
+      provider_profile: oidc_provider_profile(claims),
+      last_seen_at: SystemsClock.utc_now()
+    }
+
+    case Repo.get_by(OrgSsoIdentity,
+           org_id: org_id,
+           provider: "generic_oidc",
+           provider_subject_type: "sub",
+           provider_subject: bound_subject
+         ) do
+      %OrgSsoIdentity{} = identity ->
+        user = Repo.get!(User, identity.user_id)
+
+        with {:ok, _updated} <-
+               identity
+               |> OrgSsoIdentity.changeset(Map.put(identity_attrs, :user_id, user.id))
+               |> Repo.update() do
+          {:ok, maybe_backfill_user_name(user, display_name)}
+        end
+
       nil ->
-        %User{}
-        |> User.changeset(%{email: email, name: name, status: "active"})
-        |> Repo.insert!()
+        link_or_provision_oidc_user(
+          org_id,
+          email,
+          issuer_prefix,
+          bound_subject,
+          display_name,
+          identity_attrs
+        )
+    end
+  end
 
-      %User{} = user ->
-        # Backfill a missing display name from the IdP, but never overwrite an
-        # existing one or the user's status.
-        if is_binary(name) and (is_nil(user.name) or user.name == "") do
-          user |> User.changeset(%{name: name}) |> Repo.update!()
+  defp link_or_provision_oidc_user(
+         org_id,
+         email,
+         issuer_prefix,
+         bound_subject,
+         display_name,
+         identity_attrs
+       ) do
+    case find_org_member_by_email(org_id, email) do
+      %User{} = existing ->
+        link_existing_org_user_for_oidc(
+          org_id,
+          existing,
+          issuer_prefix,
+          bound_subject,
+          display_name,
+          identity_attrs
+        )
+
+      nil ->
+        rebind_or_create_isolated_oidc_user(
+          org_id,
+          email,
+          issuer_prefix,
+          bound_subject,
+          display_name,
+          identity_attrs
+        )
+    end
+  end
+
+  defp find_org_member_by_email(org_id, email) do
+    case Repo.get_by(User, email: email) do
+      %User{} = existing ->
+        if Repo.exists?(
+             from m in OrgMembership,
+               where: m.org_id == ^org_id and m.user_id == ^existing.id
+           ) do
+          existing
         else
-          user
+          nil
+        end
+
+      nil ->
+        nil
+    end
+  end
+
+  defp link_existing_org_user_for_oidc(
+         org_id,
+         existing,
+         issuer_prefix,
+         bound_subject,
+         display_name,
+         identity_attrs
+       ) do
+    existing_identities =
+      Repo.all(
+        from i in OrgSsoIdentity,
+          where:
+            i.org_id == ^org_id and i.user_id == ^existing.id and
+              i.provider == "generic_oidc",
+          order_by: [asc: i.created_at]
+      )
+
+    cond do
+      Enum.any?(existing_identities, &String.starts_with?(&1.provider_subject, issuer_prefix)) ->
+        {:error, :sso_identity_mismatch}
+
+      existing_identities != [] ->
+        rebind_oidc_identities(existing_identities, existing, display_name, identity_attrs)
+
+      true ->
+        insert_oidc_identity_for_user(
+          org_id,
+          existing,
+          bound_subject,
+          display_name,
+          identity_attrs,
+          false
+        )
+    end
+  end
+
+  defp rebind_or_create_isolated_oidc_user(
+         org_id,
+         email,
+         issuer_prefix,
+         bound_subject,
+         display_name,
+         identity_attrs
+       ) do
+    email_identities =
+      Repo.all(
+        from i in OrgSsoIdentity,
+          where:
+            i.org_id == ^org_id and i.provider == "generic_oidc" and
+              i.email == ^email,
+          order_by: [asc: i.created_at]
+      )
+
+    cond do
+      Enum.any?(email_identities, &String.starts_with?(&1.provider_subject, issuer_prefix)) ->
+        {:error, :sso_identity_mismatch}
+
+      match?([_], email_identities) ->
+        [old_identity] = email_identities
+        user = Repo.get!(User, old_identity.user_id)
+        rebind_oidc_identities([old_identity], user, display_name, identity_attrs)
+
+      true ->
+        # Never write global `users.email` for new generic_oidc users (matches
+        # Feishu/Lark): prevents cross-org pre-squatting when another org later
+        # invites the same email address.
+        with {:ok, user} <-
+               %User{}
+               |> User.changeset(%{email: nil, name: display_name, status: "active"})
+               |> Repo.insert() do
+          insert_oidc_identity_for_user(
+            org_id,
+            user,
+            bound_subject,
+            display_name,
+            identity_attrs,
+            true
+          )
         end
     end
   end
+
+  defp rebind_oidc_identities([primary | extras], user, display_name, identity_attrs) do
+    with {:ok, _updated} <-
+           primary
+           |> OrgSsoIdentity.changeset(Map.put(identity_attrs, :user_id, user.id))
+           |> Repo.update() do
+      Enum.each(extras, &Repo.delete!/1)
+      {:ok, maybe_backfill_user_name(user, display_name)}
+    end
+  end
+
+  defp insert_oidc_identity_for_user(
+         org_id,
+         user,
+         bound_subject,
+         display_name,
+         identity_attrs,
+         created_new_user?
+       ) do
+    changeset =
+      %OrgSsoIdentity{}
+      |> OrgSsoIdentity.changeset(Map.put(identity_attrs, :user_id, user.id))
+
+    with {:ok, _} <-
+           Repo.insert(changeset,
+             on_conflict: :nothing,
+             conflict_target: [:org_id, :provider, :provider_subject_type, :provider_subject]
+           ) do
+      case Repo.get_by(OrgSsoIdentity,
+             org_id: org_id,
+             provider: "generic_oidc",
+             provider_subject_type: "sub",
+             provider_subject: bound_subject
+           ) do
+        %OrgSsoIdentity{user_id: winner_user_id} when winner_user_id == user.id ->
+          {:ok, maybe_backfill_user_name(user, display_name)}
+
+        %OrgSsoIdentity{user_id: winner_user_id} ->
+          if created_new_user?, do: Repo.delete!(user)
+          winner = Repo.get!(User, winner_user_id)
+          {:ok, maybe_backfill_user_name(winner, display_name)}
+
+        nil ->
+          {:error, changeset}
+      end
+    end
+  end
+
+  defp oidc_provider_profile(claims) when is_map(claims) do
+    for key <- ["iss", "sub", "email", "email_verified", "name"],
+        val = Map.get(claims, key, Map.get(claims, String.to_atom(key))),
+        not is_nil(val),
+        into: %{} do
+      {key, val}
+    end
+  end
+
+  defp oidc_provider_profile(_claims), do: %{}
 
   defp normalize_feishu_identity(identity) do
     with {:ok, {subject_type, subject}} <- feishu_subject(identity) do

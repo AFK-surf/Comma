@@ -14,6 +14,7 @@ defmodule Comma.IMessageLinks do
   @binding_seconds 60
   @claim_bytes 9
   @guidance_interval_seconds 24 * 60 * 60
+  @group_notice_kinds ~w(subscription credits)
 
   # One shared product bot. Admission is non-blocking: a concurrent lifecycle
   # returns busy instead of holding a pool connection in an unbounded queue.
@@ -57,13 +58,38 @@ defmodule Comma.IMessageLinks do
   daily send limit.
   """
   def take_guidance_reply(sender_handle) do
+    take_guidance_key(normalize_user_id(sender_handle))
+  end
+
+  @doc """
+  Takes today's private-chat group notice for a sender, at most one a day per
+  `kind` (`"subscription"` or `"credits"`). Uses a disjoint key prefix in
+  `comma_imessage_guidance_replies` so it never collides with unbound guidance
+  replies or `guidance_replied_at/1`.
+  """
+  def take_group_notice(kind, sender_handle) when kind in @group_notice_kinds do
+    normalized = normalize_user_id(sender_handle)
+
+    if normalized == "" do
+      false
+    else
+      take_guidance_key(group_notice_key(kind, normalized))
+    end
+  end
+
+  def take_group_notice(_kind, _sender_handle), do: false
+
+  defp take_guidance_key(key) do
     now = SystemsClock.utc_now() |> DateTime.to_naive()
 
     Repo.query!(
       "INSERT INTO comma_imessage_guidance_replies AS row (sender_handle, replied_at) VALUES ($1, $2) ON CONFLICT (sender_handle) DO UPDATE SET replied_at = EXCLUDED.replied_at WHERE row.replied_at < $3",
-      [normalize_user_id(sender_handle), now, guidance_cutoff()]
+      [key, now, guidance_cutoff()]
     ).num_rows == 1
   end
+
+  defp group_notice_key(kind, normalized_sender),
+    do: "group_notice:#{kind}:" <> normalized_sender
 
   @doc """
   When today's guidance reply went to this sender, or nil. The sender has had
@@ -79,11 +105,15 @@ defmodule Comma.IMessageLinks do
     end
   end
 
-  # A person who connects or disconnects can need guidance again at once.
+  # A person who connects or disconnects can need guidance or group notices again at once.
   defp clear_guidance_reply(sender_handle) do
-    Repo.query!("DELETE FROM comma_imessage_guidance_replies WHERE sender_handle = $1", [
-      sender_handle
-    ])
+    normalized = normalize_user_id(sender_handle)
+    keys = [normalized | Enum.map(@group_notice_kinds, &group_notice_key(&1, normalized))]
+
+    Repo.query!(
+      "DELETE FROM comma_imessage_guidance_replies WHERE sender_handle = ANY($1::text[])",
+      [keys]
+    )
   end
 
   defp guidance_cutoff do

@@ -8591,6 +8591,17 @@
       ]
     },
     {
+      "id": "bridge-20261219100000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261219100000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261219100000_add_sso_org_id_to_auth_sessions.exs",
+      "checksum": "sha256:fc10b80ac2486e4cae28cf28e8e425d8d41df219526dcf3aae872b935e8e7435",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261219100000=applied-and-schema-ready"
+      ]
+    },
+    {
       "id": "comma-20261215120000",
       "owner": "comma_core",
       "store": "postgres",
@@ -8905,6 +8916,43 @@
       "postconditions": [
         "billing_core.migration-ledger/20261218170000=gpt-live-1.2-prices-seeded"
       ]
+    },
+    {
+      "id": "salix-20261219000000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261219000000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261219000000_index_conversation_threads_cold_root.exs",
+      "checksum": "sha256:aaa2f5950ca796fc19e9c52b7aa1c059aab2f26204d608d33ff361332bb2598d",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 1800
+      },
+      "postconditions": [
+        "postgres.index/salix_conversation_threads_cold_root_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261219010000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261219010000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261219010000_add_latest_task_to_conversation_threads.exs",
+      "checksum": "sha256:52561e75b3e9d1d04ea82cb0cfffdaba7edc45ab7e38250781e5fe10866a5fdf",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/salix_conversation_threads.latest_task_conversation_id=present"
+      ],
+      "repair": "rerun_step"
     }
   ],
   "orderingConstraints": [
@@ -9067,6 +9115,14 @@
     {
       "before": "salix-20261218070000",
       "after": "salix-20261218070100"
+    },
+    {
+      "before": "salix-20261218070000",
+      "after": "salix-20261219000000"
+    },
+    {
+      "before": "salix-20261218070000",
+      "after": "salix-20261219010000"
     }
   ]
 }

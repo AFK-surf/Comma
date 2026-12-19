@@ -124,7 +124,10 @@ function hold(call: object, key: string, read: (signal: AbortSignal) => Promise<
 export function useAvatarUrl(source: FileSource | undefined) {
   const call = useCall();
   const key = source ? JSON.stringify(source) : undefined;
-  const [url, setUrl] = useState<string>();
+  // Read an already-loaded shared object URL synchronously on mount/key switch so newly mounted
+  // faces (e.g. switching Request <-> Group) never flash a 1-frame initials fallback before effects run.
+  const cachedUrl = key ? shared.get(call)?.get(key)?.url : undefined;
+  const [url, setUrl] = useState<string | undefined>(cachedUrl);
   const [attempt, setAttempt] = useState(0);
   // The avatar on show, held until the next one is read: a new revision does not blank it meanwhile.
   const showing = useRef<(() => void) | undefined>(undefined);
@@ -201,5 +204,5 @@ export function useAvatarUrl(source: FileSource | undefined) {
     []
   );
 
-  return key ? url : undefined;
+  return key ? (cachedUrl ?? url) : undefined;
 }

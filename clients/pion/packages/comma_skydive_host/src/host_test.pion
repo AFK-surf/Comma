@@ -1,0 +1,679 @@
+// Host-layer end-to-end protocol tests for SkydiveHost (execute_computer_cmd, handle_dc_json,
+// takeover pause/resume, nested memory.update, attachment response, inspect, and error lifecycle), and the HTTPS client's
+// proxy choice and response framing over loopback sockets.
+
+import "base64"
+import "comma_skydive"
+import "comma_tls"
+import "flate"
+
+fn ht_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => panic("invalid test json: " + s)
+  }
+}
+
+fn ht_ok(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("assertion failed: " + msg)
+  }
+}
+
+test "host execute_computer_cmd: valid commands, invalid_command, and takeover pause/resume" {
+  let st = HostState::new()
+  st.capture_dc = true
+  st.dry_run = false
+
+  // Valid press, hotkey, hold, release, scroll with target
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.press\",\"command_id\":\"c_press\",\"key\":\"ctrl+shift+s\"}"), 100L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.hold\",\"command_id\":\"c_hold\",\"keys\":[\"shift\",\"left\"]}"), 101L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.release\",\"command_id\":\"c_rel\"}"), 102L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.scroll\",\"command_id\":\"c_scr\",\"at\":[100,200],\"dx\":1.5,\"dy\":250}"), 103L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.text\",\"command_id\":\"c_txt\",\"text\":\"hi\\n\\t\"}"), 104L)
+  ht_ok(st.dc_log.length() == 5, "expected 5 results")
+  ht_ok(st.dc_log[0].contains("\"status\":\"succeeded\""), "press succeeded")
+  ht_ok(st.dc_log[1].contains("\"status\":\"succeeded\""), "hold succeeded")
+  ht_ok(st.dc_log[2].contains("\"status\":\"succeeded\""), "release succeeded")
+  ht_ok(st.dc_log[3].contains("\"status\":\"succeeded\""), "scroll succeeded")
+  ht_ok(st.dc_log[4].contains("\"status\":\"succeeded\""), "text succeeded")
+
+  // Strict invalid_command rejections (never fall through to ok=true)
+  st.dc_log = []
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.unknown_op\",\"command_id\":\"c_bad1\"}"), 110L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.click\",\"command_id\":\"c_bad2\",\"count\":0}"), 111L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.click\",\"command_id\":\"c_bad3\",\"button\":\"side\"}"), 112L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.move\",\"command_id\":\"c_bad4\"}"), 113L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.text\",\"command_id\":\"c_bad5\",\"text\":123}"), 114L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.scroll\",\"command_id\":\"c_bad6\",\"dy\":\"bad\"}"), 115L)
+  ht_ok(st.dc_log.length() == 6, "expected 6 invalid_command replies")
+  let mut i = 0
+  while i < 6 {
+    ht_ok(st.dc_log[i].contains("invalid_command"), "reply " + i.to_string() + " must be invalid_command")
+    i = i + 1
+  }
+
+  // Takeover pauses queue & flips dry_run=true; SetDryRun(false) resumes
+  st.dc_log = []
+  let _ = st.queue.push(ht_json("{\"type\":\"computer.click\",\"command_id\":\"c_q1\"}"), st.geom, 120L)
+  st.trigger_takeover("c_cur", 121L)
+  ht_ok(st.dry_run, "takeover sets dry_run=true")
+  ht_ok(st.snap.dry_run, "takeover sets snap.dry_run=true")
+  ht_ok(st.queue.paused, "takeover pauses queue")
+  ht_ok(st.dc_log.length() == 2, "takeover only interrupts queued and current commands")
+  ht_ok(st.dc_log[0].contains("\"command_id\":\"c_q1\"") && st.dc_log[0].contains("\"status\":\"interrupted\""), "queued cmd interrupted")
+  ht_ok(st.dc_log[1].contains("\"command_id\":\"c_cur\"") && st.dc_log[1].contains("\"status\":\"interrupted\""), "current cmd interrupted")
+  // Resume via queue.unpause() + dry_run=false (same as SetDryRun(false))
+  st.dry_run = false
+  st.snap.dry_run = false
+  st.queue.unpause()
+  st.expected_cursor = None
+  ht_ok(!st.queue.paused, "unpause clears paused flag")
+  let push_after = st.queue.push(ht_json("{\"type\":\"computer.click\",\"command_id\":\"c_q2\"}"), st.geom, 130L)
+  ht_ok(push_after.length() == 0, "queue accepts new commands after resume")
+
+  st.cleanup_buffers()
+}
+
+test "host handle_dc_json: nested memory.update, pending_history, attachment, inspect, and error" {
+  let st = HostState::new()
+  st.capture_dc = true
+  st.running = true
+
+  // History request before archive populated is buffered in pending_history
+  st.handle_dc_json(ht_json("{\"type\":\"memory.history.request\",\"request_id\":\"r1\"}"), 200L)
+  ht_ok(st.pending_history.length() == 1, "history request buffered when archive empty")
+
+  // Nested memory.update applies payload, flushes pending_history, updates activity & done phase
+  st.handle_dc_json(
+    ht_json("{\"type\":\"memory.update\",\"update\":{\"update_id\":\"u42\",\"revision\":3,\"upsert_tasks\":[{\"id\":7,\"title\":\"Submit report\",\"state\":\"done\"}]}}"),
+    210L,
+  )
+  ht_ok(st.pending_history.length() == 0, "pending_history flushed after memory.update")
+  ht_ok(st.archive.revision == 1L, "archive revision updated")
+  ht_ok(st.snap.activity == "Submit report", "activity updated from upsert_tasks")
+  ht_ok(st.snap.phase == "done", "phase updated to done")
+  ht_ok(st.dc_log.length() >= 1 && st.dc_log[0].contains("\"update_id\":\"u42\""), "memory_updated ack sent")
+
+  // memory.attachment.request replies memory.attachment.unavailable with event_id
+  st.dc_log = []
+  st.handle_dc_json(ht_json("{\"type\":\"memory.attachment.request\",\"attachment_id\":\"att1\",\"transfer_id\":\"tr1\"}"), 220L)
+  ht_ok(st.dc_log.length() == 1, "attachment unavailable sent")
+  ht_ok(st.dc_log[0].contains("\"type\":\"memory.attachment.unavailable\""), "attachment unavailable type")
+  ht_ok(st.dc_log[0].contains("\"event_id\":"), "attachment unavailable event_id")
+  ht_ok(st.dc_log[0].contains("\"attachment_id\":\"att1\""), "attachment_id echoed")
+  ht_ok(st.dc_log[0].contains("\"transfer_id\":\"tr1\""), "transfer_id echoed")
+
+  // computer.inspect updates activity and replies succeeded
+  st.dc_log = []
+  st.handle_dc_json(ht_json("{\"type\":\"computer.inspect\",\"command_id\":\"c_ins\"}"), 230L)
+  ht_ok(st.snap.phase == "working", "inspect resumes a completed text task")
+  ht_ok(st.snap.activity == "Looking closely", "inspect activity")
+  ht_ok(st.dc_log.length() == 1 && st.dc_log[0].contains("\"status\":\"succeeded\""), "inspect succeeded")
+
+  // Server error tears down runtime and records phase=error + last_error
+  st.handle_dc_json(ht_json("{\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\"}}"), 240L)
+  ht_ok(!st.running, "error stops running")
+  ht_ok(st.snap.phase == "error", "error sets phase=error")
+  ht_ok(st.snap.last_error == "rate_limit_exceeded: Slow down", "error sets last_error")
+
+  st.cleanup_buffers()
+}
+
+test "completed tasks keep voice sessions listening and survive disconnect in text sessions" {
+  let done = ht_json("{\"type\":\"memory.update\",\"update\":{\"upsert_tasks\":[{\"id\":1,\"state\":\"done\",\"title\":\" Ready \"}]}}")
+  for voice in [true, false] {
+    let st = HostState::new()
+    st.capture_dc = true
+    st.running = true
+    st.snap.voice_mode = voice
+    st.handle_dc_json(done, 210L)
+    ht_ok(st.snap.activity == "Ready", "completed task title")
+    let phase = if voice { "listening" } else { "done" }
+    ht_ok(st.snap.phase == phase, "completed task phase")
+    st.finish_disconnected()
+    ht_ok(!st.running, "disconnect releases runtime")
+    if voice {
+      ht_ok(st.snap.phase == "error" && st.snap.last_error == "webrtc_disconnected", "active voice disconnect")
+    } else {
+      ht_ok(st.snap.phase == "done" && st.snap.last_error == "", "completed text disconnect")
+    }
+    st.cleanup_buffers()
+  }
+}
+
+// ---- the HTTPS client: proxy choice and the response's framing over loopback ----
+
+test "http proxy choice: environment, Windows and macOS settings, no_proxy and loopback" {
+  let env = fn(n : String) -> String {
+    if n == "HTTPS_PROXY" {
+      "http://lin:p%40ss@proxy.example:3128"
+    } else if n == "http_proxy" {
+      "plain.example:8080"
+    } else if n == "no_proxy" {
+      "skip.example, .internal;*.svc.example host.example:8443"
+    } else {
+      ""
+    }
+  }
+  let s = match proxy_settings_from_env(env) {
+    Some(v) => v
+    None => panic("environment proxies expected")
+  }
+  match s.for_target(true, "auth.openai.com", 443) {
+    Some(p) => {
+      ht_ok(p.host == "proxy.example" && p.port == 3128, "HTTPS proxy from HTTPS_PROXY")
+      ht_ok(p.authorization == Some("Basic " + base64::encode("lin:p@ss".to_bytes())), "Basic credentials decoded")
+    }
+    None => panic("HTTPS goes through the proxy")
+  }
+  match s.for_target(false, "signal.example", 80) {
+    Some(p) => ht_ok(p.host == "plain.example" && p.port == 8080 && p.authorization.is_none(), "bare host:port HTTP proxy")
+    None => panic("HTTP goes through the proxy")
+  }
+  ht_ok(s.for_target(true, "skip.example", 443).is_none(), "exact no_proxy entry")
+  ht_ok(s.for_target(true, "a.skip.example", 443).is_none(), "no_proxy entry takes subdomains")
+  ht_ok(s.for_target(true, "x.internal", 443).is_none(), ".internal suffix")
+  ht_ok(s.for_target(true, "api.svc.example", 443).is_none(), "wildcard entry")
+  ht_ok(s.for_target(true, "host.example", 8443).is_none(), "host:port entry at its port")
+  ht_ok(s.for_target(true, "host.example", 443).is_some(), "host:port entry not at another port")
+  for h in ["127.0.0.1", "localhost", "::1", "[::1]", "cb.localhost"] {
+    ht_ok(s.for_target(true, h, 1455).is_none(), "loopback never proxied: " + h)
+  }
+  ht_ok(proxy_settings_from_env(fn(n : String) -> String { let _ = n; "" }).is_none(), "no variables: system settings count")
+  match proxy_settings_from_env(fn(n : String) -> String { if n == "all_proxy" { "socks5://127.0.0.1:1080" } else { "" } }) {
+    Some(v) => ht_ok(v.https.is_none() && v.http.is_none(), "a SOCKS proxy leaves requests direct")
+    None => panic("all_proxy is a setting")
+  }
+
+  let win = parse_system_proxy("proxy\thttp=web.corp:8080;https=secure.corp:8443\nbypass\t<local>;*.corp.example;10.1.2.3\n")
+  ht_ok(win.https == Some(ProxyServer::{ host: "secure.corp", port: 8443, authorization: None }), "Windows https= entry")
+  ht_ok(win.http == Some(ProxyServer::{ host: "web.corp", port: 8080, authorization: None }), "Windows http= entry")
+  ht_ok(win.for_target(true, "intranet", 443).is_none(), "<local>: a name without a dot")
+  ht_ok(win.for_target(true, "git.corp.example", 443).is_none(), "Windows wildcard bypass")
+  ht_ok(win.for_target(true, "10.1.2.3", 443).is_none(), "Windows address bypass")
+  let one = parse_windows_proxy("proxy.corp:3128", "")
+  ht_ok(one.https == one.http && one.https == Some(ProxyServer::{ host: "proxy.corp", port: 3128, authorization: None }), "one Windows proxy for every scheme")
+
+  let mac = parse_system_proxy(
+    "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  ExcludeSimpleHostnames : 1\n  HTTPEnable : 0\n  HTTPSEnable : 1\n  HTTPSPort : 8443\n  HTTPSProxy : mac-proxy.example\n}\n",
+  )
+  ht_ok(mac.https == Some(ProxyServer::{ host: "mac-proxy.example", port: 8443, authorization: None }), "scutil HTTPS proxy")
+  ht_ok(mac.http.is_none(), "scutil HTTP proxy off")
+  ht_ok(mac.for_target(true, "printer.local", 443).is_none(), "scutil exception")
+  ht_ok(mac.for_target(true, "nas", 443).is_none(), "scutil simple hostname")
+  ht_ok(parse_system_proxy("").https.is_none(), "no system settings")
+}
+
+fn ht_hex(n : Int) -> String {
+  let digits = "0123456789ABCDEF"
+  if n < 16 {
+    return digits.slice(n, n + 1)
+  }
+  ht_hex(n / 16) + digits.slice(n % 16, n % 16 + 1)
+}
+
+// The reply the loopback server sends for a case (built in its own thread).
+fn ht_reply(kind : Int) -> Bytes {
+  let token = "{\"access_token\":\"at_1\",\"token_type\":\"Bearer\"}"
+  let n = token.to_bytes().length().to_string()
+  if kind == 0 {
+    ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + n + "\r\n\r\n" + token).to_bytes()
+  } else if kind == 1 {
+    "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"access_".to_bytes()
+  } else if kind == 2 {
+    ("HTTP/1.1 200 OK\r\ntransfer-encoding:   Chunked  \r\n\r\n" + "a;ext=1\r\n{\"access_t\r\n" + "1c\r\noken\":\"at_1\",\"token_type\":\"B\r\n" +
+      "7\r\nearer\"}\r\n" + "0\r\n\r\n").to_bytes()
+  } else if kind == 3 {
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n{\"access_t\r\n".to_bytes()
+  } else if kind == 4 {
+    let gz = flate::gzip_compress_default(token.to_bytes())
+    bytes_cat(("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + gz.length().to_string() + "\r\n\r\n").to_bytes(), gz)
+  } else if kind == 5 {
+    let gz = flate::gzip_compress_default(token.to_bytes())
+    let half = gz.length() / 2
+    let a = bytes_slice_copy(gz, 0, half)
+    let b = bytes_slice_copy(gz, half, gz.length())
+    let parts = [
+      "HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nTransfer-Encoding: chunked\r\n\r\n".to_bytes(),
+      (ht_hex(half) + "\r\n").to_bytes(), a, ("\r\n" + ht_hex(b.length()) + "\r\n").to_bytes(), b, "\r\n0\r\n\r\n".to_bytes(),
+    ]
+    let mut total = 0
+    for p in parts {
+      total = total + p.length()
+    }
+    bytes_join(parts, total)
+  } else {
+    ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: " + n + "\r\n\r\n" + token).to_bytes()
+  }
+}
+
+// One connection's server: reads the request (head and its Content-Length body) into `got`, sends `ht_reply(kind)`,
+// then closes, or (`hold`) waits for the client to close first.
+fn ht_serve(w : World, l : Int, kind : Int, hold : Bool, got : Mutex[Array[String]]) -> Unit {
+  let fd = tcp_accept(w, l)
+  if fd < 0 {
+    return
+  }
+  let sb = StringBuilder::new()
+  while true {
+    let s = sb.to_string()
+    let he = s.index_of("\r\n\r\n")
+    if he >= 0 {
+      let lower = comma_skydive::ascii_lower(s.slice(0, he))
+      let cl = lower.index_of("content-length: ")
+      let want = if cl >= 0 {
+        let rest = lower.slice(cl + 16, lower.length())
+        let e = rest.index_of("\r\n")
+        (if e >= 0 { rest.slice(0, e) } else { rest }).to_int().unwrap_or(0)
+      } else {
+        0
+      }
+      if s.length() - (he + 4) >= want {
+        break
+      }
+    }
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk == "" {
+      break
+    }
+    sb.write_string(chunk)
+  }
+  got.with_lock(fn(a : Array[String]) -> Unit { a.push(sb.to_string()) })
+  let _ = plain_write_all(fd, ht_reply(kind))
+  if hold {
+    // (blocks until the client closes: a client that waits for EOF here instead times out)
+    let _ = tcp_read(w, fd, 1)
+  }
+  tcp_close(w, fd)
+}
+
+fn ht_post(w : World, kind : Int, hold : Bool) -> (Result[(Int, String), String], String, Int64) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  let got : Mutex[Array[String]] = Mutex::new([])
+  let out : Mutex[Array[Result[(Int, String), String]]] = Mutex::new([])
+  let t0 = sd_mono_us()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { ht_serve(w, l, kind, hold, got) })
+    let r = http_post(w, "http://127.0.0.1:" + port.to_string() + "/oauth/token", [("Content-Type", "application/x-www-form-urlencoded")], "a=1")
+    out.with_lock(fn(a : Array[Result[(Int, String), String]]) -> Unit { a.push(r) })
+  })
+  let took = sd_mono_us() - t0
+  tcp_close(w, l)
+  let mut req = ""
+  got.with_lock(fn(a : Array[String]) -> Unit { if a.length() > 0 { req = a[0] } })
+  let mut res : Result[(Int, String), String] = Err("no result")
+  out.with_lock(fn(a : Array[Result[(Int, String), String]]) -> Unit { res = a[0] })
+  (res, req, took)
+}
+
+fn ht_expect_token(res : Result[(Int, String), String], what : String) -> Unit {
+  match res {
+    Ok((st, body)) => {
+      ht_ok(st == 200, what + ": status " + st.to_string())
+      ht_ok(body == "{\"access_token\":\"at_1\",\"token_type\":\"Bearer\"}", what + ": body " + body)
+    }
+    Err(e) => panic(what + ": " + e)
+  }
+}
+
+fn ht_expect_err(res : Result[(Int, String), String], want : String, what : String) -> Unit {
+  match res {
+    Ok((st, body)) => panic(what + ": expected an error, got " + st.to_string() + " " + body)
+    Err(e) => ht_ok(e.contains(want), what + ": " + e)
+  }
+}
+
+test "http_post: a body ends at its framing, a short one is an error, encodings decoded" (w : World) {
+  // Content-Length met while the server keeps the connection open: answered at once, never by waiting for EOF.
+  let (r0, req0, took0) = ht_post(w, 0, true)
+  ht_expect_token(r0, "content-length, connection held")
+  ht_ok(took0 < 5000000L, "returned without waiting for the server to close")
+  ht_ok(req0.starts_with("POST /oauth/token HTTP/1.1\r\n"), "origin-form request line")
+  ht_ok(req0.contains("Host: 127.0.0.1:"), "Host with its port")
+  ht_ok(req0.contains("Accept-Encoding: identity\r\n"), "identity asked for")
+  ht_ok(req0.contains("User-Agent: Comma-Skydive/1.0\r\n"), "user agent")
+  ht_ok(req0.contains("Content-Length: 3\r\n") && req0.ends_with("\r\n\r\na=1"), "framed body")
+
+  ht_expect_err(ht_post(w, 1, false).0, "truncated HTTP response body (got 9 of 500 bytes)", "short Content-Length body")
+  let (r2, _, _) = ht_post(w, 2, true)
+  ht_expect_token(r2, "chunked, connection held")
+  ht_expect_err(ht_post(w, 3, false).0, "truncated chunked HTTP response body", "chunked without its last chunk")
+  ht_expect_token(ht_post(w, 4, false).0, "gzip with Content-Length")
+  ht_expect_token(ht_post(w, 5, true).0, "gzip, chunked")
+  ht_expect_token(ht_post(w, 6, false).0, "100 Continue, then 200")
+}
+
+test "http_post through an HTTP proxy: absolute form, Proxy-Authorization; an unreachable proxy goes direct" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  let got : Mutex[Array[String]] = Mutex::new([])
+  let out : Mutex[Array[Result[(Int, String), String]]] = Mutex::new([])
+  let proxy = match parse_proxy_url("http://lin:s%20cret@127.0.0.1:" + port.to_string()) {
+    Some(p) => p
+    None => panic("proxy URL")
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { ht_serve(w, l, 0, false, got) })
+    let r = http_post_with(w, "http://signal.example/v1/offer?x=1", [], "{}", fn(is_tls : Bool, h : String, p : Int) -> Option[ProxyServer] {
+      let _ = (is_tls, h, p)
+      Some(proxy)
+    })
+    out.with_lock(fn(a : Array[Result[(Int, String), String]]) -> Unit { a.push(r) })
+  })
+  tcp_close(w, l)
+  let mut res : Result[(Int, String), String] = Err("no result")
+  out.with_lock(fn(a : Array[Result[(Int, String), String]]) -> Unit { res = a[0] })
+  ht_expect_token(res, "through the proxy")
+  let mut req = ""
+  got.with_lock(fn(a : Array[String]) -> Unit { req = a[0] })
+  ht_ok(req.starts_with("POST http://signal.example/v1/offer?x=1 HTTP/1.1\r\n"), "absolute-form target: " + req)
+  ht_ok(req.contains("\r\nHost: signal.example\r\n"), "Host of the origin")
+  ht_ok(req.contains("\r\nProxy-Authorization: Basic " + base64::encode("lin:s cret".to_bytes()) + "\r\n"), "proxy credentials")
+
+  // A proxy that does not answer: the request goes direct to the loopback server.
+  let dead = tcp_listen(w, "127.0.0.1", 0)
+  let dead_port = tcp_local_port(w, dead)
+  tcp_close(w, dead)
+  let l2 = tcp_listen(w, "127.0.0.1", 0)
+  let port2 = tcp_local_port(w, l2)
+  let got2 : Mutex[Array[String]] = Mutex::new([])
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { ht_serve(w, l2, 0, false, got2) })
+    let r = http_post_with(w, "http://127.0.0.1:" + port2.to_string() + "/t", [], "", fn(is_tls : Bool, h : String, p : Int) -> Option[ProxyServer] {
+      let _ = (is_tls, h, p)
+      Some(ProxyServer::{ host: "127.0.0.1", port: dead_port, authorization: None })
+    })
+    out.with_lock(fn(a : Array[Result[(Int, String), String]]) -> Unit { a.push(r) })
+  })
+  tcp_close(w, l2)
+  out.with_lock(fn(a : Array[Result[(Int, String), String]]) -> Unit { res = a[1] })
+  ht_expect_token(res, "unreachable proxy, direct")
+}
+
+// A CONNECT proxy's answer read to its head's end: 2xx opens the tunnel, 407 and others refuse it.
+fn ht_connect(w : World, answer : String) -> (Result[Unit, String], String) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  let got : Mutex[Array[String]] = Mutex::new([])
+  let out : Mutex[Array[Result[Unit, String]]] = Mutex::new([])
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, l)
+      let sb = StringBuilder::new()
+      while !sb.to_string().contains("\r\n\r\n") {
+        let c = tcp_read(w, fd, 1024)
+        if c == "" {
+          break
+        }
+        sb.write_string(c)
+      }
+      got.with_lock(fn(a : Array[String]) -> Unit { a.push(sb.to_string()) })
+      let _ = tcp_write(w, fd, answer + "TLS-BYTES")
+      let _ = tcp_read(w, fd, 1)
+      tcp_close(w, fd)
+    })
+    let intr = comma_tls::Interrupt::new()
+    let r = match comma_tls::plain_connect_timeout(w, "127.0.0.1", port, 5000, intr) {
+      Ok(fd) => {
+        let proxy = ProxyServer::{ host: "127.0.0.1", port, authorization: Some("Basic bGluOnB3") }
+        let r = tunnel_through(fd, proxy, "auth.example:443", sd_mono_us() + 5000000L)
+        // (the tunnel's first bytes are left for TLS)
+        let rest = plain_read_step(fd, 9, sd_mono_us() + 5000000L)
+        comma_tls::plain_close(w, fd, intr)
+        match (r, rest) {
+          (Ok(_), ReadStep::Data(b)) if b.to_string() != "TLS-BYTES" => Err("read past the CONNECT answer")
+          _ => r
+        }
+      }
+      Err(e) => Err(e)
+    }
+    out.with_lock(fn(a : Array[Result[Unit, String]]) -> Unit { a.push(r) })
+  })
+  tcp_close(w, l)
+  let mut req = ""
+  got.with_lock(fn(a : Array[String]) -> Unit { req = a[0] })
+  let mut res : Result[Unit, String] = Err("no result")
+  out.with_lock(fn(a : Array[Result[Unit, String]]) -> Unit { res = a[0] })
+  (res, req)
+}
+
+test "http CONNECT tunnel: request, 2xx opens, 407 and 502 refuse" (w : World) {
+  let (ok, req) = ht_connect(w, "HTTP/1.1 200 Connection established\r\n\r\n")
+  ht_ok(ok.is_ok(), "2xx opens the tunnel")
+  ht_ok(req == "CONNECT auth.example:443 HTTP/1.1\r\nHost: auth.example:443\r\nProxy-Authorization: Basic bGluOnB3\r\n\r\n", "CONNECT request: " + req)
+  match ht_connect(w, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").0 {
+    Ok(_) => panic("407 must refuse")
+    Err(e) => ht_ok(e.contains("407"), "407: " + e)
+  }
+  match ht_connect(w, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").0 {
+    Ok(_) => panic("502 must refuse")
+    Err(e) => ht_ok(e.contains("502"), "502: " + e)
+  }
+}
+
+fn ht_is_lower_hex(c : String) -> Bool {
+  "0123456789abcdef".contains(c)
+}
+
+test "next_uuid_v4: lower-case RFC 4122 version 4, variant 10, unique" {
+  let ones = Bytes::new(16)
+  let mut k = 0
+  while k < 16 {
+    ones[k] = (255).to_byte()
+    k = k + 1
+  }
+  let fixed = uuid_v4_from_bytes(ones)
+  ht_ok(fixed == "ffffffff-ffff-4fff-bfff-ffffffffffff", "all-ones bytes: " + fixed)
+  let zero = uuid_v4_from_bytes(Bytes::new(16))
+  ht_ok(zero == "00000000-0000-4000-8000-000000000000", "all-zero bytes: " + zero)
+
+  let seen : Array[String] = []
+  let mut n = 0
+  while n < 64 {
+    let u = next_uuid_v4()
+    ht_ok(u.length() == 36, "length 36: " + u)
+    let mut i = 0
+    while i < 36 {
+      let c = u.slice(i, i + 1)
+      if i == 8 || i == 13 || i == 18 || i == 23 {
+        ht_ok(c == "-", "hyphen at " + i.to_string() + ": " + u)
+      } else {
+        ht_ok(ht_is_lower_hex(c), "lower hex at " + i.to_string() + ": " + u)
+      }
+      i = i + 1
+    }
+    ht_ok(u.slice(14, 15) == "4", "version 4: " + u)
+    ht_ok("89ab".contains(u.slice(19, 20)), "variant 10: " + u)
+    ht_ok(!seen.contains(u), "unique: " + u)
+    seen.push(u)
+    n = n + 1
+  }
+}
+
+test "signaling_platform_name: windows or macos only" {
+  let p = signaling_platform_name()
+  if host_platform_name() == "windows" {
+    ht_ok(p == "windows", "windows host: " + p)
+  } else {
+    ht_ok(p == "macos", "macOS and Linux hosts: " + p)
+  }
+  ht_ok(rtc_diag_suffix(ptr_null()) == "", "no session, no diag")
+}
+
+test "delayed pointer samples tolerate only recent injected positions" {
+  let target = Some((200, 200))
+  let pending = [(0, 0, 10L), (100, 100, 80L)]
+  let (early, active) = check_pointer_intervened(target, pending, Some((0, 0)), 159L)
+  ht_ok(!early && active.length() == 2, "old sample before first click")
+  let (late, kept) = check_pointer_intervened(target, pending, Some((0, 0)), 160L)
+  ht_ok(late && kept.length() == 1, "150ms expires only the oldest point")
+  ht_ok(!check_pointer_intervened(target, kept, Some((128, 100)), 160L).0, "drag lag")
+  ht_ok(check_pointer_intervened(target, kept, Some((121, 121)), 160L).0, "diagonal takeover")
+  ht_ok(!check_pointer_intervened(target, [], Some((228, 200)), 160L).0, "28 px inclusive")
+  ht_ok(!check_pointer_intervened(None, [], target, 160L).0, "first sample")
+  ht_ok(!check_pointer_intervened(target, [], None, 160L).0, "unavailable sample")
+}
+
+test "memory.update keeps the latest assistant text before a tool call" {
+  let st = HostState::new()
+  st.capture_dc = true
+  st.handle_dc_json(
+    ht_json("{\"type\":\"memory.update\",\"upsert_items\":[{\"role\":\"assistant\",\"text\":\"Ready\"},{\"role\":\"assistant\",\"type\":\"tool_call\"}]}"),
+    100L,
+  )
+  ht_ok(st.snap.agent_message == "Ready", "a tool call has no reply to show")
+}
+
+test "host publishes assistant speech and silently ignores stale batches" {
+  let st = HostState::new()
+  st.capture_dc = true
+  let feed = fn(raw : String) { st.handle_dc_json(ht_json(raw), 100L) }
+  feed("{\"type\":\"response.text.delta\",\"delta\":\"hello \"}")
+  feed("{\"type\":\"response.text.delta\",\"delta\":\"world\"}")
+  feed("{\"type\":\"response.text.done\"}")
+  ht_ok(st.snap.agent_message == "hello world" && st.agent_message_buf == "", "delta spacing and done fallback")
+  feed("{\"type\":\"response.created\"}")
+  ht_ok(st.snap.agent_message == "hello world", "no blank between turns")
+  feed("{\"type\":\"response.output_audio_transcript.delta\",\"delta\":\"new\"}")
+  feed("{\"type\":\"memory.update\",\"upsert_items\":[{\"role\":\"assistant\",\"text\":\"old\"}]}")
+  feed("{\"type\":\"computer.label\",\"text\":\"short\"}")
+  ht_ok(st.snap.agent_message == "new", "archive and label cannot overwrite the current stream")
+  feed("{\"type\":\"response.audio_transcript.done\",\"transcript\":\"final\",\"text\":\"other\"}")
+  feed("{\"type\":\"conversation.item.created\",\"role\":\"user\",\"content\":[{\"text\":\"private\"}]}")
+  ht_ok(st.snap.agent_message == "final", "prefer transcript and ignore user")
+  feed("{\"type\":\"response.output_item.done\",\"item\":{\"role\":\"assistant\",\"content\":[{\"text\":\"one \"},{\"transcript\":\"two\"}]}}")
+  ht_ok(st.snap.agent_message == "one two", "all content")
+  feed("{\"type\":\"memory.update\",\"upsert_items\":[{\"role\":\"assistant\",\"text\":\"old\"},{\"role\":\"assistant\",\"content\":[{\"text\":\"latest\"}]},{\"role\":\"user\",\"text\":\"user\"}]}")
+  ht_ok(st.snap.agent_message == "latest", "latest assistant")
+  feed("{\"type\":\"computer.ink\",\"ink\":{\"text\":\"ink reply\"}}")
+  ht_ok(st.snap.agent_message == "latest", "ink preserves assistant reply")
+  st.snap.agent_message = ""
+  st.dc_log = []
+  let batch = "{\"type\":\"computer.commands\",\"batch_seq\":2,\"commands\":[{\"command_id\":\"label\",\"command\":{\"type\":\"computer.label\",\"text\":\"reply\"}}]}"
+  feed(batch)
+  feed(batch)
+  ht_ok(st.snap.agent_message == "reply" && st.snap.activity == "reply", "label updates reply")
+  ht_ok(st.dc_log.length() == 1 && st.dc_log[0].contains("computer.command.results"), "only one result")
+  st.cleanup_buffers()
+}
+
+test "overlay signature tracks visible content at thousandth precision" {
+  let sig = overlay_signature("[]", true, 0.1231, 0.45)
+  ht_ok(sig != "", "cursor only")
+  ht_ok(sig == overlay_signature("[]", true, 0.1234, 0.45), "same pixel bucket")
+  ht_ok(sig != overlay_signature("[]", true, 0.1236, 0.45), "rounded x")
+  ht_ok(sig != overlay_signature("[]", true, 0.1231, 0.46), "changed y")
+  ht_ok(sig != overlay_signature("[{}]", true, 0.1231, 0.45), "added annotation")
+  ht_ok(overlay_signature("[{}]", false, 0.0, 0.0) != "", "annotations only")
+  ht_ok(overlay_signature("[]", false, 0.1231, 0.45) == "", "cleared")
+  let st = HostState::new()
+  st.mock_mode = true
+  st.running = true
+  st.set_overlay_cursor(0.5, 0.8)
+  st.apply_overlay_annotation(ht_json("{\"type\":\"computer.label\",\"text\":\"hi\"}"), 1L)
+  ht_ok(st.last_overlay_sig == "" && st.snap.cursor_visible && st.snap.annotations.length() == 1, "mock stays headless")
+  st.handle_dc_json(ht_json("{\"type\":\"computer.annotations.clear\"}"), 1L)
+  ht_ok(st.snap.annotations.length() == 0 && st.snap.cursor_visible, "clear preserves pointer")
+  st.handle_dc_json(ht_json("{\"type\":\"computer.box\",\"width\":10,\"height\":20}"), 2L)
+  ht_ok(st.snap.annotations.length() == 1, "standalone shape")
+  st.reset_overlay()
+  ht_ok(!st.snap.cursor_visible && st.snap.annotations.length() == 0, "no stale content")
+  ht_ok(st.snap.cursor_x == 0.5 && st.snap.cursor_y == 0.5, "relative motion starts at center")
+}
+
+test "annotations expire independently and replace strokes without changing z-order" {
+  let st = HostState::new()
+  st.mock_mode = true
+  let s = st.snap
+  let put = fn(raw : String, now : Int64) { st.apply_overlay_annotation(ht_json(raw), now) }
+  put("{\"type\":\"computer.box\",\"annotation_id\":\"a\"}", 10L)
+  put("{\"type\":\"computer.label\",\"text\":\"hi\",\"x\":0.5,\"y\":0.1}", 10L)
+  ht_ok(s.annotations[0].expires_at_ms == 0L && s.annotations[1].expires_at_ms == 0L, "persistent by default")
+  put("{\"type\":\"computer.polyline\",\"drawing_id\":\"a\",\"points\":[[0,0],[1,1],[2,2]],\"duration_ms\":2000}", 30L)
+  ht_ok(s.annotations.length() == 3 && s.annotations[1].expires_at_ms == 2030L, "replace box with entire polyline")
+  put("{\"type\":\"computer.circle\",\"id\":\"a\",\"duration_ms\":12}", 40L)
+  put("{\"type\":\"computer.ink\",\"ink\":{\"text\":\"hi\",\"x\":0.7,\"y\":0.3,\"ttl_ms\":90000}}", 50L)
+  ht_ok(s.annotations.length() == 2 && s.annotations[0].kind == "circle", "replace all segments in place")
+  ht_ok(s.annotations[1].x > 0.69 && s.annotations[1].x < 0.71 && s.annotations[1].expires_at_ms == 60050L, "same text moves and refreshes")
+  ht_ok(!comma_skydive::prune_expired_annotations(s, 1039L), "before minimum deadline")
+  ht_ok(comma_skydive::prune_expired_annotations(s, 1040L) && s.annotations.length() == 1, "exact minimum deadline")
+  put("{\"type\":\"computer.box\",\"duration_ms\":1500}", 100L)
+  ht_ok(s.annotations[1].expires_at_ms == 1600L, "large duration in milliseconds")
+  put("{\"type\":\"computer.circle\"}", 0L)
+  ht_ok(comma_skydive::prune_expired_annotations(s, 60050L) && s.annotations.length() == 1, "prune all due")
+  ht_ok(s.annotations[0].expires_at_ms == 0L && !comma_skydive::prune_expired_annotations(s, 99999L), "legacy lifetime")
+  st.cleanup_buffers()
+}
+
+test "turn errors and interrupted audio preserve the connection, fatal errors preserve details only on screen" {
+  let st = HostState::new()
+  st.running = true
+  st.snap.phase = "listening"
+  for code in ["response_cancel_not_active", "conversation_already_has_active_response", "item_truncate_invalid_item_id", "input_audio_buffer_commit_empty"] {
+    st.handle_dc_json(ht_json("{\"type\":\"error\",\"error\":{\"code\":\"" + code + "\"}}"), 10L)
+    ht_ok(st.running && st.snap.phase == "listening" && st.snap.last_error == "", code)
+  }
+  st.handle_dc_json(ht_json("{\"type\":\"audio_clear\"}"), 20L)
+  ht_ok(st.running, "interruption keeps session")
+  let private_text = "lin@example.com"
+  ht_ok(!server_error_diag(private_text, false).contains(private_text), "no untrusted code or message in logs")
+  st.handle_dc_json(ht_json("{\"type\":\"error\",\"code\":\"session_expired\",\"message\":\"Please reconnect\"}"), 30L)
+  ht_ok(!st.running && st.snap.last_error == "session_expired: Please reconnect", "full fatal detail")
+  st.cleanup_buffers()
+}
+
+test "voice activity extends the fifteen minute idle deadline" {
+  let st = HostState::new()
+  st.snap.voice_mode = true
+  st.audio_activity(50L, 0.03, 0)
+  st.audio_activity(60L, 0.02, 0)
+  ht_ok(!st.idle_timeout(900050L) && st.idle_timeout(900051L), "speech counts but noise does not")
+  st.audio_activity(100L, 0.0, 960)
+  ht_ok(!st.idle_timeout(900051L), "playback counts")
+  st.snap.voice_mode = false
+  ht_ok(st.idle_timeout(300101L), "text timeout unchanged")
+  st.cleanup_buffers()
+}
+
+test "host handles fill and platter and clears persistent drawings for new user input" {
+  let st = HostState::new()
+  st.mock_mode = true
+  st.handle_dc_json(ht_json("{\"type\":\"computer.fill\",\"origin\":[0.1,0.2],\"size\":0.3}"), 5L)
+  st.handle_dc_json(ht_json("{\"type\":\"computer.platter\",\"origin\":[0.2,0.2],\"size\":[0.3,0.4]}"), 6L)
+  ht_ok(st.snap.annotations.length() == 2 && st.snap.annotations[1].h == 0.4, "both shapes displayed")
+  st.handle_dc_json(ht_json("{\"type\":\"input.text.append\",\"text\":\"next\"}"), 7L)
+  ht_ok(st.snap.annotations.length() == 0, "clear on input")
+  st.cleanup_buffers()
+}
+
+test "host commits and acknowledges one complete memory mutation, never individual chunks" {
+  let st = HostState::new()
+  st.capture_dc = true
+  let first = ht_json("{\"type\":\"memory.update\",\"chunk\":{\"update_id\":\"u2\",\"count\":2,\"index\":0,\"data\":\"{\\\"upsert_tasks\\\":[\"}}")
+  let second = ht_json("{\"type\":\"memory.update.chunk\",\"update_id\":\"u2\",\"count\":2,\"index\":1,\"data\":\"{\\\"id\\\":7,\\\"title\\\":\\\"Ready\\\"}]}\"}")
+  st.handle_dc_json(second, 1L)
+  st.handle_dc_json(second, 2L)
+  ht_ok(st.archive.is_empty() && st.dc_log.length() == 0, "wait for missing index")
+  st.handle_dc_json(first, 3L)
+  st.handle_dc_json(first, 4L)
+  st.handle_dc_json(second, 5L)
+  ht_ok(st.archive.revision == 1L && st.snap.activity == "Ready", "apply once in index order")
+  ht_ok(st.dc_log.length() == 1, "single acknowledgement")
+  let ack = ht_json(st.dc_log[0])
+  ht_ok(ack.get_str("type") == Some("memory.updated") && ack.get_str("update_id") == Some("u2") && ack.get_i64("revision") == Some(1L), "committed ID and revision")
+  st.cleanup_buffers()
+}
+
+test "unknown server warnings remain visible without disconnecting until an explicit fatal error" {
+  let st = HostState::new()
+  st.running = true
+  st.snap.phase = "working"
+  st.handle_dc_json(ht_json("{\"type\":\"error\",\"error\":{\"code\":\"turn_warning\",\"message\":\"Try again\"}}"), 5L)
+  ht_ok(st.running && st.snap.phase == "working" && st.snap.last_error == "", "keep connection and phase")
+  ht_ok(st.snap.activity == "turn_warning: Try again" && st.snap.rev == 1, "publish warning")
+  st.handle_dc_json(ht_json("{\"type\":\"error\",\"error\":{\"code\":\"new_code\",\"fatal\":true}}"), 6L)
+  ht_ok(!st.running && st.snap.phase == "error" && st.snap.last_error == "new_code", "explicit fatal flag wins")
+  st.cleanup_buffers()
+}

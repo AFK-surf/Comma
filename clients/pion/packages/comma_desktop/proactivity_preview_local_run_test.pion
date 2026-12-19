@@ -656,6 +656,8 @@ fn w3c_sensor_focus(
       frame: None,
       marked_text_length: None,
       text_bounds: None,
+      selected_text: None,
+      selection_bounds: None,
     }),
     cjk_input_source: false,
     focus_change_epoch,

@@ -51,8 +51,215 @@ pub let PROPOSAL_HOST_GRACE_MS : Int64 = 10_000L
 pub let MAX_PROPOSAL_ROWS : Int = 3
 
 ///|
+pub let SAME_VISIT_FALLBACK_CLAIM_MS : Int64 = 12_000L
+
+///|
 pub fn same_visit_claim_backoff_ms() -> Array[Int64] {
-  [4_000L, 8_000L, 15_000L, 25_000L, 35_000L]
+  [SAME_VISIT_FALLBACK_CLAIM_MS]
+}
+
+// --- Pure SSE Parser & Wave 1b API Types (`proactive-api.ts`) ---------------------------------------------------
+
+///|
+#derive(Eq)
+pub struct SseFrame {
+  pub event : String
+  pub data : String
+}
+
+///|
+pub let SSE_MAX_FRAME_BYTES : Int = 65536
+pub let SSE_HEALTHY_DURATION_MS : Int64 = 10_000L
+
+fn sse_reconnect_delay_ms(attempt : Int) -> Int64 {
+  if attempt <= 0 {
+    2_000L
+  } else if attempt == 1 {
+    5_000L
+  } else if attempt == 2 {
+    15_000L
+  } else {
+    30_000L
+  }
+}
+
+pub struct SseFrameParser {
+  mut buffer : String
+  mut event : String
+  data_lines : Array[String]
+  mut data_bytes : Int
+}
+
+///|
+pub fn SseFrameParser::new() -> SseFrameParser {
+  SseFrameParser::{ buffer: "", event: "message", data_lines: [], data_bytes: 0 }
+}
+
+///|
+/// Feeds a chunk into the SSE parser with a hard 64 KiB buffer/frame cap.
+/// Returns `None` (fail-closed) if the cap is exceeded.
+pub fn SseFrameParser::try_feed(self : SseFrameParser, chunk : String) -> Option[Array[SseFrame]] {
+  let out : Array[SseFrame] = []
+  if chunk == "" {
+    return Some(out)
+  }
+  if self.buffer.length() + chunk.length() > SSE_MAX_FRAME_BYTES {
+    self.buffer = ""
+    self.event = "message"
+    self.data_lines.clear()
+    self.data_bytes = 0
+    return None
+  }
+  self.buffer = self.buffer + chunk
+  while true {
+    let nl = self.buffer.index_of("\n")
+    if nl < 0 {
+      break
+    }
+    let mut line = self.buffer.slice(0, nl).to_string()
+    self.buffer = self.buffer.slice(nl + 1, self.buffer.length()).to_string()
+    if line.ends_with("\r") {
+      line = line.slice(0, line.length() - 1).to_string()
+    }
+    if line == "" {
+      if self.data_lines.length() > 0 {
+        let sb = StringBuilder::new()
+        for i in 0..<self.data_lines.length() {
+          if i > 0 {
+            sb.write_string("\n")
+          }
+          sb.write_string(self.data_lines[i])
+        }
+        out.push(SseFrame::{ event: self.event, data: sb.to_string() })
+      }
+      self.event = "message"
+      self.data_lines.clear()
+      self.data_bytes = 0
+      continue
+    }
+    if line.starts_with(":") {
+      continue
+    }
+    let colon = line.index_of(":")
+    let field = if colon < 0 { line } else { line.slice(0, colon).to_string() }
+    let mut value = if colon < 0 { "" } else { line.slice(colon + 1, line.length()).to_string() }
+    if value.starts_with(" ") {
+      value = value.slice(1, value.length()).to_string()
+    }
+    if field == "event" {
+      self.event = if value == "" { "message" } else { value }
+    } else if field == "data" {
+      self.data_bytes = self.data_bytes + value.length() + 1
+      if self.data_bytes > SSE_MAX_FRAME_BYTES {
+        self.buffer = ""
+        self.event = "message"
+        self.data_lines.clear()
+        self.data_bytes = 0
+        return None
+      }
+      self.data_lines.push(value)
+    }
+  }
+  Some(out)
+}
+
+///|
+pub fn SseFrameParser::feed(self : SseFrameParser, chunk : String) -> Array[SseFrame] {
+  match self.try_feed(chunk) {
+    Some(frames) => frames
+    None => []
+  }
+}
+
+///|
+pub fn SseFrameParser::flush(self : SseFrameParser) -> Array[SseFrame] {
+  if self.buffer != "" {
+    let rest = self.buffer
+    self.buffer = ""
+    return self.feed(rest + "\n\n")
+  }
+  if self.data_lines.length() > 0 {
+    let sb = StringBuilder::new()
+    for i in 0..<self.data_lines.length() {
+      if i > 0 {
+        sb.write_string("\n")
+      }
+      sb.write_string(self.data_lines[i])
+    }
+    let frame = SseFrame::{ event: self.event, data: sb.to_string() }
+    self.event = "message"
+    self.data_lines.clear()
+    self.data_bytes = 0
+    return [frame]
+  }
+  []
+}
+
+///|
+#derive(Eq)
+pub struct DraftReadyEvent {
+  pub workspace_id : String
+  pub root_key : String
+  pub draft_id : String
+  pub draft_rev : Int
+  pub artifact_kind : Option[String]
+  pub title : String
+  pub expires_at_ms : Int64
+}
+
+///|
+pub fn parse_draft_ready_event(raw_json : String) -> Option[DraftReadyEvent] {
+  let v = match json::parse(raw_json) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let workspace_id = match v.get_str("workspace_id") {
+    Some(s) if s != "" && s.length() <= 128 => s
+    _ => return None
+  }
+  let root_key = match v.get_str("root_key") {
+    Some(s) if s != "" && s.length() <= 160 => s
+    _ => return None
+  }
+  let draft_id = match v.get_str("draft_id") {
+    Some(s) if s != "" && s.length() <= 256 => s
+    _ => return None
+  }
+  let draft_rev = match v.get_i64("draft_rev") {
+    Some(n) if n > 0L => n.to_int()
+    _ => return None
+  }
+  let artifact_kind = match v.get("artifact_kind") {
+    Some(json::Json::Str(s)) if s == "prd" || s == "image" || s == "demo" => Some(s)
+    Some(json::Json::Null) | None => None
+    _ => return None
+  }
+  let title = match v.get_str("title") {
+    Some(s) if s.length() <= 160 => s
+    _ => return None
+  }
+  let expires_at_ms = match v.get_i64("expires_at_ms") {
+    Some(n) if n >= 0L => n
+    _ => return None
+  }
+  Some(DraftReadyEvent::{ workspace_id, root_key, draft_id, draft_rev, artifact_kind, title, expires_at_ms })
+}
+
+///|
+#derive(Eq)
+pub enum ScopeMuteMode {
+  Muted
+  BriefOnly
+  Clear
+}
+
+///|
+pub fn ScopeMuteMode::to_wire(self : ScopeMuteMode) -> String {
+  match self {
+    ScopeMuteMode::Muted => "muted"
+    ScopeMuteMode::BriefOnly => "brief_only"
+    ScopeMuteMode::Clear => "clear"
+  }
 }
 
 // --- Pure Sensor Session State Machine (`sensor-bridge.ts`) -----------------------------------------------------
@@ -492,6 +699,7 @@ pub struct ProposalWire {
   pub intent_epoch : String
   pub draft_id : Option[String]
   pub draft_rev : Option[Int]
+  pub artifact_kind : Option[String]
   pub title : String
   pub source_kind : Option[AnchorType]
   pub expires_at_ms : Int64
@@ -592,9 +800,12 @@ struct ShownProposal {
 
 struct FollowUpClaim {
   anchor : StrongAnchor
+  root_key : Option[String]
   auth_epoch : Int
   visit_epoch : Int
-  mut attempt : Int
+  mut fallback_armed : Bool
+  mut in_flight : Bool
+  mut done : Bool
   mut next_at_ms : Int64
 }
 
@@ -669,6 +880,16 @@ pub struct ProactivityService {
   triggered_cooldowns : Array[(String, Int64)]
   claimed_cooldowns : Array[(String, Int64)]
   mut follow_up : Option[FollowUpClaim]
+  root_key_to_anchor : Array[(String, StrongAnchor)]
+  sse_claim_in_flight : Array[String]
+  sse_claimed_drafts : Array[String]
+  mut sse_connected : Bool
+  mut sse_refused : Bool
+  mut sse_connected_at_ms : Int64
+  mut sse_had_event : Bool
+  mut sse_reconnect_attempts : Int
+  mut sse_next_connect_ms : Int64
+  mut selection_bounds : Option[SensorRect]
   mut undo_banner : Option[ActiveUndoBanner]
   mut placement_rect : Option[SensorRect]
   mut placement_window : Int
@@ -744,6 +965,16 @@ pub fn ProactivityService::new(
     triggered_cooldowns: [],
     claimed_cooldowns: [],
     follow_up: None,
+    root_key_to_anchor: [],
+    sse_claim_in_flight: [],
+    sse_claimed_drafts: [],
+    sse_connected: false,
+    sse_refused: false,
+    sse_connected_at_ms: 0L,
+    sse_had_event: false,
+    sse_reconnect_attempts: 0,
+    sse_next_connect_ms: 0L,
+    selection_bounds: None,
     undo_banner: None,
     placement_rect: None,
     placement_window: 0,
@@ -823,7 +1054,7 @@ fn ProactivityService::sensor_configure_msg(self : ProactivityService) -> MainTo
     blocked_bundle_ids: blocked,
     allowed_bundle_ids: allowed_composer_bundle_ids(),
     browser_bundle_ids: browser_bundle_ids(),
-    allowed_browser_origin_hosts: [],
+    allowed_browser_origin_hosts: allowed_browser_doc_hosts(),
     blocked_window_patterns: self.cfg.blocked_window_patterns,
     web_area_composer_bundle_ids: web_area_composer_bundle_ids(),
     allow_all_apps: Some(true),
@@ -835,6 +1066,16 @@ fn ProactivityService::revoke(self : ProactivityService, out : Array[Proactivity
   self.server_ineligible = false
   self.visit_epoch = self.visit_epoch + 1
   self.follow_up = None
+  self.root_key_to_anchor.clear()
+  self.sse_claim_in_flight.clear()
+  self.sse_claimed_drafts.clear()
+  self.sse_connected = false
+  self.sse_refused = false
+  self.sse_connected_at_ms = 0L
+  self.sse_had_event = false
+  self.sse_reconnect_attempts = 0
+  self.sse_next_connect_ms = 0L
+  self.selection_bounds = None
   self.pending_slack = None
   self.last_focus_diag_key = ""
   self.last_focus_diag = None
@@ -861,12 +1102,17 @@ pub fn ProactivityService::sync_config(self : ProactivityService, next : Proacti
     return out
   }
   let was_wanting = self.want_sensor()
+  let was_proposals = self.proposals_enabled()
   let auth_changed = next.session_id != self.cfg.session_id || next.workspace_id != self.cfg.workspace_id
-  let elig_lost = self.proposals_enabled() && (!next.proactivity_enabled || !next.sole_member_personal || !next.automatic_messages)
+  let elig_lost = was_proposals && (!next.proactivity_enabled || !next.sole_member_personal || !next.automatic_messages)
   let filter_changed = next.blocked_app_bundle_ids != self.cfg.blocked_app_bundle_ids || next.blocked_window_patterns != self.cfg.blocked_window_patterns
   self.cfg = next
   if auth_changed || elig_lost {
     self.revoke(out)
+  } else if !was_proposals && next.proactivity_enabled && next.sole_member_personal && next.automatic_messages {
+    self.sse_refused = false
+    self.sse_reconnect_attempts = 0
+    self.sse_next_connect_ms = 0L
   }
   let now_wanting = self.want_sensor()
   if !was_wanting && now_wanting {
@@ -1010,6 +1256,25 @@ fn ProactivityService::apply_privacy_veto(self : ProactivityService, now_ms : In
   self.pending_slack = None
   self.visit_epoch = self.visit_epoch + 1
   self.follow_up = None
+  self.root_key_to_anchor.clear()
+  self.sse_claim_in_flight.clear()
+  self.sse_claimed_drafts.clear()
+  if self.sse_connected {
+    let was_healthy = self.sse_had_event ||
+      (self.sse_connected_at_ms > 0L && now_ms - self.sse_connected_at_ms >= SSE_HEALTHY_DURATION_MS)
+    if was_healthy {
+      self.sse_reconnect_attempts = 0
+      self.sse_next_connect_ms = 0L
+    } else {
+      let delay = sse_reconnect_delay_ms(self.sse_reconnect_attempts)
+      self.sse_reconnect_attempts = self.sse_reconnect_attempts + 1
+      self.sse_next_connect_ms = now_ms + delay
+    }
+  }
+  self.sse_connected = false
+  self.sse_connected_at_ms = 0L
+  self.sse_had_event = false
+  self.selection_bounds = None
   self.presence.interrupt(now_ms)
   self.active_local_writing_anchor = None
   self.shown.clear()
@@ -1137,6 +1402,10 @@ fn ProactivityService::handle_focus(self : ProactivityService, raw_in : SensorFo
   }
 
   self.privacy_vetoed = false
+  self.selection_bounds = match raw.element {
+    Some(el) if raw.veto.is_none() => el.selection_bounds
+    _ => None
+  }
   if !self.proposals_enabled() {
     return
   }
@@ -1240,6 +1509,155 @@ fn ProactivityService::on_breakpoint(self : ProactivityService, bp : Breakpoint,
 }
 
 ///|
+/// Whether the service currently wants an active SSE `/v1/comma/proactive/events` stream.
+pub fn ProactivityService::want_sse(self : ProactivityService) -> Bool {
+  self.proposals_enabled() &&
+  !self.privacy_vetoed &&
+  !self.sse_refused &&
+  self.cfg.workspace_id != "" &&
+  self.cfg.device_id != ""
+}
+
+///|
+/// Updates SSE `/v1/comma/proactive/events` connectivity state.
+/// When SSE disconnects while a same-visit Lane R follow-up is pending, arms a single 12s fallback claim.
+pub fn ProactivityService::set_sse_connected(self : ProactivityService, connected : Bool, now_ms : Int64) -> Unit {
+  self.sse_connected = connected
+  if connected {
+    self.sse_connected_at_ms = now_ms
+    self.sse_had_event = false
+  } else {
+    match self.follow_up {
+      Some(fu) if !fu.fallback_armed && !fu.in_flight && !fu.done => {
+        fu.fallback_armed = true
+        fu.next_at_ms = now_ms + SAME_VISIT_FALLBACK_CLAIM_MS
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Handles SSE stream closure with 403/`not_eligible`/`proactivity_unavailable` latch and bounded backoff.
+pub fn ProactivityService::on_sse_closed(
+  self : ProactivityService,
+  auth_epoch : Int,
+  status : Int,
+  error_code : String,
+  now_ms : Int64,
+) -> Unit {
+  if auth_epoch != self.governance.auth_epoch {
+    return
+  }
+  let was_healthy = self.sse_connected && (
+    self.sse_had_event ||
+    (self.sse_connected_at_ms > 0L && now_ms - self.sse_connected_at_ms >= SSE_HEALTHY_DURATION_MS)
+  )
+  self.set_sse_connected(false, now_ms)
+  self.sse_connected_at_ms = 0L
+  self.sse_had_event = false
+  if status == 403 || error_code == "not_eligible" || error_code == "proactivity_unavailable" {
+    self.sse_refused = true
+    if error_code == "not_eligible" {
+      self.server_ineligible = true
+    }
+    return
+  }
+  if was_healthy {
+    self.sse_reconnect_attempts = 0
+  }
+  let delay = sse_reconnect_delay_ms(self.sse_reconnect_attempts)
+  self.sse_reconnect_attempts = self.sse_reconnect_attempts + 1
+  self.sse_next_connect_ms = now_ms + delay
+}
+
+fn ProactivityService::remember_root_key(self : ProactivityService, root_key : Option[String], anchor : StrongAnchor) -> Unit {
+  let rk = match root_key {
+    Some(s) if s != "" => s
+    _ => return
+  }
+  let mut i = 0
+  while i < self.root_key_to_anchor.length() {
+    if self.root_key_to_anchor[i].0 == rk {
+      let _ = self.root_key_to_anchor.remove(i)
+    } else {
+      i = i + 1
+    }
+  }
+  self.root_key_to_anchor.push((rk, anchor))
+  while self.root_key_to_anchor.length() > 64 {
+    let _ = self.root_key_to_anchor.remove(0)
+  }
+}
+
+fn ProactivityService::lookup_root_key(self : ProactivityService, root_key : String) -> Option[StrongAnchor] {
+  for entry in self.root_key_to_anchor {
+    if entry.0 == root_key {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
+fn ProactivityService::has_shown_anchor(self : ProactivityService, anchor_key : String) -> Bool {
+  for s in self.shown {
+    if s.anchor_key == anchor_key {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Handles an SSE `draft_ready` push event with zero-wait immediate claim when its `root_key` resolves to an in-front anchor.
+pub fn ProactivityService::on_sse_draft_ready(
+  self : ProactivityService,
+  ev : DraftReadyEvent,
+  now_ms~ : Int64 = 0L,
+) -> Array[ProactivityEffect] {
+  let out : Array[ProactivityEffect] = []
+  self.sse_had_event = true
+  if !self.proposals_enabled() || self.privacy_vetoed || ev.workspace_id != self.cfg.workspace_id || self.cfg.device_id == "" {
+    return out
+  }
+  match self.follow_up {
+    Some(fu) if fu.root_key == Some(ev.root_key) || fu.anchor.key == ev.root_key => {
+      fu.done = true
+      fu.in_flight = true
+      self.follow_up = None
+      if self.is_anchor_in_front(fu.anchor.key) &&
+        !self.has_shown_anchor(fu.anchor.key) &&
+        self.arbiter.request_proposal_float() != ArbiterVerdict::Suppressed {
+        if !self.sse_claim_in_flight.contains(fu.anchor.key) {
+          self.sse_claim_in_flight.push(fu.anchor.key)
+        }
+        out.push(ProactivityEffect::CallClaimProposal(self.cfg.workspace_id, fu.anchor.anchor_type, fu.anchor.key, self.governance.auth_epoch))
+      }
+      return out
+    }
+    _ => ()
+  }
+  match self.lookup_root_key(ev.root_key) {
+    Some(anchor) if self.is_anchor_in_front(anchor.key) &&
+      !self.has_shown_anchor(anchor.key) &&
+      !self.sse_claim_in_flight.contains(anchor.key) &&
+      self.arbiter.request_proposal_float() != ArbiterVerdict::Suppressed => {
+      let draft_rev_key = ev.draft_id + ":" + ev.draft_rev.to_string()
+      if !self.sse_claimed_drafts.contains(draft_rev_key) {
+        self.sse_claimed_drafts.push(draft_rev_key)
+        while self.sse_claimed_drafts.length() > 64 {
+          let _ = self.sse_claimed_drafts.remove(0)
+        }
+        self.sse_claim_in_flight.push(anchor.key)
+        out.push(ProactivityEffect::CallClaimProposal(self.cfg.workspace_id, anchor.anchor_type, anchor.key, self.governance.auth_epoch))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
 /// Handles response from `/v1/comma/proactive/anchor-trigger` or `/proposals/claim`.
 pub fn ProactivityService::on_trigger_answer(
   self : ProactivityService,
@@ -1249,8 +1667,17 @@ pub fn ProactivityService::on_trigger_answer(
   answer : TriggerAnswer,
   now_ms : Int64,
   wall_ms~ : Int64 = -1L,
+  has_local_writing~ : Bool = false,
 ) -> Array[ProactivityEffect] {
   let out : Array[ProactivityEffect] = []
+  let mut ci = 0
+  while ci < self.sse_claim_in_flight.length() {
+    if self.sse_claim_in_flight[ci] == anchor.key {
+      let _ = self.sse_claim_in_flight.remove(ci)
+    } else {
+      ci = ci + 1
+    }
+  }
   if auth_epoch != self.governance.auth_epoch || !self.proposals_enabled() || self.privacy_vetoed {
     return out
   }
@@ -1258,21 +1685,25 @@ pub fn ProactivityService::on_trigger_answer(
     self.server_ineligible = true
     return out
   }
-  // Asynchronous Lane R draft lease claim: schedule bounded same-visit backoff polling.
-  if bp_kind == BreakpointKind::IdlePause &&
+  self.remember_root_key(answer.root_key, anchor)
+  // Asynchronous Lane R draft lease claim: prefer SSE push; arm single 12s fallback only when SSE is disconnected.
+  if (bp_kind == BreakpointKind::IdlePause || bp_kind == BreakpointKind::SelectionPause) &&
     answer.ok &&
     answer.skipped_reason.is_none() &&
     answer.proposal.is_none() &&
     answer.lane == Some(ProposalLane::LaneR) &&
-    !anchor.document_edge &&
+    (!anchor.document_edge || has_local_writing) &&
     self.is_anchor_in_front(anchor.key) {
-    let delays = same_visit_claim_backoff_ms()
+    let fallback_armed = !self.sse_connected
     self.follow_up = Some(FollowUpClaim::{
       anchor,
+      root_key: answer.root_key,
       auth_epoch,
       visit_epoch: self.visit_epoch,
-      attempt: 0,
-      next_at_ms: now_ms + delays[0],
+      fallback_armed,
+      in_flight: false,
+      done: false,
+      next_at_ms: now_ms + SAME_VISIT_FALLBACK_CLAIM_MS,
     })
     return out
   }
@@ -1284,7 +1715,8 @@ pub fn ProactivityService::on_trigger_answer(
 }
 
 ///|
-/// Advances idle pause (45s), same-visit Lane R claim backoff, row expiries, and undo banner expiry.
+/// Advances idle pause (15s), single bounded same-visit Lane R fallback claim (12s when SSE disconnected),
+/// row expiries, and undo banner expiry.
 pub fn ProactivityService::tick(self : ProactivityService, now_ms : Int64) -> Array[ProactivityEffect] {
   let out : Array[ProactivityEffect] = []
   if !self.supported {
@@ -1297,7 +1729,7 @@ pub fn ProactivityService::tick(self : ProactivityService, now_ms : Int64) -> Ar
       None => ()
     }
   }
-  // 2. Lane R same-visit claim backoff
+  // 2. Lane R same-visit fallback claim (only when SSE is disconnected; single bounded attempt)
   match self.follow_up {
     Some(fu) => {
       let valid = fu.visit_epoch == self.visit_epoch &&
@@ -1307,16 +1739,12 @@ pub fn ProactivityService::tick(self : ProactivityService, now_ms : Int64) -> Ar
         self.is_anchor_in_front(fu.anchor.key)
       if !valid {
         self.follow_up = None
-      } else if now_ms >= fu.next_at_ms {
-        let delays = same_visit_claim_backoff_ms()
+      } else if fu.fallback_armed && !fu.in_flight && !fu.done && now_ms >= fu.next_at_ms {
+        fu.in_flight = true
+        fu.done = true
+        self.follow_up = None
         if self.arbiter.request_proposal_float() != ArbiterVerdict::Suppressed {
           out.push(ProactivityEffect::CallClaimProposal(self.cfg.workspace_id, fu.anchor.anchor_type, fu.anchor.key, fu.auth_epoch))
-        }
-        fu.attempt = fu.attempt + 1
-        if fu.attempt >= delays.length() {
-          self.follow_up = None
-        } else {
-          fu.next_at_ms = now_ms + delays[fu.attempt]
         }
       }
     }
@@ -1376,7 +1804,7 @@ fn ProactivityService::worded_item(
   }
   ProactiveProposalFloatItem::{
     ..item,
-    subtitle: labels.subtitle(item.source_kind, item.lane, item.state),
+    subtitle: labels.subtitle(item.source_kind, item.lane, item.state, artifact_kind=item.artifact_kind),
     primary_action_label: primary,
     dismiss_label: labels.dismiss,
   }
@@ -1452,6 +1880,7 @@ fn ProactivityService::receive_proposal(
     dismiss_label: "",
     draft_id: prop.draft_id,
     draft_rev: prop.draft_rev,
+    artifact_kind: prop.artifact_kind,
     intent_epoch: prop.intent_epoch,
     source_kind,
     state: None,
@@ -1567,6 +1996,7 @@ fn ProactivityService::publish_slot(self : ProactivityService, now_ms : Int64, o
     items,
     undo_banner: undo_wire,
     anchor_rect: rect,
+    selection_bounds: self.selection_bounds,
     target_window_number: self.placement_window,
     appearance: self.cfg.appearance,
   })
@@ -2121,8 +2551,14 @@ fn launch_accessibility_prompt(w : World, helper_path : String) -> Bool {
 ///|
 /// Runs `CommaComputerUseDaemon --prepare-app` (15s bounded timeout) on the sensor worker thread
 /// to obtain the `.app` bundle path for `/usr/bin/open`, matching `prepareComputerUseHelperApp` in `index.ts:82-97`.
-fn prepare_sensor_app_bundle(w : World, helper_path : String) -> Option[String] {
-  if helper_path == "" {
+/// Aborts early and kills the helper child if `cancelled()` becomes true (e.g. during app quit).
+fn prepare_sensor_app_bundle(
+  w : World,
+  helper_path : String,
+  cancelled~ : () -> Bool = fn() { false },
+  now_ms~ : () -> Int64 = fn() { clock_now_ms(w) },
+) -> Option[String] {
+  if helper_path == "" || cancelled() {
     return None
   }
   let exec_bin = if helper_path.ends_with(".app") {
@@ -2132,11 +2568,17 @@ fn prepare_sensor_app_bundle(w : World, helper_path : String) -> Option[String] 
   }
   match proc::child_spawn(w, [exec_bin, "--prepare-app"], proc::spawn_options()) {
     Ok(child) => {
-      let deadline = clock_now_ms(w) + 15_000L
+      let deadline = now_ms() + 15_000L
       let mut out_buf = ""
       let mut done = false
+      let mut aborted = false
       while !done {
-        if clock_now_ms(w) >= deadline {
+        if cancelled() {
+          aborted = true
+          let _ = proc::child_kill_tree(w, child)
+          break
+        }
+        if now_ms() >= deadline {
           let _ = proc::child_kill_tree(w, child)
           break
         }
@@ -2153,6 +2595,9 @@ fn prepare_sensor_app_bundle(w : World, helper_path : String) -> Option[String] 
       }
       let status = proc::child_wait(w, child)
       proc::child_close(w, child)
+      if aborted {
+        return None
+      }
       match status {
         Ok(proc::ExitStatus::Exited(0)) => {
           let trimmed = out_buf.trim().to_string()
@@ -2164,6 +2609,9 @@ fn prepare_sensor_app_bundle(w : World, helper_path : String) -> Option[String] 
       }
     }
     Err(_) => ()
+  }
+  if cancelled() {
+    return None
   }
   resolve_sensor_app_bundle_fallback(helper_path)
 }
@@ -2263,14 +2711,30 @@ fn sensor_run_session(
       return
     }
   }
-  let app_bundle = match prepare_sensor_app_bundle(w, helper_path) {
+  if link.stop.load() != 0 {
+    listener.close()
+    cleanup_sensor_socket(sock_dir, socket_path)
+    emit(SensorWorkerEv::Closed(gen))
+    return
+  }
+  let app_bundle = match prepare_sensor_app_bundle(w, helper_path, cancelled=fn() { link.stop.load() != 0 }) {
     Some(b) => b
     None => {
       listener.close()
       cleanup_sensor_socket(sock_dir, socket_path)
-      emit(SensorWorkerEv::Failed(gen, "launch_failed"))
+      if link.stop.load() != 0 {
+        emit(SensorWorkerEv::Closed(gen))
+      } else {
+        emit(SensorWorkerEv::Failed(gen, "launch_failed"))
+      }
       return
     }
+  }
+  if link.stop.load() != 0 {
+    listener.close()
+    cleanup_sensor_socket(sock_dir, socket_path)
+    emit(SensorWorkerEv::Closed(gen))
+    return
   }
   // Launch CommaComputerUseHelper.app via `/usr/bin/open` matching `openSensorLauncher` in `sensor-bridge.ts`.
   let argv = [
@@ -2472,7 +2936,7 @@ pub fn proactivity_api_admits(live : Mutex[ProactivityLiveGate], cmd : Proactivi
 // (a trigger's or an Apply's stamp, `Some(None)` for one without; `None` for any other call)
 fn trigger_stamp(cmd : ProactivityApiCmd) -> Option[Option[LiveStamp]] {
   match cmd {
-    ProactivityApiCmd::AnchorTrigger(_, _, _, _, _, _, _, ctx) | ProactivityApiCmd::DesktopNoteTrigger(_, _, _, _, _, _, ctx) => Some(ctx.live)
+    ProactivityApiCmd::AnchorTrigger(_, _, _, _, _, _, _, ctx) | ProactivityApiCmd::DesktopNoteTrigger(_, _, _, _, _, _, _, _, ctx) => Some(ctx.live)
     ProactivityApiCmd::ApplyTask(_, _, _, _, _, _, _, _, call) => Some(call.live)
     _ => None
   }
@@ -2617,6 +3081,8 @@ pub fn anchor_trigger_json(
     let lw_pairs : Array[(String, json::Json)] = [("app_name", comma_protocol::jstr(w.app_name))]
     if w.title is Some(t) && t != "" { lw_pairs.push(("title", comma_protocol::jstr(t))) }
     lw_pairs.push(("text", comma_protocol::jstr(w.text)))
+    if w.selection_mode { lw_pairs.push(("selection_mode", json::Json::Bool(true))) }
+    if w.intent_hint is Some(ih) { lw_pairs.push(("intent_hint", comma_protocol::jstr(ih.to_wire()))) }
     pairs.push(("local_writing", comma_protocol::jobj(lw_pairs)))
   }
   pairs.push(("workspace_id", comma_protocol::jstr(ws_id)))
@@ -2654,7 +3120,7 @@ pub struct ApplyStationTarget {
 pub enum ProactivityApiCmd {
   ResolveSlack(String, String, String, Int, Option[Int])
   AnchorTrigger(String, AnchorType, String, BreakpointKind, String, Int, Int64, TriggerContext)
-  DesktopNoteTrigger(String, String, String, Int, Int64, LocalWritingPayload, TriggerContext)
+  DesktopNoteTrigger(String, AnchorType, String, BreakpointKind, String, Int, Int64, LocalWritingPayload, TriggerContext)
   FileDecide(String, Int, String)
   ClaimProposal(String, AnchorType, String, String, Int, Int64)
   ApplyTask(String, String, ProposalLane, Option[String], Option[Int], String, Int, Bool, ApplyCall)
@@ -2675,6 +3141,10 @@ pub enum ProactivityApiCmd {
   ListDrafts(String)
   // Ask `CommaComputerUseDaemon --proactivity-accessibility-prompt` off the render thread.
   RequestAccessibility(String)
+  // Wave 1b endpoints: SSE draft stream, draft steering, and scope muting.
+  StreamDraft(Int, String, String, Option[Int])
+  SteerDraft(Int, String, String, Int, String, Bool)
+  MuteScope(String, String, ScopeMuteMode, Option[String])
 }
 
 ///|
@@ -2713,8 +3183,8 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
     )
     ProactivityApiCmd::AnchorTrigger(ws_id, atype, akey, bp_kind, dev_id, auth_epoch, now_ms, ctx) =>
       ("POST", PROACTIVE_API_PREFIX + "/anchor-trigger", anchor_trigger_json(ws_id, atype, akey, dev_id, auth_epoch, now_ms, bp_kind, ctx, None))
-    ProactivityApiCmd::DesktopNoteTrigger(ws_id, akey, dev_id, auth_epoch, now_ms, lw, ctx) =>
-      ("POST", PROACTIVE_API_PREFIX + "/anchor-trigger", anchor_trigger_json(ws_id, AnchorType::DesktopNote, akey, dev_id, auth_epoch, now_ms, BreakpointKind::IdlePause, ctx, Some(lw)))
+    ProactivityApiCmd::DesktopNoteTrigger(ws_id, atype, akey, bp_kind, dev_id, auth_epoch, now_ms, lw, ctx) =>
+      ("POST", PROACTIVE_API_PREFIX + "/anchor-trigger", anchor_trigger_json(ws_id, atype, akey, dev_id, auth_epoch, now_ms, bp_kind, ctx, Some(lw)))
     ProactivityApiCmd::FileDecide(_, _, body_json) => (
       "POST",
       PROACTIVE_API_PREFIX + "/file-decide",
@@ -2821,7 +3291,70 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
     )
     ProactivityApiCmd::ListDrafts(ws_id) => ("GET", PROACTIVE_API_PREFIX + "/drafts?workspace_id=" + ipc_url_encode_segment(ws_id), "")
     ProactivityApiCmd::RequestAccessibility(_) => ("", "", "")
+    ProactivityApiCmd::StreamDraft(_, ws_id, draft_id, expected_rev) => {
+      let q = match expected_rev {
+        Some(r) => "&expected_draft_rev=" + r.to_string()
+        None => ""
+      }
+      ("GET", PROACTIVE_API_PREFIX + "/drafts/" + ipc_url_encode_segment(draft_id) + "/stream?workspace_id=" + ipc_url_encode_segment(ws_id) + q, "")
+    }
+    ProactivityApiCmd::SteerDraft(_, ws_id, draft_id, draft_rev, instruction, stream) => {
+      let pairs : Array[(String, json::Json)] = [
+        ("workspace_id", comma_protocol::jstr(ws_id)),
+        ("draft_rev", json::Json::Int(draft_rev.to_int64())),
+        ("instruction", comma_protocol::jstr(instruction)),
+      ]
+      if stream {
+        pairs.push(("stream", json::Json::Bool(true)))
+      }
+      ("POST", PROACTIVE_API_PREFIX + "/drafts/" + ipc_url_encode_segment(draft_id) + "/steer", comma_protocol::encode(comma_protocol::jobj(pairs)))
+    }
+    ProactivityApiCmd::MuteScope(ws_id, scope_key, mode, label) => {
+      let pairs : Array[(String, json::Json)] = [
+        ("workspace_id", comma_protocol::jstr(ws_id)),
+        ("scope_key", comma_protocol::jstr(scope_key)),
+        ("mode", comma_protocol::jstr(mode.to_wire())),
+      ]
+      if label is Some(l) && l != "" {
+        pairs.push(("label", comma_protocol::jstr(l)))
+      }
+      ("POST", PROACTIVE_API_PREFIX + "/scopes/mute", comma_protocol::encode(comma_protocol::jobj(pairs)))
+    }
   }
+}
+
+///|
+pub fn events_sse_path(ws_id : String) -> String {
+  PROACTIVE_API_PREFIX + "/events?workspace_id=" + ipc_url_encode_segment(ws_id)
+}
+
+///|
+/// Parses an SSE preview stream (`event: chunk` + `event: done`) into `(chunks, preview)`.
+pub fn parse_sse_preview_stream(raw : String) -> (Array[String], Option[ProactiveDraftPreview]) {
+  let parser = SseFrameParser::new()
+  let frames = parser.feed(raw)
+  for f in parser.flush() {
+    frames.push(f)
+  }
+  let chunks : Array[String] = []
+  let mut preview : Option[ProactiveDraftPreview] = None
+  for frame in frames {
+    if frame.event == "chunk" {
+      match json::parse(frame.data) {
+        Ok(v) => match v.get_str("delta") {
+          Some(d) => chunks.push(d)
+          None => ()
+        }
+        Err(_) => ()
+      }
+    } else if frame.event == "done" {
+      match json::parse(frame.data) {
+        Ok(v) => preview = read_preview_wire(v)
+        Err(_) => ()
+      }
+    }
+  }
+  (chunks, preview)
 }
 
 ///|
@@ -3019,6 +3552,12 @@ fn parse_proposal_wire_json(v : json::Json) -> Option[ProposalWire] {
     Some(n) if n > 0L => Some(n.to_int())
     _ => None
   }
+  let artifact_kind = match v.get_str("artifact_kind") {
+    Some("prd") => Some("prd")
+    Some("image") => Some("image")
+    Some("demo") => Some("demo")
+    _ => None
+  }
   let source_kind = match v.get_str("source_kind") {
     Some(s) => AnchorType::from_wire(s)
     None => None
@@ -3027,7 +3566,7 @@ fn parse_proposal_wire_json(v : json::Json) -> Option[ProposalWire] {
     Some(json::Json::Bool(b)) => b
     _ => false
   }
-  Some(ProposalWire::{ key, lane, root_key, intent_epoch, draft_id, draft_rev, title, source_kind, expires_at_ms, require_at_anchor })
+  Some(ProposalWire::{ key, lane, root_key, intent_epoch, draft_id, draft_rev, artifact_kind, title, source_kind, expires_at_ms, require_at_anchor })
 }
 
 ///|
@@ -3143,9 +3682,9 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
       let anchor = StrongAnchor::{ anchor_type: atype, key: akey, document_edge: atype == AnchorType::Notion || atype == AnchorType::Drive }
       Some(ProactivityApiEv::TriggerResult(anchor, bp_kind, auth_epoch, parse_trigger_answer_json(status, body)))
     }
-    ProactivityApiCmd::DesktopNoteTrigger(_, akey, _, auth_epoch, _, _, _) => {
-      let anchor = StrongAnchor::{ anchor_type: AnchorType::DesktopNote, key: akey, document_edge: false }
-      Some(ProactivityApiEv::TriggerResult(anchor, BreakpointKind::IdlePause, auth_epoch, parse_trigger_answer_json(status, body)))
+    ProactivityApiCmd::DesktopNoteTrigger(_, atype, akey, bp_kind, _, auth_epoch, _, _, _) => {
+      let anchor = StrongAnchor::{ anchor_type: atype, key: akey, document_edge: atype == AnchorType::Notion || atype == AnchorType::Drive }
+      Some(ProactivityApiEv::TriggerResult(anchor, bp_kind, auth_epoch, parse_trigger_answer_json(status, body)))
     }
     ProactivityApiCmd::FileDecide(req_id, auth_epoch, _) => {
       let parsed = if status >= 200 && status < 300 {
@@ -3219,6 +3758,29 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
         None => Some(ProactivityApiEv::DraftsListed(ws_id, false, [].to_imm()))
       }
     ProactivityApiCmd::RequestAccessibility(_) => None
+    ProactivityApiCmd::StreamDraft(id, _, _, _) => {
+      if status < 200 || status >= 300 {
+        Some(ProactivityApiEv::PreviewDone(id, preview_reply(status, body, read_preview_wire)))
+      } else {
+        let (_, preview) = parse_sse_preview_stream(body)
+        match preview {
+          Some(p) => Some(ProactivityApiEv::PreviewDone(id, Ok(p)))
+          None => Some(ProactivityApiEv::PreviewDone(id, Err(PreviewApiError::{ error_code: "bad_answer", retryable: false })))
+        }
+      }
+    }
+    ProactivityApiCmd::SteerDraft(id, _, _, _, _, stream) => {
+      if stream && status >= 200 && status < 300 {
+        let (_, preview) = parse_sse_preview_stream(body)
+        match preview {
+          Some(p) => Some(ProactivityApiEv::PreviewDone(id, Ok(p)))
+          None => Some(ProactivityApiEv::PreviewDone(id, preview_reply(status, body, read_preview_wire)))
+        }
+      } else {
+        Some(ProactivityApiEv::PreviewDone(id, preview_reply(status, body, read_preview_wire)))
+      }
+    }
+    ProactivityApiCmd::MuteScope(_, _, _, _) => None
   }
 }
 
@@ -3255,7 +3817,7 @@ pub fn proactivity_api_request_bytes(
   let headers : Array[(String, String)] = [
     ("accept", "application/json"),
     ("content-type", "application/json"),
-    ("x-comma-client-capabilities", "proactive-image,proactive-demo"),
+    ("x-comma-client-capabilities", "proactive-image"),
   ]
   let body = if method == "GET" { None } else { Some(body_json) }
   match comma_net::encode_request(origin, method, path, headers, Some("Bearer " + bearer), body, keep_alive=true) {
@@ -3374,6 +3936,224 @@ pub fn proactivity_api_worker_run(
 ) -> Unit {
   ctx.run_loop(fn(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) -> Unit) {
     proactivity_api_step(w, api_base, place, cmd, emit, live)
+  })
+}
+
+// --- Real-time SSE `/v1/comma/proactive/events` worker ---------------------------------------------------------
+
+///|
+pub enum ProactivitySseCmd {
+  Connect(Int, String, Int)
+  Disconnect
+}
+
+///|
+pub enum ProactivitySseEv {
+  Connected(Int, Int)
+  DraftReady(Int, Int, DraftReadyEvent)
+  Closed(Int, Int, Int, String)
+}
+
+///|
+pub struct ProactivitySseInterruptSlot {
+  mut current : Option[comma_tls::Interrupt]
+  mut active_gen : Int
+}
+
+///|
+pub fn proactivity_sse_interrupt_slot() -> Mutex[ProactivitySseInterruptSlot] {
+  Mutex::new(ProactivitySseInterruptSlot::{ current: None, active_gen: 0 })
+}
+
+///|
+pub fn proactivity_sse_abort(slot : Mutex[ProactivitySseInterruptSlot]) -> Unit {
+  slot.with_lock(fn(s : ProactivitySseInterruptSlot) -> Unit {
+    s.active_gen = s.active_gen + 1
+    match s.current {
+      Some(intr) => intr.fire()
+      None => ()
+    }
+    s.current = None
+  })
+}
+
+///|
+pub fn proactivity_sse_request_bytes(
+  origin : comma_net::Origin,
+  ws_id : String,
+  bearer : String,
+) -> Result[String, String] {
+  let path = events_sse_path(ws_id)
+  let headers : Array[(String, String)] = [
+    ("accept", "text/event-stream"),
+    ("cache-control", "no-cache"),
+  ]
+  match comma_net::encode_request(origin, "GET", path, headers, Some("Bearer " + bearer), None, keep_alive=false) {
+    Ok(b) => Ok(b.to_string())
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Executes one authenticated `/v1/comma/proactive/events` SSE stream off the render thread using `comma_net::exchange`.
+/// Stores the active `comma_tls::Interrupt` in `interrupt_slot` so `proactivity_sse_abort` interrupts blocked I/O immediately.
+pub fn proactivity_sse_step(
+  w : World,
+  api_base : String,
+  place : comma_host::Place,
+  cmd : ProactivitySseCmd,
+  emit : (ProactivitySseEv) -> Unit,
+  live : Mutex[ProactivityLiveGate],
+  interrupt_slot : Mutex[ProactivitySseInterruptSlot],
+  read_identity~ : Option[() -> Option[(String, String, String)]] = None,
+  transport~ : Option[(comma_net::Origin, String, (comma_net::ResponseEvent) -> Bool) -> Unit] = None,
+) -> Unit {
+  match cmd {
+    ProactivitySseCmd::Disconnect => return
+    ProactivitySseCmd::Connect(conn_gen, ws_id, auth_epoch) => {
+      let gen_live = interrupt_slot.with_lock(fn(s : ProactivitySseInterruptSlot) -> Bool {
+        s.active_gen == conn_gen
+      })
+      if !gen_live {
+        return
+      }
+      let admitted = live.with_lock(fn(g : ProactivityLiveGate) -> Bool {
+        !g.closed && g.proposals_enabled && g.auth_epoch == auth_epoch && g.workspace_id == ws_id
+      })
+      if !admitted {
+        emit(ProactivitySseEv::Closed(conn_gen, auth_epoch, 0, "stale"))
+        return
+      }
+      if api_base == "" || ws_id == "" {
+        emit(ProactivitySseEv::Closed(conn_gen, auth_epoch, 0, "no_api_base"))
+        return
+      }
+      let identity = match read_identity { Some(f) => f(); None => read_vault_active_identity(place) }
+      let bearer = match identity {
+        Some((t, _, _)) => t
+        None => {
+          emit(ProactivitySseEv::Closed(conn_gen, auth_epoch, 401, "signed_out"))
+          return
+        }
+      }
+      let origin = match comma_net::parse_origin(api_base) {
+        Ok(o) => o
+        Err(_) => {
+          emit(ProactivitySseEv::Closed(conn_gen, auth_epoch, 0, "bad_origin"))
+          return
+        }
+      }
+      let req_bytes = match proactivity_sse_request_bytes(origin, ws_id, bearer) {
+        Ok(s) => s
+        Err(_) => {
+          emit(ProactivitySseEv::Closed(conn_gen, auth_epoch, 0, "bad_request"))
+          return
+        }
+      }
+      let still_admitted = live.with_lock(fn(g : ProactivityLiveGate) -> Bool {
+        !g.closed && g.proposals_enabled && g.auth_epoch == auth_epoch && g.workspace_id == ws_id
+      })
+      if !still_admitted {
+        emit(ProactivitySseEv::Closed(conn_gen, auth_epoch, 0, "stale"))
+        return
+      }
+      let intr = comma_tls::Interrupt::new()
+      let installed = interrupt_slot.with_lock(fn(s : ProactivitySseInterruptSlot) -> Bool {
+        if s.active_gen != conn_gen {
+          false
+        } else {
+          s.current = Some(intr)
+          true
+        }
+      })
+      if !installed {
+        return
+      }
+      let parser = SseFrameParser::new()
+      let mut status = 0
+      let mut overflow = false
+      let err_body = StringBuilder::new()
+      let mut err_bytes = 0
+      let on_response = fn(ev : comma_net::ResponseEvent) -> Bool {
+        match ev {
+          comma_net::ResponseEvent::Head(st, _) => {
+            status = st
+            if st == 200 {
+              emit(ProactivitySseEv::Connected(conn_gen, auth_epoch))
+            }
+          }
+          comma_net::ResponseEvent::Body(b) => {
+            if status == 200 {
+              match parser.try_feed(b.to_string()) {
+                Some(frames) => {
+                  for frame in frames {
+                    if frame.event == "draft_ready" {
+                      match parse_draft_ready_event(frame.data) {
+                        Some(dr) => emit(ProactivitySseEv::DraftReady(conn_gen, auth_epoch, dr))
+                        None => ()
+                      }
+                    }
+                  }
+                }
+                None => {
+                  overflow = true
+                  return false
+                }
+              }
+            } else if err_bytes < 4096 {
+              let s = b.to_string()
+              let room = 4096 - err_bytes
+              let piece = if s.length() > room { s.slice(0, room).to_string() } else { s }
+              err_body.write_string(piece)
+              err_bytes = err_bytes + piece.length()
+            }
+          }
+          comma_net::ResponseEvent::End =>
+            if status == 200 && !overflow {
+              for frame in parser.flush() {
+                if frame.event == "draft_ready" {
+                  match parse_draft_ready_event(frame.data) {
+                    Some(dr) => emit(ProactivitySseEv::DraftReady(conn_gen, auth_epoch, dr))
+                    None => ()
+                  }
+                }
+              }
+            }
+        }
+        true
+      }
+      match transport {
+        Some(send) => send(origin, req_bytes, on_response)
+        None => { let _ = comma_net::exchange(w, origin, req_bytes, intr, on_response) }
+      }
+      interrupt_slot.with_lock(fn(s : ProactivitySseInterruptSlot) -> Unit {
+        if s.active_gen == conn_gen {
+          s.current = None
+        }
+      })
+      let err_code = if overflow {
+        "frame_too_large"
+      } else if status == 200 {
+        ""
+      } else {
+        preview_api_error(status, err_body.to_string()).error_code
+      }
+      emit(ProactivitySseEv::Closed(conn_gen, auth_epoch, status, err_code))
+    }
+  }
+}
+
+///|
+pub fn proactivity_sse_worker_run(
+  w : World,
+  ctx : ui::WorkerCtx[ProactivitySseCmd, ProactivitySseEv],
+  api_base : String,
+  place : comma_host::Place,
+  live : Mutex[ProactivityLiveGate],
+  interrupt_slot : Mutex[ProactivitySseInterruptSlot],
+) -> Unit {
+  ctx.run_loop(fn(cmd : ProactivitySseCmd, emit : (ProactivitySseEv) -> Unit) {
+    proactivity_sse_step(w, api_base, place, cmd, emit, live, interrupt_slot)
   })
 }
 
@@ -3503,6 +4283,11 @@ pub struct ProactivityHost {
   sensor_worker : Option[ui::Worker[SensorWorkerCmd, SensorWorkerEv]]
   api_worker : Option[ui::Worker[ProactivityApiCmd, ProactivityApiEv]]
   fs_worker : Option[ui::Worker[ProactivityFsCmd, ProactivityFsEv]]
+  sse_worker : Option[ui::Worker[ProactivitySseCmd, ProactivitySseEv]]
+  sse_interrupt : Mutex[ProactivitySseInterruptSlot]
+  mut sse_conn_gen : Int
+  mut sse_in_flight : Bool
+  mut sse_auth_epoch : Int
   now_ms : () -> Int64
   wall_ms : () -> Int64
   downloads_dir : String
@@ -3575,6 +4360,8 @@ pub struct ProactivityHost {
   mut drafts_ws : String
   mut ready_drafts : Array[comma_app_state::ProactivityReadyDraft]
   mut local_forget_failed : Bool
+  local_cli_wanted : Array[(String, Bool)]
+  mut local_cli_failed_runtime : String
   mut runtime_said : Option[comma_app_state::ProactivityRuntime]
   home_directory : String
   // (a PNG thumbnail of an image file, base64, within the ms given (`ThumbnailProbe`'s `timeoutMs`, #7559); none
@@ -3648,6 +4435,8 @@ pub fn ProactivityHost::new(
   thumbnail_probe~ : (String, Int64) -> Option[String] = fn(_p, _ms) { None },
   live~ : Mutex[ProactivityLiveGate] = proactivity_live_gate(),
   local_cli_worker~ : Option[ui::Worker[LocalCliCmd, LocalCliEv]] = None,
+  sse_worker~ : Option[ui::Worker[ProactivitySseCmd, ProactivitySseEv]] = None,
+  sse_interrupt~ : Mutex[ProactivitySseInterruptSlot] = proactivity_sse_interrupt_slot(),
 ) -> ProactivityHost {
   let wall = wall_ms.unwrap_or(now_ms)
   let mono = mono_ms.unwrap_or(now_ms)
@@ -3792,6 +4581,11 @@ pub fn ProactivityHost::new(
     sensor_worker: if supported { sensor_worker } else { None },
     api_worker: if supported { api_worker } else { None },
     fs_worker: active_fs_worker,
+    sse_worker: if supported { sse_worker } else { None },
+    sse_interrupt,
+    sse_conn_gen: 0,
+    sse_in_flight: false,
+    sse_auth_epoch: auth_epoch,
     now_ms: mono,
     wall_ms: wall,
     downloads_dir: dl_dir,
@@ -3853,6 +4647,8 @@ pub fn ProactivityHost::new(
     drafts_ws: "",
     ready_drafts: [],
     local_forget_failed: false,
+    local_cli_wanted: [],
+    local_cli_failed_runtime: "",
     runtime_said: None,
     home_directory,
     thumbnail_probe,
@@ -4248,21 +5044,88 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
           None => ()
         }
         let has_strong_url = strong_anchor.is_some()
+        let doc_anchor = match strong_anchor {
+          Some(a) if a.anchor_type == AnchorType::Notion || a.anchor_type == AnchorType::Drive => Some(a)
+          _ => None
+        }
+        let page_origin = match f.window { Some(w) => w.page_origin; None => None }
+        let raw_title_lower = comma_protocol::ascii_lower(win_title.unwrap_or(""))
+        let raw_origin_lower = comma_protocol::ascii_lower(page_origin.unwrap_or(""))
+        let mut window_blocked = title_has_private_marker(raw_title_lower)
+        if !window_blocked {
+          for pat in self.service.cfg.blocked_window_patterns {
+            if window_excluded(pat, raw_title_lower) || window_excluded(pat, raw_origin_lower) {
+              window_blocked = true
+              break
+            }
+          }
+        }
+        let allow_local_writing_ctx = match f.app {
+          Some(app) => {
+            let blocked_app = is_built_in_blocked_bundle_id(app.bundle_id) ||
+              self.service.cfg.blocked_app_bundle_ids.contains(app.bundle_id)
+            if blocked_app || window_blocked || f.veto.is_some() {
+              false
+            } else if browser_bundle_ids().contains(app.bundle_id) {
+              is_allowed_browser_doc_origin(page_origin, anchor_url=anchor_url)
+            } else {
+              true
+            }
+          }
+          None => false
+        }
+        let raw_selected = match f.element {
+          Some(el) if allow_local_writing_ctx &&
+            el.role != Some("AXSecureTextField") &&
+            el.subrole != Some("AXSecureTextField") &&
+            el.marked_text_length.unwrap_or(0) == 0 &&
+            !non_draft_subroles().contains(el.subrole.unwrap_or("")) => match el.selected_text {
+            Some(s) if s.trim().to_string() != "" => Some(s)
+            _ => None
+          }
+          _ => None
+        }
         match (f.app, f.element) {
-          (Some(app), Some(el)) if el.editable && el.value.unwrap_or("") != "" => {
+          (Some(app), Some(el)) if raw_selected.is_some() => {
             let eh = match f.element_hash { Some(h) => Some(h.to_string()); None => None }
             self.desktop_note.observe(Some(LocalWritingObservation::{
               has_strong_url_anchor: has_strong_url,
+              doc_anchor,
+              page_origin,
+              anchor_url,
+              window_id: win_id,
+              bundle_id: app.bundle_id,
+              app_name: app.name,
+              title: win_title,
+              element_hash: eh,
+              text: raw_selected.unwrap_or(""),
+              selection_mode: true,
+            }), now_ms)
+          }
+          (Some(app), Some(el)) if allow_local_writing_ctx &&
+            el.editable &&
+            el.role != Some("AXSecureTextField") &&
+            el.subrole != Some("AXSecureTextField") &&
+            el.marked_text_length.unwrap_or(0) == 0 &&
+            !non_draft_subroles().contains(el.subrole.unwrap_or("")) &&
+            el.value.unwrap_or("") != "" => {
+            let eh = match f.element_hash { Some(h) => Some(h.to_string()); None => None }
+            self.desktop_note.observe(Some(LocalWritingObservation::{
+              has_strong_url_anchor: has_strong_url,
+              doc_anchor,
+              page_origin,
+              anchor_url,
               window_id: win_id,
               bundle_id: app.bundle_id,
               app_name: app.name,
               title: win_title,
               element_hash: eh,
               text: el.value.unwrap_or(""),
+              selection_mode: false,
             }), now_ms)
           }
           _ =>
-            if has_strong_url {
+            if has_strong_url && doc_anchor.is_none() {
               self.desktop_note.cancel(clear_anchor=true)
             } else {
               self.desktop_note.observe_non_writing_focus(win_id)
@@ -4364,11 +5227,59 @@ fn ProactivityHost::clear_pending_ocr(self : ProactivityHost) -> Unit {
 }
 
 ///|
+/// Immediately interrupts any in-flight `/v1/comma/proactive/events` SSE stream.
+pub fn ProactivityHost::abort_sse(self : ProactivityHost) -> Unit {
+  self.sse_conn_gen = self.sse_conn_gen + 1
+  proactivity_sse_abort(self.sse_interrupt)
+  self.sse_in_flight = false
+}
+
+///|
+/// Reconciles the background SSE `/v1/comma/proactive/events` stream with `ProactivityService::want_sse()`,
+/// auth epoch, 403 refusal latch, and reconnect backoff.
+pub fn ProactivityHost::sync_sse(self : ProactivityHost, now_ms : Int64) -> Unit {
+  if !self.service.supported {
+    return
+  }
+  let worker = match self.sse_worker {
+    Some(w) => w
+    None => return
+  }
+  if !self.service.want_sse() {
+    if self.sse_in_flight || self.service.sse_connected {
+      self.abort_sse()
+      self.service.set_sse_connected(false, now_ms)
+    }
+    return
+  }
+  let epoch = self.service.governance.auth_epoch
+  if self.sse_in_flight {
+    if self.sse_auth_epoch != epoch {
+      self.abort_sse()
+    } else {
+      return
+    }
+  }
+  if now_ms < self.service.sse_next_connect_ms {
+    return
+  }
+  self.sync_live()
+  self.sse_conn_gen = self.sse_conn_gen + 1
+  let conn_gen = self.sse_conn_gen
+  self.sse_interrupt.with_lock(fn(s : ProactivitySseInterruptSlot) -> Unit { s.active_gen = conn_gen })
+  if worker.send(ProactivitySseCmd::Connect(conn_gen, self.service.cfg.workspace_id, epoch)) {
+    self.sse_in_flight = true
+    self.sse_auth_epoch = epoch
+  }
+}
+
+///|
 /// Advances OCR timeout expiry and `DesktopNoteTrigger` 2s idle debounce, dispatching triggered notes to the T/R pipeline.
 pub fn ProactivityHost::tick_wave3b(self : ProactivityHost, now_ms : Int64) -> Option[DesktopNoteFire] {
   if !self.service.supported {
     return None
   }
+  self.sync_sse(now_ms)
   self.ocr.expire(now_ms)
   match self.desktop_note.poll_due(
     now_ms,
@@ -4383,7 +5294,7 @@ pub fn ProactivityHost::tick_wave3b(self : ProactivityHost, now_ms : Int64) -> O
         None => ()
       }
       let (ws, dev, auth) = (self.service.cfg.workspace_id, self.service.cfg.device_id, self.service.governance.auth_epoch)
-      self.call_trigger(fired.anchor_key, fn(ctx, ts) { ProactivityApiCmd::DesktopNoteTrigger(ws, fired.anchor_key, dev, auth, ts, fired.payload, ctx) })
+      self.call_trigger(fired.anchor.key, fn(ctx, ts) { ProactivityApiCmd::DesktopNoteTrigger(ws, fired.anchor.anchor_type, fired.anchor.key, fired.breakpoint_kind, dev, auth, ts, fired.payload, ctx) })
       Some(fired)
     }
     None => None
@@ -4619,6 +5530,7 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
     return
   }
   self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.closed = true })
+  self.abort_sse()
   self.reset_wave3b_state()
   self.reset_wave3c_state()
   self.close_preview_window()
@@ -4652,6 +5564,7 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
     None => ()
   }
   if self.fs_worker is Some(w) { w.close() }
+  if self.sse_worker is Some(w) { w.close() }
   self.end_local_cli()
   if self.cli_worker is Some(w) { w.close() }
 }
@@ -4676,6 +5589,9 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
   self.sync_live()
   self.sync_auth_epoch_if_changed()
   let now = (self.now_ms)()
+  if !self.service.want_sse() && (self.sse_in_flight || self.service.sse_connected) {
+    self.abort_sse()
+  }
   for ef in effects {
     match ef {
       ProactivityEffect::SendFileCardHost(cmd) => {
@@ -4908,7 +5824,8 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
             }
           }
           ProactivityApiEv::TriggerResult(anchor, bp_kind, auth_epoch, answer) => {
-            self.apply_service_effects(self.service.on_trigger_answer(anchor, bp_kind, auth_epoch, answer, now, wall_ms=(self.wall_ms)()))
+            let has_lw = self.service.active_local_writing_anchor == Some(anchor.key)
+            self.apply_service_effects(self.service.on_trigger_answer(anchor, bp_kind, auth_epoch, answer, now, wall_ms=(self.wall_ms)(), has_local_writing=has_lw))
           }
           ProactivityApiEv::FileDecideResult(req_id, auth_epoch, resp) => {
             if auth_epoch == self.service.governance.auth_epoch {
@@ -4986,6 +5903,30 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
       if !worker.send(ProactivityFsCmd::WatchDrain(g, self.downloads_dir, self.screenshot_dir)) { self.watch_drain_in_flight = None }
     }
   }
+  match self.sse_worker {
+    Some(worker) => {
+      let _ = worker.drain(fn(ev : ProactivitySseEv) {
+        match ev {
+          ProactivitySseEv::Connected(conn_gen, epoch) =>
+            if conn_gen == self.sse_conn_gen && epoch == self.service.governance.auth_epoch && self.service.want_sse() {
+              self.service.set_sse_connected(true, now)
+            } else if conn_gen == self.sse_conn_gen {
+              self.abort_sse()
+            }
+          ProactivitySseEv::DraftReady(conn_gen, epoch, dr) =>
+            if conn_gen == self.sse_conn_gen && epoch == self.service.governance.auth_epoch {
+              self.apply_service_effects(self.service.on_sse_draft_ready(dr, now_ms=now))
+            }
+          ProactivitySseEv::Closed(conn_gen, epoch, status, err_code) =>
+            if conn_gen == self.sse_conn_gen {
+              self.sse_in_flight = false
+              self.service.on_sse_closed(epoch, status, err_code, now)
+            }
+        }
+      })
+    }
+    None => ()
+  }
   // (the preview's lease, expiry and undo timers, the folders the person picked and where they chose to save)
   let _ = self.preview_timers.fire_due()
   let _ = self.card_timers.fire_due()
@@ -4993,6 +5934,7 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
   self.poll_save_wait()
   let _ = self.tick_wave3b(now)
   self.apply_service_effects(self.service.tick(now))
+  self.sync_sse(now)
 }
 
 ///|

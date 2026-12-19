@@ -2561,7 +2561,10 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
             None => ()
           }
         Some(("link", t, false)) =>
-          self.requests_call("", "invite:accept", "POST", comma_protocol::provider_link_accept_path(t), Some(comma_protocol::jobj([])), ExtraReq::LinkAccepted(t, self.extra.entered_read))
+          match self.extra.link_preview {
+            Some(_) => self.requests_call("", "invite:accept", "POST", comma_protocol::provider_link_accept_path(t), Some(comma_protocol::jobj([])), ExtraReq::LinkAccepted(t, self.extra.entered_read))
+            None => ()
+          }
         _ => ()
       }
     ExtraCmd::NearbyRead(token, in_ws) =>

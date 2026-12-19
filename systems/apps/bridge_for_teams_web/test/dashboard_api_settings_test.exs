@@ -983,6 +983,90 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
                |> json_response(200)
     end
 
+    test "an admin can read SSO settings but cannot change SSO or SSO-enabled Feishu apps",
+         %{org: org} do
+      admin = add_member(org, "admin")
+      admin_conn = log_in_user(build_conn(), admin)
+
+      # Admin can still read SSO settings
+      assert %{"ok" => true} = admin_conn |> get(settings_path(org, "sso")) |> json_response(200)
+
+      # Admin cannot update SSO settings
+      assert %{
+               "error" => %{
+                 "code" => "forbidden",
+                 "message" => "Only organization owners can change Single Sign-On settings."
+               }
+             } =
+               admin_conn
+               |> put(settings_path(org, "sso"), %{
+                 "provider" => "generic_oidc",
+                 "issuer" => "https://idp.example.com",
+                 "client_id" => "client-admin"
+               })
+               |> json_response(403)
+
+      assert [audit] =
+               Observability.list_audit_logs(org.id,
+                 action: "sso_connection.updated",
+                 result: "denied"
+               )
+
+      assert audit.actor_user_id == admin.id
+      assert Orgs.get_sso_connection(org.id) == nil
+
+      # Admin cannot create a Feishu app with sso_enabled: true
+      assert %{"error" => %{"code" => "forbidden"}} =
+               admin_conn
+               |> post(feishu_apps_path(org), %{
+                 "app_id" => "cli_admin_sso",
+                 "display_name" => "Admin SSO",
+                 "app_secret" => "s3cret",
+                 "sso_enabled" => true,
+                 "bot_enabled" => false
+               })
+               |> json_response(403)
+
+      refute FeishuAppBindings.get_binding_for_app(org.id, "cli_admin_sso")
+
+      # Admin CAN create a bot-only Feishu app (sso_enabled: false)
+      assert %{"ok" => true} =
+               admin_conn
+               |> post(feishu_apps_path(org), %{
+                 "app_id" => "cli_admin_bot",
+                 "display_name" => "Admin Bot",
+                 "app_secret" => "bot-secret",
+                 "sso_enabled" => false,
+                 "bot_enabled" => true
+               })
+               |> json_response(200)
+
+      # Owner creates an SSO-enabled Feishu app; admin cannot edit or delete it
+      {:ok, sso_binding} =
+        FeishuAppBindings.upsert_binding(org.id, %{
+          "app_id" => "cli_owner_sso",
+          "display_name" => "Owner SSO",
+          "app_secret" => "owner-secret",
+          "sso_enabled" => true,
+          "bot_enabled" => false
+        })
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               admin_conn
+               |> put(feishu_app_path(org, sso_binding.id), %{
+                 "display_name" => "Hijacked",
+                 "sso_enabled" => false
+               })
+               |> json_response(403)
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               admin_conn
+               |> delete(feishu_app_path(org, sso_binding.id))
+               |> json_response(403)
+
+      assert Orgs.get_sso_connection(org.id).client_id == "cli_owner_sso"
+    end
+
     test "a member gets 403 and outsiders 404", %{org: org} do
       member_conn = org |> add_member("member") |> then(&log_in_user(build_conn(), &1))
       outsider_conn = log_in_user(build_conn(), user_fixture())

@@ -66,16 +66,25 @@ defmodule SalixIM.GroupTriage do
   `:group_triage_intake_gate`, entrypoint `group_triage_gate`,
   `settlement: "record"`, fail-open, without passing `team_context` or
   `team_knowledge`):
-  * `:router` and human-triggered `:operator` batches settle directly
-    as silence on any gate silence verdict (`ambient_chatter` or
-    `no_useful_addition`). Verified bot-only `:operator` batches
-    (already bounded by the bot-wake sliding-window rate limit) skip Jev and
-    go straight to `evaluate_wake` so legitimate workspace bot alerts are
-    evaluated with the colleague's role context.
-  * `:triage` batches only short-circuit directly on `{:silence, "ambient_chatter"}`;
-    other verdicts (including `no_useful_addition` from peer coordination)
+  * Full-CMFT `:operator` (`operator?: true`) and human-triggered `:operator`
+    batches settle directly as silence on any gate silence verdict
+    (`ambient_chatter` or `no_useful_addition`). Verified bot-only cloud
+    `:operator` batches (already bounded by the bot-wake sliding-window rate
+    limit) skip Jev and go straight to `evaluate_wake` so legitimate workspace
+    bot alerts are evaluated with the colleague's role context.
+  * `:triage` batches only short-circuit directly on
+    `{:silence, "ambient_chatter"}` (`triage_intake_gate/4`); other verdicts
     continue to the evaluator so shared team knowledge (`context_candidates`)
     is preserved.
+  * Non-operator `:router` batches run `router_intake_gate/4`:
+    `{:silence, "ambient_chatter"}` short-circuits directly, while
+    `{:silence, _other}` (`no_useful_addition`) hands off as `:low_signal`
+    (`reason_code: "cmft_router_low_signal"`) and actionable verdicts hand off
+    as `:actionable` (`reason_code: "cmft_router"`), each with its own
+    bot-only sliding-window wake rate limit bucket so low-signal bot digests
+    cannot starve actionable alerts. All `hand_to_router` deliveries pass
+    `assigned: false` so Feishu and Lark add no receipt reaction or progress
+    card.
   * `:paused` and failed audience checks always settle before the gate runs.
 
   An AI colleague's Group (`operator` on the Group record; `SalixIM.Ports.CmftVoice`
@@ -842,20 +851,24 @@ defmodule SalixIM.GroupTriage do
              do: require_operator_internal_before_eval(adapter, batch, connect, opts),
              else: :ok
            ),
-         :ok <- check_operator_bot_wake_rate_limit(batch, opts),
+         :ok <-
+           if(operator?,
+             do: check_operator_bot_wake_rate_limit(batch, opts),
+             else: :ok
+           ),
          {:ok, _session} <- coordination(adapter, batch, connect, opts),
          true <- adapter.router_allowed?(batch, connect) || {:error, "chat_not_allowed"},
          batch = adapter.sender_names(batch, connect, opts),
+         {:ok, router_signal} <- hand_to_router_gate(operator?, adapter, batch, connect, opts),
          :ok <-
-           if(intake_gate_configured?(opts),
-             do:
-               intake_gate(
+           if(operator?,
+             do: :ok,
+             else:
+               check_operator_bot_wake_rate_limit(
                  batch,
-                 connect,
-                 adapter.recent_context(batch, connect, opts),
-                 opts
-               ),
-             else: :ok
+                 opts,
+                 router_rate_limit_opts(router_signal)
+               )
            ),
          # After the slow reads, one locked statement grants the hand-off:
          # the claim is still this node's and the source still answers.
@@ -865,13 +878,15 @@ defmodule SalixIM.GroupTriage do
              else: :ok
            ),
          :ok <- grant_handoff(batch, opts) do
+      # `assigned: false`: nobody asked the Router, so Feishu and Lark add no
+      # receipt reaction or progress card while the Router decides whether to act.
       enqueue_opts =
         if operator? do
-          []
+          [assigned: false]
         else
-          case Knowledge.human_batch_query(batch) do
-            "" -> []
-            query -> [knowledge_query: query]
+          case Knowledge.batch_query(batch) do
+            "" -> [assigned: false]
+            query -> [assigned: false, knowledge_query: query]
           end
         end
 
@@ -891,9 +906,12 @@ defmodule SalixIM.GroupTriage do
         messages_json: batch.messages_json
       }
 
+      reason_code =
+        if router_signal == :low_signal, do: "cmft_router_low_signal", else: "cmft_router"
+
       case result do
         {:ok, _queued} ->
-          Map.merge(base, %{state: "applied", reason_code: "cmft_router"})
+          Map.merge(base, %{state: "applied", reason_code: reason_code})
 
         {:error, {:ignored, :swarm_paused}} ->
           %{state: "stale", decision_kind: "delegate", reason_code: "paused"}
@@ -1129,7 +1147,7 @@ defmodule SalixIM.GroupTriage do
 
   defp formatted_message_body(message, false), do: text(message["text"])
 
-  defp check_operator_bot_wake_rate_limit(batch, opts) do
+  defp check_operator_bot_wake_rate_limit(batch, opts, rate_opts \\ []) do
     if bot_only_batch?(batch) do
       limit = Keyword.get(opts, :operator_bot_wake_limit, @default_operator_bot_wake_limit)
 
@@ -1147,12 +1165,15 @@ defmodule SalixIM.GroupTriage do
         |> DateTime.add(-window_ms, :millisecond)
         |> DateTime.to_naive()
 
+      store_opts = Keyword.take(rate_opts, [:reason_codes])
+
       case store(batch.provider).count_recent_operator_bot_wakes(
              batch.tenant_id,
              batch.provider,
              batch.connect_id,
              batch.chat_id,
-             since_naive
+             since_naive,
+             store_opts
            ) do
         {:ok, count} when is_integer(count) and count < limit ->
           :ok
@@ -1212,7 +1233,7 @@ defmodule SalixIM.GroupTriage do
     #{batch.provider} group messages in #{text(batch.chat_name)} (#{batch.chat_id}) that did not mention you, oldest first:
     #{messages}
 
-    Group triage hands them to you instead of answering: you are this swarm's only public voice in the chat. Decide whether to #{router_choices(adapter)}. For chatter, a personal plan or a message meant for someone else, send nothing. Answer only when your tools or knowledge add something useful, as a reply to the newest message.#{extra}
+    Group triage handed these to you without replying: you are this swarm's only public voice in the chat. Use your judgment, learned team rules, memory, and tools to decide whether to #{router_handoff_choices(adapter)}.#{extra}
     """
     |> String.trim()
   end
@@ -1249,6 +1270,13 @@ defmodule SalixIM.GroupTriage do
     if adapter.router_reacts?(),
       do: "reply to the newest message, react to it, or send nothing",
       else: "reply to the newest message or send nothing"
+  end
+
+  defp router_handoff_choices(adapter) do
+    if adapter.router_reacts?(),
+      do:
+        "reply to the newest message, react to it, start a Task, update memory, or send nothing",
+      else: "reply to the newest message, start a Task, update memory, or send nothing"
   end
 
   defp connect(batch) do
@@ -1326,6 +1354,36 @@ defmodule SalixIM.GroupTriage do
       _ -> false
     end
   end
+
+  defp hand_to_router_gate(true, adapter, batch, connect, opts) do
+    if intake_gate_configured?(opts) do
+      case intake_gate(batch, connect, adapter.recent_context(batch, connect, opts), opts) do
+        :ok -> {:ok, :actionable}
+        {:silence, _reason} = silence -> silence
+      end
+    else
+      {:ok, :actionable}
+    end
+  end
+
+  defp hand_to_router_gate(false, adapter, batch, connect, opts) do
+    if intake_gate_configured?(opts) do
+      router_intake_gate(batch, connect, adapter.recent_context(batch, connect, opts), opts)
+    else
+      {:ok, :actionable}
+    end
+  end
+
+  defp router_intake_gate(batch, connect, recent_context, opts) do
+    case intake_gate(batch, connect, recent_context, opts) do
+      {:silence, "ambient_chatter"} = silence -> silence
+      {:silence, _other} -> {:ok, :low_signal}
+      :ok -> {:ok, :actionable}
+    end
+  end
+
+  defp router_rate_limit_opts(:low_signal), do: [reason_codes: ["cmft_router_low_signal"]]
+  defp router_rate_limit_opts(:actionable), do: [reason_codes: ["operator_wake", "cmft_router"]]
 
   # `:triage` batches can extract shared `context_candidates` even on
   # peer-coordination silence, so the Stage-1 gate only short-circuits pure

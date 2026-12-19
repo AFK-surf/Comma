@@ -15,7 +15,7 @@ fn quick_cua_shot(o : comma_app_state::QuickCuaOverlay) -> (view::View) -> Unit 
   fn(root : view::View) {
     let s = signals::signal(o)
     let _ = root.over(view::Live::Is(true))
-    comma_app::quick_cua_node(root, fn() { s.get() }, comma_app_state::QuickCuaUi::{ stop: fn() { () }, escape: fn() { () }, open_task: fn(_t, _w) { () } })
+    comma_app::quick_cua_node(root, fn() { s.get() }, comma_app_state::quick_cua_ui_noop())
   }
 }
 
@@ -39,6 +39,32 @@ fn quick_cua_shots(dir : String, wanted : (String) -> Bool) -> Int {
       step("Archiving 12 newsletters", comma_app_state::QuickCuaStepState::CuaPast),
       step("Done: inbox has 3 unread mails", comma_app_state::QuickCuaStepState::CuaDone),
     ] }, 1200.0),
+    ("speech", comma_app_state::QuickCuaOverlay::{
+      ..open,
+      words: "quick_control_computer_listening_computer",
+      steps: [step("查看 Slack 新消息", comma_app_state::QuickCuaStepState::CuaPast)],
+      speech: "我帮你看了 Slack 的 #release 频道，目前有 2 条新消息：林工确认了今天下午的发版窗口，另外有一条关于 Windows 快捷键的反馈。需要我帮你回复吗？",
+    }, 1200.0),
+    ("long-error", comma_app_state::QuickCuaOverlay::{
+      ..run,
+      words: "quick_control_computer_failed",
+      steps: [
+        step("查看 Slack 新消息", comma_app_state::QuickCuaStepState::CuaPast),
+        step("Paused (user took over)", comma_app_state::QuickCuaStepState::CuaStopped),
+        step("invalid_event: Expected a valid computer-profile event in DataChannel payload", comma_app_state::QuickCuaStepState::CuaFailed),
+      ],
+    }, 1200.0),
+    ("confirm", comma_app_state::QuickCuaOverlay::{
+      ..run,
+      level: 0.35,
+      steps: [step("Preparing action", comma_app_state::QuickCuaStepState::CuaWorking)],
+      confirm: Some(comma_app_state::QuickCuaConfirm::{
+        id: "cmd_1",
+        action: "Click Delete to remove the draft message from Inbox",
+        remaining_ms: 4200,
+        total_ms: 8000,
+      }),
+    }, 1200.0),
   ]
   let (w, h) = comma_app::quick_cua_size()
   let mut failed = 0

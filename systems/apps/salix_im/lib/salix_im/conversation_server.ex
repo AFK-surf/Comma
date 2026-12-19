@@ -555,6 +555,14 @@ defmodule SalixIM.ConversationServer do
       )
 
   @doc false
+  def hydrate_cold_thread_roots(group_id, conversation_id, limit \\ 20),
+    do:
+      SalixIM.ConversationThreads.hydrate_cold_roots(
+        SalixIM.ConversationPGStore.new(group_id, conversation_id),
+        limit
+      )
+
+  @doc false
   def archive_messages(group_id, conversation_id, limit \\ 1_000),
     do: call(group_id, conversation_id, {:archive_messages, limit}, wake_on_recovery: false)
 

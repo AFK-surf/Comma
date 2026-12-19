@@ -108,11 +108,15 @@ const topics = {
   en: {
     task: "Invoice bulk export",
     draft: "Analytics chart CSV export",
+    image: "Q4 funnel architecture diagram",
+    demo: "Checkout flow prototype",
     long: "Invoice bulk export for finance: CSV and PDF per customer, batched by billing period, with the Q4 review totals and the missing tax lines the auditors asked for",
   },
   "zh-CN": {
     task: "发票批量导出",
     draft: "分析图表 CSV 导出",
+    image: "Q4 漏斗架构图",
+    demo: "结账流程交互原型",
     long: "为财务做发票批量导出：按客户分别生成 CSV 和 PDF 两种格式，按账期分批处理，附上第四季度复盘里的各项合计与同比变化，补齐审计组上周点名要求的税费明细行和退款冲销记录，导出完成后通知各区域负责人逐一核对金额，确认无误后再归档到财务共享盘的年度目录里，并把异常客户单独列一张清单",
   },
 } as const;
@@ -227,6 +231,40 @@ const scenarios: Record<string, Scenario> = {
       })
     );
     await t.leave(ISSUE);
+  },
+  "an image R row": async (t, topic) => {
+    t.fake.queue(
+      "claim",
+      triggered({
+        proposal: proposal({
+          key: "r-img",
+          lane: "R",
+          draftId: "draft-img",
+          draftRev: 1,
+          artifactKind: "image",
+          sourceKind: "slack",
+          title: topic.image,
+        }),
+      })
+    );
+    await t.pause(ISSUE);
+  },
+  "a demo R row": async (t, topic) => {
+    t.fake.queue(
+      "claim",
+      triggered({
+        proposal: proposal({
+          key: "r-demo",
+          lane: "R",
+          draftId: "draft-demo",
+          draftRev: 1,
+          artifactKind: "demo",
+          sourceKind: "slack",
+          title: topic.demo,
+        }),
+      })
+    );
+    await t.pause(ISSUE);
   },
 };
 

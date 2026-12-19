@@ -67,6 +67,7 @@ import {
   type ShownCardBinding,
 } from "./safe-paste-and-toctou";
 import {
+  ALLOWED_BROWSER_DOC_HOSTS,
   ALLOWED_COMPOSER_BUNDLE_IDS,
   anchorVetoed,
   BROWSER_BUNDLE_IDS,
@@ -76,15 +77,17 @@ import {
   hasSendOrFileCue,
   hardVeto,
   inputTextHash,
+  isAllowedBrowserDocOrigin,
   isBenignAppend,
   isBuiltInBlockedBundleId,
   laneFEntry,
   looksLikeBulkPaste,
   MAX_TEXT_CHARS,
   MIN_TEXT_CHARS,
+  NON_DRAFT_SUBROLES,
   peerHash,
   PRIVATE_WINDOW_TITLE_MARKERS,
-  redactSensitiveText,
+  redactSensitiveTextSafe,
   scopeKey,
   stableTextDelayMs,
   WEB_AREA_COMPOSER_BUNDLE_IDS,
@@ -281,9 +284,9 @@ export const RECALL_POOL_MAX_ENTRIES = 800;
 export const RECALL_POOL_MAX_BYTES = 1024 * 1024;
 
 function cleanScreenshotText(s: string) {
-  return redactSensitiveText(s)
-    .replace(/[\p{Cc}\s]+/gu, " ")
-    .trim();
+  const redacted = redactSensitiveTextSafe(s);
+  if (!redacted.ok) return "";
+  return redacted.text.replace(/[\p{Cc}\s]+/gu, " ").trim();
 }
 
 function formatScreenshotContext(
@@ -1270,23 +1273,53 @@ export class ProactivityService implements ProactivityProvider {
     }
     if (privacyVetoed) this.#anchorObserver?.privacyVeto();
     else {
+      const rawSelected =
+        raw.veto === null &&
+        typeof raw.element?.selectedText === "string" &&
+        raw.element.selectedText.trim() !== ""
+          ? raw.element.selectedText
+          : null;
+      const canReadBrowserDoc =
+        raw.veto === null &&
+        !!raw.app &&
+        BROWSER_BUNDLE_IDS.includes(raw.app.bundleId) &&
+        isAllowedBrowserDocOrigin(raw.window?.pageOrigin, raw.window?.anchorUrl) &&
+        (raw.element?.markedTextLength ?? 0) === 0 &&
+        !NON_DRAFT_SUBROLES.has(raw.element?.subrole ?? "") &&
+        raw.element?.role !== "AXSecureTextField";
       const lw =
-        veto === null &&
+        rawSelected &&
         raw.app &&
-        raw.element?.editable &&
-        typeof raw.element.value === "string"
+        (raw.element?.markedTextLength ?? 0) === 0 &&
+        !NON_DRAFT_SUBROLES.has(raw.element?.subrole ?? "") &&
+        (veto === null || canReadBrowserDoc)
           ? {
               bundleId: raw.app.bundleId,
               appName: raw.app.name,
               title: raw.window?.title ?? null,
-              text: raw.element.value,
+              text: rawSelected,
               elementHash: raw.elementHash,
+              selectionMode: true,
             }
-          : null;
+          : (veto === null || canReadBrowserDoc) &&
+              raw.app &&
+              raw.element?.editable &&
+              typeof raw.element.value === "string"
+            ? {
+                bundleId: raw.app.bundleId,
+                appName: raw.app.name,
+                title: raw.window?.title ?? null,
+                text: raw.element.value,
+                elementHash: raw.elementHash,
+              }
+            : null;
       this.#anchorObserver?.focus({
         windowId: raw.window?.windowId ?? null,
         url: raw.window?.anchorUrl ?? null,
+        pageOrigin: raw.window?.pageOrigin ?? null,
         frame: raw.window?.frame ?? null,
+        selectionBounds:
+          raw.veto === null ? (raw.element?.selectionBounds ?? null) : null,
         localWriting: lw,
       });
     }
@@ -2304,7 +2337,7 @@ function withoutContent(focus: SensorFocus): SensorFocus {
       : null,
     element:
       focus.element && !BROWSER_BUNDLE_IDS.includes(focus.app?.bundleId ?? "")
-        ? { ...focus.element, value: null }
+        ? { ...focus.element, value: null, selectedText: null, selectionBounds: null }
         : null,
   };
 }
@@ -2380,9 +2413,9 @@ export function configureMessage(
     type: "configure",
     blockedBundleIds: [...settings.blockedAppBundleIds],
     allowedBundleIds: [...ALLOWED_COMPOSER_BUNDLE_IDS],
-    // Browsers allow multiline AXTextArea composers; single-line fields and web areas stay vetoed.
+    // Browsers allow multiline AXTextArea composers and AXWebArea on allowlisted document hosts.
     browserBundleIds: [...BROWSER_BUNDLE_IDS],
-    allowedBrowserOriginHosts: [],
+    allowedBrowserOriginHosts: [...ALLOWED_BROWSER_DOC_HOSTS],
     blockedWindowPatterns: settings.blockedWindowPatterns.map((pattern) =>
       pattern.toLowerCase()
     ),

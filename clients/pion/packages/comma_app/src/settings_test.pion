@@ -1036,7 +1036,7 @@ test "proactivity settings: standalone page after Briefing when offered, falls b
   debug_assert(shows(t, msg("settings_proactivity_sensor")), "sensor row shown on Proactivity page")
   // (coding tools on this Mac only once the host reports its run scope, as useProactivitySettingsCategory.tsx's `localCli`)
   debug_assert(!shows(t, msg("settings_proactivity_local_cli_manage_title")), "no coding tools without the host's report")
-  m.act(.Settings(.ProactivityLoaded(comma_app_state::ProactivityRuntime::{ ..comma_app_state::proactivity_runtime_none, reported: true, local_cli: Some(comma_app_state::ProactivityLocalCli::{ loaded: true, failed: false, tools: [].to_imm(), choice: None, forget_failed: false }) })))
+  m.act(.Settings(.ProactivityLoaded(comma_app_state::ProactivityRuntime::{ ..comma_app_state::proactivity_runtime_none, reported: true, local_cli: Some(comma_app_state::ProactivityLocalCli::{ ..comma_app_state::proactivity_local_cli_empty, loaded: true }) })))
   t.run_for(400.0)
   debug_assert(shows(t, msg("settings_proactivity_local_cli_manage_title")), "Devices link row shown")
 

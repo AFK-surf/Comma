@@ -22,6 +22,7 @@ import {
   helperDigest,
   stageHelpers,
   installHelpers,
+  snapshotFamily,
   snapshotPolicy,
 } from "../scripts/helper-snapshot";
 import { computerUseAppName } from "../scripts/native-paths";
@@ -49,9 +50,14 @@ it("only stages helpers for opted-in main pushes with the staging debug identity
   };
   expect(snapshotPolicy(env)).toBe("write");
   expect(snapshotPolicy({ ...env, GITHUB_EVENT_NAME: "pull_request" })).toBe("read");
+  // The staging release build keeps its release helpers in a family of its own.
+  const release = { ...env, NODE_ENV: "production" };
+  expect(snapshotPolicy(release)).toBe("write");
+  expect(snapshotFamily(release)).toBe("electron-release-macos-helpers");
+  expect(snapshotFamily(env)).toBe("electron-build-macos-helpers");
   for (const change of [
     { COMMA_HELPER_SNAPSHOT: "false" },
-    { NODE_ENV: "production" },
+    { NODE_ENV: "production", COMMA_BUILD_FLAVOR: "prod" },
     { COMMA_BUILD_FLAVOR: "dev" },
     { COMMA_TARGET_ARCH: "x64" },
     { COMMA_MACOS_DEV_SIGN_IDENTITY: "Developer ID" },
@@ -88,6 +94,13 @@ it("changes the helper key with source bytes and toolchain inputs", () => {
   vi.stubEnv("SWIFTFLAGS", "-DHELPER_TEST");
   try {
     expect(() => assertUnchanged(before, read())).toThrow("env:SWIFTFLAGS");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  // SkydiveHost is compiled by the pinned Pion toolchain: a new pin is a new key.
+  vi.stubEnv("PION_SHA", "b".repeat(40));
+  try {
+    expect(() => assertUnchanged(before, read())).toThrow("env:PION_SHA");
   } finally {
     vi.unstubAllEnvs();
   }
@@ -148,6 +161,9 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     ]) {
       copyFileSync(binary, join(cold, "macos", name));
     }
+    mkdirSync(join(cold, "darwin/arm64"), { recursive: true });
+    copyFileSync(binary, join(cold, "darwin/arm64/SkydiveHost"));
+    writeFileSync(join(cold, "darwin/arm64/libskydive_rtc.dylib"), "dylib");
     const menu = "macos/CommaMenuBarHost.app";
     const computer = `darwin/arm64/native/macos/${computerUseAppName}.app`;
     const resources = join(cold, computer, "Contents/Resources");

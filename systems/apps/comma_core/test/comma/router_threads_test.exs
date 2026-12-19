@@ -430,4 +430,35 @@ defmodule Comma.RouterThreadsTest do
     {:ok, list2} = RouterThreads.list_threads(ctx.user, ctx.session, ctx.group, ctx.router_id)
     assert list2["unread_thread_count"] == 0
   end
+
+  test "list_threads, thread_messages, and attach_thread_summaries pass through task_conversation_id and task_title",
+       ctx do
+    root_id = Ids.new_message_id()
+    task_id = Ids.new_conversation_id()
+
+    fixture =
+      root_id
+      |> thread_fixture(12)
+      |> Map.put("task_conversation_id", task_id)
+      |> Map.put("task_title", "Deploy staging cluster")
+
+    Process.put(:router_threads, %{root_id => fixture})
+
+    {:ok, list} = RouterThreads.list_threads(ctx.user, ctx.session, ctx.group, ctx.router_id)
+    assert [item] = list["data"]
+    assert item["task_conversation_id"] == task_id
+    assert item["task_title"] == "Deploy staging cluster"
+
+    attached =
+      RouterThreads.attach_thread_summaries(
+        ctx.user["id"],
+        %{"id" => ctx.workspace.id, "default_group_id" => ctx.group},
+        ctx.router_id,
+        [%{"message_id" => root_id, "seq" => 1, "content" => []}]
+      )
+
+    assert [msg] = attached
+    assert msg["thread_summary"]["task_conversation_id"] == task_id
+    assert msg["thread_summary"]["task_title"] == "Deploy staging cluster"
+  end
 end

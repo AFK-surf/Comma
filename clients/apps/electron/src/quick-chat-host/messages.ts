@@ -24,6 +24,10 @@ export interface QuickCuaStrings {
   working: string;
   stop: string;
   stopped: string;
+  /** Skydive's confirmation card: its title, and its two buttons. */
+  confirmTitle?: string;
+  confirmContinue?: string;
+  confirmCancel?: string;
 }
 
 /** Main → helper. */
@@ -44,8 +48,17 @@ export type HostCommand =
   /** A ticket for live dictation (`dictationTicket`), or none (no `url`) when there is no live dictation. */
   | { type: "dictationTicket"; requestId: string; url?: string; ticket?: string }
   | { type: "listen" }
-  /** Quick CUA (macOS): listen for work on this Mac, its requests naming `epoch`; with `liveAudio`, as audio. */
-  | { type: "listenCua"; epoch: number; liveAudio?: boolean | undefined }
+  /**
+   * Quick CUA (macOS): listen for work on this Mac, its requests naming `epoch`; with `liveAudio`, as audio. With
+   * `skydive`, SkydiveHost hears the person itself: the helper takes no microphone, and `cuaStatus.level` moves the
+   * stop button's ring.
+   */
+  | {
+      type: "listenCua";
+      epoch: number;
+      liveAudio?: boolean | undefined;
+      skydive?: boolean | undefined;
+    }
   /** Live Control's words for utterance `commandId`; final ones run there as its request. */
   | {
       type: "cuaTranscript";
@@ -65,9 +78,15 @@ export type HostCommand =
   | {
       type: "cuaStatus";
       steps: QuickCuaStep[];
+      speech?: string;
+      statusLabel?: string;
       running: number;
       epoch: number;
       taskTitle?: string;
+      /** Skydive: the microphone's level, 0 to 1. */
+      level?: number;
+      /** Skydive: an action waiting for the person's Continue or Cancel; null once there is none. */
+      confirm?: QuickCuaConfirm | null;
     };
 
 /** Main → helper: all but Quick Chat's own. The helper's `{ type: "cuaWarm", epoch, draft? }` hint takes no result. */
@@ -75,6 +94,21 @@ export type QuickCuaCommand = Exclude<
   HostCommand,
   { type: "configure" | "transcript" | "dictationTicket" | "listen" }
 >;
+
+/** An action Skydive waits on: what it would do, and how long it waits before it lets it go (`remainingMs`). */
+export interface QuickCuaConfirm {
+  id: string;
+  action: string;
+  remainingMs: number;
+  totalMs: number;
+}
+
+/** Helper → Main, Quick CUA's own events that Main reads by shape (`cuaConfirmReply`: the person's answer to a card). */
+export type QuickCuaHostEvent = {
+  type: "cuaConfirmReply";
+  commandId: string;
+  continue: boolean;
+};
 
 /**
  * One step of a Quick CUA run, as its bubble shows it: the Router working on it, an earlier step, the result, a

@@ -81,7 +81,7 @@ test "file_card_presenter: fail-closed, lazy startup, cold-start OCR drop, idle 
   let proactive_evs : Array[FileCardSlotEvent] = []
   debug_assert(presenter.present_proactivity_file(sample_presenter_card("pf-1"), on_event=Some(fn(e) { proactive_evs.push(e) })), "proactivity card shown")
   presenter.send_host(MainToFileCardHost::ShowProposals(ProactiveProposalsShow::{
-    items: [], undo_banner: None, anchor_rect: SensorRect::{ x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, target_window_number: 1, appearance: "system",
+    items: [], undo_banner: None, anchor_rect: SensorRect::{ x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, selection_bounds: None, target_window_number: 1, appearance: "system",
   }))
 
   let explicit_evs : Array[FileCardSlotEvent] = []

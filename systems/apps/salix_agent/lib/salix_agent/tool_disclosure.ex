@@ -758,9 +758,6 @@ defmodule SalixAgent.ToolDisclosure do
       SalixAgent.Tools.WorkspaceKnowledge.available?(ctx)
     end)
     |> maybe_reject_family("swarm.", fn -> Map.get(ctx, :cross_swarm_ask) == true end)
-    |> maybe_reject_family(SalixAgent.Tools.OperatorLeadBriefing.tool_name(), fn ->
-      Map.get(ctx, :operator_swarm) == true
-    end)
     |> maybe_reject_family("cxo.", fn ->
       SalixAgent.Tools.CxoTaskSearch.enabled?(tenant_id(ctx), group_id(ctx))
     end)

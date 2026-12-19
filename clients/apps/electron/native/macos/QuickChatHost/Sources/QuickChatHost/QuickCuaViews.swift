@@ -778,11 +778,20 @@ final class QuickCuaPointer {
     }
 }
 
-/// One step: an icon for how it stands and one line of text. A step of a
-/// Task opens the Task when clicked.
+private extension NSAttributedString {
+    func wrappedSize(maxWidth: CGFloat) -> CGSize {
+        let rect = boundingRect(
+            with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        return CGSize(width: min(maxWidth, ceil(rect.width) + 2), height: ceil(rect.height))
+    }
+}
+
+/// A step opens its Task when clicked. The icon stays beside the first line.
 @MainActor
 final class QuickCuaBubble {
-    static let height: CGFloat = 32
+    static let minimumHeight: CGFloat = 32
     static let maximumWidth: CGFloat = 380
 
     let layer = CALayer()
@@ -800,27 +809,32 @@ final class QuickCuaBubble {
         spinner.lineWidth = 1.6
         spinner.lineCap = .round
         spinner.strokeEnd = 0.7
-        label.truncationMode = .end
+        label.isWrapped = true
+        label.truncationMode = .none
         label.contentsScale = scale
         show(step, palette: palette, scale: scale)
     }
 
-    var width: CGFloat { layer.bounds.width }
+    var height: CGFloat { layer.bounds.height }
 
     func show(_ step: QuickCuaStep, palette: QuickCuaPalette, scale: CGFloat) {
         self.step = step
-        palette.dress(layer, height: Self.height)
+        palette.dress(layer, height: Self.minimumHeight)
         let font = NSFont.systemFont(ofSize: 13, weight: .medium)
         let string = NSAttributedString(string: step.text, attributes: [
             .font: font,
             .foregroundColor: step.state == .past ? palette.secondary : palette.text,
         ])
-        let textWidth = min(string.size().width.rounded(.up) + 2, Self.maximumWidth - 46)
-        let textHeight = (font.ascender - font.descender).rounded(.up)
+        let size = string.wrappedSize(maxWidth: Self.maximumWidth - 46)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let height = Self.minimumHeight + max(0, size.height - lineHeight)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.bounds = CGRect(x: 0, y: 0, width: 12 + 16 + 8 + textWidth + 14, height: Self.height)
-        let iconFrame = CGRect(x: 12, y: (Self.height - 16) / 2, width: 16, height: 16)
+        layer.bounds = CGRect(x: 0, y: 0, width: 36 + size.width + 10, height: height)
+        label.frame = CGRect(x: 36, y: (height - size.height) / 2, width: size.width, height: size.height)
+        // The panel's unflipped layers count up from the bottom.
+        let firstLine = label.frame.maxY - min(lineHeight, size.height) / 2
+        let iconFrame = CGRect(x: 12, y: (firstLine - 8).rounded(), width: 16, height: 16)
         icon.frame = iconFrame
         spinner.frame = iconFrame.insetBy(dx: 1.5, dy: 1.5)
         spinner.path = CGPath(ellipseIn: spinner.bounds, transform: nil)
@@ -836,7 +850,6 @@ final class QuickCuaBubble {
         }
         label.string = string
         label.contentsScale = scale
-        label.frame = CGRect(x: 36, y: ((Self.height - textHeight) / 2).rounded(), width: textWidth, height: textHeight)
         CATransaction.commit()
     }
 
@@ -852,6 +865,171 @@ final class QuickCuaBubble {
     }
 }
 
+/// Skydive's reply keeps its paragraphs as more words arrive.
+@MainActor
+final class QuickCuaSpeechView {
+    static let maximumWidth: CGFloat = 440
+
+    let layer = CALayer()
+    private let label = CATextLayer()
+    private var reply: String?
+    private var palette: QuickCuaPalette?
+    var height: CGFloat { layer.bounds.height }
+
+    init() {
+        label.isWrapped = true
+        label.truncationMode = .none
+        layer.addSublayer(label)
+    }
+
+    func show(_ speech: String, palette: QuickCuaPalette, scale: CGFloat) {
+        // Microphone levels can change without a new reply.
+        guard reply != speech || self.palette != palette || label.contentsScale != scale else { return }
+        reply = speech
+        self.palette = palette
+        let words = NSAttributedString(string: speech, attributes: [
+            .font: NSFont.systemFont(ofSize: 13),
+            .foregroundColor: palette.text,
+        ])
+        let size = words.wrappedSize(maxWidth: Self.maximumWidth - 24)
+        palette.dress(layer, height: 28)
+        layer.bounds = CGRect(x: 0, y: 0, width: size.width + 24, height: size.height + 20)
+        label.contentsScale = scale
+        label.string = words
+        label.frame = layer.bounds.insetBy(dx: 12, dy: 10)
+    }
+}
+
+/// Skydive's confirmation card above the listening capsule: title, countdown, action summary, thin progress track,
+/// and Cancel / Continue buttons. Reuses `QuickCuaPalette.dress` for matching surface, hairline border, and shadow.
+@MainActor
+final class QuickCuaConfirmView {
+    static let width: CGFloat = 328
+    static let height: CGFloat = 114
+
+    let layer = CALayer()
+    private let dot = CALayer()
+    private let titleLabel = CATextLayer()
+    private let timerLabel = CATextLayer()
+    private let actionLabel = CATextLayer()
+    private let track = CALayer()
+    private let fill = CALayer()
+    private let cancelBg = CALayer()
+    private let cancelLabel = CATextLayer()
+    private let continueBg = CALayer()
+    private let continueLabel = CATextLayer()
+
+    private(set) var confirm: QuickCuaConfirm
+    private(set) var cancelFrame: CGRect = .zero
+    private(set) var continueFrame: CGRect = .zero
+
+    init(_ confirm: QuickCuaConfirm, strings: QuickCuaStrings, palette: QuickCuaPalette, scale: CGFloat) {
+        self.confirm = confirm
+        dot.cornerRadius = 3.5
+        dot.backgroundColor = NSColor.systemOrange.cgColor
+        titleLabel.truncationMode = .end
+        timerLabel.alignmentMode = .right
+        actionLabel.isWrapped = true
+        actionLabel.truncationMode = .end
+        track.cornerRadius = 1.5
+        fill.cornerRadius = 1.5
+        for bg in [cancelBg, continueBg] {
+            bg.cornerRadius = 13
+            bg.cornerCurve = .continuous
+            bg.borderWidth = 0.5
+        }
+        cancelLabel.alignmentMode = .center
+        continueLabel.alignmentMode = .center
+        for child: CALayer in [dot, titleLabel, timerLabel, actionLabel, track, cancelBg, continueBg] {
+            layer.addSublayer(child)
+        }
+        track.addSublayer(fill)
+        cancelBg.addSublayer(cancelLabel)
+        continueBg.addSublayer(continueLabel)
+        show(confirm, strings: strings, palette: palette, scale: scale)
+    }
+
+    func show(_ confirm: QuickCuaConfirm, strings: QuickCuaStrings, palette: QuickCuaPalette, scale: CGFloat) {
+        self.confirm = confirm
+        palette.dress(layer, height: 32)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.bounds = CGRect(x: 0, y: 0, width: Self.width, height: Self.height)
+        layer.cornerRadius = 16
+
+        let pad: CGFloat = 14
+        let innerW = Self.width - pad * 2
+        let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        let timerFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let actionFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+        let btnFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+        // Header row (top, macOS bottom-up coordinates)
+        dot.frame = CGRect(x: pad, y: Self.height - 23, width: 7, height: 7)
+        titleLabel.contentsScale = scale
+        titleLabel.string = NSAttributedString(string: strings.confirmTitle, attributes: [
+            .font: titleFont,
+            .foregroundColor: palette.text,
+        ])
+        titleLabel.frame = CGRect(x: pad + 13, y: Self.height - 27, width: innerW - 60, height: 16)
+
+        timerLabel.contentsScale = scale
+        timerLabel.string = NSAttributedString(string: "\(confirm.seconds)s", attributes: [
+            .font: timerFont,
+            .foregroundColor: palette.secondary,
+        ])
+        timerLabel.frame = CGRect(x: Self.width - pad - 44, y: Self.height - 27, width: 44, height: 16)
+
+        // Action text
+        actionLabel.contentsScale = scale
+        actionLabel.string = NSAttributedString(string: confirm.action, attributes: [
+            .font: actionFont,
+            .foregroundColor: palette.text,
+        ])
+        actionLabel.frame = CGRect(x: pad, y: 52, width: innerW, height: 32)
+
+        // Thin progress track
+        track.backgroundColor = palette.border.cgColor
+        track.frame = CGRect(x: pad, y: 44, width: innerW, height: 3)
+        let pct = CGFloat(min(max(confirm.fraction, 0), 1))
+        fill.backgroundColor = palette.button.cgColor
+        fill.frame = CGRect(x: 0, y: 0, width: (innerW * pct).rounded(), height: 3)
+
+        // Buttons (bottom-right)
+        let btnH: CGFloat = 26
+        let contStr = NSAttributedString(string: strings.confirmContinue, attributes: [
+            .font: btnFont,
+            .foregroundColor: palette.buttonGlyph,
+        ])
+        let cancelStr = NSAttributedString(string: strings.confirmCancel, attributes: [
+            .font: btnFont,
+            .foregroundColor: palette.text,
+        ])
+        let contW = max(contStr.size().width.rounded(.up) + 24, 68)
+        let cancelW = max(cancelStr.size().width.rounded(.up) + 24, 64)
+        let btnY: CGFloat = 10
+        continueFrame = CGRect(x: Self.width - pad - contW, y: btnY, width: contW, height: btnH)
+        cancelFrame = CGRect(x: continueFrame.minX - 8 - cancelW, y: btnY, width: cancelW, height: btnH)
+
+        continueBg.frame = continueFrame
+        continueBg.backgroundColor = palette.button.cgColor
+        continueBg.borderColor = NSColor.clear.cgColor
+        let btnTextH = (btnFont.ascender - btnFont.descender).rounded(.up)
+        continueLabel.contentsScale = scale
+        continueLabel.string = contStr
+        continueLabel.frame = CGRect(x: 0, y: ((btnH - btnTextH) / 2).rounded(), width: contW, height: btnTextH)
+
+        cancelBg.frame = cancelFrame
+        cancelBg.backgroundColor = palette.surface.cgColor
+        cancelBg.borderColor = palette.border.cgColor
+        cancelLabel.contentsScale = scale
+        cancelLabel.string = cancelStr
+        cancelLabel.frame = CGRect(x: 0, y: ((btnH - btnTextH) / 2).rounded(), width: cancelW, height: btnTextH)
+
+        CATransaction.commit()
+    }
+}
+
 /// The overlay's window: non-activating, and it never takes the keyboard,
 /// so the app in front keeps both. Its layers may sample what is behind it
 /// (the capsule's frost). It asks screen captures to leave it out
@@ -860,6 +1038,7 @@ final class QuickCuaBubble {
 /// While it shows, Esc everywhere is its own (`watch`).
 class QuickCuaPanel: NSPanel {
     var onClick: ((CGPoint) -> Void)?
+    var onScroll: ((CGFloat) -> Void)?
     var onEscape: (() -> Void)?
     private lazy var escape = EscapeKey { [weak self] in self?.onEscape?() }
 
@@ -942,10 +1121,10 @@ class QuickCuaPanel: NSPanel {
         pointerWindow?.orderOut(nil)
     }
 
-    /// Esc as a hot key, which needs no permission.
+    /// Emergency stop hot key (bare Esc normally, Ctrl+Option+End in Skydive mode), which needs no permission.
     @MainActor
-    func watch() {
-        _ = escape.register()
+    func watch(skydive: Bool = false) {
+        _ = escape.register(skydive: skydive)
     }
 
     @MainActor
@@ -963,6 +1142,9 @@ class QuickCuaPanel: NSPanel {
     private final class ClickView: NSView {
         weak var panel: QuickCuaPanel?
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func scrollWheel(with event: NSEvent) {
+            panel?.onScroll?(event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 16))
+        }
         override func mouseDown(with event: NSEvent) {
             panel?.onClick?(convert(event.locationInWindow, from: nil))
         }

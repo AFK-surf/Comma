@@ -1,0 +1,615 @@
+// Deterministic unit tests for pure-Pion comma_skydive:
+// OAuth PKCE/JWT/refresh/path isolation, Skydive protocol/gzip history/CommandAssembler/
+// CommandQueue/annotations/URL validation, H.264 STIME SEI, and frozen stdio IPC.
+
+import "base64"
+import "flate"
+import "json"
+
+fn t_ok(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("assert failed: " + msg)
+  }
+}
+
+fn t_eq_str(got : String, want : String) -> Unit {
+  if got != want {
+    panic("expected `" + want + "`, got `" + got + "`")
+  }
+}
+
+fn t_eq_int(got : Int, want : Int) -> Unit {
+  if got != want {
+    panic("expected " + want.to_string() + ", got " + got.to_string())
+  }
+}
+
+fn t_eq_i64(got : Int64, want : Int64) -> Unit {
+  if got != want {
+    panic("expected " + want.to_string() + ", got " + got.to_string())
+  }
+}
+
+fn t_eq_opt_str(got : Option[String], want : Option[String]) -> Unit {
+  match (got, want) {
+    (Some(a), Some(b)) => t_eq_str(a, b)
+    (None, None) => ()
+    _ => panic("option string mismatch")
+  }
+}
+
+fn t_eq_opt_i64(got : Option[Int64], want : Option[Int64]) -> Unit {
+  match (got, want) {
+    (Some(a), Some(b)) => t_eq_i64(a, b)
+    (None, None) => ()
+    _ => panic("option i64 mismatch")
+  }
+}
+
+fn make_fake_jwt(payload_json : String) -> String {
+  let hdr = base64::url_encode_no_pad("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".to_bytes())
+  let pay = base64::url_encode_no_pad(payload_json.to_bytes())
+  hdr + "." + pay + ".sig"
+}
+
+test "oauth pkce s256 rfc7636 vector and authorize url" {
+  // RFC 7636 Appendix B test vector
+  let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  t_eq_str(pkce_s256(verifier), expected)
+
+  let cfg = OAuthConfig::default()
+  let pkce = PkceChallenge::{ verifier, challenge: expected, state: "st_123" }
+  let url_str = oauth_authorize_url(cfg, pkce)
+  t_ok(url_str.starts_with("https://auth.openai.com/oauth/authorize?"), "authorize base")
+  t_ok(url_str.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann"), "client_id")
+  t_ok(url_str.contains("code_challenge=" + expected), "code_challenge")
+  t_ok(url_str.contains("code_challenge_method=S256"), "method")
+  t_ok(url_str.contains("state=st_123"), "state")
+  t_ok(url_str.contains("id_token_add_organizations=true"), "orgs")
+  t_ok(url_str.contains("codex_cli_simplified_flow=true"), "simplified")
+  t_ok(url_str.contains("originator=codex_cli_rs"), "originator")
+}
+
+test "oauth token response: a 2xx body that is not a token says why without its content" {
+  // Empty, truncated, and HTML 200 bodies (a short read, a proxy's page) are invalid JSON, never "missing access_token".
+  let cases = ["", "{\"access_token\":\"sk-secret-abc", "<html><body>Blocked sk-secret-abc</body></html>"]
+  for body in cases {
+    match parse_token_response(200, body, 0L, "") {
+      Ok(_) => panic("expected an error for a non-JSON 200 body")
+      Err(e) => {
+        t_ok(e.starts_with("invalid JSON in token response (HTTP 200, " + body.to_bytes().length().to_string() + " bytes: "), "invalid JSON: " + e)
+        t_ok(!e.contains("sk-secret") && !e.contains("html"), "never the body's text: " + e)
+      }
+    }
+  }
+  // A 200 that carries the endpoint's own error reports it.
+  match parse_token_response(200, "{\"error\":\"invalid_grant\"}", 0L, "") {
+    Ok(_) => panic("expected invalid_grant")
+    Err(e) => t_eq_str(e, "invalid_grant")
+  }
+  match parse_token_response(400, "{\"error\":{\"code\":\"token_expired\",\"message\":\"m\"}}", 0L, "") {
+    Ok(_) => panic("expected token_expired")
+    Err(e) => t_eq_str(e, "token_expired")
+  }
+  match parse_token_response(502, "<html>bad gateway</html>", 0L, "") {
+    Ok(_) => panic("expected HTTP 502")
+    Err(e) => t_eq_str(e, "HTTP 502")
+  }
+  // A 200 without access_token lists only its key names, never a value.
+  match parse_token_response(200, "{\"id_token\":\"sk-secret-id\",\"refresh_token\":\"sk-secret-rt\"}", 0L, "") {
+    Ok(_) => panic("expected missing access_token")
+    Err(e) => {
+      t_eq_str(e, "missing access_token in token response (HTTP 200, keys=id_token,refresh_token)")
+      t_ok(!e.contains("sk-secret"), "never a value")
+    }
+  }
+  match parse_token_response(200, "[\"sk-secret\"]", 0L, "") {
+    Ok(_) => panic("expected missing access_token")
+    Err(e) => t_eq_str(e, "missing access_token in token response (HTTP 200, type=array)")
+  }
+}
+
+test "oauth callback strict state check" {
+  match parse_oauth_callback("/auth/callback?code=abc123&state=ok_st", "ok_st") {
+    Ok(code) => t_eq_str(code, "abc123")
+    Err(e) => panic("expected ok, got " + e)
+  }
+  match parse_oauth_callback("/auth/callback?code=abc123&state=wrong", "ok_st") {
+    Ok(_) => panic("expected state mismatch")
+    Err(e) => t_ok(e.contains("state mismatch"), "state mismatch msg")
+  }
+  match parse_oauth_callback("/auth/callback?error=access_denied&error_description=nope", "ok_st") {
+    Ok(_) => panic("expected oauth error")
+    Err(e) => t_ok(e.contains("access_denied"), "access_denied msg")
+  }
+}
+
+test "oauth jwt claims refresh margin and isolated auth json" {
+  let jwt = make_fake_jwt(
+    "{\"exp\":1800000000,\"email\":\"lin@example.com\",\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_42\"}}",
+  )
+  t_eq_opt_i64(jwt_exp_ms(jwt), Some(1800000000000L))
+  t_eq_opt_str(jwt_email(jwt), Some("lin@example.com"))
+  t_eq_opt_str(jwt_chatgpt_account_id(jwt), Some("acct_42"))
+
+  let body = "{\"access_token\":\"" + jwt + "\",\"refresh_token\":\"rt_1\",\"expires_in\":3600}"
+  let tok = match parse_token_response(200, body, 1799996000000L, "") {
+    Ok(t) => t
+    Err(e) => panic("parse_token_response failed: " + e)
+  }
+  t_eq_str(tok.account_id, "acct_42")
+  t_eq_str(tok.email, "lin@example.com")
+  t_eq_str(tok.refresh_token, "rt_1")
+  t_ok(!needs_refresh(tok, 1799999000000L), "not yet due")
+  t_ok(needs_refresh(tok, 1799999700000L), "within 5 min margin")
+
+  // Nested and flat isolated auth.json
+  let nested = "{\"tokens\":{\"access_token\":\"" + jwt + "\",\"refresh_token\":\"rt_n\"}}"
+  match parse_isolated_auth_json(nested) {
+    Ok(t) => {
+      t_eq_str(t.account_id, "acct_42")
+      t_eq_str(t.refresh_token, "rt_n")
+    }
+    Err(e) => panic("nested failed: " + e)
+  }
+  let flat = "{\"access_token\":\"" + jwt + "\",\"account_id\":\"override_id\"}"
+  match parse_isolated_auth_json(flat) {
+    Ok(t) => t_eq_str(t.account_id, "override_id")
+    Err(e) => panic("flat failed: " + e)
+  }
+
+  // Primary ~/.codex/auth.json path guard
+  t_ok(is_blocked_default_codex_auth_path("/Users/alice/.codex/auth.json"), "posix blocked")
+  t_ok(is_blocked_default_codex_auth_path("C:\\Users\\Alice\\.codex\\auth.json"), "win blocked")
+  t_ok(is_blocked_default_codex_auth_path(".codex/auth.json"), "rel blocked")
+  t_ok(!is_blocked_default_codex_auth_path("/tmp/skydive-alt/auth.json"), "alt allowed")
+}
+
+test "sei stime roundtrip and epb" {
+  let nal = stime_nal(1797600000L, 123456789L, Some(12345L), 67890L)
+  t_ok(contains_valid_stime(nal), "annex-b stime")
+  t_ok(contains_valid_stime(nal.slice(4, nal.length())), "raw nal stime")
+  let mut sample = Bytes::new(6)
+  sample[0] = (0).to_byte()
+  sample[1] = (0).to_byte()
+  sample[2] = (1).to_byte()
+  sample[3] = (0).to_byte()
+  sample[4] = (0).to_byte()
+  sample[5] = (3).to_byte()
+  let raw_epb = add_epb(sample)
+  t_eq_int(strip_epb(raw_epb).length(), 6)
+}
+
+test "protocol signaling url validation and bootstrap" {
+  match validate_signaling_url("https://chatgpt.com/realtime/sd") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match validate_signaling_url("http://127.0.0.1:8787/sd") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match validate_signaling_url("http://localhost:8787/sd") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match validate_signaling_url("http://example.com/sd") {
+    Ok(_) => panic("non-loopback http must fail")
+    Err(_) => ()
+  }
+  let sess = bootstrap_session("open settings", "high", "macos", "hid-1", "sub-1")
+  let body = signaling_body(sess, "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n")
+  t_ok(body.contains("\"type\":\"skydive\""), "type skydive")
+  t_ok(body.contains("\"reasoning_effort\":\"high\""), "reasoning high")
+  t_ok(body.contains("\"input_text\""), "input_text")
+
+  match parse_signaling_answer_sdp("{\"transport\":{\"sdp\":\"v=0\\r\\n\"}}") {
+    Ok(sdp) => t_ok(sdp.starts_with("v=0"), "sdp prefix")
+    Err(e) => panic(e)
+  }
+}
+
+test "protocol archive gzip history paging" {
+  let arch = Archive::new()
+  let upd = match json::parse(
+    "{\"base_revision\":0,\"upsert_items\":[{\"id\":\"a\",\"created\":4,\"sequence\":1},{\"id\":\"b\",\"sequence\":90},{\"id\":\"c\",\"created\":3,\"sequence\":100},{\"id\":\"d\",\"created\":4,\"sequence\":2},{\"id\":\"e\",\"sequence\":90}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("bad json")
+  }
+  arch.apply(upd)
+  t_eq_i64(arch.revision, 1L)
+  let items = arch.page_items(0)
+  t_eq_int(items.length(), 5)
+  t_eq_opt_str(items[0].get_str("id"), Some("d"))
+  t_eq_opt_str(items[1].get_str("id"), Some("a"))
+  t_eq_opt_str(items[2].get_str("id"), Some("c"))
+  t_eq_opt_str(items[3].get_str("id"), Some("b"))
+  t_eq_opt_str(items[4].get_str("id"), Some("e"))
+
+  let frames = arch.encode_history_page(1L, 0L)
+  t_eq_int(frames.length(), 1)
+  let f = frames[0]
+  t_ok(f.length() > 24, "frame > 24")
+  let gz_payload = f.slice(24, f.length())
+  let decomp = match flate::gzip_decompress(gz_payload) {
+    Ok(b) => b
+    Err(_) => panic("gzip_decompress failed")
+  }
+  let parsed = match json::parse_bytes(decomp) {
+    Ok(v) => v
+    Err(_) => panic("decompressed json invalid")
+  }
+  match parsed {
+    json::Json::Array(arr) => t_eq_int(arr.length(), 5)
+    _ => panic("expected array")
+  }
+}
+
+test "protocol command assembler and fifo confirm queue" {
+  let asm = CommandAssembler::new()
+  let m1 = match json::parse(
+    "{\"updates\":[{\"command_id\":\"c1\",\"op\":\"begin\",\"command_type\":\"computer.text\",\"command\":{\"text\":\"hel\"}},{\"command_id\":\"c1\",\"op\":\"ready\",\"append\":\"lo\",\"field\":\"text\"}]}",
+  ) {
+    Ok(v) => v
+    Err(_) => panic("bad json")
+  }
+  let (ready, _, _) = asm.push(m1)
+  t_eq_int(ready.length(), 1)
+  t_eq_opt_str(ready[0].get_str("text"), Some("hello"))
+  let (dup, _, _) = asm.push(m1)
+  t_eq_int(dup.length(), 0)
+
+  let q = CommandQueue::new()
+  let g = Geometry::default()
+  let c_conf = match json::parse("{\"type\":\"computer.confirm\",\"command_id\":\"a\",\"action\":\"Delete?\",\"ms\":5000}") {
+    Ok(v) => v
+    Err(_) => panic("bad json")
+  }
+  let c_click = match json::parse("{\"type\":\"computer.click\",\"command_id\":\"b\"}") {
+    Ok(v) => v
+    Err(_) => panic("bad json")
+  }
+  t_eq_int(q.push(c_conf, g, 100L).length(), 0)
+  t_eq_int(q.push(c_click, g, 100L).length(), 0)
+  t_ok(q.pop(100L) is Some(_), "pop confirm")
+  t_ok(q.pop(101L) is None, "gated by confirm")
+  let fin = q.finish(ConfirmReview::Continued, 200L)
+  t_eq_int(fin.length(), 1)
+  t_ok(fin[0].contains("continued"), "continued reply")
+  t_ok(q.pop(201L) is Some(_), "pop click")
+}
+
+test "protocol annotations and ipc codecs" {
+  let snap = SessionSnapshot::default()
+  let g = Geometry::{ screen_x: 0, screen_y: 0, screen_w: 1000, screen_h: 1000, video_w: 100, video_h: 100 }
+  let ink = match json::parse("{\"type\":\"computer.ink\",\"tool\":\"text1\",\"text\":\"hi\",\"points\":[\"12,20\"]}") {
+    Ok(v) => v
+    Err(_) => panic("bad json")
+  }
+  apply_annotation(snap, g, ink)
+  t_eq_int(snap.annotations.length(), 1)
+  t_eq_str(snap.annotations[0].text, "hi")
+  t_eq_i64(snap.annotations[0].expires_at_ms, 0L)
+  apply_annotation_at(snap, g, ink, 25L)
+  t_eq_int(snap.annotations.length(), 1)
+  t_eq_i64(snap.annotations[0].expires_at_ms, 0L)
+  t_ok(!prune_expired_annotations(snap, 900000L), "ink persists without explicit expiry")
+  t_eq_str(snap.activity, "hi")
+
+  let snap_json = encode_snapshot(snap)
+  let parsed = match json::parse(snap_json) {
+    Ok(v) => v
+    Err(_) => panic("snapshot json invalid")
+  }
+  t_eq_opt_str(parsed.get_str("type"), Some("snapshot"))
+  t_eq_opt_str(parsed.get_str("phase"), Some("idle"))
+
+  match parse_host_cmd("{\"type\":\"confirm_reply\",\"command_id\":\"c1\",\"review\":\"continued\"}") {
+    Ok(HostCmd::ConfirmReply(cid, ConfirmReview::Continued)) => t_eq_str(cid, "c1")
+    _ => panic("confirm_reply parse failed")
+  }
+  let ready_line = encode_ready("1", "macos", ["Built-in Mic"])
+  t_ok(ready_line.contains("\"type\":\"ready\""), "ready type")
+  t_ok(ready_line.contains("Built-in Mic"), "ready mic")
+}
+
+fn must_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => panic("bad json: " + s)
+  }
+}
+
+test "input.rs parity: keys, plan_keys, shifted symbols, and release_all" {
+  match parse_keys(must_json("{\"keys\":[\"ctrl\",\"c\"]}")) {
+    Ok(ks) => {
+      t_eq_int(ks.length(), 2)
+      t_eq_str(ks[0], "ctrl")
+      t_eq_str(ks[1], "c")
+    }
+    Err(e) => panic("keys array failed: " + e)
+  }
+  match parse_keys(must_json("{\"key\":\"ctrl+shift+s\"}")) {
+    Ok(ks) => {
+      t_eq_int(ks.length(), 3)
+      t_eq_str(ks[0], "ctrl")
+      t_eq_str(ks[1], "shift")
+      t_eq_str(ks[2], "s")
+    }
+    Err(e) => panic("key string failed: " + e)
+  }
+  match parse_keys(must_json("{\"character\":\"+\"}")) {
+    Ok(ks) => {
+      t_eq_int(ks.length(), 1)
+      t_eq_str(ks[0], "+")
+    }
+    Err(e) => panic("single + failed: " + e)
+  }
+  match parse_keys(must_json("{\"name\":\"ctrl++\"}")) {
+    Ok(ks) => {
+      t_eq_int(ks.length(), 2)
+      t_eq_str(ks[0], "ctrl")
+      t_eq_str(ks[1], "+")
+    }
+    Err(e) => panic("ctrl++ failed: " + e)
+  }
+  match parse_keys(must_json("{\"keys\":[2]}")) {
+    Err(_) => ()
+    Ok(_) => panic("expected non-string keys array to fail")
+  }
+  match plan_keys(["!", "ctrl", "control", "shift"], false) {
+    Ok((ordered, btns)) => {
+      t_eq_int(btns.length(), 0)
+      t_eq_int(ordered.length(), 3)
+      t_eq_str(ordered[0], "shift")
+      t_eq_str(ordered[1], "ctrl")
+      t_eq_str(ordered[2], "1")
+    }
+    Err(e) => panic("plan_keys shifted failed: " + e)
+  }
+  match plan_keys(["left", "shift"], true) {
+    Ok((ordered, btns)) => {
+      t_eq_int(ordered.length(), 1)
+      t_eq_str(ordered[0], "shift")
+      t_eq_int(btns.length(), 1)
+      t_eq_str(btns[0], "left")
+    }
+    Err(e) => panic("plan_keys mouse failed: " + e)
+  }
+  match plan_keys(["unknown_key_xyz"], false) {
+    Err(_) => ()
+    Ok(_) => panic("expected unknown key to fail")
+  }
+  t_ok(is_release_all_cmd(must_json("{\"type\":\"computer.release\"}"), []), "release empty -> all")
+  t_ok(is_release_all_cmd(must_json("{\"keys\":[\"all\"]}"), ["all"]), "release all -> all")
+  t_ok(!is_release_all_cmd(must_json("{\"keys\":[\"shift\"]}"), ["shift"]), "release shift != all")
+}
+
+test "input.rs parity: motion, drag, scroll clamp, button, and click count" {
+  let g = Geometry::{ screen_x: 0, screen_y: 0, screen_w: 1000, screen_h: 1000, video_w: 100, video_h: 100 }
+  for s in [
+    "{\"relative\":true,\"x\":-20,\"y\":10}",
+    "{\"dx\":-20,\"dy\":10}",
+    "{\"at\":{\"x\":{\"relative\":-20},\"y\":{\"relative\":10}}}",
+  ] {
+    match parse_motion(must_json(s), false) {
+      Ok(Some(m)) => {
+        let (rx, ry) = m.resolve(g, (0.5, 0.5))
+        t_ok(rx > 0.29 && rx < 0.31, "rx ~ 0.3")
+        t_ok(ry > 0.59 && ry < 0.61, "ry ~ 0.6")
+      }
+      _ => panic("motion failed: " + s)
+    }
+  }
+  match parse_motion(must_json("{\"dx\":2}"), true) {
+    Ok(None) => ()
+    _ => panic("scroll dx should not produce motion")
+  }
+  match parse_motion(must_json("{\"at\":{\"x\":10}}"), false) {
+    Err(_) => ()
+    _ => panic("incomplete at should fail")
+  }
+  match parse_drag(must_json("{\"start\":[1,2],\"end\":{\"x\":3,\"y\":4}}")) {
+    Some((Some((fx, fy)), Some((tx, ty)))) => {
+      t_ok(fx == 1.0 && fy == 2.0 && tx == 3.0 && ty == 4.0, "drag start/end")
+    }
+    _ => panic("drag start/end failed")
+  }
+  match parse_drag(must_json("{\"to\":{}}")) {
+    None => ()
+    _ => panic("invalid drag to should return None")
+  }
+  match parse_scroll_delta(must_json("{\"delta_x\":2.5,\"delta_y\":-300}")) {
+    Ok((dx, dy)) => {
+      t_ok(dx == 2.5 && dy == -100.0, "scroll delta clamp")
+    }
+    Err(e) => panic("scroll delta failed: " + e)
+  }
+  match parse_scroll_delta(must_json("{\"delta_x\":\"bad\"}")) {
+    Err(_) => ()
+    Ok(_) => panic("non-numeric scroll delta should fail")
+  }
+  match parse_mouse_button(must_json("{\"button\":\"side\"}")) {
+    Err(_) => ()
+    Ok(_) => panic("invalid button should fail")
+  }
+  match parse_click_count(must_json("{\"count\":0}")) {
+    Err(_) => ()
+    Ok(_) => panic("count 0 should fail")
+  }
+  match parse_click_count(must_json("{\"count\":99}")) {
+    Err(_) => ()
+    Ok(_) => panic("count 99 should fail")
+  }
+  match parse_click_count(must_json("{\"count\":3}")) {
+    Ok(c) => t_eq_int(c, 3)
+    Err(e) => panic("count 3 failed: " + e)
+  }
+}
+
+test "protocol memory.update nested payload and queue pause/unpause" {
+  let wrapped = must_json("{\"type\":\"memory.update\",\"update\":{\"update_id\":\"u9\",\"revision\":4,\"upsert_tasks\":[{\"id\":1,\"title\":\"Open terminal\",\"state\":\"done\"}]}}")
+  let payload = memory_update_payload(wrapped)
+  t_eq_opt_str(payload.get_str("update_id"), Some("u9"))
+  let arch = Archive::new()
+  t_ok(arch.is_empty(), "new archive is empty")
+  arch.apply(payload)
+  t_ok(!arch.is_empty(), "archive non-empty after apply")
+  t_eq_i64(arch.revision, 1L)
+
+  let q = CommandQueue::new()
+  let g = Geometry::default()
+  let c1 = must_json("{\"type\":\"computer.click\",\"command_id\":\"c1\"}")
+  let c2 = must_json("{\"type\":\"computer.click\",\"command_id\":\"c2\"}")
+  let _ = q.push(c1, g, 10L)
+  let paused = q.pause(20L)
+  t_eq_int(paused.length(), 1)
+  t_ok(must_json(paused[0]).get_str("type") == Some("computer.command.results"), "pause emits only command results")
+  t_ok(paused[0].contains("interrupted"), "pause interrupts queued")
+  t_ok(q.paused, "queue is paused")
+  let rejected = q.push(c2, g, 30L)
+  t_eq_int(rejected.length(), 1)
+  t_ok(rejected[0].contains("interrupted"), "push while paused interrupts")
+  q.unpause()
+  t_ok(!q.paused, "queue unpaused")
+  let accepted = q.push(c2, g, 40L)
+  t_eq_int(accepted.length(), 0)
+  t_ok(q.pop(41L) is Some(_), "pop works after unpause")
+}
+
+test "overlay array preserves shape kinds and escaped label text" {
+  let text = "中文\n\"提示\"\\\t"
+  let anns = [
+    make_shape("box", 0.1, 0.2, 0.3, 0.4, "red"),
+    make_shape("circle", 0.1, 0.2, 0.3, 0.4, "green"),
+    make_shape("line", 0.1, 0.2, 0.3, 0.4, "amber"),
+    Annotation::{ id: "", expires_at_ms: 0L, kind: "label", x: 0.2, y: 0.5, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, text, color: "cyan" },
+  ]
+  t_eq_str(encode_annotations_json([]), "[]")
+  match json::parse(encode_annotations_json(anns)) {
+    Ok(json::Json::Array(items)) => {
+      t_eq_int(items.length(), 4)
+      let mut i = 0
+      while i < items.length() {
+        t_eq_opt_str(items[i].get_str("kind"), Some(anns[i].kind))
+        t_eq_opt_str(items[i].get_str("color"), Some(anns[i].color))
+        i = i + 1
+      }
+      t_eq_opt_str(items[3].get_str("text"), Some(text))
+    }
+    _ => panic("invalid overlay array")
+  }
+}
+
+test "persistent drawings use explicit anchors, title, size and drawing IDs" {
+  let snap = SessionSnapshot::default()
+  let g = Geometry::{ screen_x: 0, screen_y: 0, screen_w: 1000, screen_h: 500, video_w: 1000, video_h: 500 }
+  let draw = fn(raw : String) { apply_annotation_at(snap, g, must_json(raw), 100L) }
+  draw("{\"type\":\"computer.label\",\"title\":\"Here\",\"drawing_id\":\"a\",\"origin\":[250,125],\"coordinate\":[100,120],\"duration\":10}")
+  let a = snap.annotations[0]
+  t_ok(a.text == "Here" && a.x == 0.25 && a.y == 0.25 && a.expires_at_ms == 0L, "origin and title")
+  draw("{\"type\":\"computer.label\",\"text\":\"There\",\"id\":\"a\",\"points\":[[500,250]],\"at\":[300,300]}")
+  t_ok(snap.annotations.length() == 1 && snap.annotations[0].x == 0.5, "point wins, drawing updated")
+  draw("{\"type\":\"computer.rect\",\"from\":[500,250],\"to\":[250,125]}")
+  draw("{\"type\":\"computer.box\",\"origin\":[250,125],\"size\":{\"width\":250,\"height\":125}}")
+  draw("{\"type\":\"computer.fill\",\"origin\":[250,125],\"size\":[250,125]}")
+  for i in 1..<4 {
+    let b = snap.annotations[i]
+    t_ok(b.x == 0.25 && b.y == 0.25 && b.w == 0.25 && b.h == 0.25, "same bounds")
+  }
+  draw("{\"type\":\"computer.platter\",\"origin\":[500,250],\"size\":125}")
+  t_ok(snap.annotations[4].w == 0.125 && snap.annotations[4].h == 0.25, "square in picture pixels")
+}
+
+test "eraser uses picture distances and ignores non-drawing gestures" {
+  let snap = SessionSnapshot::default()
+  let g = Geometry::{ screen_x: 0, screen_y: 0, screen_w: 1000, screen_h: 500, video_w: 1000, video_h: 500 }
+  let draw = fn(raw : String) { apply_annotation(snap, g, must_json(raw)) }
+  draw("{\"type\":\"computer.line\",\"from\":[100,100],\"to\":[300,300]}")
+  draw("{\"type\":\"computer.label\",\"origin\":[800,400],\"title\":\"Stay\"}")
+  draw("{\"type\":\"computer.box\",\"origin\":[500,200],\"size\":[100,100]}")
+  for gesture in ["lift", "hold", "move", "on", "off"] {
+    draw("{\"type\":\"computer.ink\",\"ink\":{\"tool\":\"eraser\",\"gesture\":\"" + gesture + "\"}}")
+  }
+  draw("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"points\":[[100,280]]}")
+  t_eq_int(snap.annotations.length(), 3)
+  draw("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"points\":[[200,210],[499,225]]}")
+  t_eq_int(snap.annotations.length(), 1)
+  t_eq_str(snap.annotations[0].text, "Stay")
+  draw("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"style\":{\"width\":5},\"points\":[[790,400]]}")
+  t_eq_int(snap.annotations.length(), 1)
+  draw("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"points\":[]}")
+  t_eq_int(snap.annotations.length(), 0)
+}
+
+fn mutation_chunk(id : String, index : Int64, count : Int64, data : String) -> json::Json {
+  json::Json::obj([
+    ("type", json::Json::Str("memory.update.chunk")),
+    ("update_id", json::Json::Str(id)),
+    ("index", json::Json::Int(index)),
+    ("count", json::Json::Int(count)),
+    ("data", json::Json::Str(data)),
+  ])
+}
+
+test "memory chunks reset on ID change, enforce limits and decode base64 gzip" {
+  let a = Archive::new()
+  t_ok(a.receive_update(mutation_chunk("x", 0L, 257L, "{}")) is None && a.pending is None, "too many parts")
+  t_ok(a.receive_update(mutation_chunk("x", 2L, 2L, "{}")) is None && a.pending is None, "bad index")
+  t_ok(a.receive_update(mutation_chunk("x", 0L, 2L, "{")) is None, "incomplete")
+  t_ok(a.receive_update(mutation_chunk("y", 1L, 2L, "}")) is None, "do not mix updates")
+  t_ok(a.receive_update(mutation_chunk("y", 0L, 2L, "invalid")) is None && a.is_empty(), "malformed")
+  let body = "{\"upsert_items\":[{\"id\":\"one\"}]}"
+  let encoded = base64::encode(flate::gzip_compress_default(body.to_bytes()))
+  t_ok(a.receive_update(mutation_chunk("z", 0L, 2L, encoded.slice(0, 5))) is None, "base64 split within quartet")
+  t_ok(a.receive_update(mutation_chunk("z", 1L, 2L, encoded.slice(5, encoded.length()))) is Some(_), "gzip complete")
+  t_ok(a.revision == 1L && a.items.contains("one"), "committed decoded item")
+  let big = StringBuilder::with_capacity(32769)
+  for _i in 0..<32769 { big.write_string("a") }
+  let data = big.to_string()
+  for i in 0..<256 {
+    t_ok(a.receive_update(mutation_chunk("large", i.to_int64(), 256L, data)) is None, "do not commit oversized data")
+  }
+  t_ok(a.pending is None && a.revision == 1L, "release oversized update")
+}
+
+test "eraser reaches the right half of a label and its second row" {
+  let snap = SessionSnapshot::default()
+  let g = Geometry::default()
+  apply_annotation(snap, g, must_json("{\"type\":\"computer.label\",\"text\":\"Long caption\\nNext row\",\"origin\":[100,100]}"))
+  apply_annotation(snap, g, must_json("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"size\":5,\"points\":[[220,142]]}"))
+  t_eq_int(snap.annotations.length(), 0)
+}
+
+test "eraser sweep crosses drawings between its two reported positions" {
+  let snap = SessionSnapshot::default()
+  let g = Geometry::default()
+  apply_annotation(snap, g, must_json("{\"type\":\"computer.box\",\"origin\":[300,100],\"size\":60}"))
+  apply_annotation(snap, g, must_json("{\"type\":\"computer.label\",\"origin\":[500,110],\"title\":\"Here\"}"))
+  apply_annotation(snap, g, must_json("{\"type\":\"computer.label\",\"origin\":[500,400],\"title\":\"Keep\"}"))
+  apply_annotation(snap, g, must_json("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"points\":[[100,125],[700,125]]}"))
+  t_eq_int(snap.annotations.length(), 1)
+  t_eq_str(snap.annotations[0].text, "Keep")
+}
+
+test "memory chunks support independent base64 padding and chunk index aliases" {
+  let a = Archive::new()
+  let body = "{\"upsert_items\":[{\"id\":\"second\"}]}"
+  let raw = flate::gzip_compress_default(body.to_bytes())
+  let first = base64::encode(raw.slice(0, 1))
+  let rest = base64::encode(raw.slice(1, raw.length()))
+  let part = fn(i : Int64, data : String) {
+    json::Json::obj([
+      ("type", json::Json::Str("memory.update.chunk")),
+      ("update_id", json::Json::Str("padded")),
+      ("chunk_index", json::Json::Int(i)),
+      ("chunk_count", json::Json::Int(2L)),
+      ("data", json::Json::Str(data)),
+    ])
+  }
+  t_ok(first.contains("=") && a.receive_update(part(0L, first)) is None, "padded fragment pending")
+  t_ok(a.receive_update(part(1L, rest)) is Some(_), "reassemble before gzip")
+  t_ok(a.revision == 1L && a.items.contains("second"), "apply the decoded item")
+}

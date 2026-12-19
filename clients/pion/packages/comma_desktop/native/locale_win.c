@@ -159,3 +159,14 @@ int comma_os_listen_any(int *port_out) {
   (void)port_out;
   return -1;
 }
+
+int comma_os_bonjour_start(const char *name, const char *regtype, int port, const char *lan_id, const char *airdrop) {
+  (void)name;
+  (void)regtype;
+  (void)port;
+  (void)lan_id;
+  (void)airdrop;
+  return 0;
+}
+
+int comma_os_bonjour_stop(void) { return 1; }

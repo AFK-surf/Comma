@@ -996,7 +996,7 @@ fn secret_input_node(
       }, fn(b : view::View) {
         let _ = b.width(view::Live::Is(Some(icon_side))).height(view::Live::Is(Some(icon_side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         let _ = comma_ui::icon_node(b, ic("EyeIcon"), icon_side, fn() { comma_ui::colors().text_quaternary })
-      })
+      }, hover_ground=false)
     })
   })
 }
@@ -1199,7 +1199,7 @@ fn ask_link(parent : view::View, m : comma_app_state::AppModel, words : String, 
     let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs)).lines_up(view::Live::Is(Some(view::Along::Middle)))
     let _ = words_node(b, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_brand_secondary })
     let _ = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), comma_tokens::space_md, fn() { comma_ui::colors().text_brand_secondary })
-  })
+  }, hover_ground=false)
 }
 
 // (`.comma-agent-card-status`: what is under way in the foot's leading place: the 12 loader turning, `gap-sm`, the
@@ -1719,25 +1719,31 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
             let _ = phone
               .width(view::Live::Is(Some(234.0)))
               .height(view::Live::Is(Some(240.0 - comma_tokens::space_xl)))
-              .clips(view::Live::Is(true))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
               .lies_along(view::Live::Is(view::Lies::Middle))
             comma_ui::face(phone, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
             let _ = phone.corners(view::Live::Is(Some((comma_tokens::radius_2xl, comma_tokens::radius_2xl, 0.0, 0.0))))
             // Real authenticated cover image (`/v1/comma/apps/<id>/cover?v=<version>`); subtle loading fallback only while loading / absent.
-            phone.switch_by(fn() { app_shot(card.app_id, cover_url) }, fn(cv : view::View, got : Option[Option[Bytes]]) -> Unit {
-              let _ = cv.fill().fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-              match got {
-                Some(Some(b)) => {
-                  let key = "mem:comma-app-cover/" + cover_url
-                  ui::add_image(key, b)
-                  let _ = cv.image(view::Live::Is(Some((key, "", 0)))).image_covers(view::Live::Is(false)).image_fades(view::Live::Is(false))
+            let _ = phone.box(fn(screen : view::View) -> Unit {
+              let _ = screen
+                .fill()
+                .fills_across(view::Live::Is(true))
+                .corners(view::Live::Is(Some((comma_tokens::radius_2xl, comma_tokens::radius_2xl, 0.0, 0.0))))
+                .clips(view::Live::Is(true))
+              screen.switch_by(fn() { app_shot(card.app_id, cover_url) }, fn(cv : view::View, got : Option[Option[Bytes]]) -> Unit {
+                let _ = cv.fill().fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                match got {
+                  Some(Some(b)) => {
+                    let key = "mem:comma-app-cover/" + cover_url
+                    ui::add_image(key, b)
+                    let _ = cv.image(view::Live::Is(Some((key, "", 0)))).image_covers(view::Live::Is(false)).image_fades(view::Live::Is(false))
+                  }
+                  _ => {
+                    let _ = cv.gap(view::Live::Is(comma_tokens::space_sm))
+                    let _ = comma_ui::icon_node(cv, ic("SquareGridCircleIcon"), comma_ui::tw(8.0), fn() { comma_ui::colors().fg_quaternary })
+                  }
                 }
-                _ => {
-                  let _ = cv.gap(view::Live::Is(comma_tokens::space_sm))
-                  let _ = comma_ui::icon_node(cv, ic("SquareGridCircleIcon"), comma_ui::tw(8.0), fn() { comma_ui::colors().fg_quaternary })
-                }
-              }
+              })
             })
           })
         })
@@ -1750,17 +1756,19 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .gap(view::Live::Is(comma_tokens::space_md))
             .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_sm, 0.0)))
-            .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+          let _ = foot.box(fn(rule : view::View) -> Unit {
+            let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+          })
           let _ = plain_button(foot, fn() { msg("mini_app_open_beside_chat") }, open_app, fn(lead : view::View) -> Unit {
             lead.reacts(fn() { comma_ui::lit(lead, fn() { true }) }, fn(v : Bool) { hovered.set(v) })
-            let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_xl))
             app_icon(lead, card.app_id, comma_ui::tw(10.0), comma_ui::tw(5.0), comma_tokens::radius_xl)
             let _ = lead.box(fn(meta : view::View) -> Unit {
               let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
               let _ = words_node(meta, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
               let _ = words_node(meta, fn() { ver_label }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
             })
-          })
+          }, hover_ground=false)
           // Right-side overflow menu (`MoreHorizontalIcon`): Open in window, Settings, Publish (only when in review),
           // always Report (destructive), and "Made by" author footer.
           let menu_layer = match layer_over(foot, chat_layer()) {

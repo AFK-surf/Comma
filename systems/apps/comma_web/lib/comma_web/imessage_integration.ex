@@ -199,32 +199,40 @@ defmodule CommaWeb.IMessageIntegration do
     transport = IMessage.transport(event)
     message = Map.put(message, "transport", transport)
 
-    with :ok <- require_configured(transport), :ok <- private_message(message) do
-      case command(message) do
-        {:connect, code} ->
-          connect_message(message, code)
-
-        :status ->
-          status_message(message)
-
-        :help ->
-          guide(
-            message,
-            "Connect iMessage in Comma Settings → Channels, then send the connection command here. Command: bridgebot status. Manage or disconnect in Comma Settings → Channels."
-          )
-
-        :wrong_account ->
-          reply(
-            message,
-            "This code is for a different iMessage account. Send it from the account you entered in Comma, or use another account in Comma Settings → Channels."
-          )
-
-        :message ->
-          deliver(event, message)
+    if transport == "photon" and Map.get(message, "is_group", false) == true do
+      if PhotonIMessage.configured?() do
+        CommaWeb.IMessageGroupReply.handle_inbound(event, message)
       end
+
+      :ok
     else
-      {:error, :ignored} -> :ok
-      other -> other
+      with :ok <- require_configured(transport), :ok <- private_message(message) do
+        case command(message) do
+          {:connect, code} ->
+            connect_message(message, code)
+
+          :status ->
+            status_message(message)
+
+          :help ->
+            guide(
+              message,
+              "Connect iMessage in Comma Settings → Channels, then send the connection command here. Command: bridgebot status. Manage or disconnect in Comma Settings → Channels."
+            )
+
+          :wrong_account ->
+            reply(
+              message,
+              "This code is for a different iMessage account. Send it from the account you entered in Comma, or use another account in Comma Settings → Channels."
+            )
+
+          :message ->
+            deliver(event, message)
+        end
+      else
+        {:error, :ignored} -> :ok
+        other -> other
+      end
     end
   end
 
@@ -794,7 +802,8 @@ defmodule CommaWeb.IMessageIntegration do
   defp active?(_workspace, nil), do: false
   defp active?(workspace, link), do: match?({:ok, _}, active_connect(workspace, link))
 
-  defp active_connect(workspace, link) do
+  @doc false
+  def active_connect(workspace, link) do
     with {:ok, connect} <-
            ProviderConnects.get_active_connect_by_id(
              workspace["default_group_id"],

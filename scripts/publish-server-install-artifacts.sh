@@ -19,27 +19,56 @@ build_id="$(node "$descriptor_tool" server-build-id --root "$workspace")"
 : "${AWS_DEFAULT_REGION:=auto}"
 
 endpoint="https://${CLOUDFLARE_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+# Objects publish at the same time, at most this many at once.
+jobs="${PUBLISH_JOBS:-6}"
+work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/r2-publish.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
 
-while IFS=$'\t' read -r source expected path; do
-  key="server-install-artifacts/releases/${build_id}/${path}"
-  existing="$RUNNER_TEMP/r2-existing-${expected}"
+# Creates the object, or checks that the existing object has the expected bytes.
+publish() {
+  local index="$1" expected="$2" path="$3"
+  local key="server-install-artifacts/releases/${build_id}/${path}"
+  local existing="$work/existing-$index"
   if aws --endpoint-url "$endpoint" s3api head-object --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" >/dev/null 2>&1; then
-    aws --endpoint-url "$endpoint" s3api get-object --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" "$existing" >/dev/null
-    observed="$(sha256sum "$existing" | awk '{print $1}')"
+    aws --endpoint-url "$endpoint" s3api get-object --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" "$existing" >/dev/null || return 1
+    local observed
+    observed="$(sha256sum "$existing" | awk '{print $1}')" || return 1
+    rm -f "$existing"
     if [[ "$observed" != "$expected" ]]; then
       echo "immutable R2 object differs: $key" >&2
-      exit 1
+      return 1
     fi
   else
     aws --endpoint-url "$endpoint" s3api put-object \
       --bucket "$CLOUDFLARE_R2_BUCKET" --key "$key" --body "$workspace/$path" \
-      --if-none-match '*' >/dev/null
+      --if-none-match '*' >/dev/null || return 1
   fi
-done < <(node "$descriptor_tool" publication-list --root "$workspace" | while IFS=$'\t' read -r source sha path; do
-  relative="${path#"$(cd "$workspace" && pwd)/"}"
+}
+
+absolute="$(cd "$workspace" && pwd)"
+node "$descriptor_tool" publication-list --root "$workspace" > "$work/list"
+entries=()
+while IFS=$'\t' read -r _source sha path; do
+  relative="${path#"$absolute/"}"
   if [[ "$relative" = /* || "$relative" = ../* || "$relative" == *"/../"* ]]; then
     echo "publication path escapes workspace: $path" >&2
     exit 1
   fi
-  printf '%s\t%s\t%s\n' "$source" "$sha" "$relative"
-done)
+  entries+=("$sha"$'\t'"$relative")
+done < "$work/list"
+
+pids=()
+failed=0
+for ((index = 0; index < ${#entries[@]}; index++)); do
+  IFS=$'\t' read -r sha relative <<<"${entries[$index]}"
+  if (( ${#pids[@]} >= jobs )); then
+    wait "${pids[0]}" || failed=1
+    pids=("${pids[@]:1}")
+  fi
+  publish "$index" "$sha" "$relative" &
+  pids+=("$!")
+done
+for pid in ${pids[@]+"${pids[@]}"}; do
+  wait "$pid" || failed=1
+done
+exit "$failed"

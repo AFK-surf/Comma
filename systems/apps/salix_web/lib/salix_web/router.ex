@@ -2668,13 +2668,6 @@ defmodule SalixWeb.Router do
         with {:ok, connect} <- ProviderConnects.find_slack_im_connect_by_oauth_state(state),
              {:ok, oauth} <- ProviderHTTP.exchange_slack_oauth(connect, code),
              {:ok, _completed} <- ProviderConnects.complete_slack_im_connect_oauth(connect, oauth) do
-          # An AI colleague's first chat connect starts its Day 1.
-          Salix.Bindings.Operators.connect_ready(
-            connect["tenant_id"],
-            connect["group_id"],
-            "slack"
-          )
-
           send_oauth_callback_page(conn, 200, "slack")
         else
           {:error, :not_found} ->
@@ -2687,52 +2680,68 @@ defmodule SalixWeb.Router do
   end
 
   post "/v1/im/slack/events" do
-    envelope = conn.body_params || %{}
+    if json_content_type?(conn) do
+      envelope = conn.body_params || %{}
 
-    case slack_url_verification(envelope) do
-      {:ok, challenge} ->
-        send_resp(conn, 200, challenge)
+      case slack_url_verification(envelope, conn.req_headers, conn.assigns[:raw_body] || "") do
+        {:ok, challenge} ->
+          send_json(conn, 200, %{challenge: challenge})
 
-      {:error, :invalid_envelope} ->
-        send_json(conn, 400, %{error: "malformed Slack url_verification challenge"})
+        {:error, :invalid_envelope} ->
+          send_json(conn, 400, %{error: "malformed Slack url_verification challenge"})
 
-      :not_url_verification ->
-        case ProviderHTTP.handle_slack_request(
-               envelope["api_app_id"],
-               envelope,
-               conn.req_headers,
-               conn.assigns[:raw_body] || ""
-             ) do
-          {:ok, :accepted} ->
-            send_json(conn, 200, %{ok: true})
+        {:error, :invalid_signature} ->
+          send_json(conn, 401, %{error: "invalid Slack signature"})
 
-          {:ok, :duplicate} ->
-            send_json(conn, 200, %{duplicate: true})
+        {:error, :not_found} ->
+          send_json(conn, 404, %{error: "Slack connect not found"})
 
-          {:error, :not_found} ->
-            send_json(conn, 404, %{error: "Slack connect not found"})
+        {:error, :scan_capacity_exhausted} ->
+          send_json(conn, 503, %{error: "identity resolution over scan capacity, retry"})
 
-          {:error, :invalid_signature} ->
-            send_json(conn, 401, %{error: "invalid Slack signature"})
+        {:error, reason} ->
+          send_json(conn, 500, %{error: inspect(reason)})
 
-          {:error, :team_mismatch} ->
-            send_json(conn, 401, %{error: "Slack team mismatch"})
+        :not_url_verification ->
+          case ProviderHTTP.handle_slack_request(
+                 envelope["api_app_id"],
+                 envelope,
+                 conn.req_headers,
+                 conn.assigns[:raw_body] || ""
+               ) do
+            {:ok, :accepted} ->
+              send_json(conn, 200, %{ok: true})
 
-          {:error, :ignored} ->
-            send_json(conn, 200, %{ignored: true})
+            {:ok, :duplicate} ->
+              send_json(conn, 200, %{duplicate: true})
 
-          {:error, {:ignored, reason}} ->
-            send_json(conn, 200, %{ignored: true, ignored_reason: to_string(reason)})
+            {:error, :not_found} ->
+              send_json(conn, 404, %{error: "Slack connect not found"})
 
-          {:error, :router_not_configured} ->
-            send_json(conn, 409, %{error: "router agent not configured"})
+            {:error, :invalid_signature} ->
+              send_json(conn, 401, %{error: "invalid Slack signature"})
 
-          {:error, :scan_capacity_exhausted} ->
-            send_json(conn, 503, %{error: "identity resolution over scan capacity, retry"})
+            {:error, :team_mismatch} ->
+              send_json(conn, 401, %{error: "Slack team mismatch"})
 
-          {:error, reason} ->
-            send_json(conn, 500, %{error: inspect(reason)})
-        end
+            {:error, :ignored} ->
+              send_json(conn, 200, %{ignored: true})
+
+            {:error, {:ignored, reason}} ->
+              send_json(conn, 200, %{ignored: true, ignored_reason: to_string(reason)})
+
+            {:error, :router_not_configured} ->
+              send_json(conn, 409, %{error: "router agent not configured"})
+
+            {:error, :scan_capacity_exhausted} ->
+              send_json(conn, 503, %{error: "identity resolution over scan capacity, retry"})
+
+            {:error, reason} ->
+              send_json(conn, 500, %{error: inspect(reason)})
+          end
+      end
+    else
+      send_json(conn, 415, %{error: "Slack events require application/json"})
     end
   end
 
@@ -3808,15 +3817,59 @@ defmodule SalixWeb.Router do
     |> send_resp(status, SalixWeb.OAuthCallbackPage.render(service, error_message))
   end
 
-  defp slack_url_verification(%{"type" => "url_verification"} = envelope) do
-    case Map.fetch(envelope, "challenge") do
-      {:ok, challenge} when is_binary(challenge) -> {:ok, challenge}
-      _missing_or_invalid -> {:error, :invalid_envelope}
+  defp json_content_type?(conn) do
+    case Plug.Conn.get_req_header(conn, "content-type") do
+      [value | _] ->
+        case Plug.Conn.Utils.media_type(value) do
+          {:ok, "application", "json", _params} -> true
+          _ -> false
+        end
+
+      _ ->
+        false
     end
   end
 
-  defp slack_url_verification(envelope) when is_map(envelope), do: :not_url_verification
-  defp slack_url_verification(_envelope), do: {:error, :invalid_envelope}
+  defp slack_url_verification(%{"type" => "url_verification"} = envelope, headers, raw_body) do
+    with {:ok, challenge} <- slack_url_verification_challenge(envelope),
+         :ok <- maybe_verify_slack_url_verification_signature(envelope, headers, raw_body) do
+      {:ok, challenge}
+    end
+  end
+
+  defp slack_url_verification(envelope, _headers, _raw_body) when is_map(envelope),
+    do: :not_url_verification
+
+  defp slack_url_verification(_envelope, _headers, _raw_body), do: {:error, :invalid_envelope}
+
+  defp slack_url_verification_challenge(envelope) do
+    case Map.fetch(envelope, "challenge") do
+      {:ok, challenge} when is_binary(challenge) and byte_size(challenge) <= 1024 ->
+        if String.trim(challenge) != "",
+          do: {:ok, challenge},
+          else: {:error, :invalid_envelope}
+
+      _missing_or_invalid ->
+        {:error, :invalid_envelope}
+    end
+  end
+
+  # Slack App Manifest initial creation sends `url_verification` without
+  # `api_app_id` before any connect or `signing_secret` is persisted.
+  # When `api_app_id` is present, verify the full HMAC against the connect.
+  defp maybe_verify_slack_url_verification_signature(envelope, headers, raw_body) do
+    case Map.get(envelope, "api_app_id") do
+      app_id when is_binary(app_id) ->
+        if String.trim(app_id) == "" do
+          :ok
+        else
+          ProviderHTTP.verify_slack_url_verification(app_id, headers, raw_body)
+        end
+
+      _ ->
+        :ok
+    end
+  end
 
   defp feishu_event_app_id(envelope) when is_map(envelope) do
     with {:ok, header_app_id} <- nested_optional_trimmed_binary(envelope, "header", "app_id"),

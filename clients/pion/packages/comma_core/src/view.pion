@@ -164,6 +164,19 @@ pub fn Core::chat_title(self : Core, conv : String) -> String {
   }
 }
 
+pub fn Core::chat_scope(self : Core, conv : String) -> Option[comma_protocol::ThreadScope] { match self.chats.get(conv) { Some(c) => c.message_scope; None => None } }
+pub fn Core::chat_applied_scope(self : Core, conv : String) -> Option[comma_protocol::ThreadScope] { match self.chats.get(conv) { Some(c) => c.applied_scope; None => None } }
+pub fn Core::chat_unread_thread_count(self : Core, conv : String) -> Option[Int] { match self.chats.get(conv) { Some(c) => c.unread_thread_count; None => None } }
+pub fn Core::chat_threads_indexed(self : Core, conv : String) -> Option[Bool] { match self.chats.get(conv) { Some(c) => c.threads_indexed; None => None } }
+pub fn Core::chat_draft_thread_root(self : Core, conv : String) -> Option[String] { match self.chats.get(conv) { Some(c) => c.presentation.active_thread_root; None => None } }
+
+pub fn Core::chat_thread_summary(self : Core, conv : String, root_id : String) -> Option[comma_protocol::ThreadSummary] {
+  match self.chats.get(conv) {
+    Some(c) => match c.thread_summaries.get(root_id) { Some(s) => Some(s); None => { for m in c.messages { if m.message_id == root_id { return m.thread_summary() } }; None } }
+    None => None
+  }
+}
+
 pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
   match self.chats.get(conv) {
     None => None
@@ -182,14 +195,21 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
           rows.push(ChatRow::Message(m))
         }
       }
+      let fold_replies = should_fold_thread_replies(c)
       for s in c.sends {
+        if fold_replies && c.reply_for.contains(s.client_request_id) {
+          continue
+        }
         match s.status {
           // Accepted sends stay shown until the canonical message arrives (same turn, no jump).
           _ => rows.push(ChatRow::Outgoing(s))
         }
       }
       match c.presentation.active {
-        Some(d) => rows.push(ChatRow::Draft(d))
+        Some(d) =>
+          if !fold_replies || c.presentation.active_thread_root is None {
+            rows.push(ChatRow::Draft(d))
+          }
         None => ()
       }
       Some(ChatView::{

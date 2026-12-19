@@ -587,3 +587,145 @@ test "dialog: an action's keycap can be hidden, Enter still running it" {
   debug_assert(ran.v == 1, "Enter runs it: \{ran.v}")
   t.dispose()
 }
+
+fn overlap_center(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Option[(Double, Double)] {
+  let x0 = if a.0 > b.0 { a.0 } else { b.0 }
+  let y0 = if a.1 > b.1 { a.1 } else { b.1 }
+  let x1 = if a.0 + a.2 < b.0 + b.2 { a.0 + a.2 } else { b.0 + b.2 }
+  let y1 = if a.1 + a.3 < b.1 + b.3 { a.1 + a.3 } else { b.1 + b.3 }
+  if x1 - x0 >= 4.0 && y1 - y0 >= 4.0 {
+    Some(((x0 + x1) / 2.0, (y0 + y1) / 2.0))
+  } else {
+    None
+  }
+}
+
+test "dialog: dropdown using window layer renders above dialog body and never clicks through to underlying button" {
+  let open = signals::signal(true)
+  let chosen = signals::signal(-1)
+  let under_hits = ui::ref_new(0)
+  let options = ["Alpha", "Beta", "Gamma"]
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Dialog dropdown" }, body=fn(b : view::View) {
+      let _ = dropdown_node(b, layer, options, chosen, label="Mode", width=240.0)
+      let under = button_node(b, fn() { "Underneath" }, fn() { under_hits.v = under_hits.v + 1 }, hierarchy=Hierarchy::SecondaryGray)
+      let _ = under.width(view::Live::Is(Some(240.0)))
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Close" }, fn() { open.set(false) })
+    })
+  })
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Mode")
+  t.run_shown(400.0)
+  let under_rect = rect_of(t, view::Role::Button, "Underneath")
+  let mut hit_idx = -1
+  let mut hit_pt : Option[(Double, Double)] = None
+  for i, opt in options {
+    match t.query(view::Role::MenuItemRadio, label=opt) {
+      Some(item) =>
+        match overlap_center(item.rect, under_rect) {
+          Some(pt) if hit_pt is None => {
+            hit_idx = i
+            hit_pt = Some(pt)
+          }
+          _ => ()
+        }
+      None => ()
+    }
+  }
+  debug_assert(hit_pt is Some(_), "dropdown option must overlap the underlying dialog button")
+  match hit_pt {
+    Some((ox, oy)) => {
+      t.tap(ox, oy)
+      t.run_shown(400.0)
+    }
+    None => ()
+  }
+  debug_assert(chosen.get() == hit_idx, "clicking overlapped option selects index \{hit_idx}, got \{chosen.get()}")
+  debug_assert(under_hits.v == 0, "underlying dialog button must not fire on option click: \{under_hits.v}")
+  debug_assert(open.get(), "dialog stays open after picking dropdown option")
+  t.dispose()
+}
+
+test "dialog: dropdown using misordered local Layer before button still hits option without clicking through" {
+  let open = signals::signal(true)
+  let chosen = signals::signal(-1)
+  let under_hits = ui::ref_new(0)
+  let options = ["First", "Second", "Third"]
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Local layer dialog" }, body=fn(b : view::View) {
+      let local_layer = Layer::new()
+      layer_node(b, local_layer)
+      let _ = dropdown_node(b, local_layer, options, chosen, label="LocalMode", width=240.0)
+      let under = button_node(b, fn() { "BelowLocal" }, fn() { under_hits.v = under_hits.v + 1 }, hierarchy=Hierarchy::SecondaryGray)
+      let _ = under.width(view::Live::Is(Some(240.0)))
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Close" }, fn() { open.set(false) })
+    })
+  })
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="LocalMode")
+  t.run_shown(400.0)
+  let under_rect = rect_of(t, view::Role::Button, "BelowLocal")
+  let mut hit_idx = -1
+  let mut hit_pt : Option[(Double, Double)] = None
+  for i, opt in options {
+    match t.query(view::Role::MenuItemRadio, label=opt) {
+      Some(item) =>
+        match overlap_center(item.rect, under_rect) {
+          Some(pt) if hit_pt is None => {
+            hit_idx = i
+            hit_pt = Some(pt)
+          }
+          _ => ()
+        }
+      None => ()
+    }
+  }
+  debug_assert(hit_pt is Some(_), "dropdown option must overlap the button mounted after local layer")
+  match hit_pt {
+    Some((ox, oy)) => {
+      t.tap(ox, oy)
+      t.run_shown(400.0)
+    }
+    None => ()
+  }
+  debug_assert(chosen.get() == hit_idx, "clicking overlapped option selects index \{hit_idx}, got \{chosen.get()}")
+  debug_assert(under_hits.v == 0, "button mounted after local layer must not fire: \{under_hits.v}")
+  debug_assert(open.get(), "dialog stays open after picking dropdown option")
+  t.dispose()
+}
+
+test "dialog: nested dialog_node stacks above parent dialog and closes top-down" {
+  let outer_open = signals::signal(true)
+  let inner_open = signals::signal(false)
+  let inner_confirmed = ui::ref_new(0)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, outer_open, fn() { "Outer dialog" }, body=fn(b : view::View) {
+      let _ = button_node(b, fn() { "Open inner" }, fn() { inner_open.set(true) })
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Close outer" }, fn() { outer_open.set(false) })
+    })
+    dialog_node(layer, inner_open, fn() { "Inner dialog" }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel inner" }, fn() { inner_open.set(false) })
+      let _ = dialog_action_node(f, fn() { "Confirm inner" }, fn() { inner_confirmed.v = inner_confirmed.v + 1; inner_open.set(false) }, hierarchy=Hierarchy::Primary)
+    })
+  })
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Open inner")
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Dialog, label="Inner dialog") is Some(_), "nested inner dialog opens above outer dialog")
+  t.click(view::Role::Button, label="Confirm inner")
+  t.run_shown(600.0)
+  debug_assert(inner_confirmed.v == 1 && !inner_open.get() && outer_open.get(), "confirming inner dialog closes only inner")
+  // Reopen inner and close both top-down via Escape
+  t.click(view::Role::Button, label="Open inner")
+  t.run_shown(600.0)
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(!inner_open.get() && outer_open.get(), "first Escape closes only inner dialog")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(!outer_open.get(), "second Escape closes outer dialog")
+  t.dispose()
+}

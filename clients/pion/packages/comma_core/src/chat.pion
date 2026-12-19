@@ -77,7 +77,45 @@ fn new_chat(group : String, conv : String) -> ChatState {
     gap_req: -1,
     older_req: -1,
     history_head: None,
+    message_scope: None,
+    suppress_next_invalidation: false,
+    unread_thread_count: None,
+    threads_indexed: None,
+    applied_scope: None,
+    highest_observed_seq: None,
+    thread_summaries: Map::new(),
   }
+}
+
+fn should_fold_thread_replies(c : ChatState) -> Bool { c.kind != "agent_task" && c.message_scope == Some(comma_protocol::ThreadScope::Main) }
+fn is_folded_thread_reply(m : comma_protocol::SalixMessage) -> Bool { match m.thread_root_message_id { Some(r) => r != "" && r != m.message_id; None => false } }
+
+fn filter_visible_thread_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage]) -> Array[comma_protocol::SalixMessage] {
+  if !should_fold_thread_replies(c) { return incoming }
+  let out : Array[comma_protocol::SalixMessage] = []
+  for m in incoming { if !is_folded_thread_reply(m) { out.push(m) } }
+  out
+}
+
+fn record_root_summaries(c : ChatState, incoming : Array[comma_protocol::SalixMessage]) -> Unit {
+  for m in incoming {
+    if is_folded_thread_reply(m) { continue }
+    match m.thread_summary() {
+      Some(s) if s.root_message_id == m.message_id => c.thread_summaries.set(m.message_id, comma_protocol::merge_thread_summary_keeping_root(c.thread_summaries.get(m.message_id), s))
+      _ => ()
+    }
+  }
+}
+
+fn reconcile_sends_against(c : ChatState, msgs : Array[comma_protocol::SalixMessage]) -> Unit {
+  if c.sends.length() == 0 { return }
+  let keep : Array[PendingSend] = []
+  for s in c.sends {
+    let mut landed = false
+    for m in msgs { if m.client_request_id == Some(s.client_request_id) { landed = true; break } }
+    if !landed { keep.push(s) }
+  }
+  c.sends = keep
 }
 
 fn Core::chat(self : Core, group : String, conv : String) -> ChatState {
@@ -102,7 +140,8 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
           Err(_) => ()
         }
       }
-      c.messages = ms
+      c.messages = filter_visible_thread_messages(c, ms)
+      record_root_summaries(c, ms)
       c.activity_data_rev = c.activity_data_rev + 1
       // (what this device kept shows at once: the thread is not loading from nothing; and it is the history a later
       // read adds to, as a channel opened with what was kept: conversationChannel.ts `initialState`)
@@ -609,7 +648,8 @@ fn Core::request_history(self : Core, c : ChatState, older : Bool) -> Unit {
     return
   }
   let gen = self.lease_gen()
-  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, HISTORY_PAGE, before, None))
+  let sc = match c.message_scope { Some(s) => Some(s.as_str()); None => None }
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, HISTORY_PAGE, before, None, thread_scope=sc))
   match self.api_request("GET", path, None, Pending::Messages(gen, c.conversation_id, older)) {
     Some(_) => {
       if older {
@@ -672,7 +712,8 @@ fn Core::older_cursor(self : Core, c : ChatState) -> String {
 }
 
 fn Core::older_page(self : Core, c : ChatState, before : Int64, pages : Int) -> Bool {
-  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, OLDER_PAGE, Some(before), None))
+  let sc = match c.message_scope { Some(s) => Some(s.as_str()); None => None }
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, OLDER_PAGE, Some(before), None, thread_scope=sc))
   match self.api_request("GET", path, None, Pending::OlderPage(self.lease_gen(), c.conversation_id, c.detail_round, pages, before)) {
     Some(id) => {
       c.older_req = id
@@ -700,8 +741,11 @@ fn Core::on_older_page(self : Core, gen : Int, conv : String, round : Int, req :
           c.history_head = Some(before)
         }
         let shown = visible_count(c)
-        merge_messages(c, page.messages)
-        page_coverage(c, page)
+        let visible = filter_visible_thread_messages(c, page.messages)
+        record_root_summaries(c, visible)
+        merge_messages(c, visible)
+        reconcile_sends_against(c, page.messages)
+        page_coverage(c, page, before=Some(before))
         self.update_has_older(c)
         self.keep_chat(c)
         if visible_count(c) > shown || !c.has_older || pages + 1 >= MAX_OLDER_PAGES {
@@ -1057,7 +1101,13 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
       }
     }
   }
-  merge_messages(c, incoming)
+  let fold_replies = should_fold_thread_replies(c)
+  let visible = filter_visible_thread_messages(c, incoming)
+  record_root_summaries(c, visible)
+  merge_messages(c, visible)
+  if fold_replies && visible.length() < incoming.length() {
+    reconcile_sends_against(c, incoming)
+  }
   c.canonical = true
   settle_awaited_reply(c)
   // (the raw seqs read, hidden ones too; a gap it leaves below is filled, raising nothing)
@@ -1068,7 +1118,29 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
       None => ()
     }
   }
-  c.coverage = cov_add_runs(c.coverage, seqs)
+  if seqs.length() > 0 {
+    let mut min_seq = seqs[0]
+    let mut max_seq = seqs[0]
+    for s in seqs {
+      if s < min_seq { min_seq = s }
+      if s > max_seq { max_seq = s }
+    }
+    match c.highest_observed_seq {
+      Some(h) if h >= max_seq => ()
+      _ => c.highest_observed_seq = Some(max_seq)
+    }
+    if fold_replies {
+      match cov_tail_end(c.coverage) {
+        Some(prev_tail) if resumed && max_seq > prev_tail => {
+          let lo = if prev_tail < min_seq { prev_tail } else { min_seq }
+          c.coverage = cov_add(c.coverage, lo, max_seq)
+        }
+        _ => c.coverage = cov_add(c.coverage, min_seq, max_seq)
+      }
+    } else {
+      c.coverage = cov_add_runs(c.coverage, seqs)
+    }
+  }
   self.update_has_older(c)
   self.fill_gaps(c)
   let active_call_id = self.voice_call.view.call_id
@@ -1760,26 +1832,41 @@ fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
 // --- The event stream ----------------------------------------------------------------------------------------------
 
 // What a page proves read joins the ranges, within the server's bounds (conversationChannel.ts `applyPage`).
-fn page_coverage(c : ChatState, page : comma_protocol::MessagePage) -> Unit {
+fn page_coverage(
+  c : ChatState,
+  page : comma_protocol::MessagePage,
+  before~ : Option[Int64] = None,
+  after~ : Option[Int64] = None,
+  next_range_start~ : Option[Int64] = None,
+) -> Unit {
   let mut ranges = c.coverage
   match page.bounds {
     Some(b) => {
-      // (history before the server's first message is gone: no range claims it)
-      let mut before = false
-      for r in ranges {
-        if r.0 < b.first {
-          before = true
-        }
-      }
-      if before {
-        ranges = cov_clip(ranges, b.first, 9223372036854775807L)
-      }
+      let mut has_before = false
+      for r in ranges { if r.0 < b.first { has_before = true } }
+      if has_before { ranges = cov_clip(ranges, b.first, 9223372036854775807L) }
     }
     None => ()
   }
+  let fold = should_fold_thread_replies(c)
   match page.covered {
-    Some(r) => ranges = cov_add(ranges, r.first, r.last)
-    None => ()
+    Some(r) =>
+      if fold {
+        match (before, after) {
+          (Some(b), _) => ranges = cov_add(ranges, r.first, if r.last > b - 1L { r.last } else { b - 1L })
+          (_, Some(a)) => ranges = cov_add(ranges, if r.first < a + 1L { r.first } else { a + 1L }, r.last)
+          _ => ranges = cov_add(ranges, r.first, r.last)
+        }
+      } else {
+        ranges = cov_add(ranges, r.first, r.last)
+      }
+    None =>
+      if fold {
+        match (after, next_range_start) {
+          (Some(a), Some(ns)) if a + 1L <= ns - 1L => ranges = cov_add(ranges, a + 1L, ns - 1L)
+          _ => ()
+        }
+      }
   }
   c.coverage = ranges
 }
@@ -1807,8 +1894,10 @@ fn Core::fill_gaps(self : Core, c : ChatState) -> Unit {
 }
 
 fn Core::gap_page(self : Core, c : ChatState, after : Int64, pages : Int) -> Bool {
-  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, GAP_PAGE, None, Some(after)))
-  match self.api_request("GET", path, None, Pending::GapPage(self.lease_gen(), c.conversation_id, c.detail_round, pages)) {
+  let sc = match c.message_scope { Some(s) => Some(s.as_str()); None => None }
+  let next_range_start = if c.coverage.length() >= 2 { Some(c.coverage[c.coverage.length() - 1].0) } else { None }
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, GAP_PAGE, None, Some(after), thread_scope=sc))
+  match self.api_request("GET", path, None, Pending::GapPage(self.lease_gen(), c.conversation_id, c.detail_round, pages, after, next_range_start)) {
     Some(id) => {
       c.gap_req = id
       true
@@ -1817,7 +1906,7 @@ fn Core::gap_page(self : Core, c : ChatState, after : Int64, pages : Int) -> Boo
   }
 }
 
-fn Core::on_gap_page(self : Core, gen : Int, conv : String, round : Int, req : Int, pages : Int, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_gap_page(self : Core, gen : Int, conv : String, round : Int, req : Int, pages : Int, after : Int64, next_range_start : Option[Int64], r : HttpResult, timed_out : Bool) -> Unit {
   let c = match self.chats.get(conv) {
     Some(c) => c
     None => return
@@ -1831,15 +1920,18 @@ fn Core::on_gap_page(self : Core, gen : Int, conv : String, round : Int, req : I
     match comma_protocol::decode_message_page(v, "$") {
       Ok(page) => {
         let before = c.coverage
-        merge_messages(c, page.messages)
-        page_coverage(c, page)
+        let visible = filter_visible_thread_messages(c, page.messages)
+        record_root_summaries(c, visible)
+        merge_messages(c, visible)
+        reconcile_sends_against(c, page.messages)
+        page_coverage(c, page, after=Some(after), next_range_start=next_range_start)
         self.keep_chat(c)
         self.ver_chats = self.ver_chats + 1
-        if page.covered.is_none() || cov_same(before, c.coverage) || pages + 1 >= MAX_GAP_PAGES {
+        if cov_same(before, c.coverage) || pages + 1 >= MAX_GAP_PAGES {
           return
         }
         match cov_before_tail_end(c.coverage) {
-          Some(after) => if self.gap_page(c, after, pages + 1) { c.filling = true }
+          Some(next_after) => if self.gap_page(c, next_after, pages + 1) { c.filling = true }
           None => ()
         }
       }
@@ -2046,8 +2138,10 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
           revision: ev.revision,
           source_message_ids: ev.source_message_ids,
           text: ev.text.unwrap_or(""),
+          thread_root_message_id: ev.thread_root_message_id,
         })
         c.presentation = red.presentation
+        self.rt_observe_draft(c)
         if red.restart_stream {
           self.restart_chat_stream(c)
         }
@@ -2081,10 +2175,8 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     }
     return
   }
-  if is_ev("conversation_invalidated") {
-    self.restart_chat_stream(c)
-    return
-  }
+  if is_ev("message") && ev.message is Some(_) { self.apply_live_message_event(c, ev); return }
+  if is_ev("conversation_invalidated") { if c.suppress_next_invalidation { c.suppress_next_invalidation = false; return }; self.restart_chat_stream(c); return }
   if is_ev("participant_status") {
     match ev.participant_status {
       Some(ps) if ps.conversation_id == c.conversation_id => c.participant_status = Some(ps)
@@ -2101,9 +2193,11 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     }
     return
   }
-  if !is_ev("snapshot") {
-    return
-  }
+  if !is_ev("snapshot") { return }
+  c.suppress_next_invalidation = false
+  match ev.unread_thread_count { Some(n) => c.unread_thread_count = Some(n); None => () }
+  match ev.threads_indexed { Some(ix) => c.threads_indexed = Some(ix); None => () }
+  match ev.applied_scope { Some(sc) => c.applied_scope = Some(sc); None => () }
   // (the name this snapshot says is the one its notices take; what it says of the conversation's state)
   match ev.title {
     Some(t) => c.title = t
@@ -2137,10 +2231,113 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
   }
   c.error = None
   c.presentation = comma_protocol::reconcile_draft_snapshot(c.presentation, c.incarnation, ev.participant_draft)
+  self.rt_observe_snapshot(c, ev.unread_thread_count, ev.threads_indexed)
+  self.rt_observe_draft(c)
   match ev.participant_status {
     Some(ps) if ps.conversation_id == c.conversation_id => c.participant_status = Some(ps)
     _ => ()
   }
+}
+
+// Switches `scope=main|all` for a `user_chat` without losing composer, sends, reply_to, or participant_status.
+fn Core::set_chat_scope(self : Core, conv : String, next_scope : Option[comma_protocol::ThreadScope]) -> Unit {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  if c.kind == "agent_task" || self.read_mode(c) == "task" { return }
+  let prev_eff = c.message_scope.unwrap_or(comma_protocol::ThreadScope::All)
+  let next_eff = next_scope.unwrap_or(comma_protocol::ThreadScope::All)
+  c.message_scope = next_scope
+  if prev_eff == next_eff { return }
+  if c.older_req >= 0 { self.cancel_request(c.older_req); c.older_req = -1 }
+  if c.gap_req >= 0 { self.cancel_request(c.gap_req); c.gap_req = -1 }
+  c.detail_round = c.detail_round + 1; c.loading_older = false; c.filling = false
+  c.messages = []; c.coverage = []; c.history_head = None; c.suppress_next_invalidation = false
+  c.highest_observed_seq = None; c.applied_scope = next_scope
+  c.activity_data_rev = c.activity_data_rev + 1; self.ver_chats = self.ver_chats + 1
+  if c.open { self.read_wake_chat(c, ReadWake::WakeKick) }
+}
+
+fn Core::apply_chat_thread_summary_patch(self : Core, conv : String, root_id : String, read_seq : Int64, unread : Bool, muted : Bool, unread_count : Option[Int]) -> Unit {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  let mut changed = false
+  let existing = match c.thread_summaries.get(root_id) {
+    Some(s) => Some(s)
+    None => { let mut found : Option[comma_protocol::ThreadSummary] = None; for m in c.messages { if m.message_id == root_id { found = m.thread_summary(); break } }; found }
+  }
+  match existing {
+    Some(s) => { let next = comma_protocol::ThreadSummary::{ ..s, read_seq, unread, muted }; if next != s { c.thread_summaries.set(root_id, next); changed = true } }
+    None => ()
+  }
+  match unread_count { Some(n) if c.unread_thread_count != Some(n) => { c.unread_thread_count = Some(n); changed = true }; _ => () }
+  if changed { self.ver_chats = self.ver_chats + 1 }
+}
+
+fn Core::mark_chat_all_threads_read_local(self : Core, conv : String, read_all_seq : Int64, unread_count : Int) -> Unit {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  let mut changed = c.unread_thread_count != Some(unread_count)
+  for m in c.messages {
+    let summary = match c.thread_summaries.get(m.message_id) { Some(s) => Some(s); None => m.thread_summary() }
+    match summary {
+      Some(s) => {
+        let nr = if s.read_seq > read_all_seq { s.read_seq } else { read_all_seq }
+        let nu = if s.muted { false } else { s.last_reply_seq > nr }
+        if s.read_seq != nr || s.unread != nu { c.thread_summaries.set(m.message_id, comma_protocol::ThreadSummary::{ ..s, read_seq: nr, unread: nu }); changed = true }
+      }
+      None => ()
+    }
+  }
+  if changed { c.unread_thread_count = Some(unread_count); self.ver_chats = self.ver_chats + 1 }
+}
+
+fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protocol::ConversationEvent) -> Unit {
+  let m = match ev.message { Some(m) => m; None => return }
+  if !c.canonical { return }
+  let fold_replies = should_fold_thread_replies(c); let prev_tail = cov_tail_end(c.coverage); let is_reply = is_folded_thread_reply(m)
+  match m.seq {
+    Some(s) => {
+      match c.highest_observed_seq { Some(h) if h >= s => (); _ => c.highest_observed_seq = Some(s) }
+      c.coverage = match prev_tail { Some(pt) if fold_replies && s > pt => cov_add(c.coverage, pt, s); _ => cov_add_runs(c.coverage, [s]) }
+    }
+    None => ()
+  }
+  if is_reply && fold_replies {
+    reconcile_sends_against(c, [m])
+  } else {
+    merge_messages(c, [m])
+  }
+  // Always update root thread_summary & unread_thread_count regardless of scope=main|all or is_reply.
+  let mut prev_root_unread : Option[Bool] = None
+  match ev.thread_summary {
+    Some(s) => {
+      let existing = match c.thread_summaries.get(s.root_message_id) {
+        Some(ex) => Some(ex)
+        None => { let mut f : Option[comma_protocol::ThreadSummary] = None; for msg in c.messages { if msg.message_id == s.root_message_id { f = msg.thread_summary(); break } }; f }
+      }
+      prev_root_unread = match existing { Some(ex) => Some(ex.unread); None => None }
+      c.thread_summaries.set(s.root_message_id, comma_protocol::merge_thread_summary_keeping_root(existing, s))
+    }
+    None => if !is_reply { record_root_summaries(c, [m]) }
+  }
+  match ev.unread_thread_count {
+    Some(n) => c.unread_thread_count = Some(n)
+    None => match (ev.thread_summary, c.unread_thread_count) {
+      (Some(s), Some(cur)) => {
+        let next = match prev_root_unread {
+          Some(p) => if !p && s.unread { cur + 1 } else if p && !s.unread { if cur > 0 { cur - 1 } else { 0 } } else { cur }
+          None => if s.reply_count == 1 && s.unread { cur + 1 } else { cur }
+        }
+        c.unread_thread_count = Some(next)
+      }
+      _ => ()
+    }
+  }
+  // Retire streaming assistant draft when committed assistant message arrives (conversationChannel.ts:2874).
+  if m.actor_type == "agent" && c.presentation.active is Some(_) {
+    c.presentation = comma_protocol::reconcile_draft_snapshot(c.presentation, c.incarnation, None)
+    self.rt_observe_draft(c)
+  }
+  settle_awaited_reply(c)
+  if (match (prev_tail, m.seq) { (Some(pt), Some(s)) => fold_replies || s <= pt + 1L; _ => true }) { c.suppress_next_invalidation = true }
+  self.rt_observe_message(c, m, ev.thread_summary); self.ver_chats = self.ver_chats + 1
 }
 
 ///|

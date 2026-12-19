@@ -288,7 +288,7 @@ defmodule BridgeForTeams.Salix.Reconciler do
   end
 
   # A later write may have moved the row's `not_before_ms` since it was
-  # selected (`Operators.schedule_onboarding/1`): it waits for that time.
+  # selected: it waits for that time.
   defp not_yet_due?(%ReconcileOutbox{payload: payload}) do
     case normalize(payload)["not_before_ms"] do
       not_before when is_integer(not_before) ->

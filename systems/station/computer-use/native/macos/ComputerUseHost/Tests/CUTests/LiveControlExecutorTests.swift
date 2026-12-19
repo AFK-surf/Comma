@@ -3532,6 +3532,7 @@ final class LiveControlExecutorTests: XCTestCase {
             ("g-rclick", .click(x: 200, y: 200, button: .right, clicks: 1)),
             ("g-drag", .drag(x: 200, y: 200, x2: 320, y2: 200)),
             ("g-point", .point(x: 200, y: 200)),
+            ("g-type-xy", .type(x: 200, y: 200, text: "hello", submit: true)),
         ]
         for (id, action) in actions {
             let r = await exec.execute(act: .init(actionID: id, action: action, expectedFrameSeq: 1, expectedGeomGen: 1))
@@ -3540,6 +3541,14 @@ final class LiveControlExecutorTests: XCTestCase {
         }
         XCTAssertTrue(input.log.isEmpty)
         XCTAssertTrue(cursor.glides.isEmpty)
+
+        // Coordinate-free .type(nil, nil, ...) stays unaffected by patch drift.
+        let coordFreeType = await exec.execute(act: .init(
+            actionID: "g-type-nofocus", action: .type(x: nil, y: nil, text: "k", submit: false), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(coordFreeType.outcome, .posted)
+        XCTAssertEqual(input.log, ["type_char:k"])
+        input.log.removeAll()
 
         // Pure window translation & blinking caret margin (mad <= 36.0) pass at translated coordinate.
         let moved = LiveControlWindowInfo(windowID: slackWin.windowID, pid: slackWin.pid, appName: slackWin.appName,
@@ -3566,6 +3575,11 @@ final class LiveControlExecutorTests: XCTestCase {
         ))
         XCTAssertEqual(snappedClick.outcome, .posted)
         XCTAssertEqual(snappedClick.snappedAX?.pt, CGPoint(x: 210, y: 200))
+        let snappedType = await exec.execute(act: .init(
+            actionID: "g-snap-type", action: .type(x: 200, y: 200, text: "a", submit: false), expectedFrameSeq: 1, expectedGeomGen: 1
+        ))
+        XCTAssertEqual(snappedType.outcome, .posted)
+        XCTAssertEqual(snappedType.snappedAX?.pt, CGPoint(x: 210, y: 200))
 
         // Invalidate observation notifies frameSource to drop observed pixel buffer.
         exec.invalidateObservation()

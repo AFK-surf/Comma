@@ -22,7 +22,7 @@ defmodule SalixVoice.LiveControl.Session do
 
   def start_link(args), do: Server.start_link(__MODULE__, args)
   def prefetch(pid, draft \\ nil), do: Server.cast(pid, {:prefetch, draft})
-  def cancel_command(pid), do: Server.cast(pid, :cancel_command)
+  def cancel_command(pid, id \\ nil), do: Server.cast(pid, {:cancel_command, id})
   def command(pid, id, text), do: Server.cast(pid, %{id: id, text: text, received_at: now()})
   def stop(pid), do: Server.cast(pid, :stop)
   @impl true
@@ -36,6 +36,8 @@ defmodule SalixVoice.LiveControl.Session do
       timer: nil,
       acting: false,
       pending: nil,
+      cancel_current: false,
+      deferred_idle: [],
       barrier: %{},
       accepted: MapSet.new(),
       recent_commands: []
@@ -70,8 +72,25 @@ defmodule SalixVoice.LiveControl.Session do
   @impl true
   def handle_cast(:stop, s), do: {:stop, :normal, s}
 
-  def handle_cast(:cancel_command, %{timer: nil} = s), do: {:noreply, clear_prefetch(s)}
-  def handle_cast(:cancel_command, s), do: intent(:cancel, s)
+  def handle_cast({:cancel_command, nil}, %{timer: nil} = s), do: {:noreply, clear_prefetch(s)}
+
+  def handle_cast({:cancel_command, nil}, %{acting: true} = s) do
+    deferred = if s.pending, do: [s.pending.id | s.deferred_idle], else: s.deferred_idle
+    {:noreply, %{s | pending: nil, cancel_current: true, deferred_idle: deferred}}
+  end
+
+  def handle_cast({:cancel_command, nil}, s), do: finish(s, nil, false, nil, nil, s.id)
+
+  def handle_cast({:cancel_command, id}, %{pending: %{id: id}} = s),
+    do: {:noreply, %{s | pending: nil, deferred_idle: [id | s.deferred_idle]}}
+
+  def handle_cast({:cancel_command, id}, %{timer: t, id: id, acting: true} = s) when t != nil,
+    do: {:noreply, %{s | cancel_current: true}}
+
+  def handle_cast({:cancel_command, id}, %{timer: t, id: id} = s) when t != nil,
+    do: finish(s, nil, false, nil, nil, s.id)
+
+  def handle_cast({:cancel_command, _}, s), do: {:noreply, s}
 
   def handle_cast({:prefetch, _}, s) when s.timer != nil or s.handoff_task != nil,
     do: {:noreply, s}
@@ -130,18 +149,28 @@ defmodule SalixVoice.LiveControl.Session do
     {:noreply, s}
   end
 
+  defp emit_idle(s, id),
+    do: emit(s, "status", %{state: "idle", step: 0, detail: nil, command_id: id})
+
   # From admission through the receipt only the latest intent can change.
-  defp intent(request, %{acting: true} = s), do: {:noreply, %{s | pending: request}}
-  defp intent(:cancel, s), do: finish(s, nil)
+  defp intent(request, %{acting: true, pending: %{id: old_id}} = s) when old_id != request.id do
+    deferred = [old_id | s.deferred_idle]
+    {:noreply, %{s | pending: request, cancel_current: true, deferred_idle: deferred}}
+  end
+
+  defp intent(request, %{acting: true} = s),
+    do: {:noreply, %{s | pending: request, cancel_current: true}}
 
   defp intent(cmd, s) do
+    if s.timer != nil and is_binary(s[:id]) and s.id != cmd.id, do: emit_idle(s, s.id)
+
     SystemsClock.cancel_timer(s.timer)
     SystemsClock.cancel_timer(s.idle_prefetch)
     if s.worker, do: Proc.exit(s.worker, :kill)
     kill_aim(s.aim_pid)
     timer = SystemsClock.start_timer(45_000, Proc.self(), :command)
-
-    s = Map.merge(s, %{worker: nil, timer: timer, id: cmd.id, idle_prefetch: nil, aim_pid: nil})
+    s = Map.merge(s, %{worker: nil, timer: timer, id: cmd.id, cancel_current: false})
+    s = %{s | deferred_idle: [], idle_prefetch: nil, aim_pid: nil}
 
     if s.obs do
       {:noreply, %{s | obs_hint: nil, pending_draft: nil, queued_cmd: cmd}}
@@ -160,13 +189,14 @@ defmodule SalixVoice.LiveControl.Session do
   end
 
   def handle_call({pid, :end_act, barrier}, {pid, _}, %{worker: pid, acting: true} = s) do
-    next = %{s | acting: false, pending: nil, barrier: barrier}
+    for id <- Enum.reverse(s.deferred_idle), do: emit_idle(s, id)
+    next = %{s | acting: false, pending: nil, cancel_current: false, deferred_idle: []}
+    next = %{next | worker: nil, barrier: barrier}
 
-    if s.pending do
-      {:noreply, next} = intent(s.pending, %{next | worker: nil})
-      {:reply, :stop, next}
-    else
-      {:reply, :continue, next}
+    cond do
+      s.pending != nil -> {:reply, :stop, elem(intent(s.pending, next), 1)}
+      s.cancel_current -> {:reply, :stop, elem(finish(next, nil, false, nil, nil, s.id), 1)}
+      true -> {:reply, :continue, %{next | worker: pid}}
     end
   end
 
@@ -445,34 +475,42 @@ defmodule SalixVoice.LiveControl.Session do
       c -> push(s, P.error(c))
     end
 
-    {:stop, :normal, %{s | acting: false, pending: nil}}
+    {:stop, :normal, %{s | acting: false, pending: nil, cancel_current: false, deferred_idle: []}}
   end
 
   defp interrupted(%{acting: true} = s, reason), do: lost(s, "outcome_unknown", reason)
   defp interrupted(s, reason), do: lost(s, reason)
 
-  defp finish(s, code, warm \\ false, raw \\ nil, hist \\ nil)
+  defp finish(s, code, warm \\ false, raw \\ nil, hist \\ nil, settled_id \\ nil)
 
-  defp finish(%{acting: true} = s, c, _warm, raw, _hist)
+  defp finish(%{acting: true} = s, c, _warm, raw, _hist, _settled_id)
        when c in ~w(command_failed command_timeout step_failed),
        do: interrupted(s, raw || c)
 
-  defp finish(s, c, _warm, raw, _hist) when c in @fatal, do: lost(s, c, raw)
+  defp finish(s, c, _warm, raw, _hist, _settled_id) when c in @fatal, do: lost(s, c, raw)
 
-  defp finish(s, code, warm, raw, hist) do
+  defp finish(s, code, warm, raw, hist, settled_id) do
     SystemsClock.cancel_timer(s.timer)
     if s.worker, do: Proc.exit(s.worker, :kill)
-    if code == "secure_input", do: status(s, "paused_secure_input")
 
     if code, do: log_error(s, code, raw || code)
-    if code, do: push(s, Map.put(P.error(code), :command_id, s.id))
 
-    unless code == "secure_input", do: status(s, "idle")
+    if code == "secure_input" do
+      status(s, "paused_secure_input")
+      push(s, Map.put(P.error(code), :command_id, s.id))
+    else
+      for id <- Enum.reverse(s.deferred_idle), do: emit_idle(s, id)
+      if s.pending, do: emit_idle(s, s.pending.id)
+      if code, do: push(s, Map.put(P.error(code), :command_id, s.id))
+      if is_binary(settled_id), do: emit_idle(s, settled_id), else: status(s, "idle")
+    end
 
     idle = if warm && is_nil(code), do: SystemsClock.start_timer(200, Proc.self(), :idle_prefetch)
     recent = record_cmd(s.recent_commands, code || (warm && "done"), hist)
+
     s = %{clear_prefetch(s) | worker: nil, timer: nil, acting: false, pending: nil}
-    {:noreply, %{s | idle_prefetch: idle, recent_commands: recent}}
+    s = %{s | cancel_current: false, deferred_idle: [], idle_prefetch: idle}
+    {:noreply, %{s | recent_commands: recent}}
   end
 
   defp record_cmd(list, outcome, hist) when is_binary(outcome) do
@@ -556,7 +594,7 @@ defmodule SalixVoice.LiveControl.Session do
 
       pid =
         Proc.spawn_link(fn ->
-          ctx = context(Map.merge(s, %{history: [], step: 0, stuck: 0}), f)
+          ctx = context(Map.merge(s, %{history: [], step: 0, stuck: 0, speculating?: true}), f)
           result = attempt(fn -> infer(ctx, hint.exact_text, f) end)
           Proc.send(parent, {:spec, Proc.self(), result})
         end)
@@ -584,6 +622,8 @@ defmodule SalixVoice.LiveControl.Session do
     ctx = %{s | owner: Proc.self()}
     %{s | worker: Proc.spawn_link(fn -> run(ctx, cmd, proposal) end)}
   end
+
+  defp confirmed(%{result: {:ok, _, %{recheck_pending: true}, _, _}}, _), do: nil
 
   defp confirmed(%{result: {:ok, action, _, _, _} = result} = p, text) do
     cond do
@@ -809,9 +849,15 @@ defmodule SalixVoice.LiveControl.Session do
       }
 
       case admit(s, a, proposal && proposal.deadline) do
-        :expired -> loop(s, opts, nil)
-        :ok -> next(Map.put(ctx, :fallback, meta[:fallback]), a, f, timing, opts)
-        :abort -> :abort
+        :expired ->
+          loop(s, opts, nil)
+
+        :ok ->
+          sticky = ctx[:fallback] == true or meta[:sticky_fallback] == true
+          next(Map.put(ctx, :fallback, sticky), a, f, timing, opts)
+
+        :abort ->
+          :abort
       end
     else
       {:error, r} -> {:error, r, s.history}

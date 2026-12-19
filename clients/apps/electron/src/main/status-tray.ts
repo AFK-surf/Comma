@@ -410,7 +410,9 @@ export function createCommaStatusTray({
             },
           ]
         : []),
-      ...(platform === "darwin" && next.quickCua === true && onQuickCua
+      ...((platform === "darwin" || platform === "win32") &&
+      next.quickCua === true &&
+      onQuickCua
         ? [
             {
               click: onQuickCua,

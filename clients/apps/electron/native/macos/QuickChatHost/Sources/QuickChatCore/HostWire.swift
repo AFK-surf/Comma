@@ -16,8 +16,9 @@ public enum HostCommand: Decodable, Equatable, Sendable {
     case listen
     /// The menu-bar item or global shortcut of Quick CUA: listen for something to do on this Mac. `epoch` names this
     /// listening: Main takes only requests of its latest one, and only in the workspace it began in. `liveAudio`: the
-    /// microphone goes to Main for Live Control's own socket (`cuaAudio…`), which says the words back.
-    case listenCua(epoch: Int, liveAudio: Bool = false)
+    /// microphone goes to Main for Live Control's own socket (`cuaAudio…`), which says the words back. `skydive`:
+    /// SkydiveHost hears the person itself; the overlay takes no microphone and follows `cuaStatus.level`.
+    case listenCua(epoch: Int, liveAudio: Bool = false, skydive: Bool = false)
     /// Live Control's words for utterance `commandId` of listening `epoch`; final ones run there as its request.
     case cuaTranscript(epoch: Int, commandId: String, text: String, isFinal: Bool)
     /// Live Control heard no request in utterance `commandId`: nothing of it runs.
@@ -29,7 +30,7 @@ public enum HostCommand: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, strings, tap, requestId, ok, message, clipId, text, url, ticket, steps, running, taskTitle, epoch
-        case liveAudio, commandId, final, code
+        case liveAudio, commandId, final, code, skydive, level, confirm, speech, statusLabel
     }
 
     public init(from decoder: Decoder) throws {
@@ -51,7 +52,8 @@ public enum HostCommand: Decodable, Equatable, Sendable {
             self = .listen
         case "listenCua":
             self = .listenCua(epoch: try container.decode(Int.self, forKey: .epoch),
-                              liveAudio: try container.decodeIfPresent(Bool.self, forKey: .liveAudio) ?? false)
+                              liveAudio: try container.decodeIfPresent(Bool.self, forKey: .liveAudio) ?? false,
+                              skydive: try container.decodeIfPresent(Bool.self, forKey: .skydive) ?? false)
         case "cuaTranscript":
             self = .cuaTranscript(
                 epoch: try container.decode(Int.self, forKey: .epoch),
@@ -71,7 +73,11 @@ public enum HostCommand: Decodable, Equatable, Sendable {
             self = .cuaStatus(QuickCuaStatus(
                 steps: try container.decode([QuickCuaStep].self, forKey: .steps),
                 running: try container.decode(Int.self, forKey: .running),
-                taskTitle: try container.decodeIfPresent(String.self, forKey: .taskTitle)
+                taskTitle: try container.decodeIfPresent(String.self, forKey: .taskTitle),
+                level: try container.decodeIfPresent(Double.self, forKey: .level),
+                confirm: try container.decodeIfPresent(QuickCuaConfirm.self, forKey: .confirm),
+                speech: try container.decodeIfPresent(String.self, forKey: .speech),
+                statusLabel: try container.decodeIfPresent(String.self, forKey: .statusLabel)
             ), epoch: try container.decode(Int.self, forKey: .epoch))
         case "transcript":
             self = .transcript(
@@ -128,18 +134,68 @@ public struct QuickCuaStatus: Equatable, Sendable {
     public var running: Int
     /// One line, or nil: absent, empty or only white space.
     public var taskTitle: String?
+    /// Skydive: the microphone's level, 0…1; nil from Live Control and the Router.
+    public var level: Double?
+    /// Skydive: an action waiting for the person's Continue or Cancel.
+    public var confirm: QuickCuaConfirm?
+    public var speech: String?
+    public var statusLabel: String?
 
-    public init(steps: [QuickCuaStep], running: Int, taskTitle: String? = nil) {
+    public init(
+        steps: [QuickCuaStep], running: Int, taskTitle: String? = nil, level: Double? = nil,
+        confirm: QuickCuaConfirm? = nil, speech: String? = nil, statusLabel: String? = nil
+    ) {
         self.steps = steps
         self.running = running
-        let line = taskTitle?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        self.taskTitle = line?.isEmpty == false ? line : nil
+        func singleLine(_ value: String?) -> String? {
+            let line = value?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return line?.isEmpty == false ? line : nil
+        }
+        self.taskTitle = singleLine(taskTitle)
+        self.statusLabel = singleLine(statusLabel)
+        let reply = speech?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.speech = reply?.isEmpty == false ? reply : nil
+        self.level = level.map { min(max($0.isFinite ? $0 : 0, 0), 1) }
+        self.confirm = confirm
     }
 
     public static let none = QuickCuaStatus(steps: [], running: 0)
 
     /// Everything asked is over: the last step shows for a moment, then Quick CUA goes.
     public var finished: Bool { running == 0 && steps.last?.isLast == true }
+}
+
+/// An action Skydive waits on before it does it: what it is, and how long it still waits (`remainingMs` of `totalMs`)
+/// before it lets it go on its own.
+public struct QuickCuaConfirm: Decodable, Equatable, Sendable {
+    public var id: String
+    public var action: String
+    public var remainingMs: Int
+    public var totalMs: Int
+
+    public init(id: String, action: String, remainingMs: Int, totalMs: Int) {
+        self.id = id
+        self.action = action
+        self.remainingMs = max(remainingMs, 0)
+        self.totalMs = max(totalMs, self.remainingMs)
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, action, remainingMs, totalMs }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decode(String.self, forKey: .id),
+            action: try c.decodeIfPresent(String.self, forKey: .action) ?? "",
+            remainingMs: try c.decodeIfPresent(Int.self, forKey: .remainingMs) ?? 0,
+            totalMs: try c.decodeIfPresent(Int.self, forKey: .totalMs) ?? 0
+        )
+    }
+
+    /// What is left of the wait, 0…1.
+    public var fraction: Double { totalMs > 0 ? Double(remainingMs) / Double(totalMs) : 0 }
+    /// The whole seconds left, rounded up, as the card counts them.
+    public var seconds: Int { (remainingMs + 999) / 1000 }
 }
 
 /// A modifier whose double tap opens Quick Chat, as Main names it.
@@ -215,13 +271,42 @@ public struct QuickCuaStrings: Codable, Equatable, Sendable {
     public var stop: String
     /// The last step of a run that was stopped.
     public var stopped: String
+    /// Skydive's confirmation card: its title and its two buttons; English until Main sends them.
+    public var confirmTitle: String
+    public var confirmContinue: String
+    public var confirmCancel: String
 
-    public init(label: String, listening: String, working: String, stop: String, stopped: String) {
+    public init(
+        label: String, listening: String, working: String, stop: String, stopped: String,
+        confirmTitle: String = "Confirm action", confirmContinue: String = "Continue", confirmCancel: String = "Cancel"
+    ) {
         self.label = label
         self.listening = listening
         self.working = working
         self.stop = stop
         self.stopped = stopped
+        self.confirmTitle = confirmTitle
+        self.confirmContinue = confirmContinue
+        self.confirmCancel = confirmCancel
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label, listening, working, stop, stopped, confirmTitle, confirmContinue, confirmCancel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let english = Self.english
+        self.init(
+            label: try c.decode(String.self, forKey: .label),
+            listening: try c.decode(String.self, forKey: .listening),
+            working: try c.decode(String.self, forKey: .working),
+            stop: try c.decode(String.self, forKey: .stop),
+            stopped: try c.decode(String.self, forKey: .stopped),
+            confirmTitle: try c.decodeIfPresent(String.self, forKey: .confirmTitle) ?? english.confirmTitle,
+            confirmContinue: try c.decodeIfPresent(String.self, forKey: .confirmContinue) ?? english.confirmContinue,
+            confirmCancel: try c.decodeIfPresent(String.self, forKey: .confirmCancel) ?? english.confirmCancel
+        )
     }
 
     public static let english = QuickCuaStrings(
@@ -266,10 +351,13 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     case cuaAudioChunk(epoch: Int, pcm: String)
     case cuaAudioEnd(epoch: Int, commandId: String)
     case cuaAudioCancel(epoch: Int, commandId: String?)
+    /// Skydive's card for action `commandId` was answered: Continue (`proceed`) or Cancel.
+    case cuaConfirmReply(commandId: String, proceed: Bool)
 
     private enum CodingKeys: String, CodingKey {
         case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, taskId, epoch, activeApp, keepListening
         case commandId, pcm
+        case proceed = "continue"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -330,6 +418,10 @@ public enum HostEvent: Encodable, Equatable, Sendable {
             try container.encode("cuaAudioCancel", forKey: .type)
             try container.encode(epoch, forKey: .epoch)
             try container.encodeIfPresent(commandId, forKey: .commandId)
+        case let .cuaConfirmReply(commandId, proceed):
+            try container.encode("cuaConfirmReply", forKey: .type)
+            try container.encode(commandId, forKey: .commandId)
+            try container.encode(proceed, forKey: .proceed)
         }
     }
 }

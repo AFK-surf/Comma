@@ -849,7 +849,7 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
           actions.push((msg(words), fn() { m.act(act) }))
         }
         let stays = if x.stays { Some(comma_ui::toast_stays_on) } else { None }
-        toaster.show(title, description=if x.said_detail != "" { msg(x.said_detail) } else { x.detail }, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key, file_name=x.file_name, progress?=x.progress)
+        toaster.show(title, description=if x.said_detail != "" { msg(x.said_detail) } else if x.detail_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.detail_zh } else { x.detail }, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key, file_name=x.file_name, progress?=x.progress)
       }
     }
     if last != signals::untracked(fn() { seen.get() }) {

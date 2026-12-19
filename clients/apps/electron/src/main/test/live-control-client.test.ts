@@ -1303,8 +1303,10 @@ describe("with Quick CUA's microphone on the socket", () => {
     const t = setup({ audio: true });
     const socket = await t.open();
     socket.receive(server.started);
+    said(t, "cuaAudioBegin", { commandId: "u1" });
     socket.receive({ type: "transcript.partial", command_id: "u1", text: "Click Ex" });
     socket.receive({ type: "transcript.error", command_id: "u1", code: "asr_failed" });
+    utter(t, "u2");
     socket.receive({
       type: "transcript.final",
       command_id: "u2",
@@ -1444,7 +1446,7 @@ describe("with Quick CUA's microphone on the socket", () => {
       command_id: "u1",
       text: "Click Example",
     });
-    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel" });
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "u1" });
     expect(t.told).toHaveLength(told);
     t.live.close();
   });
@@ -1458,5 +1460,550 @@ describe("with Quick CUA's microphone on the socket", () => {
     expect(socket.sent).toEqual([{ ...start, audio: { format: "pcm16_16k" } }]);
     expect(socket.close).toHaveBeenCalledOnce();
     t.live.close();
+  });
+
+  it("cancels active, sealed, and pre-start audio without running late finals or sending when idle", async () => {
+    // 1. Idle cancel (no active/sealed audio and no command) sends nothing.
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    socket.receive(server.started);
+    const idleSent = socket.sent.length;
+    t.live.cancel(workspace);
+    expect(socket.sent).toHaveLength(idleSent);
+
+    // 2. Mid-utterance cancel clears utterance state and sends user.cancel without closing socket.
+    said(t, "cuaAudioBegin", { commandId: "u1" });
+    said(t, "cuaAudioChunk", { pcm: pcm.toString("base64") });
+    t.live.cancel(workspace);
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel" });
+    const sentAfterActiveCancel = socket.sent.length;
+    said(t, "cuaAudioChunk", { pcm: pcm.toString("base64") });
+    expect(socket.sent).toHaveLength(sentAfterActiveCancel);
+    expect(socket.close).not.toHaveBeenCalled();
+
+    // 3. Sealed utterance awaiting transcript.final sends user.cancel and drops a racing late final.
+    utter(t, "u2");
+    t.live.cancel(workspace);
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel" });
+    expect(socket.close).not.toHaveBeenCalled();
+    const toldBeforeLateFinal = t.told.length;
+    socket.receive({
+      type: "transcript.final",
+      command_id: "u2",
+      text: "Click Example",
+    });
+    expect(t.status()?.running).toBe(0);
+    expect(t.told).toHaveLength(toldBeforeLateFinal);
+    expect(t.told).not.toContainEqual({ type: "result", requestId: "u2", ok: true });
+    t.live.close();
+
+    // 4. Pre-start buffered audio is cleared on cancel() and never flushed on session.started.
+    const t2 = setup({ audio: true });
+    const s2 = await t2.open();
+    utter(t2, "u3");
+    t2.live.cancel(workspace);
+    s2.receive(server.started);
+    expect(s2.sent).toEqual([{ ...start, audio: { format: "pcm16_16k" } }]);
+    expect(s2.close).not.toHaveBeenCalled();
+    utter(t2, "u4");
+    expect(s2.sent.slice(1)).toEqual([
+      { type: "audio.begin", command_id: "u4" },
+      pcm,
+      { type: "audio.end", command_id: "u4" },
+    ]);
+    t2.live.close();
+
+    // 5. Pre-start dismiss resets audioBytes so a reopened pre-start utterance does not overflow early.
+    const tDismiss = setup({ audio: true });
+    const sDismiss = await tDismiss.open();
+    said(tDismiss, "cuaAudioBegin", { commandId: "u-pre" });
+    for (let i = 0; i < 150; i++)
+      said(tDismiss, "cuaAudioChunk", { pcm: pcm.toString("base64") });
+    tDismiss.live.dismiss();
+    tDismiss.live.listen(8, workspace);
+    said(tDismiss, "cuaAudioBegin", { commandId: "u-next" });
+    for (let i = 0; i < 150; i++)
+      said(tDismiss, "cuaAudioChunk", { pcm: pcm.toString("base64") });
+    expect(sDismiss.close).not.toHaveBeenCalled();
+    tDismiss.live.close();
+
+    // 6. Send failure on user.cancel disconnects as uncertain.
+    const t3 = setup({ audio: true });
+    const s3 = await t3.open();
+    s3.receive(server.started);
+    utter(t3, "u5");
+    s3.send = () => {
+      throw new Error("broken pipe");
+    };
+    t3.live.cancel(workspace);
+    expect(s3.close).toHaveBeenCalledOnce();
+    expect(t3.status()?.steps.at(-1)).toEqual({
+      state: "failed",
+      text: expect.stringMatching(/unknown/),
+    });
+  });
+
+  it("drops late dismissed audio transcripts after reopening the same workspace and cancels only the stale command", async () => {
+    // 1. seal(c1) -> dismiss() -> listen(epoch2, sameWs) -> late partial/final(c1): no pollution, targeted user.cancel(c1).
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    socket.receive(server.started);
+    utter(t, "c1");
+    t.live.dismiss();
+    t.live.listen(8, workspace);
+    expect(connected.mock.calls.at(-1)![0]).toBe(socket);
+    const toldAfterReopen = t.told.length;
+    socket.receive({ type: "transcript.partial", command_id: "c1", text: "Open Mail" });
+    expect(t.told).toHaveLength(toldAfterReopen);
+    socket.receive({ type: "transcript.final", command_id: "c1", text: "Open Mail" });
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "c1" });
+    expect(t.told).toHaveLength(toldAfterReopen);
+    expect(t.status()).toMatchObject({ epoch: 8, running: 0, steps: [] });
+    expect(t.told).not.toContainEqual(
+      expect.objectContaining({ type: "cuaTranscript", commandId: "c1" })
+    );
+
+    // 2. Late transcript.error(c1) after dismiss -> reopen is also silently dropped (no error leaked, no user.cancel).
+    utter(t, "c-err");
+    t.live.dismiss();
+    t.live.listen(9, workspace);
+    const sentBeforeErr = socket.sent.length;
+    const toldBeforeErr = t.told.length;
+    socket.receive({
+      type: "transcript.error",
+      command_id: "c-err",
+      code: "asr_failed",
+    });
+    expect(socket.sent).toHaveLength(sentBeforeErr);
+    expect(t.told).toHaveLength(toldBeforeErr);
+
+    // 3. Same sequence while epoch2 already started c2: late final(c1) sends targeted user.cancel(c1) and keeps c2 running.
+    utter(t, "c-stale");
+    t.live.dismiss();
+    t.live.listen(10, workspace);
+    t.live.submit("c2", "Scroll down", workspace);
+    expect(t.status()).toMatchObject({ epoch: 10, running: 1 });
+    const toldWhileC2 = t.told.length;
+    socket.receive({
+      type: "transcript.final",
+      command_id: "c-stale",
+      text: "Open Mail",
+    });
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "c-stale" });
+    expect(t.told).toHaveLength(toldWhileC2);
+    expect(t.status()).toMatchObject({ epoch: 10, running: 1 });
+    socket.receive({ ...server.done, command_id: "c2" });
+    expect(t.status()).toMatchObject({
+      epoch: 10,
+      running: 0,
+      steps: [{ state: "done", text: "Finished" }],
+    });
+
+    // 4. Send failure on targeted user.cancel fails closed as uncertain.
+    utter(t, "c-fail");
+    t.live.dismiss();
+    t.live.listen(11, workspace);
+    socket.send = () => {
+      throw new Error("broken pipe");
+    };
+    socket.receive({
+      type: "transcript.final",
+      command_id: "c-fail",
+      text: "Open Mail",
+    });
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(t.status()?.steps.at(-1)).toEqual({
+      state: "failed",
+      text: expect.stringMatching(/unknown/),
+    });
+  });
+
+  it("settles a superseded running command on scoped idle status and drops the 1st of 65 dismissed utterances", async () => {
+    // 1. A running -> seal B -> dismiss -> reopen -> final(B) then status(idle, command_id: A) (real server order)
+    //    cancels B, settles A (running=0), keeps socket open past 15s until status(idle, B) arrives, then arms 15s.
+    const t = setup({ audio: true });
+    const socket = await t.open();
+    socket.receive(server.started);
+    t.live.submit("cmdA", "Click Settings", workspace);
+    expect(t.status()?.running).toBe(1);
+    utter(t, "cmdB");
+    t.live.dismiss();
+    t.live.listen(8, workspace);
+    socket.receive({ type: "transcript.final", command_id: "cmdB", text: "Open Mail" });
+    expect(socket.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "cmdB" });
+    expect(t.status()?.running).toBe(1);
+    socket.receive({
+      type: "status",
+      state: "idle",
+      step: 0,
+      detail: null,
+      command_id: "cmdA",
+    });
+    expect(t.status()?.running).toBe(0);
+    t.live.dismiss();
+    await t.advance(20_000);
+    expect(socket.close).not.toHaveBeenCalled();
+    socket.receive({ type: "pong" });
+    socket.receive({
+      type: "status",
+      state: "idle",
+      step: 0,
+      detail: null,
+      command_id: "cmdB",
+    });
+    await t.advance(14_999);
+    expect(socket.close).not.toHaveBeenCalled();
+    await t.advance(1);
+    expect(socket.close).toHaveBeenCalledOnce();
+
+    // 2. While dismissed with A running, late final(B) cancels B without clearing A or arming 15s;
+    //    status(idle, A) settles A but keeps socket open until status(idle, B) settles the pending cancel.
+    const t1b = setup({ audio: true });
+    const s1b = await t1b.open();
+    s1b.receive(server.started);
+    t1b.live.submit("cmdA", "Click Settings", workspace);
+    utter(t1b, "cmdB");
+    t1b.live.dismiss();
+    s1b.receive({ type: "transcript.final", command_id: "cmdB", text: "Open Mail" });
+    expect(s1b.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "cmdB" });
+    await t1b.advance(20_000);
+    expect(s1b.close).not.toHaveBeenCalled();
+    s1b.receive({ type: "pong" });
+    s1b.receive({
+      type: "status",
+      state: "idle",
+      step: 0,
+      detail: null,
+      command_id: "cmdA",
+    });
+    await t1b.advance(20_000);
+    expect(s1b.close).not.toHaveBeenCalled();
+    s1b.receive({ type: "pong" });
+    s1b.receive({
+      type: "status",
+      state: "idle",
+      step: 0,
+      detail: null,
+      command_id: "cmdB",
+    });
+    await t1b.advance(14_999);
+    expect(s1b.close).not.toHaveBeenCalled();
+    await t1b.advance(1);
+    expect(s1b.close).toHaveBeenCalledOnce();
+
+    // 3. Receipt-barrier frame order from A (stay dismissed & reopen-then-dismiss) across >15s delay.
+    for (const reopen of [false, true]) {
+      const t3 = setup({ audio: true });
+      const s3 = await t3.open();
+      s3.receive(server.started);
+      t3.live.submit("cmdA", "Click Settings", workspace);
+      expect(t3.status()?.running).toBe(1);
+      utter(t3, "cmdB");
+      s3.receive({ type: "transcript.final", command_id: "cmdB", text: "Open Notes" });
+      expect(t3.status()?.running).toBe(1);
+      utter(t3, "cmdC");
+      t3.live.dismiss();
+      if (reopen) t3.live.listen(9, workspace);
+      s3.receive({ type: "transcript.final", command_id: "cmdC", text: "Open Mail" });
+      expect(s3.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "cmdC" });
+      if (reopen) {
+        expect(t3.status()?.running).toBe(1);
+        t3.live.dismiss();
+      }
+      await t3.advance(20_000);
+      expect(s3.close).not.toHaveBeenCalled();
+      s3.receive({ type: "pong" });
+      s3.receive({
+        type: "step",
+        command_id: "cmdA",
+        step: 1,
+        action: { type: "click" },
+        receipt: { outcome: "posted", elapsed_ms: 12 },
+      });
+      s3.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdB",
+      });
+      s3.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdC",
+      });
+      s3.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdA",
+      });
+      await t3.advance(14_999);
+      expect(s3.close).not.toHaveBeenCalled();
+      await t3.advance(1);
+      expect(s3.close).toHaveBeenCalledOnce();
+    }
+
+    // 4. Same >15s delay followed by outcome_unknown keeps connection alive until receipt, then halts uncertain.
+    for (const unknownFrame of [
+      {
+        type: "step",
+        command_id: "cmdA",
+        step: 1,
+        action: { type: "click" },
+        receipt: { outcome: "unknown", reason: "transport_error" },
+      },
+      { type: "error", code: "outcome_unknown" },
+    ]) {
+      const tu = setup({ audio: true });
+      const su = await tu.open();
+      su.receive(server.started);
+      tu.live.submit("cmdA", "Click Settings", workspace);
+      utter(tu, "cmdB");
+      su.receive({ type: "transcript.final", command_id: "cmdB", text: "Open Notes" });
+      utter(tu, "cmdC");
+      tu.live.dismiss();
+      tu.live.listen(9, workspace);
+      su.receive({ type: "transcript.final", command_id: "cmdC", text: "Open Mail" });
+      await tu.advance(20_000);
+      expect(su.close).not.toHaveBeenCalled();
+      su.receive({ type: "pong" });
+      su.receive(unknownFrame);
+      expect(su.close).toHaveBeenCalledOnce();
+      expect(tu.status()?.running).toBe(0);
+      expect(tu.status()?.steps.at(-1)).toEqual({
+        state: "failed",
+        text: expect.stringMatching(/unknown/),
+      });
+    }
+
+    // 5. Reopened owned final(D) is never cleared by late status(idle, B/C/A) from the prior turn.
+    const td = setup({ audio: true });
+    const sd = await td.open();
+    sd.receive(server.started);
+    td.live.submit("cmdA", "Click Settings", workspace);
+    utter(td, "cmdB");
+    sd.receive({ type: "transcript.final", command_id: "cmdB", text: "Open Notes" });
+    utter(td, "cmdC");
+    td.live.dismiss();
+    td.live.listen(10, workspace);
+    sd.receive({ type: "transcript.final", command_id: "cmdC", text: "Open Mail" });
+    expect(sd.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "cmdC" });
+    utter(td, "cmdD");
+    sd.receive({ type: "transcript.final", command_id: "cmdD", text: "Scroll down" });
+    expect(td.status()?.running).toBe(1);
+    sd.receive({
+      type: "step",
+      command_id: "cmdA",
+      step: 1,
+      action: { type: "click" },
+      receipt: { outcome: "posted", elapsed_ms: 12 },
+    });
+    for (const staleId of ["cmdB", "cmdC", "cmdA"]) {
+      sd.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: staleId,
+      });
+    }
+    expect(td.status()?.running).toBe(1);
+    sd.receive({ ...server.done, command_id: "cmdD" });
+    expect(td.status()).toMatchObject({
+      epoch: 10,
+      running: 0,
+      steps: [{ state: "done", text: "Finished" }],
+    });
+    td.live.close();
+
+    // 6. 65 consecutive sealed utterances -> dismiss -> reopen -> late final(u1) still dropped & cancelled.
+    const t2 = setup({ audio: true });
+    const s2 = await t2.open();
+    s2.receive(server.started);
+    for (let i = 1; i <= 65; i++) utter(t2, `u${i}`);
+    t2.live.dismiss();
+    t2.live.listen(10, workspace);
+    const toldAfterReopen = t2.told.length;
+    s2.receive({ type: "transcript.final", command_id: "u1", text: "Open Mail" });
+    expect(s2.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "u1" });
+    expect(t2.told).toHaveLength(toldAfterReopen);
+    expect(t2.status()).toMatchObject({ epoch: 10, running: 0 });
+    t2.live.close();
+  });
+
+  it("holds the socket open past 15s while a targeted cancel awaits its own receipt and disarms an existing idle timer", async () => {
+    // 1. A -> B -> C where A settles early at 200ms (step(A), idle(B), idle(A)) while C already entered acting:
+    //    both stay-dismissed and reopen-then-dismiss paths keep socket alive past 15s until C settles or halts uncertain.
+    for (const reopen of [false, true]) {
+      const t = setup({ audio: true });
+      const s = await t.open();
+      s.receive(server.started);
+      t.live.submit("cmdA", "Click Settings", workspace);
+      utter(t, "cmdB");
+      s.receive({ type: "transcript.final", command_id: "cmdB", text: "Open Notes" });
+      utter(t, "cmdC");
+      t.live.dismiss();
+      if (reopen) t.live.listen(9, workspace);
+      s.receive({ type: "transcript.final", command_id: "cmdC", text: "Open Mail" });
+      expect(s.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "cmdC" });
+      if (reopen) t.live.dismiss();
+      await t.advance(200);
+      s.receive({
+        type: "step",
+        command_id: "cmdA",
+        step: 1,
+        action: { type: "click" },
+        receipt: { outcome: "posted", elapsed_ms: 10 },
+      });
+      s.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdB",
+      });
+      s.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdA",
+      });
+      // B settled, but targeted cancel(C) is still awaiting receipt: must NOT close after 20s (>15s).
+      await t.advance(20_000);
+      expect(s.close).not.toHaveBeenCalled();
+      s.receive({ type: "pong" });
+      s.receive({
+        type: "step",
+        command_id: "cmdC",
+        step: 1,
+        action: { type: "click" },
+        receipt: { outcome: "posted", elapsed_ms: 15 },
+      });
+      s.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdC",
+      });
+      await t.advance(14_999);
+      expect(s.close).not.toHaveBeenCalled();
+      await t.advance(1);
+      expect(s.close).toHaveBeenCalledOnce();
+    }
+
+    // 2. Same A -> B -> C early-A-settle path followed by >15s delay then outcome_unknown for C:
+    //    stays connected and halts uncertain even while dismissed with no displayed command.
+    for (const unknownFrame of [
+      {
+        type: "step",
+        command_id: "cmdC",
+        step: 1,
+        action: { type: "click" },
+        receipt: { outcome: "unknown", reason: "transport_error" },
+      },
+      { type: "error", code: "outcome_unknown" },
+    ]) {
+      const tu = setup({ audio: true });
+      const su = await tu.open();
+      su.receive(server.started);
+      tu.live.submit("cmdA", "Click Settings", workspace);
+      utter(tu, "cmdB");
+      su.receive({ type: "transcript.final", command_id: "cmdB", text: "Open Notes" });
+      utter(tu, "cmdC");
+      tu.live.dismiss();
+      su.receive({ type: "transcript.final", command_id: "cmdC", text: "Open Mail" });
+      await tu.advance(200);
+      su.receive({
+        type: "step",
+        command_id: "cmdA",
+        step: 1,
+        action: { type: "click" },
+        receipt: { outcome: "posted", elapsed_ms: 10 },
+      });
+      su.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdB",
+      });
+      su.receive({
+        type: "status",
+        state: "idle",
+        step: 0,
+        detail: null,
+        command_id: "cmdA",
+      });
+      await tu.advance(20_000);
+      expect(su.close).not.toHaveBeenCalled();
+      su.receive({ type: "pong" });
+      su.receive(unknownFrame);
+      expect(su.close).toHaveBeenCalledOnce();
+      expect(tu.call).toHaveBeenCalledWith("voice.deleteKey", {
+        workspace,
+        key: "key-1",
+      });
+    }
+
+    // 3. No local command: seal C -> dismiss (arms 15s) -> 200ms late final(C) sends user.cancel(C)
+    //    and MUST disarm the 15s timer; verify both normal settle (re-arms 15s) and unknown halt.
+    const tn = setup({ audio: true });
+    const sn = await tn.open();
+    sn.receive(server.started);
+    utter(tn, "cmdC");
+    tn.live.dismiss();
+    await tn.advance(200);
+    sn.receive({ type: "transcript.final", command_id: "cmdC", text: "Open Mail" });
+    expect(sn.sent.at(-1)).toEqual({ type: "user.cancel", command_id: "cmdC" });
+    await tn.advance(20_000);
+    expect(sn.close).not.toHaveBeenCalled();
+    sn.receive({ type: "pong" });
+    sn.receive({
+      type: "step",
+      command_id: "cmdC",
+      step: 1,
+      action: { type: "click" },
+      receipt: { outcome: "posted", elapsed_ms: 12 },
+    });
+    sn.receive({
+      type: "status",
+      state: "idle",
+      step: 0,
+      detail: null,
+      command_id: "cmdC",
+    });
+    await tn.advance(14_999);
+    expect(sn.close).not.toHaveBeenCalled();
+    await tn.advance(1);
+    expect(sn.close).toHaveBeenCalledOnce();
+
+    const tnu = setup({ audio: true });
+    const snu = await tnu.open();
+    snu.receive(server.started);
+    utter(tnu, "cmdC");
+    tnu.live.dismiss();
+    await tnu.advance(200);
+    snu.receive({ type: "transcript.final", command_id: "cmdC", text: "Open Mail" });
+    await tnu.advance(20_000);
+    expect(snu.close).not.toHaveBeenCalled();
+    snu.receive({ type: "pong" });
+    snu.receive({
+      type: "step",
+      command_id: "cmdC",
+      step: 1,
+      action: { type: "click" },
+      receipt: { outcome: "unknown", reason: "transport_error" },
+    });
+    expect(snu.close).toHaveBeenCalledOnce();
+    expect(tnu.call).toHaveBeenCalledWith("voice.deleteKey", {
+      workspace,
+      key: "key-1",
+    });
   });
 });

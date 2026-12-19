@@ -77,7 +77,7 @@ defmodule SalixIM.ConversationThreads do
                     root_preview, root_created_at, reply_count, last_reply_seq,
                     last_reply_message_id, last_reply_at, last_reply_preview,
                     last_reply_actor_type, last_reply_platform_source,
-                    participants, has_pending_card
+                    participants, has_pending_card, latest_task_conversation_id
              FROM salix_conversation_threads
              WHERE group_id = $1 AND conversation_id = $2
                AND root_message_id = ANY($3::text[])
@@ -86,11 +86,12 @@ defmodule SalixIM.ConversationThreads do
              [scope.group_id, scope.conversation_id, ids]
            ) do
         {:ok, %{rows: rows}} ->
-          {:ok,
-           Map.new(rows, fn row ->
-             summary = decode_summary(row)
-             {summary["root_message_id"], summary}
-           end)}
+          summaries =
+            rows
+            |> Enum.map(&decode_summary/1)
+            |> then(&attach_task_titles(scope, &1))
+
+          {:ok, Map.new(summaries, &{&1["root_message_id"], &1})}
 
         {:error, _} ->
           {:error, :unavailable}
@@ -108,15 +109,21 @@ defmodule SalixIM.ConversationThreads do
                   root_preview, root_created_at, reply_count, last_reply_seq,
                   last_reply_message_id, last_reply_at, last_reply_preview,
                   last_reply_actor_type, last_reply_platform_source,
-                  participants, has_pending_card
+                  participants, has_pending_card, latest_task_conversation_id
            FROM salix_conversation_threads
            WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
            """,
            [scope.group_id, scope.conversation_id, root_message_id]
          ) do
-      {:ok, %{rows: [row]}} -> {:ok, decode_summary(row)}
-      {:ok, %{rows: []}} -> {:ok, nil}
-      {:error, _} -> {:error, :unavailable}
+      {:ok, %{rows: [row]}} ->
+        [summary] = attach_task_titles(scope, [decode_summary(row)])
+        {:ok, summary}
+
+      {:ok, %{rows: []}} ->
+        {:ok, nil}
+
+      {:error, _} ->
+        {:error, :unavailable}
     end
   end
 
@@ -150,7 +157,7 @@ defmodule SalixIM.ConversationThreads do
            t.root_preview, t.root_created_at, t.reply_count, t.last_reply_seq,
            t.last_reply_message_id, t.last_reply_at, t.last_reply_preview,
            t.last_reply_actor_type, t.last_reply_platform_source,
-           t.participants, t.has_pending_card
+           t.participants, t.has_pending_card, t.latest_task_conversation_id
     FROM salix_conversation_threads t
     #{join_sql}
     WHERE #{Enum.join(clauses, " AND ")}
@@ -161,7 +168,12 @@ defmodule SalixIM.ConversationThreads do
     case query(sql, params ++ [limit + 1]) do
       {:ok, %{rows: rows}} ->
         has_more = length(rows) > limit
-        items = rows |> Enum.take(limit) |> Enum.map(&decode_summary/1)
+
+        items =
+          rows
+          |> Enum.take(limit)
+          |> Enum.map(&decode_summary/1)
+          |> then(&attach_task_titles(scope, &1))
 
         next_cursor =
           if has_more do
@@ -180,6 +192,191 @@ defmodule SalixIM.ConversationThreads do
         {:error, :unavailable}
     end
   end
+
+  @doc """
+  Batch-resolves the originating thread's root message ID and first-message
+  preview for a list of `parent_message_ids` in a single indexed SQL query.
+  """
+  def origin_thread_previews(_scope, []), do: {:ok, %{}}
+
+  def origin_thread_previews(scope, parent_message_ids) when is_list(parent_message_ids) do
+    ids =
+      parent_message_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    if ids == [] do
+      {:ok, %{}}
+    else
+      case query(
+             """
+             SELECT
+               m.message_id,
+               COALESCE(m.thread_root_message_id, m.message_id) AS root_id,
+               t.root_preview,
+               r.seq AS root_seq,
+               r.payload AS root_payload
+             FROM salix_conversation_messages m
+             LEFT JOIN salix_conversation_threads t
+               ON t.group_id = m.group_id
+              AND t.conversation_id = m.conversation_id
+              AND t.root_message_id = COALESCE(m.thread_root_message_id, m.message_id)
+              AND t.reply_count > 0
+             LEFT JOIN salix_conversation_messages r
+               ON t.root_preview IS NULL
+              AND r.group_id = m.group_id
+              AND r.conversation_id = m.conversation_id
+              AND r.message_id = COALESCE(m.thread_root_message_id, m.message_id)
+              AND NOT r.tombstone
+             WHERE m.group_id = $1
+               AND m.conversation_id = $2
+               AND m.message_id = ANY($3::text[])
+               AND NOT m.tombstone
+             """,
+             [scope.group_id, scope.conversation_id, ids]
+           ) do
+        {:ok, %{rows: rows}} ->
+          previews =
+            Enum.reduce(rows, %{}, fn
+              [msg_id, root_id, thread_root_preview, root_seq, root_payload], acc ->
+                preview =
+                  origin_preview_from_row(
+                    thread_root_preview,
+                    root_seq,
+                    root_payload
+                  )
+
+                if is_binary(root_id) and root_id != "" and is_binary(preview) and preview != "" do
+                  Map.put(acc, msg_id, %{
+                    "root_message_id" => root_id,
+                    "preview" => preview
+                  })
+                else
+                  acc
+                end
+            end)
+
+          {:ok, previews}
+
+        {:error, _} ->
+          {:error, :unavailable}
+      end
+    end
+  end
+
+  defp origin_preview_from_row(thread_root_preview, _root_seq, _root_payload)
+       when is_binary(thread_root_preview) and thread_root_preview != "" do
+    if String.trim(thread_root_preview) != "", do: thread_root_preview, else: nil
+  end
+
+  defp origin_preview_from_row(_thread_root_preview, root_seq, root_payload) do
+    with true <- is_binary(root_payload),
+         %{} = decoded <- safe_decode_term(root_payload) do
+      msg =
+        decoded
+        |> then(fn m -> if is_integer(root_seq), do: Map.put_new(m, "seq", root_seq), else: m end)
+        |> normalize_for_projection()
+
+      if visible_normalized_message?(msg) do
+        extract_preview(msg)
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Extracts the last valid non-empty `agent_task` `conversation_id` from
+  `conversation_ref` blocks in a message's `content` (and optional `refs`).
+  """
+  def extract_latest_task_id(message) when is_map(message) do
+    content_blocks = if is_list(message["content"]), do: message["content"], else: []
+    ref_blocks = if is_list(message["refs"]), do: message["refs"], else: []
+
+    (content_blocks ++ ref_blocks)
+    |> Enum.reduce(nil, fn
+      %{
+        "type" => "conversation_ref",
+        "kind" => "agent_task",
+        "conversation_id" => id
+      },
+      acc
+      when is_binary(id) ->
+        case String.trim(id) do
+          "" -> acc
+          trimmed -> trimmed
+        end
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  def extract_latest_task_id(_), do: nil
+
+  defp attach_task_titles(_scope, []), do: []
+
+  defp attach_task_titles(scope, summaries) when is_list(summaries) do
+    task_ids =
+      summaries
+      |> Enum.map(& &1["_latest_task_conversation_id"])
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    if task_ids == [] do
+      Enum.map(summaries, &Map.delete(&1, "_latest_task_conversation_id"))
+    else
+      titles_by_id =
+        case query(
+               """
+               SELECT conversation_id, metadata
+               FROM salix_conversations
+               WHERE group_id = $1
+                 AND conversation_id = ANY($2::text[])
+                 AND kind = 'agent_task'
+                 AND deleted_at IS NULL
+               """,
+               [scope.group_id, task_ids]
+             ) do
+          {:ok, %{rows: rows}} ->
+            Enum.reduce(rows, %{}, fn [conv_id, metadata_bin], acc ->
+              with %{} = metadata <- safe_decode_term(metadata_bin),
+                   title when is_binary(title) <- metadata["title"],
+                   trimmed when trimmed != "" <- String.trim(title) do
+                Map.put(acc, conv_id, trimmed)
+              else
+                _ -> acc
+              end
+            end)
+
+          {:error, _} ->
+            %{}
+        end
+
+      Enum.map(summaries, fn summary ->
+        task_id = summary["_latest_task_conversation_id"]
+        cleaned = Map.delete(summary, "_latest_task_conversation_id")
+
+        case task_id && Map.get(titles_by_id, task_id) do
+          title when is_binary(title) and title != "" ->
+            cleaned
+            |> Map.put("task_conversation_id", task_id)
+            |> Map.put("task_title", title)
+
+          _ ->
+            cleaned
+        end
+      end)
+    end
+  end
+
+  defp safe_decode_term(bin) when is_binary(bin) do
+    :erlang.binary_to_term(bin, [:safe])
+  rescue
+    _ -> nil
+  end
+
+  defp safe_decode_term(_), do: nil
 
   @doc """
   Counts unread active threads in a single bounded indexed SQL query
@@ -225,6 +422,45 @@ defmodule SalixIM.ConversationThreads do
     case query(sql, params ++ [@max_unread_count]) do
       {:ok, %{rows: [[count]]}} -> {:ok, count}
       {:error, _} -> {:error, :unavailable}
+    end
+  end
+
+  @doc """
+  Asynchronously hydrates `salix_conversation_threads` rows whose root message
+  was cold-archived in S3 when the first reply arrived (`root_actor_type IS NULL`).
+
+  Loads root messages outside any PG transaction (allowing S3 archive hydration),
+  then updates only the root metadata columns and merges `root_participant` inside
+  a short row-locked transaction without touching `reply_count` or `last_reply_*`.
+  """
+  def hydrate_cold_roots(scope, limit \\ 20)
+      when is_integer(limit) and limit >= 1 do
+    limit = min(limit, 100)
+
+    case query(
+           """
+           SELECT root_message_id
+           FROM salix_conversation_threads
+           WHERE group_id = $1 AND conversation_id = $2 AND root_actor_type IS NULL
+           ORDER BY root_message_id
+           LIMIT $3
+           """,
+           [scope.group_id, scope.conversation_id, limit]
+         ) do
+      {:ok, %{rows: rows}} ->
+        summary =
+          Enum.reduce(rows, %{hydrated: 0, unknown: 0, skipped: 0}, fn [root_id], acc ->
+            case hydrate_cold_root(scope, root_id) do
+              :hydrated -> %{acc | hydrated: acc.hydrated + 1}
+              :unknown -> %{acc | unknown: acc.unknown + 1}
+              :skipped -> %{acc | skipped: acc.skipped + 1}
+            end
+          end)
+
+        {:ok, summary}
+
+      {:error, _} ->
+        {:error, :unavailable}
     end
   end
 
@@ -424,12 +660,14 @@ defmodule SalixIM.ConversationThreads do
     reply_actor = normalize_actor_type(message)
     reply_platform = extract_platform_source(message)
     reply_participant = extract_participant(message)
+    reply_task_id = extract_latest_task_id(message)
 
     case Repo.query!(
            """
            SELECT participants, has_pending_card
            FROM salix_conversation_threads
            WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
+           FOR UPDATE
            """,
            [scope.group_id, scope.conversation_id, root_id]
          ) do
@@ -448,7 +686,12 @@ defmodule SalixIM.ConversationThreads do
               last_reply_actor_type = CASE WHEN $4 >= last_reply_seq THEN $8 ELSE last_reply_actor_type END,
               last_reply_platform_source = CASE WHEN $4 >= last_reply_seq THEN $9 ELSE last_reply_platform_source END,
               participants = $10::jsonb,
-              has_pending_card = $11
+              has_pending_card = $11,
+              latest_task_conversation_id = CASE
+                WHEN $12::text IS NOT NULL AND ($4 >= last_reply_seq OR latest_task_conversation_id IS NULL)
+                  THEN $12
+                ELSE latest_task_conversation_id
+              END
           WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
           """,
           [
@@ -462,7 +705,8 @@ defmodule SalixIM.ConversationThreads do
             reply_actor,
             reply_platform,
             merged_participants,
-            next_pending
+            next_pending,
+            reply_task_id
           ]
         )
 
@@ -475,7 +719,8 @@ defmodule SalixIM.ConversationThreads do
           reply_preview,
           reply_actor,
           reply_platform,
-          reply_participant
+          reply_participant,
+          reply_task_id
         )
     end
   end
@@ -491,7 +736,8 @@ defmodule SalixIM.ConversationThreads do
          reply_preview,
          reply_actor,
          reply_platform,
-         reply_participant
+         reply_participant,
+         reply_task_id
        ) do
     {root_seq_from_pg, root} = read_hot_root_in_tx(scope, root_id)
 
@@ -508,12 +754,23 @@ defmodule SalixIM.ConversationThreads do
     end
 
     root_norm = if is_map(root), do: normalize_for_projection(root), else: nil
+
+    visible_root =
+      if root_norm && visible_normalized_message?(root_norm), do: root_norm, else: nil
+
     root_seq = root_seq_from_pg || reply["seq"]
-    root_actor = if root_norm, do: normalize_actor_type(root_norm), else: nil
-    root_platform = if root_norm, do: extract_platform_source(root_norm), else: nil
-    root_preview = if root_norm, do: extract_preview(root_norm), else: nil
-    root_created_at = if root_norm, do: message_datetime(root_norm), else: reply_at
-    root_participant = if root_norm, do: extract_participant(root_norm), else: nil
+
+    root_actor =
+      cond do
+        visible_root -> normalize_actor_type(visible_root) || "unknown"
+        is_map(root) -> "unknown"
+        true -> nil
+      end
+
+    root_platform = if visible_root, do: extract_platform_source(visible_root), else: nil
+    root_preview = if visible_root, do: extract_preview(visible_root), else: nil
+    root_created_at = if visible_root, do: message_datetime(visible_root), else: reply_at
+    root_participant = if visible_root, do: extract_participant(visible_root), else: nil
 
     participants =
       [root_participant]
@@ -521,8 +778,11 @@ defmodule SalixIM.ConversationThreads do
       |> merge_participants(reply_participant)
 
     initial_pending =
-      if(root_norm, do: pending_card_state(false, root_norm), else: false)
+      if(visible_root, do: pending_card_state(false, visible_root), else: false)
       |> pending_card_state(reply)
+
+    initial_task_id =
+      reply_task_id || if(visible_root, do: extract_latest_task_id(visible_root), else: nil)
 
     Repo.query!(
       """
@@ -530,8 +790,9 @@ defmodule SalixIM.ConversationThreads do
         (group_id, conversation_id, root_message_id, root_seq, root_actor_type,
          root_platform_source, root_preview, root_created_at, reply_count,
          last_reply_seq, last_reply_message_id, last_reply_at, last_reply_preview,
-         last_reply_actor_type, last_reply_platform_source, participants, has_pending_card)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15::jsonb, $16)
+         last_reply_actor_type, last_reply_platform_source, participants, has_pending_card,
+         latest_task_conversation_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17)
       ON CONFLICT (group_id, conversation_id, root_message_id) DO UPDATE
       SET reply_count = salix_conversation_threads.reply_count + 1,
           last_reply_seq = GREATEST(salix_conversation_threads.last_reply_seq, EXCLUDED.last_reply_seq),
@@ -541,7 +802,14 @@ defmodule SalixIM.ConversationThreads do
           last_reply_actor_type = CASE WHEN EXCLUDED.last_reply_seq >= salix_conversation_threads.last_reply_seq THEN EXCLUDED.last_reply_actor_type ELSE salix_conversation_threads.last_reply_actor_type END,
           last_reply_platform_source = CASE WHEN EXCLUDED.last_reply_seq >= salix_conversation_threads.last_reply_seq THEN EXCLUDED.last_reply_platform_source ELSE salix_conversation_threads.last_reply_platform_source END,
           participants = EXCLUDED.participants,
-          has_pending_card = EXCLUDED.has_pending_card
+          has_pending_card = EXCLUDED.has_pending_card,
+          latest_task_conversation_id = CASE
+            WHEN EXCLUDED.latest_task_conversation_id IS NOT NULL
+              AND (EXCLUDED.last_reply_seq >= salix_conversation_threads.last_reply_seq
+                   OR salix_conversation_threads.latest_task_conversation_id IS NULL)
+              THEN EXCLUDED.latest_task_conversation_id
+            ELSE salix_conversation_threads.latest_task_conversation_id
+          END
       """,
       [
         scope.group_id,
@@ -559,7 +827,8 @@ defmodule SalixIM.ConversationThreads do
         reply_actor,
         reply_platform,
         participants,
-        initial_pending
+        initial_pending,
+        initial_task_id
       ]
     )
   end
@@ -576,7 +845,8 @@ defmodule SalixIM.ConversationThreads do
            [scope.group_id, scope.conversation_id, root_id]
          ) do
       %{rows: [[seq, payload]]} when is_binary(payload) ->
-        {seq, :erlang.binary_to_term(payload, [:safe])}
+        decoded = :erlang.binary_to_term(payload, [:safe])
+        {seq, if(is_map(decoded), do: Map.put_new(decoded, "seq", seq), else: decoded)}
 
       %{rows: [[seq, nil]]} ->
         {seq, nil}
@@ -665,10 +935,13 @@ defmodule SalixIM.ConversationThreads do
       has_pending_card =
         Enum.reduce(visible, false, fn msg, acc -> pending_card_state(acc, msg) end)
 
+      latest_task_conversation_id =
+        Enum.reduce(visible, nil, fn msg, acc -> extract_latest_task_id(msg) || acc end)
+
       %{
         root_message_id: root_id,
         root_seq: (root && root["seq"]) || hd(replies)["seq"],
-        root_actor_type: if(root, do: normalize_actor_type(root)),
+        root_actor_type: if(root, do: normalize_actor_type(root)) || "unknown",
         root_platform_source: if(root, do: extract_platform_source(root)),
         root_preview: if(root, do: extract_preview(root)),
         root_created_at:
@@ -681,7 +954,8 @@ defmodule SalixIM.ConversationThreads do
         last_reply_actor_type: normalize_actor_type(last_reply),
         last_reply_platform_source: extract_platform_source(last_reply),
         participants: participants,
-        has_pending_card: has_pending_card
+        has_pending_card: has_pending_card,
+        latest_task_conversation_id: latest_task_conversation_id
       }
     end
   end
@@ -693,8 +967,9 @@ defmodule SalixIM.ConversationThreads do
         (group_id, conversation_id, root_message_id, root_seq, root_actor_type,
          root_platform_source, root_preview, root_created_at, reply_count,
          last_reply_seq, last_reply_message_id, last_reply_at, last_reply_preview,
-         last_reply_actor_type, last_reply_platform_source, participants, has_pending_card)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17)
+         last_reply_actor_type, last_reply_platform_source, participants, has_pending_card,
+         latest_task_conversation_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18)
       ON CONFLICT (group_id, conversation_id, root_message_id) DO UPDATE
       SET root_seq = EXCLUDED.root_seq,
           root_actor_type = EXCLUDED.root_actor_type,
@@ -709,7 +984,8 @@ defmodule SalixIM.ConversationThreads do
           last_reply_actor_type = EXCLUDED.last_reply_actor_type,
           last_reply_platform_source = EXCLUDED.last_reply_platform_source,
           participants = EXCLUDED.participants,
-          has_pending_card = EXCLUDED.has_pending_card
+          has_pending_card = EXCLUDED.has_pending_card,
+          latest_task_conversation_id = EXCLUDED.latest_task_conversation_id
       """,
       [
         scope.group_id,
@@ -728,7 +1004,8 @@ defmodule SalixIM.ConversationThreads do
         s.last_reply_actor_type,
         s.last_reply_platform_source,
         s.participants,
-        s.has_pending_card
+        s.has_pending_card,
+        s.latest_task_conversation_id
       ]
     )
   end
@@ -748,12 +1025,13 @@ defmodule SalixIM.ConversationThreads do
          last_reply_actor_type,
          last_reply_platform_source,
          participants,
-         has_pending_card
+         has_pending_card,
+         latest_task_conversation_id
        ]) do
     %{
       "root_message_id" => root_message_id,
       "root_seq" => root_seq,
-      "root_actor_type" => root_actor_type,
+      "root_actor_type" => if(root_actor_type == "unknown", do: nil, else: root_actor_type),
       "root_platform_source" => root_platform_source,
       "root_preview" => root_preview,
       "root_created_at" => datetime_to_ms(root_created_at),
@@ -766,7 +1044,8 @@ defmodule SalixIM.ConversationThreads do
       "last_reply_actor_type" => last_reply_actor_type,
       "last_reply_platform_source" => last_reply_platform_source,
       "participants" => if(is_list(participants), do: participants, else: []),
-      "has_pending_card" => has_pending_card == true
+      "has_pending_card" => has_pending_card == true,
+      "_latest_task_conversation_id" => latest_task_conversation_id
     }
   end
 
@@ -780,18 +1059,21 @@ defmodule SalixIM.ConversationThreads do
   end
 
   defp add_platform_clause({join_sql, clauses, params}, nil), do: {join_sql, clauses, params}
-  defp add_platform_clause({join_sql, clauses, params}, ""), do: {join_sql, clauses, params}
-
-  defp add_platform_clause({join_sql, clauses, params}, "comma") do
-    {join_sql,
-     clauses ++ ["(t.root_platform_source IS NULL OR t.root_platform_source = 'comma')"], params}
-  end
 
   defp add_platform_clause({join_sql, clauses, params}, platform) when is_binary(platform) do
-    i = length(params) + 1
+    case platform |> String.trim() |> String.downcase() do
+      "" ->
+        {join_sql, clauses, params}
 
-    {join_sql, clauses ++ ["t.root_platform_source = $#{i}"],
-     params ++ [String.downcase(platform)]}
+      "comma" ->
+        {join_sql,
+         clauses ++ ["(t.root_platform_source IS NULL OR t.root_platform_source = 'comma')"],
+         params}
+
+      normalized ->
+        i = length(params) + 1
+        {join_sql, clauses ++ ["t.root_platform_source = $#{i}"], params ++ [normalized]}
+    end
   end
 
   defp add_exclude_clause({join_sql, clauses, params}, []), do: {join_sql, clauses, params}
@@ -1009,6 +1291,110 @@ defmodule SalixIM.ConversationThreads do
 
   defp datetime_to_ms(%DateTime{} = dt), do: DateTime.to_unix(dt, :millisecond)
   defp datetime_to_ms(_), do: nil
+
+  defp hydrate_cold_root(scope, root_id) do
+    case ConversationPGStore.message_by_id(scope, root_id) do
+      {:ok, root} when is_map(root) ->
+        if visible_thread_message?(root) do
+          root_norm = normalize_for_projection(root)
+          root_actor = normalize_actor_type(root_norm) || "unknown"
+          root_platform = extract_platform_source(root_norm)
+          root_preview = extract_preview(root_norm)
+          root_created_at = message_datetime(root_norm)
+          root_participant = extract_participant(root_norm)
+
+          case Repo.transaction(fn ->
+                 case Repo.query!(
+                        """
+                        SELECT participants
+                        FROM salix_conversation_threads
+                        WHERE group_id = $1 AND conversation_id = $2
+                          AND root_message_id = $3 AND root_actor_type IS NULL
+                        FOR UPDATE
+                        """,
+                        [scope.group_id, scope.conversation_id, root_id]
+                      ) do
+                   %{rows: [[existing_participants]]} ->
+                     merged_participants =
+                       merge_root_participant(existing_participants, root_participant)
+
+                     Repo.query!(
+                       """
+                       UPDATE salix_conversation_threads
+                       SET root_actor_type = $4,
+                           root_platform_source = $5,
+                           root_preview = $6,
+                           root_created_at = $7,
+                           participants = $8::jsonb
+                       WHERE group_id = $1 AND conversation_id = $2
+                         AND root_message_id = $3 AND root_actor_type IS NULL
+                       """,
+                       [
+                         scope.group_id,
+                         scope.conversation_id,
+                         root_id,
+                         root_actor,
+                         root_platform,
+                         root_preview,
+                         root_created_at,
+                         merged_participants
+                       ]
+                     )
+
+                     :hydrated
+
+                   _ ->
+                     :skipped
+                 end
+               end) do
+            {:ok, status} -> status
+            {:error, _} -> :skipped
+          end
+        else
+          mark_cold_root_unknown(scope, root_id)
+        end
+
+      {:error, :not_found} ->
+        mark_cold_root_unknown(scope, root_id)
+
+      {:error, _} ->
+        :skipped
+    end
+  end
+
+  defp mark_cold_root_unknown(scope, root_id) do
+    case query(
+           """
+           UPDATE salix_conversation_threads
+           SET root_actor_type = 'unknown'
+           WHERE group_id = $1 AND conversation_id = $2
+             AND root_message_id = $3 AND root_actor_type IS NULL
+           """,
+           [scope.group_id, scope.conversation_id, root_id]
+         ) do
+      {:ok, %{num_rows: n}} when n > 0 -> :unknown
+      _ -> :skipped
+    end
+  end
+
+  defp merge_root_participant(existing, nil) when is_list(existing),
+    do: Enum.take(existing, @max_participants)
+
+  defp merge_root_participant(existing, root_participant)
+       when is_list(existing) and is_map(root_participant) do
+    key = participant_key(root_participant)
+
+    if Enum.any?(existing, &(participant_key(&1) == key)) do
+      Enum.take(existing, @max_participants)
+    else
+      (existing ++ [root_participant]) |> Enum.take(@max_participants)
+    end
+  end
+
+  defp merge_root_participant(_, root_participant) when is_map(root_participant),
+    do: [root_participant]
+
+  defp merge_root_participant(_, _), do: []
 
   defp query(sql, params) do
     Repo.query(sql, params)

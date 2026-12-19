@@ -8,6 +8,7 @@ defmodule BridgeForTeamsWeb.ProjectScope do
   and enforce the same membership rules before calling core contexts.
   """
 
+  alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.{CLI.Login, Memberships, Orgs, Projects}
   alias BridgeForTeams.Schema.{Organization, Project, User}
 
@@ -71,7 +72,8 @@ defmodule BridgeForTeamsWeb.ProjectScope do
   end
 
   def authorize_org_for_conn(conn, %Organization{} = org, min_role) do
-    with :ok <- authorize_cli_org_grant(conn, org),
+    with :ok <- authorize_sso_session_org(conn, org.id),
+         :ok <- authorize_cli_org_grant(conn, org),
          :ok <- authorize_org(current_user(conn), org, min_role) do
       :ok
     end
@@ -89,13 +91,22 @@ defmodule BridgeForTeamsWeb.ProjectScope do
   end
 
   def authorize_project_for_conn(conn, %Project{} = project, action) do
-    with :ok <- authorize_cli_org_grant(conn, project.org_id),
+    with :ok <- authorize_sso_session_org(conn, project.org_id),
+         :ok <- authorize_cli_org_grant(conn, project.org_id),
          :ok <- authorize_project(current_user(conn), project, action) do
       :ok
     end
   end
 
   def current_user(conn), do: Map.fetch!(conn.assigns, :current_user)
+
+  defp authorize_sso_session_org(conn, org_id) do
+    if Sessions.allows_org?(Map.get(conn.assigns, :current_auth_session), org_id) do
+      :ok
+    else
+      error(404, "org_not_found", "Organization not found.")
+    end
+  end
 
   defp authorize_cli_org_grant(conn, %Organization{} = org),
     do: authorize_cli_org_grant(conn, org.id)

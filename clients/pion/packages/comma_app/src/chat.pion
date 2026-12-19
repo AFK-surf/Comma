@@ -1928,7 +1928,7 @@ fn user_bubble_impl(parent : view::View, plain : Option[String], runs : () -> Ar
                     .lines_up(view::Live::Is(Some(view::Along::Middle)))
                     .lies_along(view::Live::Is(view::Lies::Middle))
                     let label = fn() { if expanded.get() { msg("chat_message_collapse") } else { msg("chat_message_expand") } }
-                    let _ = plain_button(t, label, fn() { comma_ui::cause(fn() { expanded.set(!signals::untracked(fn() { expanded.get() })) }) }, fn(btn : view::View) {
+                    let expand_btn = plain_button(t, label, fn() { comma_ui::cause(fn() { expanded.set(!signals::untracked(fn() { expanded.get() })) }) }, fn(btn : view::View) {
                       let hot = fn() { comma_ui::lit(btn, fn() { true }) }
                       let toggle_ink = fn() { if hot() { ink() } else { comma_ui::alpha(ink(), 0.8) } }
                       let _ = btn
@@ -1942,7 +1942,8 @@ fn user_bubble_impl(parent : view::View, plain : Option[String], runs : () -> Ar
                       btn.switch_by(fn() { expanded.get() }, fn(g : view::View, open : Bool) -> Unit {
                         let _ = comma_ui::icon_node(g, ic(if open { "ChevronTopSmallIcon" } else { "ChevronDownSmallIcon" }), comma_tokens::space_2xl, toggle_ink)
                       })
-                    })
+                    }, hover_ground=false)
+                    let _ = expand_btn.focus_ring(view::Live::By(fn() { Some((comma_ui::focus_ring_width(), 0.0, ink())) }))
                   })
                 }
             }
@@ -4232,23 +4233,24 @@ fn message_reply_preview(
   let unavailable = target is None
   let _ = parent.box(fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Start)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg)))
-    let _ = plain_button(row, fn() { msg("chat_reply_view", args=[("message", aria_message)]) }, fn() {
+    let reply_btn = plain_button(row, fn() { msg("chat_reply_view", args=[("message", aria_message)]) }, fn() {
       if !unavailable {
         reveal(target_id)
       }
-    }, disabled=fn() { unavailable }, fn(b : view::View) {
+    }, disabled=fn() { unavailable }, hover_ground=false, fn(b : view::View) {
       let _ = b
       .min_height(view::Live::Is(Some(comma_tokens::space_4xl - comma_tokens::space_xs)))
       .shrink(view::Live::Is(1.0))
       .min_width(view::Live::Is(Some(0.0)))
       .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .radius(view::Live::Is(14.0))
       let _ = b.box(fn(bubble : view::View) -> Unit {
         let _ = bubble
         .shrink(view::Live::Is(1.0))
         .min_width(view::Live::Is(Some(0.0)))
         // (`padding: 5px 10px`)
         .padding(view::Live::Is((10.0, 5.0, 10.0, 5.0)))
-        .alpha(view::Live::By(fn() { if b.focus_shown() { 1.0 } else { 0.7 } }))
+        .alpha(view::Live::By(fn() { if comma_ui::lit(b, fn() { !unavailable }) || b.focus_shown() { 1.0 } else { 0.7 } }))
         // (`border-radius: 14px`)
         comma_ui::face(bubble, fn() { 14.0 }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
         if author != "" {
@@ -4290,6 +4292,7 @@ fn message_reply_preview(
         })
       }
     })
+    comma_ui::ring_node(reply_btn, ink=comma_ui::focus_ink_brand())
   })
 }
 
@@ -7390,11 +7393,12 @@ fn composer_face(shell : view::View, tall : () -> Bool) -> Unit {
 
 fn composer_send(v : view::View, label : () -> String, submit : () -> Unit, disabled : () -> Bool,
   layer~ : () -> Option[comma_ui::Layer] = fn() { None }) -> Unit {
-  let _ = round_button(v, ic("ArrowUpIcon"), label, submit,
+  let btn = round_button(v, ic("ArrowUpIcon"), label, submit,
     fn() { let c = comma_ui::colors(); if disabled() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg } },
     fn() { let c = comma_ui::colors(); if disabled() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg_hover } },
     fn() { let c = comma_ui::colors(); if disabled() { c.ai_input_panel_icon_disabled } else { c.ai_input_panel_icon_fg } },
     layer~, tip=fn() { msg("ui_ai_send") }, keys=["↩"], disabled~)
+  comma_ui::ring_node(btn, ink=comma_ui::focus_ink_brand())
 }
 
 // The card over a token the pointer rests on (TokenTooltipOverlay.tsx, styles.ts `aiInputRichTokenTooltip*`): 300 wide,
@@ -7539,7 +7543,7 @@ fn tw_editor_inset() -> Double {
 // after its words), made in `layer` the first time the pointer or the keyboard comes to it; `disabled` takes no press)
 fn round_button(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, ground : () -> Int64, hover : () -> Int64, ink : () -> Int64, layer~ : () -> Option[comma_ui::Layer] = fn() { None }, tip~ : () -> String = fn() { "" }, keys~ : Array[String] = [], disabled~ : () -> Bool = fn() { false }) -> view::View {
   plain_button(parent, label, fn() { if !disabled() { press() } }, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = b
     .width(view::Live::Is(Some(30.0)))
     .height(view::Live::Is(Some(30.0)))
@@ -7809,8 +7813,8 @@ pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (vie
 // bg-primary, text-xs semibold secondary; bg-secondary-hover and primary under the pointer or open) with its chevron)
 fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal : () -> Unit, toggle : () -> Unit, open : () -> Bool, now : () -> Int64) -> Unit {
   let _ = slot.box(fn(b : view::View) -> Unit {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let main_lit : signals::Signal[Bool] = signals::signal(false)
+    let hand = comma_ui::eased_by(b, fn() { main_lit.get() || comma_ui::lit(b, fn() { true }) || open() || b.focus_within() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let main_hand = comma_ui::eased_by(b, fn() { main_lit.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let _ = b
     .min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg)))
@@ -7830,16 +7834,16 @@ fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal :
     let a_lit : signals::Signal[Bool] = signals::signal(false)
     let _ = plain_button(b, fn() { card.title }, reveal, fn(c : view::View) {
       c.reacts(fn() { comma_ui::lit(c, fn() { true }) }, fn(v : Bool) { c_lit.set(v); main_lit.set(v || a_lit.get()) })
-      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_md))
       attention_glyph(c, card.kind)
       let _ = c.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = words_node(w, fn() { card.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
       })
-    })
+    }, hover_ground=false)
     let _ = plain_button(b, fn() { kind + " · " + action }, reveal, fn(c : view::View) {
       c.reacts(fn() { comma_ui::lit(c, fn() { true }) }, fn(v : Bool) { a_lit.set(v); main_lit.set(v || c_lit.get()) })
-      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md))
       let _ = words_node(c, fn() { kind }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
       // (`.comma-chat-dock-focus-actions`: a request's time left before its call to act (DockCountdown))
       match card.expires_at {
@@ -7856,7 +7860,7 @@ fn attention_focus(slot : view::View, card : AttentionCard, rest : Int, reveal :
         comma_ui::face(cta, fn() { comma_tokens::radius_md }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary_hover, main_hand.shown(cta), k.bg_primary) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
         let _ = words_node(cta, fn() { action }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
       })
-    })
+    }, hover_ground=false)
     if rest > 0 {
       dock_more_button(b, rest, toggle, open)
     }
@@ -8150,7 +8154,7 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Tas
                 // The review bar takes the space released by the running pill.
                 b.lays_anew(fn() { b.laid_size_told().unwrap_or((0.0, 0.0)).0 })
                 let focus_hot = signals::signal(false)
-                let hand = comma_ui::eased_by(b, fn() { focus_hot.get() || comma_ui::lit(b, fn() { true }) || attention_open.get() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+                let hand = comma_ui::eased_by(b, fn() { focus_hot.get() || comma_ui::lit(b, fn() { true }) || attention_open.get() || b.focus_within() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
                 let _ = b.min_height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_lg))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
                 comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_primary, hand.shown(b), c.ai_input_panel_bg_input) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
                 let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md + comma_tokens::border_width_default, comma_tokens::space_xs, comma_tokens::space_xs + comma_tokens::border_width_default, comma_tokens::space_xs)))
@@ -8165,7 +8169,7 @@ pub fn running_bar(parent : view::View, tasks : () -> Array[comma_app_state::Tas
                   })
                 }
                 match open_task {
-                  Some(go) => { let _ = plain_button(b, fn() { title }, fn() { close_attention(); close_active(); go(tid) }, main_body) }
+                  Some(go) => { let _ = plain_button(b, fn() { title }, fn() { close_attention(); close_active(); go(tid) }, fn(c : view::View) { let _ = c.radius(view::Live::Is(comma_tokens::radius_md)); main_body(c) }, hover_ground=false) }
                   None => { let _ = b.box(main_body) }
                 }
                 // (`.comma-chat-dock-single-actions`: Dismiss on the one settled Task, clearing it out of the panel)
@@ -9136,7 +9140,7 @@ fn snippet_card(v : view::View, f : StagedFile, expand : (Int) -> Unit) -> Unit 
         // (`leading-[18px]`)
         let _ = words_node(e, fn() { msg("ui_ai_show_in_text_field") }, comma_ui::with_line(comma_tokens::type_mini, 18.0), ink, max_lines=1)
         let _ = comma_ui::icon_node(e, ic("ChevronRightSmallIcon"), comma_ui::tw(4.0), ink)
-      })
+      }, hover_ground=false)
     })
   })
 }
@@ -9823,8 +9827,10 @@ fn chat_file_card(parent : view::View, name : String, mime : String, size~ : Int
     .min_width(view::Live::Is(Some(0.0)))
     .shrink(view::Live::Is(1.0))
     .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_md + comma_tokens::space_xxs)))
-    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_tertiary, held.shown(card), comma_ui::mix(c.bg_secondary_hover, hand.shown(card), c.bg_popup_secondary)) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_tertiary, held.shown(card), comma_ui::mix(c.bg_secondary, hand.shown(card), c.bg_popup_secondary)) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
     let body = fn(inner : view::View) {
+      // (`rounded-xl` as its card, so its focus ring is)
+      let _ = inner.radius(view::Live::Is(comma_tokens::radius_xl))
       inner.reacts(fn() { comma_ui::lit(inner, fn() { true }) }, fn(v : Bool) { card_hot.set(v) })
       inner.reacts(fn() { inner.pressed() }, fn(v : Bool) { card_held.set(v) })
       // Allow another gap for the smaller Download control in place of Open in.
@@ -9837,7 +9843,10 @@ fn chat_file_card(parent : view::View, name : String, mime : String, size~ : Int
       })
     }
     match open {
-      Some(o) => { let _ = plain_button(card, fn() { msg("ui_file_preview", args=[("fileName", name)]) }, o, body) }
+      Some(o) => {
+        let btn = plain_button(card, fn() { msg("ui_file_preview", args=[("fileName", name)]) }, o, body, hover_ground=false)
+        comma_ui::ring_node(btn, ink=comma_ui::focus_ink_brand())
+      }
       None => { let _ = card.box(body) }
     }
     if !local {
@@ -11368,7 +11377,7 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
             }
           }
         } else {
-          let b = plain_button(row, words, fn() { open_task_in(Some(m), link) }, fn(b : view::View) { bubble_body(b) })
+          let b = plain_button(row, words, fn() { open_task_in(Some(m), link) }, fn(b : view::View) { let _ = b.radius(view::Live::Is(20.0)); bubble_body(b) }, hover_ground=false)
           // (its card over it after 300ms (ActivityFocusCard.tsx): the Task's title and its Worker's latest step)
           match chat_layer() {
             Some(layer) =>
@@ -12392,7 +12401,7 @@ fn composer_menu(layer : comma_ui::Layer, shell : view::View, menu : ComposerMen
     // (`AI_INPUT_MENU_MAX_HEIGHT_PX` is the ScrollArea viewport's `maxHeight` inside the list level's `p-md`
     // (AiInputMenuPanel.tsx, `aiInputMenuLevelList`), inside the panel's 0.5px border: the panel is that much taller than
     // 320, and the rows' fades sit on the viewport, never on the level's inset)
-    let _ = p.width(view::Live::Is(Some(ai_input_menu_width))).max_height(view::Live::Is(Some(ai_input_menu_max_height + comma_tokens::space_md * 2.0 + comma_tokens::border_width_0_5 * 2.0))).clips(view::Live::Is(true))
+    let _ = p.width(view::Live::Is(Some(ai_input_menu_width))).max_height(view::Live::Is(Some(ai_input_menu_max_height + comma_tokens::space_md * 2.0 + comma_tokens::border_width_0_5 * 2.0)))
     // (the border's 0.5px, then `p-md`)
     .padding(view::Live::Is((comma_tokens::space_md + comma_tokens::border_width_0_5, comma_tokens::space_md + comma_tokens::border_width_0_5, comma_tokens::space_md + comma_tokens::border_width_0_5, comma_tokens::space_md + comma_tokens::border_width_0_5)))
     .says(view::Live::Is(Some(view::said(view::Role::List, label=if signals::untracked(fn() { token.get().0 }) == "/" { msg("chat_command_menu") } else { msg("chat_mention_menu") }))))

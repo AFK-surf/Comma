@@ -442,6 +442,492 @@ defmodule SalixIM.ProactiveScopeMuteTest do
       refute Map.has_key?(MailInteraction.scope_rules(b_reclaimed, @owner), scope_a["key"])
       assert Map.has_key?(MailInteraction.scope_rules(b_reclaimed, @owner), scope_b["key"])
     end
+
+    test "supports site_host scopes, anchor key extraction, and desktop tr_dismiss unification" do
+      assert ProactiveScope.valid_key?("site_host:notion.so")
+      assert ProactiveScope.valid_key?("site_host:docs.google.com")
+      refute ProactiveScope.valid_key?("site_host:Notion.so")
+      refute ProactiveScope.valid_key?("site_host:notion.so/page")
+      refute ProactiveScope.valid_key?("site_host:notion..so")
+
+      assert ProactiveScope.key_from_anchor(%{
+               "type" => "slack",
+               "channel" => "C012345678",
+               "key" => "slack:acme/C012345678/1700000000.000100"
+             }) == "slack_channel:C012345678"
+
+      # Never returns a scope key for 1:1 Slack DMs (D*)
+      assert ProactiveScope.key_from_anchor(%{
+               "type" => "slack",
+               "channel" => "D012345678",
+               "key" => "slack:acme/D012345678/1700000000.000100"
+             }) == nil
+
+      assert ProactiveScope.key_from_anchor(%{
+               "type" => "github",
+               "owner" => "AFK-surf",
+               "repo" => "Cue",
+               "key" => "github:afk-surf/cue/pull/1"
+             }) == "github_repo:afk-surf/cue"
+
+      assert ProactiveScope.key_from_anchor(%{
+               "type" => "notion",
+               "key" => "notion:" <> String.duplicate("a", 32)
+             }) ==
+               "site_host:notion.so"
+
+      assert ProactiveScope.key_from_anchor(%{
+               "type" => "drive",
+               "key" => "drive:" <> String.duplicate("b", 24)
+             }) ==
+               "site_host:docs.google.com"
+
+      assert ProactiveScope.keys_from_anchor(%{
+               "type" => "drive",
+               "key" => "drive:" <> String.duplicate("b", 24)
+             }) == ["site_host:docs.google.com", "site_host:drive.google.com"]
+
+      # Two desktop Notion tr_dismiss entries count toward should_prompt_scope_mute?
+      notion_scope = %{"key" => "site_host:notion.so", "label" => "notion.so"}
+      notion_conv = %{"metadata" => %{"proactive" => %{@owner => %{"enabled" => true}}}}
+
+      notion_conv =
+        Enum.reduce(1..2, notion_conv, fn idx, acc ->
+          rk = "rk1:" <> String.duplicate(Integer.to_string(idx), 32)
+          mk = MailInteraction.tr_key(rk)
+          page_id = String.duplicate(Integer.to_string(idx), 32)
+
+          acc =
+            MailInteraction.tr_apply(
+              acc,
+              @owner,
+              %{
+                "action" => "tr_observe",
+                "key" => mk,
+                "root_key" => rk,
+                "anchor" => "notion:" <> page_id,
+                "title" => "Notion Doc #{idx}",
+                "source_url" => "https://www.notion.so/" <> page_id,
+                "evidence_rev" => "rev#{idx}",
+                "edges" => [],
+                "reopen" => false
+              },
+              @now_ms + idx * 1_000,
+              "tn#{idx}"
+            )
+
+          obs = MailInteraction.tr_entries(acc)[mk]
+
+          MailInteraction.tr_apply(
+            acc,
+            @owner,
+            %{
+              "action" => "tr_dismiss",
+              "key" => mk,
+              "intent_epoch" => obs["message_id"]
+            },
+            @now_ms + idx * 1_000 + 500,
+            "tnd#{idx}"
+          )
+        end)
+
+      assert MailInteraction.should_prompt_scope_mute?(
+               notion_conv,
+               @owner,
+               notion_scope,
+               @now_ms + 10_000
+             )
+
+      # tr_dismiss stamps resolution="dismissed" and changed_at=now, and integrates with
+      # tr_dismissed_recently?, scope_muted_or_brief_only?, and should_prompt_scope_mute?
+      root_key = "rk1:" <> String.duplicate("1", 32)
+      mail_key = MailInteraction.tr_key(root_key)
+      slack_url = "https://acme.slack.com/archives/C012345678/p1700000000000100"
+
+      conv = %{"metadata" => %{"proactive" => %{@owner => %{"enabled" => true}}}}
+
+      conv =
+        MailInteraction.tr_apply(
+          conv,
+          @owner,
+          %{
+            "action" => "tr_observe",
+            "key" => mail_key,
+            "root_key" => root_key,
+            "anchor" => "slack:acme/C012345678/1700000000.000100",
+            "title" => "Release checklist",
+            "source_url" => slack_url,
+            "evidence_rev" => "rev1",
+            "edges" => [],
+            "reopen" => false
+          },
+          @now_ms,
+          "ts1"
+        )
+
+      observed = MailInteraction.tr_entries(conv)[mail_key]
+
+      conv =
+        MailInteraction.tr_apply(
+          conv,
+          @owner,
+          %{
+            "action" => "tr_dismiss",
+            "key" => mail_key,
+            "intent_epoch" => observed["message_id"]
+          },
+          @now_ms + 1_000,
+          "ts2"
+        )
+
+      dismissed = MailInteraction.tr_entries(conv)[mail_key]
+
+      assert dismissed["state"] == "handled"
+      assert dismissed["resolution"] == "dismissed"
+      assert dismissed["changed_at"] == @now_ms + 1_000
+
+      assert MailInteraction.tr_dismissed_recently?(conv, @owner, root_key, @now_ms)
+      assert MailInteraction.tr_dismissed_recently?(conv, @owner, slack_url, @now_ms)
+
+      assert MailInteraction.tr_dismissed_recently?(
+               conv,
+               @owner,
+               slack_url <> "?thread_ts=1700000000.000100",
+               @now_ms
+             )
+
+      refute MailInteraction.tr_dismissed_recently?(conv, @owner, root_key, @now_ms + 5_000)
+
+      # Configure muted rule -> scope_muted_or_brief_only? returns true; clear -> false
+      muted_conv =
+        MailInteraction.configure_scope_rule(
+          conv,
+          @owner,
+          "site_host:notion.so",
+          "muted",
+          "notion.so",
+          "req-mute-1",
+          @now_ms + 2_000,
+          "ts3"
+        )
+
+      assert MailInteraction.scope_muted_or_brief_only?(muted_conv, @owner, "site_host:notion.so")
+
+      cleared_conv =
+        MailInteraction.configure_scope_rule(
+          muted_conv,
+          @owner,
+          "site_host:notion.so",
+          "clear",
+          "notion.so",
+          "req-clear-1",
+          @now_ms + 3_000,
+          "ts4"
+        )
+
+      refute MailInteraction.scope_muted_or_brief_only?(
+               cleared_conv,
+               @owner,
+               "site_host:notion.so"
+             )
+
+      # N2: trailing newline rejected by \A..\z
+      refute ProactiveScope.valid_key?("site_host:notion.so\n")
+
+      # R1: Home item key_from_item / from_item match @doc_site_hosts and integrate with scope_muted_or_brief_only?
+      notion_item = %{"url" => "https://www.notion.so/acme/Spec-0123456789abcdef0123456789abcdef"}
+      docs_item = %{"url" => "https://docs.google.com/document/d/abc12345678901234567890/edit"}
+      dm_item = %{"url" => "https://acme.slack.com/archives/D012345678/p1700000000000100"}
+
+      assert ProactiveScope.key_from_item(notion_item) == "site_host:notion.so"
+
+      assert ProactiveScope.from_item(notion_item) == %{
+               "key" => "site_host:notion.so",
+               "label" => "notion.so"
+             }
+
+      assert ProactiveScope.key_from_item(docs_item) == "site_host:docs.google.com"
+      assert ProactiveScope.key_from_item(dm_item) == nil
+
+      assert MailInteraction.scope_muted_or_brief_only?(
+               muted_conv,
+               @owner,
+               ProactiveScope.key_from_item(notion_item)
+             )
+
+      # N1: Slack D* DM desktop tr entry must never fall back to site_host:
+      assert ProactiveScope.key_from_entry(%{
+               "source_url" => "https://acme.slack.com/archives/D012345678/p1700000000000100",
+               "tr" => %{"anchor" => "slack:acme/D012345678/1700000000.000100"}
+             }) == nil
+
+      # B1: Feishu openChatId and Gmail fragment distinguish items on the same platform
+      feishu_a = "https://applink.feishu.cn/client/chat/open?openChatId=oc_aaa111"
+      feishu_b = "https://applink.feishu.cn/client/chat/open?openChatId=oc_bbb222"
+      gmail_a = "https://mail.google.com/mail/u/0/#inbox/msg_aaa111"
+      gmail_b = "https://mail.google.com/mail/u/0/#inbox/msg_bbb222"
+
+      url_conv = %{"metadata" => %{"proactive" => %{@owner => %{"enabled" => true}}}}
+
+      url_conv =
+        Enum.reduce(
+          [
+            {"feishu_a", "rk1:" <> String.duplicate("a", 32), feishu_a},
+            {"gmail_a", "rk1:" <> String.duplicate("b", 32), gmail_a}
+          ],
+          url_conv,
+          fn {tag, rk, url}, acc ->
+            mk = MailInteraction.tr_key(rk)
+
+            acc =
+              MailInteraction.tr_apply(
+                acc,
+                @owner,
+                %{
+                  "action" => "tr_observe",
+                  "key" => mk,
+                  "root_key" => rk,
+                  "anchor" => "github:acme/repo/issues/1",
+                  "title" => tag,
+                  "source_url" => url,
+                  "evidence_rev" => "rev1",
+                  "edges" => [],
+                  "reopen" => false
+                },
+                @now_ms,
+                "t_" <> tag
+              )
+
+            obs = MailInteraction.tr_entries(acc)[mk]
+
+            MailInteraction.tr_apply(
+              acc,
+              @owner,
+              %{
+                "action" => "tr_dismiss",
+                "key" => mk,
+                "intent_epoch" => obs["message_id"]
+              },
+              @now_ms + 500,
+              "td_" <> tag
+            )
+          end
+        )
+
+      assert MailInteraction.tr_dismissed_recently?(url_conv, @owner, feishu_a, @now_ms)
+      refute MailInteraction.tr_dismissed_recently?(url_conv, @owner, feishu_b, @now_ms)
+      assert MailInteraction.tr_dismissed_recently?(url_conv, @owner, gmail_a, @now_ms)
+      refute MailInteraction.tr_dismissed_recently?(url_conv, @owner, gmail_b, @now_ms)
+
+      # N5: reopen clears resolution and dismissed_at so reopened topic is no longer treated as dismissed
+      rk_reopen = "rk1:" <> String.duplicate("a", 32)
+      mk_reopen = MailInteraction.tr_key(rk_reopen)
+
+      reopened_conv =
+        MailInteraction.tr_apply(
+          url_conv,
+          @owner,
+          %{
+            "action" => "tr_observe",
+            "key" => mk_reopen,
+            "root_key" => rk_reopen,
+            "anchor" => "github:acme/repo/issues/1",
+            "title" => "feishu_a reopened",
+            "source_url" => feishu_a,
+            "evidence_rev" => "rev2",
+            "edges" => [],
+            "reopen" => true
+          },
+          @now_ms + 2_000,
+          "tr_reopen"
+        )
+
+      reopened_entry = MailInteraction.tr_entries(reopened_conv)[mk_reopen]
+      refute Map.has_key?(reopened_entry, "resolution")
+      refute Map.has_key?(reopened_entry, "dismissed_at")
+      refute MailInteraction.tr_dismissed_recently?(reopened_conv, @owner, feishu_a, @now_ms)
+
+      # B2: steering 3 times uses tr["steered"] and does NOT consume automatic tr["drafted"] rerun quota
+      steer_conv =
+        MailInteraction.tr_apply(
+          reopened_conv,
+          @owner,
+          %{
+            "action" => "tr_draft",
+            "key" => mk_reopen,
+            "intent_epoch" => reopened_entry["message_id"],
+            "draft_id" => "dr_steer_decouple",
+            "draft_rev" => 1,
+            "evidence_rev" => "rev2"
+          },
+          @now_ms + 3_000,
+          "td_1"
+        )
+
+      steer_conv =
+        Enum.reduce(2..4, steer_conv, fn rev, acc ->
+          MailInteraction.tr_apply(
+            acc,
+            @owner,
+            %{
+              "action" => "tr_draft",
+              "key" => mk_reopen,
+              "intent_epoch" => reopened_entry["message_id"],
+              "draft_id" => "dr_steer_decouple",
+              "draft_rev" => rev,
+              "evidence_rev" => "rev2",
+              "steer" => true
+            },
+            @now_ms + 3_000 + rev * 100,
+            "ts_#{rev}"
+          )
+        end)
+
+      assert MailInteraction.tr_steered_count(
+               MailInteraction.tr_entries(steer_conv)[mk_reopen],
+               @now_ms + 4_000
+             ) == 3
+
+      # Automatic non-steer rerun still succeeds (drafted only has 1 entry, <= 2 reruns)
+      rerun_conv =
+        MailInteraction.tr_apply(
+          steer_conv,
+          @owner,
+          %{
+            "action" => "tr_draft",
+            "key" => mk_reopen,
+            "intent_epoch" => reopened_entry["message_id"],
+            "draft_id" => "dr_steer_decouple",
+            "draft_rev" => 5,
+            "evidence_rev" => "rev3"
+          },
+          @now_ms + 5_000,
+          "td_rerun"
+        )
+
+      assert get_in(MailInteraction.tr_entries(rerun_conv)[mk_reopen], [
+               "tr",
+               "draft",
+               "draft_rev"
+             ]) ==
+               5
+    end
+  end
+
+  describe "Feishu/Lark document site_host scope and desktop_note page_origin" do
+    test "doc_site_key_from_url supports Feishu/Lark doc paths and rejects messenger/mail/chat routes" do
+      for url <- [
+            "https://acme.feishu.cn/docx/abc123",
+            "https://acme.feishu.cn/docs/doc456",
+            "https://acme.feishu.cn/wiki/wik789",
+            "https://acme.feishu.cn/sheets/sht111",
+            "https://acme.feishu.cn/base/bas222",
+            "https://acme.feishu.cn/minutes/min333",
+            "https://acme.feishu.cn/mindnotes/mnd444",
+            "https://www.feishu.cn/docx/root1"
+          ] do
+        expected =
+          if String.contains?(url, "acme."),
+            do: "site_host:acme.feishu.cn",
+            else: "site_host:feishu.cn"
+
+        assert ProactiveScope.doc_site_key_from_url(url) == expected
+        assert ProactiveScope.key_from_item(%{"url" => url}) == expected
+
+        assert ProactiveScope.from_item(%{"url" => url}) == %{
+                 "key" => expected,
+                 "label" => String.replace_prefix(expected, "site_host:", "")
+               }
+      end
+
+      assert ProactiveScope.doc_site_key_from_url("https://team.larksuite.com/docx/xyz") ==
+               "site_host:team.larksuite.com"
+
+      for rejected <- [
+            "https://acme.feishu.cn/messenger/chat",
+            "https://acme.feishu.cn/mail/inbox",
+            "https://acme.feishu.cn/client/chat/123",
+            "https://acme.feishu.cn/client/message/456",
+            "https://team.larksuite.com/messenger/",
+            "https://team.larksuite.com/mail/",
+            "https://acme.feishu.cn/docx/../messenger",
+            "https://acme.feishu.cn/docx/%2e%2e/messenger",
+            "https://acme.feishu.cn/docx/%2E%2E/mail",
+            "https://acme.feishu.cn/docx/..\\messenger",
+            "http://acme.feishu.cn/docx/insecure",
+            "https://user:pass@acme.feishu.cn/docx/userinfo"
+          ] do
+        assert ProactiveScope.doc_site_key_from_url(rejected) == nil
+        assert ProactiveScope.key_from_item(%{"url" => rejected}) == nil
+      end
+    end
+
+    test "site_host_from_origin and keys_from_anchor cover subdomain and parent domain for desktop_note" do
+      assert ProactiveScope.site_host_from_origin("https://ACME.Feishu.CN") == "acme.feishu.cn"
+      assert ProactiveScope.site_host_from_origin("https://www.feishu.cn/") == "feishu.cn"
+      assert ProactiveScope.site_host_from_origin("http://acme.feishu.cn") == nil
+      assert ProactiveScope.site_host_from_origin("https://user@acme.feishu.cn") == nil
+      assert ProactiveScope.site_host_from_origin("https://acme.feishu.cn/docx/abc") == nil
+      assert ProactiveScope.site_host_from_origin("not-a-url") == nil
+
+      assert ProactiveScope.keys_from_anchor(%{
+               "type" => "desktop_note",
+               "site_host" => "acme.feishu.cn"
+             }) == ["site_host:acme.feishu.cn", "site_host:feishu.cn"]
+
+      assert ProactiveScope.keys_from_anchor(%{
+               "type" => "desktop_note",
+               "site_host" => "team.larksuite.com"
+             }) == ["site_host:team.larksuite.com", "site_host:larksuite.com"]
+
+      assert ProactiveScope.keys_from_anchor(%{"type" => "desktop_note"}) == []
+    end
+
+    test "tr_observe persists site_host scope so 2 desktop_note dismissals feed should_prompt_scope_mute?" do
+      scope = %{"key" => "site_host:acme.feishu.cn", "label" => "acme.feishu.cn"}
+      conv = %{"metadata" => %{}}
+
+      conv =
+        Enum.reduce(1..2, conv, fn i, acc ->
+          rk = "rk1:feishu_doc_#{i}"
+          mk = MailInteraction.tr_key(rk)
+
+          acc =
+            MailInteraction.tr_apply(
+              acc,
+              @owner,
+              %{
+                "action" => "tr_observe",
+                "key" => mk,
+                "root_key" => rk,
+                "anchor" => "desktop_note:" <> String.duplicate("a#{i}", 16),
+                "title" => "Feishu Doc #{i}",
+                "evidence_rev" => "rev_#{i}",
+                "edges" => [],
+                "scope" => scope
+              },
+              @now_ms - (3 - i) * 10_000,
+              "obs_#{i}"
+            )
+
+          entry = MailInteraction.tr_entries(acc)[mk]
+          assert ProactiveScope.key_from_entry(entry) == "site_host:acme.feishu.cn"
+
+          MailInteraction.tr_apply(
+            acc,
+            @owner,
+            %{
+              "action" => "tr_dismiss",
+              "key" => mk,
+              "intent_epoch" => entry["message_id"]
+            },
+            @now_ms - (3 - i) * 5_000,
+            "dis_#{i}"
+          )
+        end)
+
+      assert MailInteraction.should_prompt_scope_mute?(conv, @owner, scope, @now_ms)
+    end
   end
 
   defp dismissed_entry(key, scope, changed_at) do

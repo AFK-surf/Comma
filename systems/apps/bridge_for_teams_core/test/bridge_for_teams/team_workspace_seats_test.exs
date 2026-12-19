@@ -294,8 +294,18 @@ defmodule BridgeForTeams.TeamWorkspaceSeatsTest do
     org: org,
     owner: owner
   } do
-    conn = %BridgeForTeams.Schema.OrgSsoConnection{org_id: org.id, default_role: "member"}
-    claims = %{"email" => "sso-member@example.com", "email_verified" => true}
+    conn = %BridgeForTeams.Schema.OrgSsoConnection{
+      org_id: org.id,
+      issuer: "https://idp.example.com",
+      default_role: "member"
+    }
+
+    claims = %{
+      "sub" => "sso-member-sub",
+      "email" => "sso-member@example.com",
+      "email_verified" => true
+    }
+
     sync_mapping()
     start_subscription(org, owner, 1)
 

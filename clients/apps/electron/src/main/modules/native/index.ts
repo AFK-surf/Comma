@@ -66,6 +66,7 @@ import type { FilesProvider } from "../files/downloads";
 import type { SynchronicityProvider } from "../synchronicity";
 import type { MacAppsProvider } from "../mac-apps";
 import type { BlenderProvider } from "../blender";
+import { unavailableSkydiveAuth, type SkydiveAuthProvider } from "../../skydive-host";
 import type { LocalFilePickerProvider } from "../local-files/picker";
 import type { AudioCaptureProvider } from "../audio-capture";
 import type { MeetingPresenceProvider } from "../meeting-presence";
@@ -502,6 +503,7 @@ export function registerNativeBridgeHandlers({
   connectorRuntime,
   macApps,
   blender,
+  skydive = unavailableSkydiveAuth,
   synchronicity,
   voiceCall = noVoiceCall,
   windowAppearance,
@@ -543,6 +545,7 @@ export function registerNativeBridgeHandlers({
   connectorRuntime: ConnectorRuntimeProvider;
   macApps: MacAppsProvider;
   blender: BlenderProvider;
+  skydive?: SkydiveAuthProvider;
   synchronicity: SynchronicityProvider;
   /** Absent: no call socket (no core), and the window's audio goes nowhere. */
   voiceCall?: VoiceCallProvider;
@@ -592,6 +595,7 @@ export function registerNativeBridgeHandlers({
       connectorRuntime,
       macApps,
       blender,
+      skydive,
       synchronicity,
       voiceCall,
       windowAppearance,

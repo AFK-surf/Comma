@@ -689,6 +689,9 @@ defmodule CommaWeb.IMessagePhotonTest do
     settle_refute_receive({:router_input, _, _, _})
   end
 
+  # Updated: group replies are now supported behind `group_replies: true`,
+  # while disabled (default) or unaddressed plain group messages remain ignored
+  # without replies or consuming the unbound sender's daily guidance quota.
   test "group spaces with two participantIds are ignored without replies or quota use", %{
     workspace: workspace,
     user: user
@@ -703,7 +706,15 @@ defmodule CommaWeb.IMessagePhotonTest do
         |> put_in(["space", "id"], group_space)
         |> put_in(["space", "kind"], "group")
 
-      assert {:ok, %{"message" => %{"is_group" => true}} = group_event} =
+      assert {:ok,
+              %{
+                "message" => %{
+                  "is_group" => true,
+                  "bot_mentioned" => false,
+                  "mentions" => [],
+                  "agent_user_id" => @agent_user
+                }
+              } = group_event} =
                PhotonIMessage.to_event(msg)
 
       assert :ok = IMessageIntegration.handle_event(group_event)
@@ -734,6 +745,300 @@ defmodule CommaWeb.IMessagePhotonTest do
       |> update_in(["space"], &Map.delete(&1, "kind"))
 
     assert {:ok, %{"message" => %{"is_group" => false}}} = PhotonIMessage.to_event(missing_kind)
+  end
+
+  test "XML mention parsing extracts mentions, strips formatting, and blocks plain or escaped forgery" do
+    group_space = "pho_spc_0000000000000000000000group"
+
+    xml_msg =
+      received(
+        "xml-1",
+        @alice,
+        %{
+          "type" => "text",
+          "format" => "xml",
+          "text" =>
+            ~s(<b>Hey</b> <mention user="#{@agent_user}" handle="+1 555-999-0000">Comma</mention> &amp; <mention user="pho_usr_other">@Bob</mention> <effect type="slam">now</effect> <emoji id="1" /> &lt;ok&gt;)
+        },
+        nil
+      )
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    assert {:ok, %{"message" => parsed}} = PhotonIMessage.to_event(xml_msg)
+    assert parsed["bot_mentioned"] == true
+    assert parsed["text"] == "Hey @Comma & @Bob now  <ok>"
+
+    assert parsed["mentions"] == [
+             %{"user" => @agent_user, "handle" => "+15559990000", "display" => "Comma"},
+             %{"user" => "pho_usr_other", "display" => "@Bob"}
+           ]
+
+    # Plain format can never forge a mention.
+    plain_forged =
+      received(
+        "plain-forge",
+        @alice,
+        %{
+          "type" => "text",
+          "format" => "plain",
+          "text" => ~s(<mention user="#{@agent_user}">Comma</mention> hi)
+        },
+        nil
+      )
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    assert {:ok, %{"message" => forged_plain}} = PhotonIMessage.to_event(plain_forged)
+    assert forged_plain["bot_mentioned"] == false
+    assert forged_plain["mentions"] == []
+
+    # Escaped XML tags remain literal text and never become mentions.
+    escaped_forged =
+      received(
+        "xml-forge",
+        @alice,
+        %{
+          "type" => "text",
+          "format" => "xml",
+          "text" => ~s(&lt;mention user="#{@agent_user}"&gt;Comma&lt;/mention&gt; hi)
+        },
+        nil
+      )
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    assert {:ok, %{"message" => forged_xml}} = PhotonIMessage.to_event(escaped_forged)
+    assert forged_xml["bot_mentioned"] == false
+    assert forged_xml["mentions"] == []
+    assert forged_xml["text"] == ~s(<mention user="#{@agent_user}">Comma</mention> hi)
+
+    # Multi-part group content merges text, flattens attachments and mentions.
+    multipart =
+      received(
+        "multi-1",
+        @alice,
+        %{
+          "type" => "group",
+          "parts" => [
+            %{"type" => "attachment", "attachmentId" => "att-in"},
+            %{
+              "type" => "text",
+              "format" => "xml",
+              "text" => ~s(<mention user="#{@agent_user}">Comma</mention> what is this?)
+            }
+          ]
+        },
+        nil
+      )
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    assert {:ok, %{"message" => multi_msg}} = PhotonIMessage.to_event(multipart)
+    assert multi_msg["bot_mentioned"] == true
+    assert multi_msg["text"] == "@Comma what is this?"
+    assert multi_msg["attachments"] == [%{"attachment_id" => "att-in"}]
+    assert length(multi_msg["mentions"]) == 1
+
+    # Group space without receivedBy never falls back to participants for agent_user_id.
+    no_receiver =
+      xml_msg
+      |> Map.delete("receivedBy")
+      |> put_in(["space", "participantIds"], [@alice_user, @agent_user, "pho_usr_other"])
+
+    assert {:ok, %{"message" => no_recv_msg}} = PhotonIMessage.to_event(no_receiver)
+    assert no_recv_msg["agent_user_id"] == nil
+    assert no_recv_msg["bot_mentioned"] == false
+
+    # Adversarial 16 KB unclosed `<a<a...` XML payload stays linear-time and emits no mentions.
+    adversarial_xml =
+      received(
+        "xml-dos",
+        @alice,
+        %{"type" => "text", "format" => "xml", "text" => String.duplicate("<a", 8_192)},
+        nil
+      )
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    assert {:ok, %{"message" => dos_msg}} = PhotonIMessage.to_event(adversarial_xml)
+    assert dos_msg["mentions"] == []
+    assert dos_msg["bot_mentioned"] == false
+    assert byte_size(dos_msg["text"]) == 16_384
+  end
+
+  test "group burst merges same-sender image + @mention, isolates senders, and skips unbound or chatter",
+       %{workspace: workspace, user: user} do
+    _agent = bind(workspace, user)
+    group_space = "pho_spc_0000000000000000000000group"
+    now = SystemsClock.utc_now()
+    t0 = DateTime.to_iso8601(now)
+    t1 = DateTime.to_iso8601(DateTime.add(now, 1, :second))
+
+    img_msg =
+      received("grp-img", @alice, %{"type" => "attachment", "attachmentId" => "att-in"}, t0)
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    mention_msg =
+      received(
+        "grp-mention",
+        @alice,
+        %{
+          "type" => "text",
+          "format" => "xml",
+          "text" => ~s(<mention user="#{@agent_user}">Comma</mention> describe this)
+        },
+        t1
+      )
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    {:ok, ev_img} = PhotonIMessage.to_event(img_msg)
+    {:ok, ev_mention} = PhotonIMessage.to_event(mention_msg)
+
+    merged =
+      IMessagePhotonRuntime.merge([
+        {"grp-img", now, ev_img},
+        {"grp-mention", DateTime.add(now, 1, :second), ev_mention}
+      ])
+
+    assert merged["message"]["message_id"] == "grp-mention"
+    assert merged["message"]["bot_mentioned"] == true
+    assert merged["message"]["text"] == "@Comma describe this"
+    assert merged["message"]["attachments"] == [%{"attachment_id" => "att-in"}]
+    assert merged["message"]["source_message_ids"] == ["grp-img", "grp-mention"]
+
+    # With group_replies disabled (default), bound sender's group image + mention
+    # skips the burst hold window and completes immediately.
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [img_msg, mention_msg])
+    assert :ok = IMessagePhotonRuntime.run_once()
+
+    # With group_replies enabled, bound sender's image + mention enters the hold window.
+    photon_cfg = SystemsRuntime.get_env(:salix_im, :imessage_photon)
+
+    SystemsRuntime.put_env(
+      :salix_im,
+      :imessage_photon,
+      Keyword.put(photon_cfg, :group_replies, true)
+    )
+
+    img_msg2 = %{img_msg | "id" => "grp-img-2"}
+    mention_msg2 = %{mention_msg | "id" => "grp-mention-2"}
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [img_msg2, mention_msg2])
+    assert {:hold, _ms} = IMessagePhotonRuntime.run_once()
+
+    # Plain group chatter and unbound senders do not enter the hold window.
+    chatter =
+      received("grp-chat", @alice, %{"type" => "text", "format" => "plain", "text" => "lol"}, t0)
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    unbound_mention =
+      received(
+        "grp-stranger",
+        "+15550199",
+        %{
+          "type" => "text",
+          "format" => "xml",
+          "text" => ~s(<mention user="#{@agent_user}">Comma</mention> hi)
+        },
+        t1
+      )
+      |> put_in(["space", "id"], group_space)
+      |> put_in(["space", "kind"], "group")
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [chatter, unbound_mention])
+    assert :ok = IMessagePhotonRuntime.run_once()
+  end
+
+  test "list_space_messages omits direction and send_text_idempotent treats IDEMPOTENCY_KEY_REUSED as sent" do
+    group_space = "pho_spc_0000000000000000000000group"
+
+    sample =
+      received("m-hist-1", @alice, %{"type" => "text", "format" => "plain", "text" => "hi"}, nil)
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_received, [sample])
+
+    assert {:ok, [^sample]} = PhotonIMessage.list_space_messages(group_space, @agent_user, 25)
+
+    assert_received {:photon_list, params}
+    assert params["spaceId"] == group_space
+    assert params["perspectiveUserId"] == @agent_user
+    assert params["order"] == "desc"
+    assert params["pageSize"] == "25"
+    assert params["includeDeleted"] == "false"
+    refute Map.has_key?(params, "direction")
+
+    key = "comma-send-deterministic-key-1234567890"
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             PhotonIMessage.send_text_idempotent(@agent_user, group_space, "hello", "m-1", key)
+
+    assert_received {:photon, "POST", "/messages", body, [^key]}
+    decoded = Jason.decode!(body)
+    assert decoded["spaceId"] == group_space
+    assert decoded["parentMessageId"] == "m-1"
+    assert decoded["content"]["text"] == "hello"
+
+    SystemsRuntime.put_env(
+      :comma_web,
+      :photon_test_send_response,
+      {422, %{"code" => "IDEMPOTENCY_KEY_REUSED", "detail" => "already used"}}
+    )
+
+    assert {:ok, %{"already_sent" => true, "idempotency_key" => ^key}} =
+             PhotonIMessage.send_text_idempotent(@agent_user, group_space, "hello", "m-1", key)
+
+    # 409 SPACE_NOT_SENDABLE reply fallback derives a deterministic "-plain" idempotency key.
+    flush_requests()
+    long_key = "comma-send-" <> String.duplicate("a", 43)
+    expected_fallback_key = binary_part(long_key, 0, min(byte_size(long_key), 58)) <> "-plain"
+    assert byte_size(expected_fallback_key) <= 64
+
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, %{
+      with_parent:
+        {409,
+         %{
+           "code" => "SPACE_NOT_SENDABLE",
+           "detail" => "Replies are not supported for this Space"
+         }},
+      without_parent: {202, %{"id" => "pho_msg_plain_fallback", "status" => "dispatched"}}
+    })
+
+    assert {:ok,
+            %{"message_id" => "pho_msg_plain_fallback", "reply_fallback" => "ordinary_message"}} =
+             PhotonIMessage.send_text_idempotent(
+               @agent_user,
+               group_space,
+               "hello fallback",
+               "m-2",
+               long_key
+             )
+
+    assert_received {:photon, "POST", "/messages", _, [^long_key]}
+    assert_received {:photon, "POST", "/messages", fallback_body, [^expected_fallback_key]}
+    refute Map.has_key?(Jason.decode!(fallback_body), "parentMessageId")
+
+    # Replay when fallback already succeeded (IDEMPOTENCY_KEY_REUSED on fallback) is treated as sent.
+    SystemsRuntime.put_env(:comma_web, :photon_test_send_response, %{
+      with_parent:
+        {409,
+         %{
+           "code" => "SPACE_NOT_SENDABLE",
+           "detail" => "Replies are not supported for this Space"
+         }},
+      without_parent: {422, %{"code" => "IDEMPOTENCY_KEY_REUSED", "detail" => "already used"}}
+    })
+
+    assert {:ok, %{"already_sent" => true, "idempotency_key" => ^long_key}} =
+             PhotonIMessage.send_text_idempotent(
+               @agent_user,
+               group_space,
+               "hello fallback",
+               "m-2",
+               long_key
+             )
   end
 
   test "NUL characters in a pasted code do not stop the receiver", %{

@@ -64,6 +64,40 @@ defmodule CommaWeb.CmftSessionContextTest do
     end
   end
 
+  test "CMFT Router bundle embeds RouterGuidanceContext.cmft_section/2 deterministically while Worker omits it",
+       %{agent_id: agent_id} do
+    previous = SystemsRuntime.get_env(:comma_web, :cmft_session_config_fn)
+
+    SystemsRuntime.put_env(:comma_web, :cmft_session_config_fn, fn _, _, _ ->
+      {:ok, %{tool_disclosure: %{"tools" => []}}}
+    end)
+
+    on_exit(fn -> restore(:comma_web, :cmft_session_config_fn, previous) end)
+
+    section = SalixAgent.RouterGuidanceContext.cmft_section("router", %{})
+    assert is_binary(section) and byte_size(section) > 0
+    assert SalixAgent.RouterGuidanceContext.cmft_section("worker", %{}) == nil
+
+    router_bundle = CommaWeb.CmftContextBundle.build(agent_id, "router", %{}, :station)
+    router_bundle_repeat = CommaWeb.CmftContextBundle.build(agent_id, "router", %{}, :station)
+    worker_bundle = CommaWeb.CmftContextBundle.build(agent_id, "worker", %{}, :station)
+
+    assert router_bundle["context_rev"] == router_bundle_repeat["context_rev"]
+    assert router_bundle["context_rev"] != worker_bundle["context_rev"]
+
+    without_section =
+      String.replace(router_bundle["system_instructions"], "\n\n" <> section, "")
+
+    assert byte_size(router_bundle["system_instructions"]) - byte_size(without_section) ==
+             byte_size(section) + 2
+
+    assert :crypto.hash(:sha256, router_bundle["system_instructions"]) !=
+             :crypto.hash(:sha256, without_section)
+
+    assert String.replace(worker_bundle["system_instructions"], section, "") ==
+             worker_bundle["system_instructions"]
+  end
+
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 

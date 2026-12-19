@@ -215,7 +215,7 @@ pub struct LiveControlClient {
   core : comma_core::Core; dispatch : (comma_core::CoreCmd) -> Unit; device_of : (String) -> Option[String]
   pub reducer : LiveControlReducer; pub mut model_override : Option[String]
   mut ws : String; mut device : String; mut core_gen : Int; mut started : Bool; mut seen_ver : Int; mut dismissed : Bool
-  mut cmd_id : String; mut cmd_text : String; mut cmd_sent : Bool; mut cancelled_cid : String; mut uncertain_halt : Bool
+  mut cmd_id : String; mut cmd_text : String; mut cmd_sent : Bool; cancelled_cids : Array[String]; mut uncertain_halt : Bool
   typed : Array[String]; mut deadline_at : Int64; mut ping_at : Int64; mut awaiting_pong : Bool
   mut feedback : Option[String]; mut pending_draft : Option[String]; pub mut step_count : Int; pub mut step_elapsed_ms_total : Int
   audio_buf : Array[LcAudioItem]; mut audio_buf_bytes : Int; mut audio_overflow : Bool; pub mut audio_ok : Bool; mut audio_fallback : Bool
@@ -227,7 +227,7 @@ pub fn LiveControlClient::new(
   LiveControlClient::{
     log_step: fn(line : String) { hostapi::log(line) },
     core, dispatch, device_of, reducer: LiveControlReducer::new(), model_override, ws: "", device: "", core_gen: 0, started: false, seen_ver: -1, dismissed: false,
-    cmd_id: "", cmd_text: "", cmd_sent: false, cancelled_cid: "", uncertain_halt: false, typed: [],
+    cmd_id: "", cmd_text: "", cmd_sent: false, cancelled_cids: [], uncertain_halt: false, typed: [],
     deadline_at: -1L, ping_at: -1L, awaiting_pong: false, feedback: None, pending_draft: None, step_count: 0, step_elapsed_ms_total: 0,
     audio_buf: [], audio_buf_bytes: 0, audio_overflow: false, audio_cmd_id: "", audio_sealed_ids: [], audio_ok: true, audio_fallback: false,
   }
@@ -262,10 +262,28 @@ fn LiveControlClient::clear_cmd(self : LiveControlClient) -> Unit {
   self.cmd_id = ""; self.cmd_text = ""; self.cmd_sent = false; self.feedback = None; self.typed.clear()
 }
 fn LiveControlClient::reset_conn(self : LiveControlClient) -> Unit {
-  self.core_gen = 0; self.ws = ""; self.device = ""; self.started = false; self.dismissed = false; self.cancelled_cid = ""
+  self.core_gen = 0; self.ws = ""; self.device = ""; self.started = false; self.dismissed = false; self.cancelled_cids.clear()
   self.deadline_at = -1L; self.ping_at = -1L; self.awaiting_pong = false; self.pending_draft = None
   self.clear_audio_buf(); self.audio_overflow = false; self.audio_cmd_id = ""; self.audio_sealed_ids.clear()
   self.clear_cmd(); self.reducer.ready = false; self.reducer.running = false
+}
+fn LiveControlClient::arm_idle(self : LiveControlClient, now : Int64) -> Unit {
+  if self.core_gen != 0 && self.dismissed && self.started && self.cmd_id == "" && self.audio_sealed_ids.is_empty() && self.cancelled_cids.is_empty() {
+    self.deadline_at = now + 15000L
+  }
+}
+fn LiveControlClient::track_cancel(self : LiveControlClient, cid : String) -> Unit {
+  if cid == "" { return }
+  if !self.cancelled_cids.contains(cid) { self.cancelled_cids.push(cid) }
+  if self.started { self.deadline_at = -1L }
+}
+fn LiveControlClient::settle_cancel(self : LiveControlClient, cid : String, now : Int64) -> Unit {
+  if cid == "" { return }
+  let mut removed = false; let mut i = 0
+  while i < self.cancelled_cids.length() {
+    if self.cancelled_cids[i] == cid { let _ = self.cancelled_cids.remove(i); removed = true } else { i += 1 }
+  }
+  if removed { self.arm_idle(now) }
 }
 // `keep_key`: the core keeps a key with more than a minute left (`LiveControlCmd::Disconnect`); a workspace switch revokes it.
 fn LiveControlClient::close_conn(self : LiveControlClient, send_stop : Bool, keep_key~ : Bool = false) -> Unit {
@@ -350,7 +368,7 @@ pub fn LiveControlClient::audio_end(self : LiveControlClient, id : String) -> Un
 pub fn LiveControlClient::submit(self : LiveControlClient, id : String, text : String, ws : String, dev : String, now : Int64) -> Bool {
   let valid = ws != "" && dev != "" && self.core.voice_call_allowed(ws) && comma_protocol::encode_live_control_command(id, text) is Some(_)
   if !valid || !self.ensure(ws, dev, now) { self.fail_step(LC_UNAVAILABLE_TEXT); return false }
-  self.cancelled_cid = ""; self.pending_draft = None
+  self.pending_draft = None
   self.reducer.steps = []; self.feedback = None; self.typed.clear(); self.step_count = 0; self.step_elapsed_ms_total = 0
   self.cmd_id = id; self.cmd_text = text; self.cmd_sent = false
   if self.started { self.flush() } else { self.deadline_at = now + 10000L }; true
@@ -360,7 +378,7 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
     comma_core::LiveControlEvent::Opened(_) => false
     comma_core::LiveControlEvent::Closed(gen, _, _) => if gen != self.core_gen || self.core_gen == 0 { false } else {
       let msg = if self.started { LC_INTERRUPTED_TEXT } else { LC_UNAVAILABLE_TEXT }
-      let active = self.cmd_id != "" || self.cancelled_cid != "" || self.audio_cmd_id != "" || !self.audio_sealed_ids.is_empty() || (!self.dismissed && self.started)
+      let active = self.cmd_id != "" || !self.cancelled_cids.is_empty() || self.audio_cmd_id != "" || !self.audio_sealed_ids.is_empty() || (!self.dismissed && self.started)
       let show = active || !self.started
       if active { self.uncertain_halt = true }
       self.reset_conn(); if show { self.fail_step(msg) }; show
@@ -369,7 +387,7 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
       let message = match comma_protocol::decode_live_control_message(text, self.reducer.session_id) {
         Some(f) => f
         None => {
-          if self.cmd_id != "" || self.cancelled_cid != "" || (!self.dismissed && self.started) { self.uncertain_halt = true }
+          if self.cmd_id != "" || !self.cancelled_cids.is_empty() || (!self.dismissed && self.started) { self.uncertain_halt = true }
           self.close_conn(false); self.fail_step(LC_INTERRUPTED_TEXT); return true
         }
       }
@@ -383,7 +401,7 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
           if !self.started {
             self.started = true; self.deadline_at = -1L; self.ping_at = now + 20000L; self.awaiting_pong = false
             self.flush(); self.flush_audio()
-            if self.core_gen != 0 && self.dismissed && self.cmd_id == "" && self.audio_sealed_ids.is_empty() { self.deadline_at = now + 15000L }
+            self.arm_idle(now)
             if self.core_gen != 0 && !self.dismissed && self.cmd_id == "" && self.audio_cmd_id == "" && self.audio_sealed_ids.is_empty() && self.ws_valid() {
               if self.pending_draft is Some(d) {
                 self.pending_draft = None
@@ -403,14 +421,18 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
           }
           let paused = code == "secure_input" || code == "user_takeover" || code == "screen_locked" || code == "lease_lost"
           if paused || !self.started { self.reducer.apply(frame); self.close_conn(false); return true }
-          if !matches_cmd { if fcid != "" && fcid == self.cancelled_cid { self.cancelled_cid = "" }; return false }
-          self.reducer.apply(frame); self.clear_cmd()
-          if self.dismissed { self.deadline_at = now + 15000L }
+          if !matches_cmd { self.settle_cancel(fcid, now); return false }
+          self.reducer.apply(frame); self.clear_cmd(); self.settle_cancel(fcid, now); self.arm_idle(now)
           true
         }
         comma_protocol::LiveControlServerFrame::Status(st, _, _) =>
           if st.starts_with("paused_") || st == "stopped" { self.reducer.apply(frame); self.close_conn(false); true }
-          else if st == "idle" || st == "handed_off" {
+          else if st == "idle" {
+            if self.cmd_sent && fcid != "" && fcid == self.cmd_id {
+              self.clear_cmd(); self.reducer.apply(frame); self.settle_cancel(fcid, now); self.arm_idle(now)
+              true
+            } else { self.settle_cancel(fcid, now); false }
+          } else if st == "handed_off" {
             if self.cmd_sent && fcid != "" && fcid == self.cmd_id { self.reducer.apply(frame); true } else { false }
           } else if matches_cmd { self.reducer.apply(frame); true } else { false }
         comma_protocol::LiveControlServerFrame::Step(n, atype, _label, outcome, reason, ms) => {
@@ -438,40 +460,47 @@ pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::Li
           true
         } else { false }
         comma_protocol::LiveControlServerFrame::Done(cid, _, steps) => if !self.cmd_sent || cid != self.cmd_id {
-          if cid == self.cancelled_cid { self.cancelled_cid = "" }; false
+          self.settle_cancel(cid, now); false
         } else {
           let c = lc_safe_for_cmd(lc_raw_str(text, "say"), self.cmd_text, self.typed, "Done"); self.clear_cmd()
-          if self.dismissed && self.started { self.deadline_at = now + 15000L }
+          self.settle_cancel(cid, now); self.arm_idle(now)
           self.reducer.apply(comma_protocol::LiveControlServerFrame::Done(cid, c, steps)); true
         }
         comma_protocol::LiveControlServerFrame::Handoff(cid, reason, _) => if !self.cmd_sent || cid != self.cmd_id {
-          if self.cmd_id == "" { self.close_conn(false) }; false
+          self.settle_cancel(cid, now); if self.cmd_id == "" { self.close_conn(false) }; false
         } else {
           let c = lc_safe_for_cmd(lc_raw_str(text, "summary"), self.cmd_text, self.typed, "Task accepted")
           self.reducer.apply(comma_protocol::LiveControlServerFrame::Handoff(cid, reason, c))
           self.close_conn(false); true
         }
         comma_protocol::LiveControlServerFrame::TranscriptPartial(cid, _) => {
-          let _ = cid == self.audio_cmd_id || self.audio_sealed_ids.contains(cid); false
+          let _ = !self.dismissed && (cid == self.audio_cmd_id || self.audio_sealed_ids.contains(cid)); false
         }
         comma_protocol::LiveControlServerFrame::TranscriptFinal(cid, txt) => {
-          if !self.audio_sealed_ids.contains(cid) && cid != self.audio_cmd_id { return false }
-          if self.audio_cmd_id == cid { self.audio_cmd_id = "" }
-          self.drop_sealed(cid)
-          self.cancelled_cid = ""; self.pending_draft = None; self.reducer.steps = []; self.feedback = None; self.typed.clear()
+          let owned = !self.dismissed && cid != "" && (cid == self.audio_cmd_id || self.audio_sealed_ids.contains(cid))
+          if self.audio_cmd_id == cid { self.audio_cmd_id = "" }; self.drop_sealed(cid)
+          if !owned {
+            if !self.started || !self.ws_valid() {
+              self.uncertain_halt = true; self.close_conn(false); self.fail_step(LC_INTERRUPTED_TEXT); return true
+            }
+            if self.cmd_id == cid { self.clear_cmd(); self.reducer.running = false }
+            self.track_cancel(cid); self.lc_send(comma_protocol::encode_live_control_cancel(command_id=cid))
+            return false
+          }
+          self.pending_draft = None; self.reducer.steps = []; self.feedback = None; self.typed.clear()
           self.step_count = 0; self.step_elapsed_ms_total = 0; self.cmd_id = cid; self.cmd_text = txt; self.cmd_sent = true; self.reducer.running = true
           true
         }
         comma_protocol::LiveControlServerFrame::TranscriptError(cid, code) => {
-          if cid != self.audio_cmd_id && !self.audio_sealed_ids.contains(cid) { return false }
+          if self.dismissed || (cid != self.audio_cmd_id && !self.audio_sealed_ids.contains(cid)) { return false }
           if self.audio_cmd_id == cid { self.audio_cmd_id = "" }
           self.drop_sealed(cid)
           if code == "empty_transcript" || code == "superseded" {
-            if self.dismissed && self.cmd_id == "" && self.audio_sealed_ids.is_empty() && self.started { self.deadline_at = now + 15000L }
+            self.arm_idle(now)
             return true
           }
           self.fail_step(lc_transcript_error_text(code))
-          if code == "audio_limit" { self.close_conn(false) } else if self.dismissed && self.cmd_id == "" && self.started { self.deadline_at = now + 15000L }
+          if code == "audio_limit" { self.close_conn(false) } else { self.arm_idle(now) }
           true
         }
       }
@@ -493,7 +522,7 @@ pub fn LiveControlClient::poll(self : LiveControlClient, now : Int64) -> Bool {
   }
   if self.started && self.ping_at >= 0L && now >= self.ping_at {
     if self.awaiting_pong {
-      if self.cmd_id != "" || self.cancelled_cid != "" || (!self.dismissed && self.started) { self.uncertain_halt = true }
+      if self.cmd_id != "" || !self.cancelled_cids.is_empty() || (!self.dismissed && self.started) { self.uncertain_halt = true }
       self.close_conn(false); self.fail_step(LC_INTERRUPTED_TEXT); return true
     }
     self.awaiting_pong = true; self.ping_at = now + 20000L; self.lc_send(comma_protocol::encode_live_control_ping())
@@ -519,11 +548,11 @@ pub fn LiveControlClient::cancel(self : LiveControlClient, now : Int64) -> Unit 
     return
   }
   if self.started && self.cmd_sent {
-    self.cancelled_cid = self.cmd_id
+    self.track_cancel(self.cmd_id)
     self.lc_send(comma_protocol::encode_live_control_cancel())
   }
   self.clear_cmd(); self.reducer.running = false
-  if self.dismissed && self.started { self.deadline_at = now + 15000L }
+  self.arm_idle(now)
   self.reducer.push_step(lc_step("Stopped", comma_app_state::QuickCuaStepState::CuaStopped))
 }
 // The session stops and its socket closes at once; its key stays for the next listening while it has over a minute left.
@@ -535,12 +564,11 @@ pub fn LiveControlClient::stop(self : LiveControlClient) -> Unit {
 }
 pub fn LiveControlClient::dismiss(self : LiveControlClient, now : Int64) -> Unit {
   self.dismissed = true; self.pending_draft = None
-  if self.audio_cmd_id != "" {
-    let aid = self.audio_cmd_id; self.audio_cmd_id = ""; self.audio_overflow = false
-    if self.started { if comma_protocol::encode_live_control_audio_cancel(cmd_id=Some(aid)) is Some(f) { self.lc_send(f) } }
-    else { self.clear_audio_buf(); self.audio_sealed_ids.clear() }
+  self.audio_cmd_id = ""; self.audio_sealed_ids.clear(); self.audio_overflow = false; self.clear_audio_buf()
+  if self.core_gen != 0 && self.started && self.audio_ok {
+    if comma_protocol::encode_live_control_audio_cancel() is Some(f) { self.lc_send(f) }
   }
-  if self.core_gen != 0 && ((self.cmd_id != "" && !self.cmd_sent) || (!self.started && !self.audio_buf.is_empty())) { self.close_conn(false) }
-  else if self.core_gen != 0 && self.cmd_id == "" && self.audio_sealed_ids.is_empty() && self.started { self.deadline_at = now + 15000L }
+  if self.core_gen != 0 && self.cmd_id != "" && !self.cmd_sent { self.close_conn(false) }
+  else { self.arm_idle(now) }
 }
 pub fn LiveControlClient::close(self : LiveControlClient) -> Unit { self.audio_ok = true; self.audio_fallback = false; self.close_conn(true); self.reducer.stop() }

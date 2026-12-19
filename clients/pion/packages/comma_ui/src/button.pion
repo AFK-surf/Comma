@@ -534,6 +534,9 @@ pub fn close_button_node(parent : view::View, label : () -> String, press : () -
 /// A plain interactive button in `parent` read out as a button named `label`, drawing what `body` makes; `press` as it
 /// is pressed. Provides a restrained hover background (`bg-secondary-hover` over `css_button_state_duration`) by default
 /// when `hover_ground` is true; callers that set `b.ground(...)` or `face(b, ...)` inside `body` override it cleanly.
+/// `radius`: its corner (`radius-sm` unless said), its hover ground's and its focus ring's; `ring_ink`: its focus ring's
+/// colour (the grey one unless said), drawn inside its bounds when `inset_ring`; `hover_fill`: the hover ground's colour
+/// (`bg-secondary-hover` unless said). Unavailable, it shows the not-allowed cursor over all it holds.
 pub fn plain_button_node(
   parent : view::View,
   label : () -> String,
@@ -542,16 +545,27 @@ pub fn plain_button_node(
   disabled~ : () -> Bool = fn() { false },
   cursor~ : () -> Option[view::Cursor] = fn() { interactive_cursor() },
   hover_ground~ : Bool = true,
+  radius? : () -> Double,
+  ring_ink? : Int64,
+  inset_ring~ : Bool = false,
+  hover_fill? : () -> Int64,
 ) -> view::View {
   headless::button(parent, label, fn(_v : view::View) { press() }, disabled~, fn(b : view::View, _h : headless::Button) -> Unit {
-    let _ = b.cursor(view::Live::By(fn() { if disabled() { Some(view::Cursor::NotAllowed) } else { cursor() } }))
+    // (unavailable, the not-allowed cursor is the overlay's: `disabled_cursor_overlay` below)
+    let _ = b.cursor(view::Live::By(cursor))
+    match radius {
+      Some(r) => { let _ = b.radius(view::Live::By(r)) }
+      None => ()
+    }
     let used_face = signals::ref_new(false)
     let prev_host = plain_button_face_host.v
     if hover_ground {
       let hand : signals::Ref[Option[Eased]] = signals::ref_new(None)
       let last_on = signals::ref_new(false)
+      if radius is None {
+        let _ = b.radius(view::Live::Is(comma_tokens::radius_sm))
+      }
       let _ = b
-      .radius(view::Live::Is(comma_tokens::radius_sm))
       .ground(view::Live::By(fn() {
         if used_face.v {
           return 0L
@@ -576,13 +590,24 @@ pub fn plain_button_node(
               0.0
             }
         }
-        if s <= 0.001 { 0L } else { alpha(colors().bg_secondary_hover, s) }
+        if s <= 0.001 {
+          0L
+        } else {
+          match hover_fill {
+            Some(f) => alpha(f(), s)
+            None => alpha(colors().bg_secondary_hover, s)
+          }
+        }
       }))
       plain_button_face_host.v = Some((b, used_face))
     }
     body(b)
     plain_button_face_host.v = prev_host
-    ring_node(b, ink=focus_ink_gray())
+    ring_node(b, ink=ring_ink.unwrap_or(focus_ink_gray()))
+    if inset_ring {
+      let _ = b.ring_inset(view::Live::Is(true))
+    }
+    disabled_cursor_overlay(b, disabled)
   })
 }
 

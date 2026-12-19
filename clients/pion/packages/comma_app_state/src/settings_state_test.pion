@@ -190,3 +190,19 @@ test "proactivity_with_sensor (#7536): turning suggestions on turns matching and
   debug_assert(proactivity_with_sensor(true, true, false, true) == [("proactivitySensorEnabled", "true")], "already on, local only: kept")
   debug_assert(proactivity_with_sensor(true, true, true, false) == [("proactivitySensorEnabled", "false")], "off: only the sensor")
 }
+
+test "Quick Control Computer shortcut records, rejects clashes in either direction, and clears" {
+  let m = AppModel::new(platform=.Windows)
+  let _ = m.apply_settings(.Do(.SetPref(quick_cua_pref, "true")))
+  let chord = key("KeyK", mods="alt+shift")
+  let _ = m.record_key("quick_cua", chord)
+  debug_assert(m.quick_cua_shortcut() == accel_of(chord), "saved chord")
+  for target in ["open_comma", "quick_chat", "app:new-task"] {
+    let _ = m.record_key(target, chord)
+    debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError(target, "conflict"), "shortcut held by Quick Control Computer")
+  }
+  let _ = m.record_key("quick_cua", key("Comma", mods="alt"))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("quick_cua", "conflict"), "Open Comma already holds this chord")
+  let _ = m.clear_shortcut("quick_cua")
+  debug_assert(!m.shortcut_clearable("quick_cua") && m.quick_cua_shortcut() == "", "cleared without restoring default")
+}

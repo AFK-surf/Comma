@@ -44,6 +44,9 @@ export class FakeProactiveApi {
   readonly api: ProactiveApi = new Proxy({} as ProactiveApi, {
     get: (_target, property) => {
       const method = property as keyof ProactiveApi;
+      if (method === "subscribeEvents" && !this.#queued.has("subscribeEvents")) {
+        return undefined;
+      }
       return (...args: unknown[]) => {
         // The signal is not always last (a renewal names its revision after it).
         const signal = args.find((arg) => arg instanceof AbortSignal) as AbortSignal;

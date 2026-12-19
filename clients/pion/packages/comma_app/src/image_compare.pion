@@ -1151,7 +1151,14 @@ fn compare_viewer(layer : comma_ui::Layer, owner : view::View, m : comma_app_sta
     })
     // (`.chat-panel-image-compare-viewer`: the preview's area (the overlay's `3xl` in), `padding-xl`, rows of the header,
     // the stage and the toolbar `gap-xl` apart, in white)
-    let _ = s.box(fn(v : view::View) -> Unit {
+    let v = s.box(fn(_ : view::View) -> Unit { () })
+    // (Close at the top's end, `xl` in from the overlay's `3xl` padding)
+    let top = s.box(fn(_ : view::View) -> Unit { () })
+    let modal_overlay = s.box(fn(ov : view::View) -> Unit {
+      let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+    })
+    comma_ui::provide_modal_layer(s, modal_overlay)
+    {
       let inset = comma_tokens::space_3xl
       let _ = v
       .over(view::Live::Is(true), edges=(Some(inset), Some(inset), Some(inset), Some(inset)))
@@ -1217,13 +1224,12 @@ fn compare_viewer(layer : comma_ui::Layer, owner : view::View, m : comma_app_sta
         group([msg("chat_image_compare_mode_side_by_side"), msg("chat_image_compare_mode_swipe"), msg("chat_image_compare_mode_onion_skin"), msg("chat_image_compare_mode_difference")], st.mode, msg("chat_image_compare_mode_label"))
         group([msg("chat_image_compare_zoom_fit"), "100%", "200%"], st.zoom, msg("chat_image_compare_zoom_label"))
       })
-    })
-    // (Close at the top's end, `xl` in from the overlay's `3xl` padding)
-    let _ = s.box(fn(top : view::View) -> Unit {
+    }
+    {
       let inset = comma_tokens::space_3xl + comma_tokens::space_xl
       let _ = top.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).alpha(view::Live::By(fn() { comma_ui::words_share(fade.shown(top)) }))
       let _ = viewer_round_button(top, ic("CrossLargeIcon"), fn() { msg("common_close") }, close)
-    })
+    }
   })
 }
 

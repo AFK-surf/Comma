@@ -5320,6 +5320,22 @@ defmodule CommaWeb.Router do
     with_user(conn, &CommaWeb.ProactiveTrEndpoints.preview(conn, &1, &2, id))
   end
 
+  get "/v1/comma/proactive/drafts/:id/stream" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.stream_draft(conn, &1, &2, id))
+  end
+
+  post "/v1/comma/proactive/drafts/:id/steer" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.steer_draft(conn, &1, &2, id))
+  end
+
+  get "/v1/comma/proactive/events" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.events(conn, &1, &2))
+  end
+
+  post "/v1/comma/proactive/scopes/mute" do
+    with_user(conn, &CommaWeb.ProactiveTrEndpoints.mute_scope(conn, &1, &2))
+  end
+
   post "/v1/comma/proactive/drafts/:id/discard" do
     with_user(conn, &CommaWeb.ProactiveTrEndpoints.discard(conn, &1, &2, id))
   end

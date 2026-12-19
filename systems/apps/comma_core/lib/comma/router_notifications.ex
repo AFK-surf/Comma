@@ -239,6 +239,8 @@ defmodule Comma.RouterNotifications do
       "read_count" => 0,
       "latest_seq" => 0,
       "latest_message_id" => nil,
+      "latest_thread_root_message_id" => nil,
+      "latest_thread_root_seq" => 0,
       "latest_preview" => nil,
       "pending" => false
     }
@@ -345,6 +347,8 @@ defmodule Comma.RouterNotifications do
             |> Map.put("total_count", ordinal)
             |> Map.put("latest_seq", message["seq"])
             |> Map.put("latest_message_id", message["message_id"])
+            |> Map.put("latest_thread_root_message_id", thread_root_id(message))
+            |> Map.put("latest_thread_root_seq", message["seq"])
             |> Map.put("latest_preview", message_preview(message))
 
           {state,
@@ -454,13 +458,42 @@ defmodule Comma.RouterNotifications do
     end
   end
 
-  defp public(state),
-    do: %{
+  defp public(state) do
+    latest_id = state["latest_message_id"]
+    latest_seq = state["latest_seq"] || 0
+    latest_thread_root_seq = state["latest_thread_root_seq"]
+
+    base = %{
       "conversation_id" => state["conversation_id"],
       "unread_count" => max((state["total_count"] || 0) - (state["read_count"] || 0), 0),
-      "latest_message_id" => state["latest_message_id"],
-      "latest_seq" => state["latest_seq"] || 0
+      "latest_message_id" => latest_id,
+      "latest_seq" => latest_seq
     }
+
+    case state["latest_thread_root_message_id"] do
+      root_id
+      when is_binary(root_id) and root_id != "" and root_id != latest_id and
+             latest_thread_root_seq == latest_seq ->
+        Map.put(base, "latest_thread_root_message_id", root_id)
+
+      _ ->
+        base
+    end
+  end
+
+  defp thread_root_id(message) when is_map(message) do
+    message_id = message["message_id"]
+
+    case message["thread_root_message_id"] do
+      root_id when is_binary(root_id) and root_id != "" and root_id != message_id ->
+        root_id
+
+      _ ->
+        nil
+    end
+  end
+
+  defp thread_root_id(_), do: nil
 
   defp unrestricted(%{"restricted" => false, "session_source" => "user_login"}), do: :ok
   defp unrestricted(_), do: {:error, :forbidden}
